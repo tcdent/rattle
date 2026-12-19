@@ -35,6 +35,11 @@ steps:
 
 options:
   --unproved                allow an executable with no verdict; build and link require this
+  --bare                    make build and link write a flat image for x86-64 with nothing under
+                            it, which starts at its first byte and halts when main returns; its
+                            stack is the --stack-size bytes below its loader's (default: 64 KiB),
+                            and --table-space defaults to 64 KiB
+  --efi                     the same, as an application that UEFI firmware loads and calls
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
   --watch                   the same, but each time that one of its files changes
@@ -222,8 +227,12 @@ pub struct Arguments<'a> {
     pub fuel: Option<u32>,
     pub is_whole_program: bool,
     pub limits: CompilationConfig,
-    stack_size: u64,
-    table_space: u64,
+    stack_size: Option<u64>,
+    table_space: Option<u64>,
+    /// Whether the program runs with nothing under it.
+    pub is_bare: bool,
+    /// Whether such a program is an application for UEFI.
+    pub is_efi: bool,
     pub uses_avx512: bool,
     pub foreign_stack: u64,
     search_depth: u32,
@@ -278,8 +287,10 @@ impl<'a> Arguments<'a> {
             fuel: None,
             is_whole_program: false,
             limits: CompilationConfig::default(),
-            stack_size: limits::DEFAULT_STACK_BYTES,
-            table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
+            stack_size: None,
+            table_space: None,
+            is_bare: false,
+            is_efi: false,
             uses_avx512: false,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
@@ -300,6 +311,11 @@ impl<'a> Arguments<'a> {
                 return Err(String::from(USAGE));
             } else if word.as_str() == "--unproved" {
                 allows_unproved = true;
+            } else if word.as_str() == "--bare" {
+                arguments.is_bare = true;
+            } else if word.as_str() == "--efi" {
+                arguments.is_bare = true;
+                arguments.is_efi = true;
             } else if word.as_str() == "--incremental" {
                 arguments.is_incremental = true;
             } else if word.as_str() == "--watch" {
@@ -349,6 +365,7 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `interpret` takes `--seed`"));
         }
         arguments.check_image()?;
+        arguments.check_bare()?;
         arguments.check_processor()?;
         arguments.check_mir()?;
         if arguments.is_trial && !matches!(arguments.step, Step::Theorem) {
@@ -483,6 +500,26 @@ impl<'a> Arguments<'a> {
         Ok(())
     }
 
+    fn check_bare(&self) -> Result<(), String> {
+        if !self.is_bare {
+            return Ok(());
+        }
+        if !matches!(self.step, Step::Build | Step::Link) {
+            return Err(String::from("error: only `build` and `link` take `--bare` or `--efi`"));
+        }
+        if self.image.is_some() || self.is_incremental {
+            return Err(String::from(
+                "error: `--bare` and `--efi` don't go with `--image`, `--incremental` or `--watch`",
+            ));
+        }
+        if matches!(self.step, Step::Build) && matches!(self.level(), Level::O3) {
+            return Err(String::from(
+                "error: `build` doesn't take `-O3` with `--bare` or `--efi` yet; `link` takes `-O3` objects",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_image(&self) -> Result<(), String> {
         if self.image.is_some() && !matches!(self.step, Step::Link | Step::Verdict) {
             return Err(String::from("error: only `link` and `verdict` take an `--image`"));
@@ -532,9 +569,14 @@ impl<'a> Arguments<'a> {
     }
 
     pub fn runtime(&self) -> RuntimeConfig {
+        let (stack, tables) = if self.is_bare {
+            (limits::DEFAULT_BARE_STACK_BYTES, limits::DEFAULT_BARE_TABLE_SPACE_BYTES)
+        } else {
+            (limits::DEFAULT_STACK_BYTES, limits::DEFAULT_TABLE_SPACE_BYTES)
+        };
         codegen::runtime_config()
-            .with_stack_size(self.stack_size)
-            .with_table_space(self.table_space)
+            .with_stack_size(self.stack_size.unwrap_or(stack))
+            .with_table_space(self.table_space.unwrap_or(tables))
     }
 
     pub fn features_of(&self, krate: &str) -> Vec<String> {
@@ -611,8 +653,8 @@ impl<'a> Arguments<'a> {
             "--fuel" => self.fuel = Some(parse_fuel(value)?),
             "--max-type-depth" => self.limits = CompilationConfig::new(parse_limit(value)?),
             "--search-depth" => self.search_depth = parse_limit(value)?,
-            "--stack-size" => self.stack_size = parse_stack_size(value)?,
-            "--table-space" => self.table_space = parse_size(value)?,
+            "--stack-size" => self.stack_size = Some(parse_stack_size(value)?),
+            "--table-space" => self.table_space = Some(parse_size(value)?),
             "--processor" => self.uses_avx512 = parse_processor(value)?,
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
             "--threads" => self.threads = Some(parse_count(value)?),

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! An application for UEFI. Firmware passes its system table in `rdx`, and this calls two of its
+//! functions: one that writes to the console, and one that says how large the memory map is.
+
+use bare::EntryRegister;
+
+/// Offsets in the system table, and in the two tables that it points to.
+const CONSOLE_OUT: usize = 64;
+
+const BOOT_SERVICES: usize = 96;
+
+const OUTPUT_STRING: usize = 8;
+
+const GET_MEMORY_MAP: usize = 56;
+
+/// The top bit marks an error, and 5 says that the buffer is too small.
+const BUFFER_TOO_SMALL: usize = (1 << 63) + 5;
+
+unsafe fn word_at(address: usize) -> usize {
+    unsafe { *(address as *const usize) }
+}
+
+/// Firmware's text is UTF-16, and ends with a zero.
+fn say(console: usize, text: &[u8]) {
+    let mut wide = [0u16; 64];
+    let mut count = 0;
+    for &byte in text {
+        if count + 1 < wide.len() {
+            wide[count] = byte as u16;
+            count += 1;
+        }
+    }
+    let function = unsafe { word_at(console + OUTPUT_STRING) };
+    let start: *const [u16; 64] = &wide;
+    unsafe { bare::call_win64(function, &[console, start as usize, 0, 0, 0]) };
+}
+
+fn main() -> u8 {
+    let table = bare::entry_register(EntryRegister::Rdx);
+    let console = unsafe { word_at(table + CONSOLE_OUT) };
+    say(console, b"hello from firmware's console\r\n");
+
+    // With no room for it, firmware only says how large the map is.
+    let (mut size, mut key, mut stride, mut version) = (0usize, 0usize, 0usize, 0usize);
+    let services = unsafe { word_at(table + BOOT_SERVICES) };
+    let function = unsafe { word_at(services + GET_MEMORY_MAP) };
+    let (size_at, key_at): (*mut usize, *mut usize) = (&mut size, &mut key);
+    let (stride_at, version_at): (*mut usize, *mut usize) = (&mut stride, &mut version);
+    let status = unsafe {
+        bare::call_win64(
+            function,
+            &[size_at as usize, 0, key_at as usize, stride_at as usize, version_at as usize],
+        )
+    };
+
+    if status == BUFFER_TOO_SMALL && size > 0 && stride >= 40 {
+        say(console, b"the memory map has a size\r\n");
+    } else {
+        say(console, b"the memory map call FAILED\r\n");
+    }
+    say(console, b"halting\r\n");
+    bare::halt()
+}

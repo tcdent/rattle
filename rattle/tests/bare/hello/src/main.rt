@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program with nothing under it. It writes to the first serial port what its loader passed, shows
+//! that its statics are as they were built, takes memory that no allocator gave it, starts itself
+//! once more, and halts.
+
+use bare::EntryRegister;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+const COM1: u16 = 0x3f8;
+
+/// Set in the line status register when the port can take another byte.
+const CAN_SEND: u8 = 0x20;
+
+/// Above the image and its stack, in the memory that [the loader](../../loader/stub.S) maps.
+const SCRATCH: usize = 0x50_0000;
+
+/// Where the loader puts the image and its stack.
+const IMAGE: usize = 0x20_0000;
+
+const STACK: usize = 0x40_0000;
+
+const AGAIN: usize = 0x77;
+
+static NAMES: [&str; 2] = ["zeroed", "relocated"];
+
+static COUNT: AtomicU32 = AtomicU32::new(0);
+
+fn put(byte: u8) {
+    while unsafe { bare::port_in8(COM1 + 5) } & CAN_SEND == 0 {}
+    unsafe { bare::port_out8(COM1, byte) };
+}
+
+fn print(text: &str) {
+    for &byte in text.as_bytes() {
+        put(byte);
+    }
+}
+
+fn print_hex(value: usize) {
+    let digits = b"0123456789abcdef";
+    let mut shift = 60u32;
+    loop {
+        put(digits[(value >> shift) & 15]);
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+}
+
+fn line(name: &str, value: usize) {
+    print(name);
+    print(" ");
+    print_hex(value);
+    print("\n");
+}
+
+fn main() -> u8 {
+    print("hello from nothing\n");
+    line("rdi", bare::entry_register(EntryRegister::Rdi));
+    line("rsp", bare::entry_register(EntryRegister::Rsp));
+
+    print(NAMES[COUNT.load(Ordering::Relaxed) as usize]);
+    print("\n");
+    COUNT.fetch_add(1, Ordering::Relaxed);
+    print(NAMES[COUNT.load(Ordering::Relaxed) as usize]);
+    print("\n");
+
+    let frame = unsafe { core::slice::from_raw_parts_mut(SCRATCH as *mut u8, 4096) };
+    for byte in frame.iter_mut() {
+        *byte = 0x5a;
+    }
+    line("frame", frame[4095] as usize);
+
+    // The second time around, the image has started itself.
+    if bare::entry_register(EntryRegister::Rdi) != AGAIN {
+        print("again\n");
+        unsafe { bare::jump(IMAGE, STACK, AGAIN) };
+    }
+    print("halting\n");
+    bare::halt()
+}

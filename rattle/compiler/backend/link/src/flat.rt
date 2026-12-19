@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes a flat image, for a machine with nothing under the program, or the same as an application
+//! for UEFI. No theorem covers either.
+//!
+//! The image is laid out as the executable is in memory, with a page of our own in place of ELF's
+//! headers. Whoever loads it copies the file to any address that is a multiple of a page, leaves
+//! `memory_end - file size` bytes free after it, and jumps to its first byte.
+//!
+//! | Offset | In the first page                                                |
+//! |--------|------------------------------------------------------------------|
+//! | 0      | A jump to `Runtime::Start`                                       |
+//! | 8      | `MAGIC`                                                          |
+//! | 16     | Where the zeros start, from the load address. The file ends here |
+//! | 24     | Where the image ends in memory, from the load address            |
+
+//!
+//! An application has a PE32+ header in that page instead, around the same three words, which lie
+//! in the part of the DOS header that no loader reads. Its one section is the rest of the image,
+//! which firmware may load anywhere. A last page holds an empty list of relocations, since some
+//! firmware refuses a file without one.
+
+use crate::Rope;
+use crate::elf::{put_u16s, put_u32s, put_u64s};
+use crate::section::{PAGE_BYTES, Section, Sizes};
+
+/// "RATTLEFL", for a loader that wants to check what it was given.
+pub const MAGIC: u64 = 0x4c46_454c_5454_4152;
+
+/// Where the first page says which memory the start code has to clear.
+pub const ZEROS_START_OFFSET: i32 = 16;
+
+pub const MEMORY_END_OFFSET: i32 = 24;
+
+/// A near jump, whose distance counts from its end.
+const JUMP: u8 = 0xe9;
+
+const JUMP_BYTES: u64 = 5;
+
+/// `body` is what `elf::join_sections` gives, and `entry` is within 2 GiB of the first byte.
+pub fn write(sizes: &Sizes, entry: u64, body: Rope) -> Rope {
+    let mut page = Vec::with_capacity(PAGE_BYTES as usize);
+    page.push(JUMP);
+    page.extend_from_slice(&(entry.wrapping_sub(JUMP_BYTES) as u32).to_le_bytes());
+    page.resize(8, 0);
+    put_u64s(&mut page, &[MAGIC, sizes.start(Section::Bss), sizes.locals_end()]);
+    page.resize(PAGE_BYTES as usize, 0);
+
+    let mut file = Rope::new();
+    file.push(page);
+    file.append(body);
+    file
+}
+
+/// Where the DOS header says that the PE header starts, and where it does.
+const PE_OFFSET_FIELD: usize = 0x3c;
+
+const PE_OFFSET: u32 = 0x40;
+
+const MACHINE_X86_64: u16 = 0x8664;
+
+/// An executable image that can use addresses above 2 GiB, and that may be loaded anywhere.
+const IMAGE_FLAGS: u16 = 0x0022;
+
+const PE32_PLUS: u16 = 0x20b;
+
+const OPTIONAL_HEADER_BYTES: u16 = 240;
+
+const SUBSYSTEM_EFI_APPLICATION: u16 = 10;
+
+const DIRECTORY_COUNT: u32 = 16;
+
+/// Which directory names the relocations.
+const RELOCATION_DIRECTORY: usize = 5;
+
+/// A block for the page at 0 that holds two entries, each of which says to do nothing.
+const RELOCATION_BYTES: u32 = 12;
+
+/// Code and data that can be read, written and run.
+const IMAGE_SECTION_FLAGS: u32 = 0xe000_0060;
+
+/// Data that can be read, and dropped once the image is loaded.
+const RELOCATION_SECTION_FLAGS: u32 = 0x4200_0040;
+
+/// The same image as an application for UEFI, which starts at `entry`, or nothing if it is 4 GiB
+/// or more.
+pub fn write_efi(sizes: &Sizes, entry: u64, body: Rope) -> Option<Rope> {
+    let (file_end, memory_end) = (sizes.start(Section::Bss), sizes.locals_end());
+    if memory_end >= (1 << 32) - PAGE_BYTES || entry >= memory_end {
+        return None;
+    }
+    let (page, file_end, memory_end) = (PAGE_BYTES as u32, file_end as u32, memory_end as u32);
+
+    let mut header = vec![b'M', b'Z'];
+    header.resize(8, 0);
+    put_u64s(&mut header, &[MAGIC, file_end as u64, memory_end as u64]);
+    header.resize(PE_OFFSET_FIELD, 0);
+    put_u32s(&mut header, &[PE_OFFSET]);
+
+    header.extend_from_slice(b"PE\0\0");
+    put_u16s(&mut header, &[MACHINE_X86_64, 2]);
+    put_u32s(&mut header, &[0, 0, 0]);
+    put_u16s(&mut header, &[OPTIONAL_HEADER_BYTES, IMAGE_FLAGS]);
+
+    // The sizes of code and of data, the entry and where the code starts.
+    put_u16s(&mut header, &[PE32_PLUS, 0]);
+    put_u32s(&mut header, &[file_end - page, 0, memory_end - file_end, entry as u32, page]);
+    // The preferred address, and how sections are aligned in memory and in the file.
+    put_u64s(&mut header, &[0]);
+    put_u32s(&mut header, &[page, page]);
+    // Six versions, the size in memory with the last page, and the headers' size.
+    put_u16s(&mut header, &[0, 0, 0, 0, 0, 0]);
+    put_u32s(&mut header, &[0, memory_end + page, page, 0]);
+    put_u16s(&mut header, &[SUBSYSTEM_EFI_APPLICATION, 0]);
+    // Firmware gives the stack and has no heap of this kind.
+    put_u64s(&mut header, &[0, 0, 0, 0]);
+    put_u32s(&mut header, &[0, DIRECTORY_COUNT]);
+    for index in 0..DIRECTORY_COUNT as usize {
+        if index == RELOCATION_DIRECTORY {
+            put_u32s(&mut header, &[memory_end, RELOCATION_BYTES]);
+        } else {
+            put_u32s(&mut header, &[0, 0]);
+        }
+    }
+
+    header.extend_from_slice(b".text\0\0\0");
+    put_u32s(&mut header, &[memory_end - page, page, file_end - page, page, 0, 0, 0]);
+    put_u32s(&mut header, &[IMAGE_SECTION_FLAGS]);
+    header.extend_from_slice(b".reloc\0\0");
+    put_u32s(&mut header, &[RELOCATION_BYTES, memory_end, page, file_end, 0, 0, 0]);
+    put_u32s(&mut header, &[RELOCATION_SECTION_FLAGS]);
+    header.resize(PAGE_BYTES as usize, 0);
+
+    let mut relocations = Vec::with_capacity(PAGE_BYTES as usize);
+    put_u32s(&mut relocations, &[0, RELOCATION_BYTES, 0]);
+    relocations.resize(PAGE_BYTES as usize, 0);
+
+    let mut file = Rope::new();
+    file.push(header);
+    file.append(body);
+    file.push(relocations);
+    Some(file)
+}

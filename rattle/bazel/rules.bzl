@@ -155,6 +155,10 @@ def _runtime_options(ctx):
 
 def _link(ctx, step, extension, objects, images = []):
     arguments = ctx.actions.args().add_all(images, before_each = "--image").add_all(objects)
+    if getattr(ctx.attr, "efi", False):
+        arguments.add("--efi")
+    elif getattr(ctx.attr, "bare", False):
+        arguments.add("--bare")
     arguments.add_all(_runtime_options(ctx))
     return _run_step(ctx, step, extension, arguments, depset(images, transitive = [objects]))
 
@@ -244,7 +248,7 @@ def _binary_impl(ctx):
         if ctx.attr.axioms and not is_io_harness(ctx):
             listed.append(ctx.actions.declare_file(ctx.label.name + ".verdict.axioms"))
         executable = _verdict(ctx, _level_options(ctx) + _runtime_options(ctx), _hints(ctx, crate), listed)
-    elif ctx.attr.o3:
+    elif ctx.attr.o3 and not ctx.attr.bare:
         executable = _build_whole(ctx, crate)
     else:
         executable = _link(ctx, "link", "unproved", _unproved_objects(ctx, crate))
@@ -341,9 +345,14 @@ _RUNTIME_CONFIG = {
 }
 
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
+_BARE = {
+    "bare": attr.bool(doc = "Whether it is a flat image for x86-64 with nothing under it, which no theorem covers."),
+    "efi": attr.bool(doc = "Whether such a program is an application that UEFI firmware loads."),
+}
+
 _binary = rule(
     implementation = _binary_impl,
-    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK,
+    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | _BARE,
     executable = True,
 )
 _crate_test = rule(
@@ -468,10 +477,18 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     With `cc_deps` or `rust_deps`, libc starts it, and its verdict is conditional. `axioms` has the crates, functions or
     modules, as `app::ffi::*`, whose foreign contracts that may assume, and NAME.verdict.axioms lists each one.
     Any program's `axioms` may also have the logic's, like `Prim.Axiom.lem`, which that file lists too.
+
+    With `bare = True` it is instead a flat image for x86-64 with nothing under it (compiler/backend/runtime/src/bare.rt),
+    which needs `proved = False`. Its `stack_size` is what it takes below its loader's stack pointer. With `efi = True`
+    too, it is an application that UEFI firmware loads.
     """
     _export_files(name)
     of_logic, foreign = [it for it in axioms if "." in it], [it for it in axioms if "." not in it]
     attributes = _defaults(_root("src/main", kwargs), deps, True) | kwargs | {"axioms": of_logic}
+    if attributes.get("bare", False) and (attributes.get("proved", True) or cc_deps != None or rust_deps != None):
+        fail("%s is `bare`, so it needs `proved = False`, and can't call foreign code" % name)
+    if attributes.get("efi", False) and not attributes.get("bare", False):
+        fail("%s is for `efi`, so it needs `bare = True`" % name)
     _add_dev(name, attributes)
     config = _sizes(stack_size, table_space, foreign_stack)
     if cc_deps == None and rust_deps == None:

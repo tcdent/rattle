@@ -22,6 +22,7 @@ ghost { from RattleLemmas.Results use IfOk, IsOk };
 mod align;
 mod contents;
 mod elf;
+mod flat;
 mod layout;
 mod locals;
 mod parts;
@@ -33,6 +34,7 @@ mod section;
 mod stubs;
 
 use base::Name;
+pub use flat::{MEMORY_END_OFFSET, ZEROS_START_OFFSET};
 use layout::Layout;
 pub use locals::thread_locals;
 pub use object::Rope;
@@ -82,6 +84,48 @@ pub fn link(objects: &[Object], pool: &Pool) -> Result<Rope, Error>
 
     let larger = stubs::added(objects, pool);
     write(&larger, &Layout::new_in(&larger, pool)?, pool)
+}
+
+/// What a program with nothing under it is linked into.
+#[derive(Clone, Copy)]
+pub enum Flat {
+    /// What a loader copies to memory, and enters at its first byte.
+    Image,
+    /// An application that UEFI firmware loads and calls.
+    Efi,
+}
+
+/// Makes [a flat image](flat) that starts at `Runtime::Start`, for a machine with nothing under the
+/// program. It has no stubs, so it is under 2 GiB.
+#[partial]
+pub fn link_flat(objects: &[Object], format: Flat, pool: &Pool) -> Result<Rope, Error> {
+    let layout = Layout::new_in(objects, pool)?;
+    if !reach::is_small(&layout) {
+        return Err(Error::TooLarge);
+    }
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts {
+        pointers,
+        rodata,
+        text,
+        variables,
+    } = Parts::new(objects, &layout, pool)?;
+    reach::check(objects, &layout)?;
+
+    let body = elf::join_sections(
+        layout.sizes(),
+        contents::joined(pointers),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+    let entry = layout.address(Symbol::Runtime(Runtime::Start));
+    match format {
+        Flat::Image => Ok(flat::write(layout.sizes(), entry, body)),
+        Flat::Efi => flat::write_efi(layout.sizes(), entry, body).ok_or(Error::TooLarge),
+    }
 }
 
 #[partial]

@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a program needs in order to run on x86-64 with nothing under it: a way to start, and a
+//! routine for each operation that only machine code can do. No theorem covers that.
+//!
+//! The linker writes [a flat image](../../link/src/flat.rt), and its loader jumps or calls to the
+//! first byte in long mode, in ring 0, with a stack. The start code turns interrupts off and AVX on,
+//! and takes `--stack-size` bytes below that stack pointer as the program's stack. Nothing checks
+//! that those are free, or that the processor has AVX2.
+//!
+//! Interrupts stay off, since compiled code keeps values in the 128 bytes below `rsp`. A program that
+//! turns them on has to give every vector its own stack first, through the interrupt stack table.
+//! There is one thread, no heap and no way to stop but to halt, which a panic and a stack overflow
+//! do too. A program that needs pages, threads or a futex doesn't link.
+//!
+//! A library crate declares a routine as it would one of Linux's system calls, by
+//! `#[system_call = "port_out8"]`, and [`library/bare`](../../../../library/bare) has them all.
+
+ghost { from Rattle.assembler.specs.Labels use SettlesWithin };
+ghost { from Rattle.runtime.specs.Routines use AreFew };
+
+use crate::thread;
+use crate::{Calls, Fills, RuntimeConfig, at, inputs};
+use assembler::AluOp::{Add, And, Cmp, Sub};
+use assembler::Instruction::{Alu, Lea, Mov, MovAbs, Ret, ShiftImm, Store};
+use assembler::Register::{
+    R8, R9, R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp,
+};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, ShiftOp, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Marker, Object, Runtime, Symbol};
+
+/// Where the settings keep the registers that the loader passed: `rdi`, `rsi`, `rdx`, `rcx`, `r8`
+/// and `r9`, and then its stack pointer. On Linux these words hold a part of `sysinfo`'s answer.
+const ENTRY_REGISTERS: i32 = 32;
+
+/// `cli`, `hlt`, and a jump back to the `hlt` in case an interrupt that can't be masked wakes it.
+const HALT: [u8; 4] = [0xfa, 0xf4, 0xeb, 0xfd];
+
+/// Compiled code uses AVX2, which faults until the system turns it on. This clears `CR0.EM` and
+/// `CR0.TS`, sets `CR0.MP` and `CR4`'s `OSFXSR`, `OSXMMEXCPT` and `OSXSAVE`, and adds the x87, SSE and
+/// AVX states to `XCR0`. It changes `rax`, `rcx` and `rdx`.
+const ENABLE_VECTORS: [u8; 37] = [
+    0x0f, 0x20, 0xc0, // mov rax, cr0
+    0x66, 0x83, 0xe0, 0xf3, // and ax, ~0xc
+    0x66, 0x83, 0xc8, 0x02, // or ax, 2
+    0x0f, 0x22, 0xc0, // mov cr0, rax
+    0x0f, 0x20, 0xe0, // mov rax, cr4
+    0x0d, 0x00, 0x06, 0x04, 0x00, // or eax, 0x40600
+    0x0f, 0x22, 0xe0, // mov cr4, rax
+    0x31, 0xc9, // xor ecx, ecx
+    0x0f, 0x01, 0xd0, // xgetbv
+    0x83, 0xc8, 0x07, // or eax, 7
+    0x0f, 0x01, 0xd1, // xsetbv
+    0xc3, // ret
+];
+
+/// The start code's own routine, which no program can name.
+const ENABLE_VECTORS_NAME: &str = "enable_vectors";
+
+/// `fn(function: usize, arguments: *const [usize; 5]) -> usize`, which calls an address as Microsoft's
+/// convention for x86-64 says, as UEFI's firmware expects. The callee runs on this stack, below the
+/// limit that compiled code keeps to. Firmware may turn interrupts on, so this turns them off again
+/// before it returns: compiled code keeps values below `rsp`, where an interrupt would overwrite them.
+const CALL_WIN64: [u8; 47] = [
+    0x55, // push rbp
+    0x48, 0x89, 0xe5, // mov rbp, rsp
+    0x48, 0x83, 0xe4, 0xf0, // and rsp, -16
+    0x48, 0x83, 0xec, 0x30, // sub rsp, 48: four words of shadow space, the fifth argument, padding
+    0x48, 0x89, 0xf8, // mov rax, rdi
+    0x48, 0x8b, 0x0e, // mov rcx, [rsi]
+    0x48, 0x8b, 0x56, 0x08, // mov rdx, [rsi + 8]
+    0x4c, 0x8b, 0x46, 0x10, // mov r8, [rsi + 16]
+    0x4c, 0x8b, 0x4e, 0x18, // mov r9, [rsi + 24]
+    0x4c, 0x8b, 0x56, 0x20, // mov r10, [rsi + 32]
+    0x4c, 0x89, 0x54, 0x24, 0x20, // mov [rsp + 32], r10
+    0xff, 0xd0, // call rax
+    0xfa, // cli
+    0x48, 0x89, 0xec, // mov rsp, rbp
+    0x5d, // pop rbp
+    0xc3, // ret
+];
+
+/// `fn(entry: usize, stack: usize, argument: usize) -> !`, which leaves this program for other code:
+/// `mov rsp, rsi`, `mov rax, rdi`, `mov rdi, rdx`, `jmp rax`.
+const JUMP: [u8; 11] = [0x48, 0x89, 0xf4, 0x48, 0x89, 0xf8, 0x48, 0x89, 0xd7, 0xff, 0xe0];
+
+/// `cli`, which the start code calls too.
+const INTERRUPTS_OFF: &str = "interrupts_off";
+
+/// Each routine's name and code. It is called like any function. Only `call_win64` uses the stack.
+const ROUTINES: &[(&str, &[u8])] = &[
+    // fn(text: *const u8, size: u64) -> i64, which `core` gives a panic's message before it aborts.
+    // There is nowhere to send it, so this only returns 0.
+    ("report", &[0x31, 0xc0, 0xc3]),
+    // fn() -> !
+    ("halt", &HALT),
+    ("call_win64", &CALL_WIN64),
+    ("jump", &JUMP),
+    // fn(port: u16) -> u8, as `mov edx, edi`, `in al, dx`.
+    ("port_in8", &[0x89, 0xfa, 0xec, 0xc3]),
+    // fn(port: u16) -> u16
+    ("port_in16", &[0x89, 0xfa, 0x66, 0xed, 0xc3]),
+    // fn(port: u16) -> u32
+    ("port_in32", &[0x89, 0xfa, 0xed, 0xc3]),
+    // fn(port: u16, value: u8), as `mov edx, edi`, `mov eax, esi`, `out dx, al`.
+    ("port_out8", &[0x89, 0xfa, 0x89, 0xf0, 0xee, 0xc3]),
+    // fn(port: u16, value: u16)
+    ("port_out16", &[0x89, 0xfa, 0x89, 0xf0, 0x66, 0xef, 0xc3]),
+    // fn(port: u16, value: u32)
+    ("port_out32", &[0x89, 0xfa, 0x89, 0xf0, 0xef, 0xc3]),
+];
+
+/// An object that calls `main` and halts when it returns. `zeros_start` and `memory_end` are where
+/// the image's first page keeps those two offsets.
+pub fn object(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    defaults: RuntimeConfig,
+    reserve: u32,
+    zeros_start: i32,
+    memory_end: i32,
+) -> Object
+    requires fits { reserve < 2 ^ 31 }
+    requires few { AreFew fills.now.ids fills.now.holes }
+{
+    let tables = crate::table_bytes(defaults.table_space());
+    let start = start(
+        main.symbol(),
+        defaults.stack_size(),
+        tables,
+        reserve as i32,
+        fills,
+        zeros_start,
+        memory_end,
+    );
+
+    let mut definitions = vec![
+        crate::routine(Runtime::Start, "_start", start),
+        crate::routine(Runtime::Overflow, "_overflow", plain(&HALT)),
+        crate::routine(Runtime::Panic, "_panic", plain(&HALT)),
+        named(ENABLE_VECTORS_NAME, plain(&ENABLE_VECTORS)),
+        named(INTERRUPTS_OFF, plain(&[0xfa, 0xc3])),
+        crate::settings(tables),
+        inputs::bounds(),
+    ];
+    if calls.has(ItemId::root("entry_register")) {
+        definitions.push(named("entry_register", entry_register()));
+    }
+    for routine in ROUTINES {
+        if calls.has(ItemId::root(routine.0)) {
+            definitions.push(named(routine.0, plain(routine.1)));
+        }
+    }
+    Object::new(definitions, crate::imports(main, fills))
+}
+
+/// The names that `#[system_call]` can have in a program for this machine.
+pub fn routine_names() -> Vec<String> {
+    let mut names = vec![String::from("entry_register"), String::from(INTERRUPTS_OFF)];
+    for routine in ROUTINES {
+        names.push(String::from(routine.0));
+    }
+    names
+}
+
+fn routine_symbol(name: &str) -> Symbol {
+    Symbol::Runtime(Runtime::SystemCall(ItemId::root(name)))
+}
+
+fn named(name: &str, code: Code) -> Definition {
+    let declaration = Declaration::new(routine_symbol(name), Name::new(&format!("_{name}")), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
+}
+
+fn plain(bytes: &[u8]) -> Code {
+    Code::new(bytes.to_vec(), Vec::new())
+}
+
+/// The image's first instructions, after the jump in its first page.
+fn start(
+    main: Symbol,
+    stack: u64,
+    tables: u64,
+    reserve: i32,
+    fills: &Fills,
+    zeros_start: i32,
+    memory_end: i32,
+) -> Code
+    requires few { AreFew fills.now.ids fills.now.holes }
+{
+    let mut asm = Assembler::new();
+    // Compiled code keeps values below `rsp`, where an interrupt on this stack would overwrite them.
+    // The loader's registers are safe from this call, which only pushes its return address.
+    asm.refer(Call, routine_symbol(INTERRUPTS_OFF));
+    clear_zeros(&mut asm, zeros_start, memory_end);
+    record_entry(&mut asm);
+
+    // A loader that called has left the stack pointer 8 short of a multiple of 16.
+    asm.emit(Alu(And, Rsp, Imm(-16)));
+    asm.refer(Call, routine_symbol(ENABLE_VECTORS_NAME));
+    asm.emit(MovAbs(R12, stack));
+    asm.emit(Mov(R13, Reg(Rsp)));
+    asm.emit(Alu(Sub, R13, Reg(R12)));
+    thread::record_settings(&mut asm, tables);
+    thread::fill_in_pointers(&mut asm);
+
+    // `r15` is the stack's limit, a 0 in `rbp` ends a backtrace, and with a 0 in `r14` the one
+    // thread uses the image's own copy of the thread locals.
+    asm.emit(Mov(Rbx, Reg(R13)));
+    asm.emit(Lea(R15, at(Rbx, reserve)));
+    asm.emit(Mov(Rbp, Imm(0)));
+    asm.emit(Mov(R14, Imm(0)));
+    fills.make_tables(&mut asm);
+
+    asm.refer(Call, main);
+    asm.refer(Jump, Symbol::Runtime(Runtime::Panic));
+    asm.finish_short()
+}
+
+/// The file ends where the zeros start, so the memory after it holds whatever was there. This keeps
+/// the six registers that carry arguments, and `rsp`.
+fn clear_zeros(asm: &mut Assembler, zeros_start: i32, memory_end: i32)
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.refer(LoadAddress(Rax), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Mov(R10, Mem(at(Rax, zeros_start))));
+    asm.emit(Mov(R11, Mem(at(Rax, memory_end))));
+    asm.emit(Alu(Add, R10, Reg(Rax)));
+    asm.emit(Alu(Add, R11, Reg(Rax)));
+    asm.emit(Mov(Rax, Imm(0)));
+
+    // Both are multiples of a page.
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, R10, Reg(R11)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Store(Width::Bits64, at(R10, 0), Rax));
+    asm.emit(Alu(Add, R10, Imm(8)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+}
+
+fn record_entry(asm: &mut Assembler)
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
+    thread::load_settings(asm, Rax);
+    asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS), Rdi));
+    asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 8), Rsi));
+    asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 16), Rdx));
+    asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 24), Rcx));
+    asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 32), R8));
+    asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 40), R9));
+    asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 48), Rsp));
+}
+
+/// `fn(index: usize) -> usize`, for an index below 7, which `library/bare` checks.
+fn entry_register() -> Code {
+    let mut asm = Assembler::new();
+    thread::load_settings(&mut asm, Rax);
+    asm.emit(ShiftImm(ShiftOp::Shl, Rdi, 3));
+    asm.emit(Alu(Add, Rax, Reg(Rdi)));
+    asm.emit(Mov(Rax, Mem(at(Rax, ENTRY_REGISTERS))));
+    asm.emit(Ret);
+    asm.finish_short()
+}
