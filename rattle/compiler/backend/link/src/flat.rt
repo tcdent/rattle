@@ -20,6 +20,8 @@
 //! which firmware may load anywhere. A last page holds an empty list of relocations, since some
 //! firmware refuses a file without one.
 
+ghost { use Rattle.link.specs.Internal.Elf as spec };
+
 use crate::Rope;
 use crate::elf::{put_u16s, put_u32s, put_u64s};
 use crate::section::{PAGE_BYTES, Section, Sizes};
@@ -38,18 +40,30 @@ const JUMP: u8 = 0xe9;
 const JUMP_BYTES: u64 = 5;
 
 /// `body` is what `elf::join_sections` gives, and `entry` is within 2 GiB of the first byte.
-pub fn write(sizes: &Sizes, entry: u64, body: Rope) -> Rope {
+pub fn write(sizes: &Sizes, entry: u64, body: Rope) -> Rope
+    requires { spec.CanWrite sizes.now entry body }
+{
+    let mut file = Rope::new();
+    file.push(first_page(sizes, entry));
+    file.append(body);
+    file
+}
+
+fn first_page(sizes: &Sizes, entry: u64) -> Vec<u8>
+    ensures len { length result ≡ 4096 }
+{
     let mut page = Vec::with_capacity(PAGE_BYTES as usize);
     page.push(JUMP);
-    page.extend_from_slice(&(entry.wrapping_sub(JUMP_BYTES) as u32).to_le_bytes());
+    put_u32s(&mut page, &[low_half(entry.wrapping_sub(JUMP_BYTES))]);
     page.resize(8, 0);
     put_u64s(&mut page, &[MAGIC, sizes.start(Section::Bss), sizes.locals_end()]);
     page.resize(PAGE_BYTES as usize, 0);
+    page
+}
 
-    let mut file = Rope::new();
-    file.push(page);
-    file.append(body);
-    file
+/// The low 32 bits, which are all of a number that the caller has found to be that small.
+fn low_half(value: u64) -> u32 {
+    (value % (1 << 32)) as u32
 }
 
 /// Where the DOS header says that the PE header starts, and where it does.
@@ -68,10 +82,8 @@ const OPTIONAL_HEADER_BYTES: u16 = 240;
 
 const SUBSYSTEM_EFI_APPLICATION: u16 = 10;
 
+/// How many directories the header lists. The sixth names the relocations.
 const DIRECTORY_COUNT: u32 = 16;
-
-/// Which directory names the relocations.
-const RELOCATION_DIRECTORY: usize = 5;
 
 /// A block for the page at 0 that holds two entries, each of which says to do nothing.
 const RELOCATION_BYTES: u32 = 12;
@@ -84,12 +96,28 @@ const RELOCATION_SECTION_FLAGS: u32 = 0x4200_0040;
 
 /// The same image as an application for UEFI, which starts at `entry`, or nothing if it is 4 GiB
 /// or more.
-pub fn write_efi(sizes: &Sizes, entry: u64, body: Rope) -> Option<Rope> {
+pub fn write_efi(sizes: &Sizes, entry: u64, body: Rope) -> Option<Rope>
+    requires { spec.CanWrite sizes.now entry body }
+{
     let (file_end, memory_end) = (sizes.start(Section::Bss), sizes.locals_end());
-    if memory_end >= (1 << 32) - PAGE_BYTES || entry >= memory_end {
+    if memory_end >= (1 << 32) - PAGE_BYTES {
         return None;
     }
-    let (page, file_end, memory_end) = (PAGE_BYTES as u32, file_end as u32, memory_end as u32);
+
+    let mut file = Rope::new();
+    file.push(efi_header(file_end, memory_end, entry));
+    file.append(body);
+    file.push(relocations());
+    Some(file)
+}
+
+/// The page of headers, for a file that ends at `file_end` and an image that ends at `memory_end`.
+fn efi_header(file_end: u64, memory_end: u64, entry: u64) -> Vec<u8>
+    ensures len { length result ≡ 4096 }
+{
+    let page = PAGE_BYTES as u32;
+    let (file_end, memory_end) = (low_half(file_end), low_half(memory_end));
+    let in_file = file_end.saturating_sub(page);
 
     let mut header = vec![b'M', b'Z'];
     header.resize(8, 0);
@@ -104,40 +132,38 @@ pub fn write_efi(sizes: &Sizes, entry: u64, body: Rope) -> Option<Rope> {
 
     // The sizes of code and of data, the entry and where the code starts.
     put_u16s(&mut header, &[PE32_PLUS, 0]);
-    put_u32s(&mut header, &[file_end - page, 0, memory_end - file_end, entry as u32, page]);
+    put_u32s(&mut header, &[in_file, 0, memory_end.saturating_sub(file_end), low_half(entry), page]);
     // The preferred address, and how sections are aligned in memory and in the file.
     put_u64s(&mut header, &[0]);
     put_u32s(&mut header, &[page, page]);
     // Six versions, the size in memory with the last page, and the headers' size.
     put_u16s(&mut header, &[0, 0, 0, 0, 0, 0]);
-    put_u32s(&mut header, &[0, memory_end + page, page, 0]);
+    put_u32s(&mut header, &[0, memory_end.saturating_add(page), page, 0]);
     put_u16s(&mut header, &[SUBSYSTEM_EFI_APPLICATION, 0]);
     // Firmware gives the stack and has no heap of this kind.
     put_u64s(&mut header, &[0, 0, 0, 0]);
     put_u32s(&mut header, &[0, DIRECTORY_COUNT]);
-    for index in 0..DIRECTORY_COUNT as usize {
-        if index == RELOCATION_DIRECTORY {
-            put_u32s(&mut header, &[memory_end, RELOCATION_BYTES]);
-        } else {
-            put_u32s(&mut header, &[0, 0]);
-        }
-    }
+    // Five directories that it doesn't have, the relocations, and ten more.
+    put_u64s(&mut header, &[0, 0, 0, 0, 0]);
+    put_u32s(&mut header, &[memory_end, RELOCATION_BYTES]);
+    put_u64s(&mut header, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     header.extend_from_slice(b".text\0\0\0");
-    put_u32s(&mut header, &[memory_end - page, page, file_end - page, page, 0, 0, 0]);
+    put_u32s(&mut header, &[memory_end.saturating_sub(page), page, in_file, page, 0, 0, 0]);
     put_u32s(&mut header, &[IMAGE_SECTION_FLAGS]);
     header.extend_from_slice(b".reloc\0\0");
     put_u32s(&mut header, &[RELOCATION_BYTES, memory_end, page, file_end, 0, 0, 0]);
     put_u32s(&mut header, &[RELOCATION_SECTION_FLAGS]);
     header.resize(PAGE_BYTES as usize, 0);
+    header
+}
 
-    let mut relocations = Vec::with_capacity(PAGE_BYTES as usize);
-    put_u32s(&mut relocations, &[0, RELOCATION_BYTES, 0]);
-    relocations.resize(PAGE_BYTES as usize, 0);
-
-    let mut file = Rope::new();
-    file.push(header);
-    file.append(body);
-    file.push(relocations);
-    Some(file)
+/// The file's last page.
+fn relocations() -> Vec<u8>
+    ensures len { length result ≡ 4096 }
+{
+    let mut page = Vec::with_capacity(PAGE_BYTES as usize);
+    put_u32s(&mut page, &[0, RELOCATION_BYTES, 0]);
+    page.resize(PAGE_BYTES as usize, 0);
+    page
 }
