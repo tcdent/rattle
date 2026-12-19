@@ -13,14 +13,15 @@
 //! There is one thread, no heap and no way to stop but to halt, which a panic and a stack overflow
 //! do too. A program that needs pages, threads or a futex doesn't link.
 //!
-//! A library crate declares a routine as it would one of Linux's system calls, by
-//! `#[system_call = "port_out8"]`, and [`library/bare`](../../../../library/bare) has them all.
+//! A crate reaches a routine as it would a C function, by an `extern "C"` block whose `link_name` is the
+//! routine's name, and [`library/bare`](../../../../library/bare) has one for most. So each use of a
+//! routine has a contract, which a verdict takes as an axiom. A routine follows C's convention.
 
 ghost { from Rattle.assembler.specs.Labels use SettlesWithin };
 ghost { from Rattle.runtime.specs.Routines use AreFew };
 
 use crate::thread;
-use crate::{Calls, Fills, RuntimeConfig, at, inputs};
+use crate::{Fills, RuntimeConfig, at, inputs};
 use assembler::AluOp::{Add, And, Cmp, Sub};
 use assembler::Instruction::{Alu, Lea, Mov, MovAbs, Ret, ShiftImm, Store};
 use assembler::Register::{
@@ -30,7 +31,9 @@ use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
 use assembler::Source::{Imm, Mem, Reg};
 use assembler::{Assembler, Condition, ShiftOp, Width};
 use base::{ItemId, Name};
-use object::{Code, Contents, Declaration, Definition, Marker, Object, Runtime, Symbol};
+use object::{
+    Code, Contents, Declaration, Definition, Marker, Object, Runtime, Symbol, foreign_id,
+};
 
 /// Where the settings keep the registers that the loader passed: `rdi`, `rsi`, `rdx`, `rcx`, `r8`
 /// and `r9`, and then its stack pointer. On Linux these words hold a part of `sysinfo`'s answer.
@@ -60,22 +63,21 @@ const ENABLE_VECTORS: [u8; 37] = [
 /// The start code's own routine, which no program can name.
 const ENABLE_VECTORS_NAME: &str = "enable_vectors";
 
-/// `fn(function: usize, arguments: *const [usize; 5]) -> usize`, which calls an address as Microsoft's
-/// convention for x86-64 says, as UEFI's firmware expects. The callee runs on this stack, below the
-/// limit that compiled code keeps to. Firmware may turn interrupts on, so this turns them off again
-/// before it returns: compiled code keeps values below `rsp`, where an interrupt would overwrite them.
-const CALL_WIN64: [u8; 47] = [
+/// `fn(function: usize, ..) -> usize`, which calls an address with up to five words as Microsoft's
+/// convention for x86-64 says, as UEFI's firmware expects. A caller that passes fewer leaves the other
+/// registers as they are, and the callee ignores them. The callee runs on this stack, below the limit
+/// that compiled code keeps to. Firmware may turn interrupts on, so this turns them off again before
+/// it returns: compiled code keeps values below `rsp`, where an interrupt would overwrite them.
+const CALL_WIN64: [u8; 37] = [
     0x55, // push rbp
     0x48, 0x89, 0xe5, // mov rbp, rsp
     0x48, 0x83, 0xe4, 0xf0, // and rsp, -16
     0x48, 0x83, 0xec, 0x30, // sub rsp, 48: four words of shadow space, the fifth argument, padding
     0x48, 0x89, 0xf8, // mov rax, rdi
-    0x48, 0x8b, 0x0e, // mov rcx, [rsi]
-    0x48, 0x8b, 0x56, 0x08, // mov rdx, [rsi + 8]
-    0x4c, 0x8b, 0x46, 0x10, // mov r8, [rsi + 16]
-    0x4c, 0x8b, 0x4e, 0x18, // mov r9, [rsi + 24]
-    0x4c, 0x8b, 0x56, 0x20, // mov r10, [rsi + 32]
-    0x4c, 0x89, 0x54, 0x24, 0x20, // mov [rsp + 32], r10
+    0x4c, 0x89, 0x4c, 0x24, 0x20, // mov [rsp + 32], r9
+    0x4d, 0x89, 0xc1, // mov r9, r8
+    0x49, 0x89, 0xc8, // mov r8, rcx
+    0x48, 0x89, 0xf1, // mov rcx, rsi
     0xff, 0xd0, // call rax
     0xfa, // cli
     0x48, 0x89, 0xec, // mov rsp, rbp
@@ -90,15 +92,20 @@ const JUMP: [u8; 11] = [0x48, 0x89, 0xf4, 0x48, 0x89, 0xf8, 0x48, 0x89, 0xd7, 0x
 /// `cli`, which the start code calls too.
 const INTERRUPTS_OFF: &str = "interrupts_off";
 
-/// Each routine's name and code. It is called like any function. Only `call_win64` uses the stack.
+/// What an import's `link_name` can be, with the routine's code. Only `call_win64` uses the stack.
+/// [`ENTRY_REGISTER`] and [`SCRATCH`] are routines too.
 const ROUTINES: &[(&str, &[u8])] = &[
-    // fn(text: *const u8, size: u64) -> i64, which `core` gives a panic's message before it aborts.
-    // There is nowhere to send it, so this only returns 0.
-    ("report", &[0x31, 0xc0, 0xc3]),
     // fn() -> !
     ("halt", &HALT),
+    // fn()
+    (INTERRUPTS_OFF, &[0xfa, 0xc3]),
     ("call_win64", &CALL_WIN64),
     ("jump", &JUMP),
+    // fn(address: usize, into: *mut u8, count: usize), as `mov rcx, rdx`, `xchg rdi, rsi`, `rep movsb`.
+    ("copy_from", &[0x48, 0x89, 0xd1, 0x48, 0x87, 0xf7, 0xf3, 0xa4, 0xc3]),
+    // fn(first: usize, second: usize) -> (usize, usize), in `rax` and `rdx`. An import gives the words
+    // a type, such as a reference for an address, or a struct of a slice for an address and a length.
+    ("identity", &[0x48, 0x89, 0xf8, 0x48, 0x89, 0xf2, 0xc3]),
     // fn(port: u16) -> u8, as `mov edx, edi`, `in al, dx`.
     ("port_in8", &[0x89, 0xfa, 0xec, 0xc3]),
     // fn(port: u16) -> u16
@@ -113,11 +120,14 @@ const ROUTINES: &[(&str, &[u8])] = &[
     ("port_out32", &[0x89, 0xfa, 0x89, 0xf0, 0xef, 0xc3]),
 ];
 
+const ENTRY_REGISTER: &str = "entry_register";
+
+const SCRATCH: &str = "scratch";
+
 /// An object that calls `main` and halts when it returns. `zeros_start` and `memory_end` are where
-/// the image's first page keeps those two offsets.
+/// the image's first page keeps those two offsets. A program with imports needs [`routines`] too.
 pub fn object(
     main: Declaration,
-    calls: &Calls,
     fills: &Fills,
     defaults: RuntimeConfig,
     reserve: u32,
@@ -138,42 +148,99 @@ pub fn object(
         memory_end,
     );
 
-    let mut definitions = vec![
+    let definitions = vec![
         crate::routine(Runtime::Start, "_start", start),
         crate::routine(Runtime::Overflow, "_overflow", plain(&HALT)),
         crate::routine(Runtime::Panic, "_panic", plain(&HALT)),
-        named(ENABLE_VECTORS_NAME, plain(&ENABLE_VECTORS)),
-        named(INTERRUPTS_OFF, plain(&[0xfa, 0xc3])),
+        own(ENABLE_VECTORS_NAME, plain(&ENABLE_VECTORS)),
+        own(INTERRUPTS_OFF, plain(&[0xfa, 0xc3])),
+        // `core` gives a panic's message to this before it aborts. There is nowhere to send it, so
+        // it only returns 0.
+        own("report", plain(&[0x31, 0xc0, 0xc3])),
         crate::settings(tables),
         inputs::bounds(),
     ];
-    if calls.has(ItemId::root("entry_register")) {
-        definitions.push(named("entry_register", entry_register()));
-    }
-    for routine in ROUTINES {
-        if calls.has(ItemId::root(routine.0)) {
-            definitions.push(named(routine.0, plain(routine.1)));
-        }
-    }
     Object::new(definitions, crate::imports(main, fills))
 }
 
-/// The names that `#[system_call]` can have in a program for this machine.
+/// What a program's imports can name, as C functions. `scratch` is how many zeroed bytes the routine of
+/// that name hands out. They need the settings and the panic routine, which any runtime has.
+pub fn routines(scratch: u64) -> Object {
+    let mut definitions = vec![
+        scratch_space(scratch),
+        foreign(ENTRY_REGISTER, entry_register()),
+        foreign(SCRATCH, scratch_routine(scratch)),
+        enter(),
+    ];
+    for routine in ROUTINES {
+        definitions.push(foreign(routine.0, plain(routine.1)));
+    }
+    let settings = Declaration::new(
+        Symbol::Runtime(Runtime::Settings),
+        Name::new("_settings"),
+        Vec::new(),
+    );
+    let panic = Declaration::new(Symbol::Runtime(Runtime::Panic), Name::new("_panic"), Vec::new());
+    Object::new(definitions, vec![settings, panic])
+}
+
+/// The names that an import's `link_name` can have in a program for this machine.
 pub fn routine_names() -> Vec<String> {
-    let mut names = vec![String::from("entry_register"), String::from(INTERRUPTS_OFF)];
+    let mut names = vec![String::from(ENTRY_REGISTER), String::from(SCRATCH)];
     for routine in ROUTINES {
         names.push(String::from(routine.0));
     }
     names
 }
 
-fn routine_symbol(name: &str) -> Symbol {
+fn own_symbol(name: &str) -> Symbol {
     Symbol::Runtime(Runtime::SystemCall(ItemId::root(name)))
 }
 
-fn named(name: &str, code: Code) -> Definition {
-    let declaration = Declaration::new(routine_symbol(name), Name::new(&format!("_{name}")), Vec::new());
+/// A routine that the start code or `core` calls.
+fn own(name: &str, code: Code) -> Definition {
+    let declaration = Declaration::new(own_symbol(name), Name::new(&format!("_{name}")), Vec::new());
     Definition::new(declaration, Contents::Code(code))
+}
+
+/// A routine that a program imports, as it would a C function of that name.
+fn foreign(name: &str, code: Code) -> Definition {
+    Definition::new(Declaration::foreign(name), Contents::Code(code))
+}
+
+/// What the adapters of a program with imports declare, as `adapters::enter` does. Only foreign code
+/// that calls into the program would reach it, and there is none.
+fn enter() -> Definition {
+    let symbol = Symbol::Function(foreign_id("main").child("enter"));
+    let declaration = Declaration::new(symbol, Name::new("_enter"), Vec::new());
+    Definition::new(declaration, Contents::Code(plain(&HALT)))
+}
+
+fn scratch_symbol() -> Symbol {
+    Symbol::Static(foreign_id("_scratch_space"))
+}
+
+/// At least a word, so that the symbol has an address.
+fn scratch_space(size: u64) -> Definition {
+    let declaration = Declaration::new(scratch_symbol(), Name::new("_scratch_space"), Vec::new());
+    Definition::new(declaration, Contents::Zeroed(size.max(8), 4096))
+}
+
+/// `fn(size: usize) -> *mut u8`, which gives the same zeroed block each time, and halts if it is
+/// smaller than `size`.
+fn scratch_routine(space: u64) -> Code {
+    let mut asm = Assembler::new();
+    let fits = asm.new_label();
+    let to_fits = fits.label();
+
+    asm.emit(MovAbs(Rax, space));
+    asm.emit(Alu(Cmp, Rdi, Reg(Rax)));
+    asm.jump(JumpIf(Condition::BelowOrEqual), to_fits);
+    asm.refer(Jump, Symbol::Runtime(Runtime::Panic));
+    asm.bind(fits);
+    asm.refer(LoadAddress(Rax), scratch_symbol());
+    asm.emit(Ret);
+    asm.finish_short()
 }
 
 fn plain(bytes: &[u8]) -> Code {
@@ -195,13 +262,13 @@ fn start(
     let mut asm = Assembler::new();
     // Compiled code keeps values below `rsp`, where an interrupt on this stack would overwrite them.
     // The loader's registers are safe from this call, which only pushes its return address.
-    asm.refer(Call, routine_symbol(INTERRUPTS_OFF));
+    asm.refer(Call, own_symbol(INTERRUPTS_OFF));
     clear_zeros(&mut asm, zeros_start, memory_end);
     record_entry(&mut asm);
 
     // A loader that called has left the stack pointer 8 short of a multiple of 16.
     asm.emit(Alu(And, Rsp, Imm(-16)));
-    asm.refer(Call, routine_symbol(ENABLE_VECTORS_NAME));
+    asm.refer(Call, own_symbol(ENABLE_VECTORS_NAME));
     asm.emit(MovAbs(R12, stack));
     asm.emit(Mov(R13, Reg(Rsp)));
     asm.emit(Alu(Sub, R13, Reg(R12)));
@@ -259,7 +326,7 @@ fn record_entry(asm: &mut Assembler)
     asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 48), Rsp));
 }
 
-/// `fn(index: usize) -> usize`, for an index below 7, which `library/bare` checks.
+/// `fn(index: usize) -> usize`, for an index below 7. Nothing checks that.
 fn entry_register() -> Code {
     let mut asm = Assembler::new();
     thread::load_settings(&mut asm, Rax);

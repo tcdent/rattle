@@ -35,11 +35,14 @@ steps:
 
 options:
   --unproved                allow an executable with no verdict; build and link require this
-  --bare                    make build and link write a flat image for x86-64 with nothing under
-                            it, which starts at its first byte and halts when main returns; its
-                            stack is the --stack-size bytes below its loader's (default: 64 KiB),
-                            and --table-space defaults to 64 KiB
+  --bare                    make build, link and verdict write a flat image for x86-64 with
+                            nothing under it, which starts at its first byte and halts when main
+                            returns; its stack is the --stack-size bytes below its loader's
+                            (default: 64 KiB), and --table-space defaults to 64 KiB; a verdict
+                            takes the contracts of the runtime's routines as axioms
   --efi                     the same, as an application that UEFI firmware loads and calls
+  --scratch-space BYTES     with --bare or --efi, how much zeroed memory the routine `scratch`
+                            hands out (default: none)
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
   --watch                   the same, but each time that one of its files changes
@@ -235,6 +238,8 @@ pub struct Arguments<'a> {
     pub is_efi: bool,
     pub uses_avx512: bool,
     pub foreign_stack: u64,
+    /// How many zeroed bytes the routine `scratch` hands out, in a program with nothing under it.
+    pub scratch_space: u64,
     search_depth: u32,
     effort: EffortConfig,
     pub tests: Tests,
@@ -293,6 +298,7 @@ impl<'a> Arguments<'a> {
             is_efi: false,
             uses_avx512: false,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
+            scratch_space: 0,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
             effort: EffortConfig::default(),
             tests: Tests::Erased,
@@ -504,8 +510,10 @@ impl<'a> Arguments<'a> {
         if !self.is_bare {
             return Ok(());
         }
-        if !matches!(self.step, Step::Build | Step::Link) {
-            return Err(String::from("error: only `build` and `link` take `--bare` or `--efi`"));
+        if !matches!(self.step, Step::Build | Step::Link | Step::Verdict) {
+            return Err(String::from(
+                "error: only `build`, `link` and `verdict` take `--bare` or `--efi`",
+            ));
         }
         if self.image.is_some() || self.is_incremental {
             return Err(String::from(
@@ -525,10 +533,10 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `link` and `verdict` take an `--image`"));
         }
         if !self.axioms.is_empty()
-            && (self.image.is_none() || !matches!(self.step, Step::Verdict))
+            && (self.image.is_none() && !self.is_bare || !matches!(self.step, Step::Verdict))
         {
             return Err(String::from(
-                "error: only a verdict with an `--image` takes an `--axiom` for foreign code",
+                "error: only a verdict with an `--image`, `--bare` or `--efi` takes an `--axiom` for foreign code",
             ));
         }
         Ok(())
@@ -657,6 +665,7 @@ impl<'a> Arguments<'a> {
             "--table-space" => self.table_space = Some(parse_size(value)?),
             "--processor" => self.uses_avx512 = parse_processor(value)?,
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
+            "--scratch-space" => self.scratch_space = parse_size(value)?,
             "--threads" => self.threads = Some(parse_count(value)?),
             "--seed" => self.seed = Some(parse_amount(value)?),
             _ => set_effort(&mut self.effort, option, value)?,

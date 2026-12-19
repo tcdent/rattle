@@ -155,10 +155,8 @@ def _runtime_options(ctx):
 
 def _link(ctx, step, extension, objects, images = []):
     arguments = ctx.actions.args().add_all(images, before_each = "--image").add_all(objects)
-    if getattr(ctx.attr, "efi", False):
-        arguments.add("--efi")
-    elif getattr(ctx.attr, "bare", False):
-        arguments.add("--bare")
+    if getattr(ctx.attr, "bare", False):
+        arguments.add(_BARE_OPTION[ctx.attr.efi])
     arguments.add_all(_runtime_options(ctx))
     return _run_step(ctx, step, extension, arguments, depset(images, transitive = [objects]))
 
@@ -278,6 +276,8 @@ def _hosted_binary_impl(ctx):
     executable = _link(ctx, "link", "unproved", _unproved_objects(ctx, crate), [ctx.executable.image])
     return [crate, DefaultInfo(executable = _publish(ctx, executable))]
 
+_BARE_OPTION = {False: "--bare", True: "--efi"}
+
 def _check_axioms(ctx):
     """Foreign code can run with no import, as a constructor does."""
     listed = [crate_name(ctx)] + [path.partition("::")[0] for path in ctx.attr.axioms]
@@ -288,10 +288,16 @@ def _check_axioms(ctx):
 def _conditional_binary_impl(ctx):
     _check_axioms(ctx)
     crate, proof, image = ctx.attr.crate[CrateInfo], ctx.attr.crate[ProofInfo], ctx.executable.image
-    options = ["--image", image.path] + _level_options(ctx) + _runtime_options(ctx)
+    if (image != None) == ctx.attr.bare:
+        fail("a conditional verdict is for an `image` or for a `bare` program")
+
+    # A program with nothing under it has the runtime's routines in place of an image.
+    foreign = ["--image", image.path] if image else [_BARE_OPTION[ctx.attr.efi]]
+    options = foreign + _level_options(ctx) + _runtime_options(ctx)
 
     listed = ctx.actions.declare_file(ctx.label.name + ".verdict.axioms")
-    executable = prove_and_compile(ctx, proof, options, _hints(ctx, crate), [image] + _profile(ctx), [listed])
+    inputs = ([image] if image else []) + _profile(ctx)
+    executable = prove_and_compile(ctx, proof, options, _hints(ctx, crate), inputs, [listed])
     published = _publish(ctx, executable)
     return [crate, DefaultInfo(executable = published, files = depset([published, listed])), OutputGroupInfo(_validation = proof.checks)]
 
@@ -341,6 +347,7 @@ _ATTRIBUTES = _STEP_ATTRIBUTES | _FUEL | FOREIGN_ATTRIBUTES | PROOF_ATTRIBUTES |
 _RUNTIME_CONFIG = {
     "foreign_stack": attr.string(doc = "How much stack foreign code can count on."),
     "stack_size": attr.string(doc = "The stack size to use when `ulimit -s` is too large."),
+    "scratch_space": attr.string(doc = "With `bare`, how much zeroed memory the routine `scratch` hands out."),
     "table_space": attr.string(doc = "Room for the tables that generic code builds."),
 }
 
@@ -376,7 +383,7 @@ _hosted_binary = rule(
 )
 _conditional_binary = rule(
     implementation = _conditional_binary_impl,
-    attrs = _LINK_ATTRIBUTES | _FALLBACK | _RUNTIME_CONFIG | PROOF_ATTRIBUTES | {"image": attr.label(executable = True, cfg = "target")},
+    attrs = _LINK_ATTRIBUTES | _FALLBACK | _RUNTIME_CONFIG | PROOF_ATTRIBUTES | _BARE | {"image": attr.label(executable = True, cfg = "target")},
     executable = True,
 )
 
@@ -449,9 +456,10 @@ def _with_shims(name, cc_deps, rust_deps, attributes):
     compile_shims(shims, name + ".shims", cc_deps, rust_deps)
     return attributes | {"shims": shims}
 
-def _sizes(stack_size, table_space, foreign_stack):
+def _sizes(stack_size, table_space, foreign_stack, scratch_space = 0):
     return {
         "foreign_stack": str(foreign_stack) if foreign_stack else None,
+        "scratch_space": str(scratch_space) if scratch_space else None,
         "stack_size": str(stack_size) if stack_size else None,
         "table_space": str(table_space) if table_space else None,
     }
@@ -469,7 +477,7 @@ def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core 
     _add_dev(name, attributes)
     _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
 
-def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, scratch_space = 0, test_deps = [], unproved_tests = [], **kwargs):
     """A crate with a `main`, linked into a Linux executable.
 
     The sizes are in bytes, and 0 means the compiler's default.
@@ -478,26 +486,31 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     modules, as `app::ffi::*`, whose foreign contracts that may assume, and NAME.verdict.axioms lists each one.
     Any program's `axioms` may also have the logic's, like `Prim.Axiom.lem`, which that file lists too.
 
-    With `bare = True` it is instead a flat image for x86-64 with nothing under it (compiler/backend/runtime/src/bare.rt),
-    which needs `proved = False`. Its `stack_size` is what it takes below its loader's stack pointer. With `efi = True`
-    too, it is an application that UEFI firmware loads.
+    With `bare = True` it is instead a flat image for x86-64 with nothing under it (docs/BARE.md), and with `efi = True`
+    too, an application that UEFI firmware loads. Its `stack_size` is what it takes below its loader's stack pointer, and
+    `scratch_space` is what the routine `scratch` hands out. Its imports are routines of the runtime, so it has no
+    `cc_deps`, and its verdict is conditional on the `axioms` for those.
     """
     _export_files(name)
     of_logic, foreign = [it for it in axioms if "." in it], [it for it in axioms if "." not in it]
     attributes = _defaults(_root("src/main", kwargs), deps, True) | kwargs | {"axioms": of_logic}
-    if attributes.get("bare", False) and (attributes.get("proved", True) or cc_deps != None or rust_deps != None):
-        fail("%s is `bare`, so it needs `proved = False`, and can't call foreign code" % name)
-    if attributes.get("efi", False) and not attributes.get("bare", False):
+    bare = {key: attributes.pop(key) for key in _BARE if key in attributes}
+    if bare.get("efi", False) and not bare.get("bare", False):
         fail("%s is for `efi`, so it needs `bare = True`" % name)
+    if bare and (cc_deps != None or rust_deps != None or foreign_stack):
+        fail("%s is `bare`, so it has no `cc_deps`, `rust_deps` or `foreign_stack`" % name)
+    if scratch_space and not bare:
+        fail("%s isn't `bare`, so it has no use for `scratch_space`" % name)
     _add_dev(name, attributes)
-    config = _sizes(stack_size, table_space, foreign_stack)
-    if cc_deps == None and rust_deps == None:
+    config = _sizes(stack_size, table_space, foreign_stack, scratch_space)
+    is_conditional = bare.get("bare", False) and attributes.get("proved", True)
+    if cc_deps == None and rust_deps == None and not is_conditional:
         if foreign_stack or foreign:
             fail("%s calls no foreign code, so it has no use for `foreign_stack` or foreign `axioms`" % name)
-        _binary(name = name, **(_with_tests(name, test_deps, unproved_tests, attributes) | config))
+        _binary(name = name, **(_with_tests(name, test_deps, unproved_tests, attributes) | config | bare))
         return
 
-    if attributes.get("proved", True) != bool(foreign):
+    if not is_conditional and attributes.get("proved", True) != bool(foreign):
         fail("%s calls foreign code, so it needs either foreign `axioms` or `proved = False`" % name)
 
     crate = name + ".crate"
@@ -510,13 +523,16 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     common = {key: attributes[key] for key in ["tags", "threads", "visibility"] if key in attributes}
 
     _library(name = crate, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
+    proving = _among(attributes, ["large", "logic", "proof_megabytes"])
+    if is_conditional:
+        _conditional_binary(name = name, axioms = axioms, crate = crate, fallback = fallback, profile = profile, **(common | level | config | proving | bare))
+        return
 
     # A verdict does its own optimizing.
     _imports(name = name + ".imports", crate = crate, **(common | ({} if foreign else level)))
     image = _identifier(name) + "_image"
     link_image(image, crate, name + ".imports")
     if foreign:
-        proving = _among(attributes, ["large", "logic", "proof_megabytes"])
         _conditional_binary(name = name, axioms = axioms, crate = crate, fallback = fallback, image = image, profile = profile, **(common | level | config | proving))
     else:
         _hosted_binary(name = name, crate = crate, image = image, **(common | level | config))

@@ -2,12 +2,22 @@
 
 //! What a program can do on x86-64 with nothing under it, and can't do in an operating system.
 //!
-//! Only an image that `rattle link --bare` writes has these routines, and no theorem covers one.
-//! A program for Linux that calls any of them doesn't link.
+//! Each function here is a routine of [the runtime](../../../compiler/backend/runtime/src/bare.rt),
+//! which only `rattle link --bare` provides, imported as a C function would be. Its contract is an
+//! axiom of each verdict that uses it. No clause says what a device does, so a result is any value
+//! of its type.
+//!
+//! Another crate can import a routine too, under a name and a contract of its own:
+//!
+//! ```rattle
+//! unsafe extern "C" {
+//!     #[link_name = "call_win64"]
+//!     unsafe fn exit_boot_services(function: usize, image: usize, key: usize) -> usize
+//!         requires { .. };
+//! }
+//! ```
 
 #![targets("x86_64-linux")]
-
-mod routines;
 
 /// A register that the image's loader set before it jumped to the first byte.
 #[derive(Clone, Copy)]
@@ -25,21 +35,76 @@ pub enum EntryRegister {
     Rsp = 6,
 }
 
+unsafe extern "C" {
+    /// Reads a byte from an I/O port. What that does is up to the device.
+    #[total]
+    pub safe fn port_in8(port: u16) -> u8;
+
+    #[total]
+    pub safe fn port_in16(port: u16) -> u16;
+
+    #[total]
+    pub safe fn port_in32(port: u16) -> u32;
+
+    /// Writes a byte to an I/O port. What that does is up to the device, and no clause can say that
+    /// it leaves the program's memory alone.
+    #[total]
+    pub safe fn port_out8(port: u16, value: u8);
+
+    #[total]
+    pub safe fn port_out16(port: u16, value: u16);
+
+    #[total]
+    pub safe fn port_out32(port: u16, value: u32);
+
+    /// Turns maskable interrupts off. The start code has done so already, and they have to stay
+    /// off while compiled code runs on a stack that an interrupt would use.
+    #[total]
+    pub safe fn interrupts_off();
+
+    #[total]
+    #[link_name = "entry_register"]
+    safe fn entry_word(index: usize) -> usize
+        requires { index < 7 };
+
+    #[link_name = "halt"]
+    safe fn halt_forever() -> !;
+
+    #[link_name = "jump"]
+    unsafe fn jump_away(entry: usize, stack: usize, argument: usize) -> !
+        requires { ⊤ };
+
+    #[link_name = "call_win64"]
+    unsafe fn call_five(
+        function: usize,
+        first: usize,
+        second: usize,
+        third: usize,
+        fourth: usize,
+        fifth: usize,
+    ) -> usize
+        requires { ⊤ };
+}
+
 /// What that register held when the image started.
+#[total]
 pub fn entry_register(register: EntryRegister) -> usize {
-    unsafe { routines::entry_register(register as usize) }.cast_unsigned()
+    entry_word(register as usize)
 }
 
 /// Turns interrupts off and stops the processor for good. A panic and a stack overflow do the same.
 pub fn halt() -> ! {
-    unsafe { routines::halt() };
-    loop {}
+    halt_forever()
 }
 
 /// Leaves this program for the code at `entry`, with `stack` in `rsp` and `argument` in `rdi`.
-pub unsafe fn jump(entry: usize, stack: usize, argument: usize) -> ! {
-    unsafe { routines::jump(entry, stack, argument) };
-    loop {}
+///
+/// The contract says nothing of that code. To say what it needs, import the routine `jump` under
+/// another name.
+pub unsafe fn jump(entry: usize, stack: usize, argument: usize) -> !
+    requires { ⊤ }
+{
+    unsafe { jump_away(entry, stack, argument) }
 }
 
 /// Calls the function at an address as Microsoft's convention for x86-64 says, which is UEFI's
@@ -47,39 +112,21 @@ pub unsafe fn jump(entry: usize, stack: usize, argument: usize) -> ! {
 ///
 /// The callee runs on this program's stack, below the limit that a stack overflow is checked
 /// against. Firmware may turn interrupts on while it runs, and they are off again when this returns.
-pub unsafe fn call_win64(function: usize, arguments: &[usize; 5]) -> usize {
-    let first: *const [usize; 5] = arguments;
-    unsafe { routines::call_win64(function, first as *const usize) }.cast_unsigned()
-}
-
-/// Turns maskable interrupts off. The start code has done so already, and they have to stay off
-/// while compiled code runs on a stack that an interrupt would use.
-pub fn interrupts_off() {
-    unsafe { routines::interrupts_off() };
-}
-
-/// Reads a byte from an I/O port. What that does is up to the device.
-pub unsafe fn port_in8(port: u16) -> u8 {
-    (unsafe { routines::port_in8(port) }.cast_unsigned() & 0xff) as u8
-}
-
-pub unsafe fn port_in16(port: u16) -> u16 {
-    (unsafe { routines::port_in16(port) }.cast_unsigned() & 0xffff) as u16
-}
-
-pub unsafe fn port_in32(port: u16) -> u32 {
-    (unsafe { routines::port_in32(port) }.cast_unsigned() & 0xffff_ffff) as u32
-}
-
-/// Writes a byte to an I/O port. What that does is up to the device.
-pub unsafe fn port_out8(port: u16, value: u8) {
-    unsafe { routines::port_out8(port, value) };
-}
-
-pub unsafe fn port_out16(port: u16, value: u16) {
-    unsafe { routines::port_out16(port, value) };
-}
-
-pub unsafe fn port_out32(port: u16, value: u32) {
-    unsafe { routines::port_out32(port, value) };
+///
+/// The contract says that the callee touches none of the program's memory, which is false of one that
+/// writes through an argument. For such a callee, import the routine `call_win64` under another name,
+/// with a `&mut` parameter for each place that it writes.
+pub unsafe fn call_win64(function: usize, arguments: &[usize; 5]) -> usize
+    requires { ⊤ }
+{
+    unsafe {
+        call_five(
+            function,
+            arguments[0],
+            arguments[1],
+            arguments[2],
+            arguments[3],
+            arguments[4],
+        )
+    }
 }

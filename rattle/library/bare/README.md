@@ -1,5 +1,7 @@
 # bare
 
-What a program can do on x86-64 with nothing under it: read and write I/O ports, halt, read the registers that its loader set, call UEFI's firmware, and leave for other code. See [the guide to such programs](../../docs/BARE.md).
+Imports of [the routines](../../docs/BARE.md#routines) that a program with nothing under it can call: I/O ports, halting, turning interrupts off, and the registers that its loader set. Each is a safe function whose contract says nothing of a device, and a verdict lists it as an axiom.
 
-Each function is a routine of [the runtime](../../compiler/backend/runtime/src/bare.rt) that only `rattle link --bare` provides, so a Linux program that calls one doesn't link. The crate is unproved, and its functions have no contracts yet.
+`jump` and `call_win64` are here too, with contracts that say nothing of the code that they reach. A program that wants a verdict to say more imports those routines itself.
+
+Only `rattle link --bare` provides the routines, so a Linux program that calls one doesn't link.

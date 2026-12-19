@@ -1,19 +1,19 @@
 # Programs with nothing under them
 
-`rattle link --bare` writes a flat image for x86-64 that runs with no operating system, such as a kernel. No theorem covers one: it is an unproved build, its start code and routines are trusted, and the logic knows nothing of the machine outside a Linux process. Its crates can still be proved one by one, as libraries.
+`rattle link --bare` writes a flat image for x86-64 that runs with no operating system, such as a kernel. What such a program assumes of the machine, it imports as [routines](#routines), each with a contract. Its verdict is conditional, like that of a program that calls C: it is about the program's MIR, and it lists each contract as an axiom. No theorem covers the image, its start code or the routines.
 
 ```starlark
-rattle_binary(name = "kernel", bare = True, proved = False, stack_size = 65536, deps = ["@rattle//library/bare"])
+rattle_binary(name = "kernel", bare = True, axioms = ["bare"], stack_size = 65536, deps = ["@rattle//library/bare"])
 ```
 
 ```rattle
 fn main() -> u8 {
-    unsafe { bare::port_out8(0x3f8, b'!') };
+    bare::port_out8(0x3f8, b'!');
     bare::halt()
 }
 ```
 
-By hand, that is `rattle build --unproved --bare`, or `rattle link --unproved --bare` over the crates' objects. `build --bare` takes no `-O3` yet. [`tests/bare`](../tests/bare) boots one under QEMU.
+Building it prints the axioms, and writes them to `kernel.verdict.axioms` beside the image. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --bare --axiom bare`, or `rattle build --unproved --bare`, or `rattle link --unproved --bare` over the crates' objects. `build --bare` takes no `-O3` yet. [`tests/bare`](../tests/bare) boots three such programs under QEMU.
 
 With `efi = True` too, or `--efi` by hand, the same program is [an application for UEFI](#under-uefi).
 
@@ -38,33 +38,73 @@ The image is position independent, and fills in its own pointers.
 
 ## What the start code does
 
-It turns interrupts off, clears the memory after the file, keeps the loader's registers for [`bare::entry_register`](../library/bare/src/lib.rt), turns on SSE and AVX, fills in the pointers in statics, and calls `main`. The processor needs AVX2, as every Rattle program does, and nothing checks for it.
+It turns interrupts off, clears the memory after the file, keeps the loader's registers for the routine `entry_register`, turns on SSE and AVX, fills in the pointers in statics, and calls `main`. The processor needs AVX2, as every Rattle program does, and nothing checks for it.
 
 When `main` returns, the processor halts. A panic and a stack overflow do the same, and a panic's message goes nowhere.
 
 ## Interrupts
 
-Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that arrives on the same stack overwrites them. So interrupts are off while a program runs. One that turns them on has to give every vector a stack of its own first, by a nonzero index into the interrupt stack table in each gate of its IDT. `bare` has no function that turns them on.
+Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that arrives on the same stack overwrites them. So interrupts are off while a program runs. One that turns them on has to give every vector a stack of its own first, by a nonzero index into the interrupt stack table in each gate of its IDT. No routine turns them on.
 
 ## Under UEFI
 
 `--efi` writes a PE32+ application with the same contents. Firmware loads it anywhere and calls it with its image handle in `rcx` and its system table in `rdx`, which `entry_register` gives. The program runs on firmware's stack, and takes `--stack-size` bytes below where firmware's stack pointer was. UEFI promises 128 KiB there.
 
-- **`bare::call_win64` calls firmware,** by Microsoft's convention, with up to five arguments. The callee runs on the same stack, below the limit that compiled code checks, so leave it room. Firmware may turn interrupts on while it runs, and they are off again when the call returns.
+- **The routine `call_win64` calls firmware,** by Microsoft's convention, with up to five arguments. The callee runs on the same stack, below the limit that compiled code checks, so leave it room. Firmware may turn interrupts on while it runs, and they are off again when the call returns.
 - **`main` can't return to firmware.** The processor halts if it does.
-- **`bare::jump` leaves for other code,** such as a kernel that the program has put in memory, with a new stack and one argument.
+- **The routine `jump` leaves for other code,** such as a kernel that the program has put in memory, with a new stack and one argument.
 - **The file's one section is writable and executable,** and firmware that forbids that won't load it. It has been run only on OVMF, in [`tests/bare/firmware`](../tests/bare/firmware).
 
-## What a program has
+## Routines
 
-- **`core`, and crates that need no more.** There are no pages to map, no threads and no futex, so a program that reaches those through `alloc`, `os` or `std` doesn't link.
-- **[`bare`](../library/bare/src/lib.rt),** for what only machine code can do: I/O ports, halting, the loader's registers, calls into firmware, and leaving for other code. Its functions are routines of [the runtime](../compiler/backend/runtime/src/bare.rt), declared as Linux's system calls are. To add one, give its bytes there and its declaration in `bare`.
-- **Memory at any address,** through raw pointers, as in `core::slice::from_raw_parts_mut(0x50_0000 as *mut u8, 4096)`. A proof of such code needs a contract that owns those bytes, and nothing yet says where the first such claim comes from.
+A routine is machine code in [the runtime](../compiler/backend/runtime/src/bare.rt), for what compiled code can't do. A program reaches one as it would a C function: an `extern "C"` block declares it, and the link binds it by its `link_name`. So [the rules for C](../compiler/backend/abi/ffi/README.md) say which types it can take, how a contract is read, and what a verdict refuses.
+
+| `link_name` | As a C function | What it does |
+|---|---|---|
+| `port_in8`, `port_in16`, `port_in32` | `fn(port: u16) -> u8` | Reads an I/O port |
+| `port_out8`, `port_out16`, `port_out32` | `fn(port: u16, value: u8)` | Writes one |
+| `halt` | `fn() -> !` | Stops the processor for good |
+| `interrupts_off` | `fn()` | `cli` |
+| `entry_register` | `fn(index: usize) -> usize` | What the loader left in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` or `rsp`, for 0 to 6 |
+| `identity` | `fn(first: usize, second: usize) -> (usize, usize)` | Returns its arguments, in `rax` and `rdx` |
+| `copy_from` | `fn(address: usize, into: *mut u8, count: usize)` | Copies bytes from an address |
+| `scratch` | `fn(size: usize) -> *mut u8` | The image's own block of `--scratch-space` zeroed bytes, the same each time. It halts if `size` is more |
+| `call_win64` | `fn(function: usize, ..) -> usize` | Calls an address with up to five words, by Microsoft's convention |
+| `jump` | `fn(entry: usize, stack: usize, argument: usize) -> !` | Leaves for other code, with a new `rsp` and with `rdi` |
+
+[`bare`](../library/bare/src/lib.rt) imports the first four rows and `entry_register` as safe functions, with contracts that say nothing of a device. For the rest, a contract depends on the program, so write the import yourself. Any crate can, under any name, with the types and the clauses that fit one use:
+
+```rattle
+#[repr(C)]
+pub struct Ram {
+    pub bytes: &'static mut [u8],
+}
+
+unsafe extern "C" {
+    /// Assumed: the machine has memory there, which nothing else uses.
+    #[link_name = "identity"]
+    unsafe fn ram(address: usize, count: usize) -> Ram
+        requires { specs.IsFree address count }
+        ensures { length result.bytes.old ≡ count };
+
+    /// Assumed: `function` is firmware's, and writes only what it is given.
+    #[link_name = "call_win64"]
+    unsafe fn exit_boot_services(function: usize, image: usize, key: usize) -> usize
+        requires { specs.IsExitBootServices function };
+}
+```
+
+- **One routine can back many imports,** and each is an axiom of its own. The words that a routine passes get their meaning from the import's types, so `identity` gives a reference for an address, or a struct of a slice for an address and a length.
+- **A `&mut` parameter says what the callee may write.** An import that takes a raw pointer, and has no starred clause, says that it touches nothing there.
+- **An `unsafe` import needs a `requires`,** or a verdict refuses it. Let it name what the caller has to know of its arguments.
+- **A result can't be a slice,** but it can be a `#[repr(C)]` struct that holds one, or a reference to an array.
+- **In a clause, a parameter hides a spec of the same name,** so don't call one `length`.
+
+A program can also use `core`, and crates that need no more. There are no pages to map, no threads and no futex, so one that reaches those through `alloc`, `os` or `std` doesn't link.
 
 ## What is missing
 
-- A verdict, and so any theorem about the image.
-- Contracts on `bare`'s functions. The crate is unproved, so a proved crate can't call it yet.
+- A theorem about the image. The verdict stops at MIR, as it does for a program that calls C, and the start code, the routines and the two link steps are trusted.
 - Interrupt handlers, control registers and model-specific registers.
 - A way to return to firmware, and an ELF file.
 - Formatting. `fmt` and `derive(Debug)` are in `std`.

@@ -268,7 +268,7 @@ Pinning is part of the language, so futures are polled through `&pin mut` refere
 - **Closure contracts**: Closures have contracts too, so calling an `F: Fn(u8)` means proving its `requires`. Add an `F: Unconditional` bound to only accept closures that can always be called.
 - **Unsafe code**: `unsafe` marks the places where the borrow checker isn't enough, so we prove safety in the logic instead.
 - **Inline assembly**: [An `asm fn`](../logic/assembly/README.md) contains machine code that is verified against its contract.
-- **No operating system**: An unproved program can be [a flat image](BARE.md) that runs with nothing under it, such as a kernel.
+- **No operating system**: A program can be [a flat image](BARE.md) that runs with nothing under it, such as a kernel. Its verdict takes what it assumes of the machine as axioms.
 - **Borrow checking**: [The borrow checker](../compiler/borrowck/README.md) tracks loans separately along each path, so returning a borrow in one branch doesn't block the others.
 
 See the READMEs for [`core`](../library/core/README.md) and [`std`](../library/std/README.md) to learn about the standard library.

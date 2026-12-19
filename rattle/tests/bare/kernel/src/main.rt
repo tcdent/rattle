@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A proved program with nothing under it. Each thing that it assumes of the machine is an import of
+//! one of the runtime's routines, whose contract its verdict lists as an axiom. So it needs no raw
+//! pointer and no proof by hand.
+
+use bare::EntryRegister;
+
+const COM1: u16 = 0x3f8;
+
+/// Set in the line status register when the port can take another byte.
+const CAN_SEND: u8 = 0x20;
+
+/// Above the image and its stack, in the memory that [the loader](../../loader/stub.S) maps.
+const FREE: usize = 0x50_0000;
+
+/// What the loader leaves in `rdi`.
+const GREETING: usize = 0x1234_abcd;
+
+/// Memory at an address, as a slice.
+#[repr(C)]
+pub struct Ram {
+    pub bytes: &'static mut [u8],
+}
+
+unsafe extern "C" {
+    /// Assumed: the image has this block for itself, and this is the only call.
+    #[link_name = "scratch"]
+    unsafe fn block(size: usize) -> &'static mut [u8; 4096]
+        requires { size ≡ 4096 };
+
+    /// Assumed: the machine has memory there, which nothing else uses.
+    #[link_name = "identity"]
+    unsafe fn ram(address: usize, count: usize) -> Ram
+        requires { address ≡ 5242880 }
+        ensures { length result.bytes.old ≡ count };
+
+    /// Assumed: the bytes there can be read. It says nothing of what they are.
+    #[link_name = "copy_from"]
+    unsafe fn read(address: usize, into: &mut [u8; 16], count: usize)
+        requires { (address ≡ 5242880) × (count ≡ 16) };
+}
+
+fn put(byte: u8) {
+    while bare::port_in8(COM1 + 5) & CAN_SEND == 0 {}
+    bare::port_out8(COM1, byte);
+}
+
+fn print(text: &str) {
+    for &byte in text.as_bytes() {
+        put(byte);
+    }
+}
+
+fn main() -> u8 {
+    print("hello, with a verdict\n");
+    if bare::entry_register(EntryRegister::Rdi) == GREETING {
+        print("the loader's word\n");
+    }
+
+    let block = unsafe { block(4096) };
+    block[0] = b'o';
+    block[4095] = b'k';
+
+    let Ram { bytes } = unsafe { ram(FREE, 16) };
+    bytes[3] = b'!';
+    let mut copy = [0u8; 16];
+    unsafe { read(FREE, &mut copy, 16) };
+
+    put(block[0]);
+    put(block[4095]);
+    put(copy[3]);
+    put(b'\n');
+    bare::halt()
+}

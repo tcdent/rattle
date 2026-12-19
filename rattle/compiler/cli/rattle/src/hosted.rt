@@ -3,7 +3,8 @@
 
 //! Makes the executable of a conditional verdict. The proved backend builds and checks it, with the adapters
 //! and the image's stubs as code that has no MIR. No theorem covers those, or the second link, which gives
-//! the same code the hosted runtime.
+//! the same code the hosted runtime. A program with nothing under it has the runtime's routines for stubs,
+//! and its second link gives the code the runtime for such a machine.
 
 use crate::ids::Ids;
 use crate::{axioms, bodies, config, proved};
@@ -32,7 +33,7 @@ pub fn write_executable(
     ids.with_own()?;
 
     // No executable is left without its list.
-    let list = axioms::list(verdict.imports(), logic_axioms);
+    let list = axioms::list(verdict.imports(), logic_axioms, arguments.is_bare);
     disk::note(list.trim_end())?;
     disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
     if let Err(message) = disk::write_executable(arguments.output, &bytes) {
@@ -49,6 +50,9 @@ fn executable(
     verdict: &ConditionalVerdict,
     pool: &Pool,
 ) -> Result<Rope, String> {
+    if arguments.is_bare {
+        return bare_image(arguments, verdict, pool);
+    }
     let Some(path) = arguments.image else {
         return Err(String::from("error: expected an `--image`"));
     };
@@ -71,6 +75,26 @@ fn executable(
     image
         .join(program)
         .map_err(|error| image_error(path, &error))
+}
+
+/// The same for a program with nothing under it. Its imports are routines of the runtime, which
+/// take the place of an image's stubs.
+#[never_panics]
+#[unconfined]
+fn bare_image(
+    arguments: &Arguments<'_>,
+    verdict: &ConditionalVerdict,
+    pool: &Pool,
+) -> Result<Rope, String> {
+    let routines = runtime::bare_routines(arguments.scratch_space);
+    compile(arguments, verdict, &routines, pool)?
+        .link_bare(
+            cli::steps::flat_format(arguments),
+            verdict.limits(),
+            arguments.runtime(),
+            pool,
+        )
+        .map_err(|error| link_error(arguments, &error))
 }
 
 #[never_panics]
