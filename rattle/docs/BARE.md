@@ -13,7 +13,7 @@ fn main() -> u8 {
 }
 ```
 
-Building it prints the axioms, and writes them to `kernel.verdict.axioms` beside the image. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --bare --axiom bare`, or `rattle build --unproved --bare`, or `rattle link --unproved --bare` over the crates' objects. `build --bare` takes no `-O3` yet. [`tests/bare`](../tests/bare) boots three such programs under QEMU.
+Building it prints the axioms, and writes them to `kernel.verdict.axioms` beside the image. So the target has two files, and a rule that wants the image has to pick it. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --bare --axiom bare`, or `rattle build --unproved --bare`, or `rattle link --unproved --bare` over the crates' objects. `build --bare` takes no `-O3` yet. [`tests/bare`](../tests/bare) boots three such programs under QEMU.
 
 With `efi = True` too, or `--efi` by hand, the same program is [an application for UEFI](#under-uefi).
 

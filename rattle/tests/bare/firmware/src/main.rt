@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! An application for UEFI. Firmware passes its system table in `rdx`, and this calls two of its
-//! functions: one that writes to the console, and one that says how large the memory map is.
+//! functions: one that writes to the console, and one that says how large the memory map is. Each is
+//! an import of the routine `call_win64`, with the types of that function's arguments.
 
 use bare::EntryRegister;
 
@@ -16,6 +17,26 @@ const GET_MEMORY_MAP: usize = 56;
 
 /// The top bit marks an error, and 5 says that the buffer is too small.
 const BUFFER_TOO_SMALL: usize = (1 << 63) + 5;
+
+unsafe extern "C" {
+    /// Assumed: `function` writes text to the console `this`, and touches nothing of the program's but
+    /// the text that it reads.
+    #[link_name = "call_win64"]
+    unsafe fn output_string(function: usize, this: usize, text: &[u16; 64]) -> usize
+        requires { ⊤ };
+
+    /// Assumed: `function` is firmware's `GetMemoryMap`. With no buffer it writes only these four.
+    #[link_name = "call_win64"]
+    unsafe fn memory_map_size(
+        function: usize,
+        size: &mut usize,
+        buffer: usize,
+        key: &mut usize,
+        stride: &mut usize,
+        version: &mut u32,
+    ) -> usize
+        requires { buffer ≡ 0 };
+}
 
 unsafe fn word_at(address: usize) -> usize {
     unsafe { *(address as *const usize) }
@@ -32,8 +53,7 @@ fn say(console: usize, text: &[u8]) {
         }
     }
     let function = unsafe { word_at(console + OUTPUT_STRING) };
-    let start: *const [u16; 64] = &wide;
-    unsafe { bare::call_win64(function, &[console, start as usize, 0, 0, 0]) };
+    unsafe { output_string(function, console, &wide) };
 }
 
 fn main() -> u8 {
@@ -42,17 +62,11 @@ fn main() -> u8 {
     say(console, b"hello from firmware's console\r\n");
 
     // With no room for it, firmware only says how large the map is.
-    let (mut size, mut key, mut stride, mut version) = (0usize, 0usize, 0usize, 0usize);
+    let (mut size, mut key, mut stride, mut version) = (0usize, 0usize, 0usize, 0u32);
     let services = unsafe { word_at(table + BOOT_SERVICES) };
     let function = unsafe { word_at(services + GET_MEMORY_MAP) };
-    let (size_at, key_at): (*mut usize, *mut usize) = (&mut size, &mut key);
-    let (stride_at, version_at): (*mut usize, *mut usize) = (&mut stride, &mut version);
-    let status = unsafe {
-        bare::call_win64(
-            function,
-            &[size_at as usize, 0, key_at as usize, stride_at as usize, version_at as usize],
-        )
-    };
+    let status =
+        unsafe { memory_map_size(function, &mut size, 0, &mut key, &mut stride, &mut version) };
 
     if status == BUFFER_TOO_SMALL && size > 0 && stride >= 40 {
         say(console, b"the memory map has a size\r\n");
