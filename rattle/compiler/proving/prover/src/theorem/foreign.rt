@@ -43,12 +43,17 @@ const HAS_NO_LAYOUT: &str =
 const HAS_AN_UNSAFE_CELL: &str =
     "its header reaches an `UnsafeCell`, and its axiom would say that it never writes a shared one";
 
+const HAS_TERMS_IN_A_TYPE: &str =
+    "an import around a type in its header gives terms to that type's invariant, which its axiom wouldn't show";
+
 const HAS_TERMS: &str =
     "an import around it gives terms, which its axiom wouldn't show; move one of them to another module";
 
 const ABOUT_CLAUSES: &str =
     "// A clause can assume more than it reads. See \"With foreign code\" in docs/THREAT_MODEL.md.\n";
 
+/// A type of the crate's own that has invariants is here too, with each one's field as it is written.
+/// So an axiom can show what an import promises of such a type.
 #[never_panics]
 pub fn find_declarations(all: &BTreeMap<ItemId, Written<'_>>) -> Declarations {
     let mut found = BTreeMap::new();
@@ -59,8 +64,32 @@ pub fn find_declarations(all: &BTreeMap<ItemId, Written<'_>>) -> Declarations {
             let declaration = (written.file, written.syntax.span(), texts, has_terms);
             found.insert(written.item.id(), declaration);
         }
+
+        let invariants = invariants_of(*written);
+        if !invariants.is_empty() {
+            let has_terms = !terms_around(*written).is_empty();
+            let declaration = (written.file, written.syntax.span(), invariants, has_terms);
+            found.insert(written.item.id(), declaration);
+        }
     }
     found
+}
+
+/// The ghost fields of a struct, each as `ghost name: { text }`. An enum's would need its variants'
+/// names beside them, so it has none here.
+#[never_panics]
+fn invariants_of(written: Written<'_>) -> Vec<String> {
+    let mut texts = Vec::new();
+    if let syntax::ItemKind::Struct(it) = written.syntax.kind()
+        && let syntax::Fields::Named(all) | syntax::Fields::Tuple(all) = it.fields()
+    {
+        for index in 0..all.len() {
+            if let syntax::FieldKind::Ghost { name, ty } = all.element(index).kind() {
+                texts.push(format!("ghost {}: {{ {} }}", name.as_str(), ty.as_str().trim()));
+            }
+        }
+    }
+    texts
 }
 
 /// It has each import's contract, and comes before `proofs/`.
@@ -103,7 +132,7 @@ fn find_all(
             && (signature.is_foreign() || signature.is_extern_c())
         {
             let kept = match (
-                heading(plan, item, signature),
+                heading(plan, declarations, item, signature),
                 misreading_of(plan, declarations, it.id()),
                 linkage_of(plan, item, it.item()),
                 text_of(source, declarations, it.id()),
@@ -132,19 +161,25 @@ fn find_all(
 
 /// Comments with what the axiom assumes beyond its declaration's text. Or why it can't be an axiom.
 #[never_panics]
-fn heading(plan: &Plan<'_>, item: &Item, signature: &Signature) -> Result<String, &'static str> {
+fn heading(
+    plan: &Plan<'_>,
+    declarations: &Declarations,
+    item: &Item,
+    signature: &Signature,
+) -> Result<String, &'static str> {
     if let Some(reason) = refusal(plan, item, signature) {
         return Err(reason);
     }
     let Some(KindRef::Function(function)) = plan.closed().find(item.id()).map(|it| it.kind()) else {
         return Err("it has no contract");
     };
-    let reached = reached_types(function)?;
+    let reached = reached_types(plan, declarations, function)?;
 
     // An alias or an import may give a name another meaning.
     let mut text = format!("// Its type is `{}`.\n", spell(function.ty()));
     for data in reached {
         text.push_str(&describe_type(data));
+        text.push_str(&describe_invariants(declarations, data));
     }
     if let Implementation::Rust(path) = signature.implementation() {
         text.push_str(&describe_path(plan, signature, path));
@@ -217,7 +252,11 @@ fn has_unwritten_generics(plan: &Plan<'_>, item: &Item) -> bool {
 /// The authors' types whose definitions say which arguments and results are valid, or why an axiom can't
 /// have one. core's and the language's types mean the same everywhere, and a raw pointer owns nothing.
 #[never_panics]
-fn reached_types<'a>(function: FunctionRef<'a>) -> Result<Vec<DataRef<'a>>, &'static str> {
+fn reached_types<'a>(
+    plan: &Plan<'_>,
+    declarations: &Declarations,
+    function: FunctionRef<'a>,
+) -> Result<Vec<DataRef<'a>>, &'static str> {
     // Only the library can name a lang item.
     let option = function.item().items().lang(LangItem::Option);
     let core = option.ok_or(HAS_A_CLAIM)?.krate();
@@ -235,7 +274,7 @@ fn reached_types<'a>(function: FunctionRef<'a>) -> Result<Vec<DataRef<'a>>, &'st
             HeadRef::Plain(Head::Pointer { .. }) => continue,
             HeadRef::Named(data) if owns_no_argument(data) => continue,
             HeadRef::Named(data) => {
-                check_named(data, core)?;
+                check_named(plan, declarations, data, core)?;
                 if has_an_unwritten_tag(ty, data) {
                     return Err(HAS_NO_LAYOUT);
                 }
@@ -270,7 +309,12 @@ fn owns_no_argument(data: DataRef<'_>) -> bool {
 }
 
 #[never_panics]
-fn check_named(data: DataRef<'_>, core: &str) -> Result<(), &'static str> {
+fn check_named(
+    plan: &Plan<'_>,
+    declarations: &Declarations,
+    data: DataRef<'_>,
+    core: &str,
+) -> Result<(), &'static str> {
     // That impl may be an author's.
     let suits_an_impl = !data.get().default_only().is_empty();
 
@@ -280,13 +324,48 @@ fn check_named(data: DataRef<'_>, core: &str) -> Result<(), &'static str> {
         Err(HAS_AN_UNSAFE_CELL)
     } else if !is_authored(data, core) {
         Ok(())
-    } else if !is_just_its_fields(data) {
+    } else if shows_its_invariants(plan, declarations, data) == Some(false) {
+        Err(HAS_TERMS_IN_A_TYPE)
+    } else if !is_just_its_fields(data) && shows_its_invariants(plan, declarations, data).is_none() {
         Err(HAS_A_CLAIM)
     } else if !has_a_foreign_layout(data.get()) {
         Err(HAS_NO_LAYOUT)
     } else {
         Ok(())
     }
+}
+
+/// Whether the type's only claims are invariants that this crate wrote, which the axiom can then
+/// show. It is false if an import around the type gives them terms that the axiom wouldn't show, and
+/// nothing if the type has another claim, or another crate wrote it.
+#[never_panics]
+fn shows_its_invariants(
+    plan: &Plan<'_>,
+    declarations: &Declarations,
+    data: DataRef<'_>,
+) -> Option<bool> {
+    let is_only_invariants = data.get().origin() == Origin::Written
+        && data.get().proof_view() == ProofView::Modeled
+        && !plan.has_model(data.id())
+        && !data.get().variants().iter().any(|it| it.has_hidden_fields());
+    let (_, _, _, has_terms) = declarations.get(&data.id())?;
+    if is_only_invariants { Some(!*has_terms) } else { None }
+}
+
+/// What the axiom says of each value of this type that the import gives.
+#[never_panics]
+fn describe_invariants(declarations: &Declarations, data: DataRef<'_>) -> String {
+    let mut text = String::new();
+    if let Some((_, _, invariants, _)) = declarations.get(&data.id()) {
+        for invariant in invariants {
+            text.push_str(&format!(
+                "// It says that each `{}` keeps `{}`.\n",
+                data.item().path().as_str(),
+                invariant
+            ));
+        }
+    }
+    text
 }
 
 #[never_panics]

@@ -3,7 +3,7 @@
 `rattle link --bare` writes a flat image for x86-64 that runs with no operating system, such as a kernel. What such a program assumes of the machine, it imports as [routines](#routines), each with a contract. Its verdict is conditional, like that of a program that calls C: it is about the program's MIR, and it lists each contract as an axiom. No theorem covers the image, its start code or the routines.
 
 ```starlark
-rattle_binary(name = "kernel", bare = True, axioms = ["bare"], stack_size = 65536, deps = ["@rattle//library/bare"])
+rattle_binary(name = "kernel", bare = True, axioms = ["bare"], own_stack = True, stack_size = 1 << 20, report_port = 0x3f8, deps = ["@rattle//library/bare"])
 ```
 
 ```rattle
@@ -24,7 +24,7 @@ The image is position independent, and fills in its own pointers.
 1. Copy the file to any address that is a multiple of 4,096.
 2. Leave the memory after it free, up to the size that the first page gives. The start code clears that, so it may hold anything.
 3. Be in long mode and ring 0, with those pages mapped at the same addresses, writable and executable.
-4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped.
+4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. With `--own-stack` it needs only enough for one call, since the program's stack is then a block of the image's own memory.
 5. Jump or call to the first byte.
 
 | Offset | In the first page |
@@ -40,7 +40,11 @@ The image is position independent, and fills in its own pointers.
 
 It turns interrupts off, clears the memory after the file, keeps the loader's registers for the routine `entry_register`, turns on SSE and AVX, fills in the pointers in statics, and calls `main`. The processor needs AVX2, as every Rattle program does, and nothing checks for it.
 
-When `main` returns, the processor halts. A panic and a stack overflow do the same, and a panic's message goes nowhere.
+When `main` returns, the processor halts. A panic and a stack overflow do the same. With `--report-port 0x3f8`, a panic first sends its message to the 16550 at that port, and an overflow sends `stack overflow`. Neither sets the port up, and each waits for it to be ready.
+
+## The stack
+
+A frame that doesn't fit below the stack's limit ends the program, so the size matters, and a dev build's frames differ from a baseline build's. [`tools/stack-depth`](../tools/stack-depth/README.md) bounds the deepest chain of calls of a proved program with `baseline = True`, and works on these. A loader's stack is seldom large enough for that bound: UEFI promises 128 KiB. So give the image its own, with `own_stack = True` and a `stack_size` that the tool accepts. The block is part of the image's memory, after the file.
 
 ## Interrupts
 
@@ -48,7 +52,7 @@ Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that a
 
 ## Under UEFI
 
-`--efi` writes a PE32+ application with the same contents. Firmware loads it anywhere and calls it with its image handle in `rcx` and its system table in `rdx`, which `entry_register` gives. The program runs on firmware's stack, and takes `--stack-size` bytes below where firmware's stack pointer was. UEFI promises 128 KiB there.
+`--efi` writes a PE32+ application with the same contents. Firmware loads it anywhere and calls it with its image handle in `rcx` and its system table in `rdx`, which `entry_register` gives. The program runs on firmware's stack, and takes `--stack-size` bytes below where firmware's stack pointer was. UEFI promises 128 KiB there. With `--own-stack`, the program and the firmware that it calls run on the image's block instead.
 
 - **The routine `call_win64` calls firmware,** by Microsoft's convention, with up to five arguments. The callee runs on the same stack, below the limit that compiled code checks, so leave it room. Firmware may turn interrupts on while it runs, and they are off again when the call returns.
 - **`main` can't return to firmware.** The processor halts if it does.
@@ -98,6 +102,8 @@ unsafe extern "C" {
 - **A `&mut` parameter says what the callee may write.** An import that takes a raw pointer, and has no starred clause, says that it touches nothing there.
 - **An `unsafe` import needs a `requires`,** or a verdict refuses it. Let it name what the caller has to know of its arguments.
 - **A result can't be a slice,** but it can be a `#[repr(C)]` struct that holds one, or a reference to an array.
+- **A type with an invariant can cross,** if the import is in the crate that wrote the type. The verdict then lists each `ghost` field with the axiom, since the import promises it and nothing checks it. A type with a `Model` or an `Owns` can't, nor one whose fields another crate hides.
+- **A ghost parameter gets its value from the caller's plain parameters,** so it can't be what a reference holds. Pass a reference as a real argument instead: a routine ignores the registers that it doesn't read.
 - **In a clause, a parameter hides a spec of the same name,** so don't call one `length`.
 
 A program can also use `core`, and crates that need no more. There are no pages to map, no threads and no futex, so one that reaches those through `alloc`, `os` or `std` doesn't link.

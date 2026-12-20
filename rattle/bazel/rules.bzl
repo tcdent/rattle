@@ -156,7 +156,7 @@ def _runtime_options(ctx):
 def _link(ctx, step, extension, objects, images = []):
     arguments = ctx.actions.args().add_all(images, before_each = "--image").add_all(objects)
     if getattr(ctx.attr, "bare", False):
-        arguments.add(_BARE_OPTION[ctx.attr.efi])
+        arguments.add_all(_bare_options(ctx))
     arguments.add_all(_runtime_options(ctx))
     return _run_step(ctx, step, extension, arguments, depset(images, transitive = [objects]))
 
@@ -278,6 +278,9 @@ def _hosted_binary_impl(ctx):
 
 _BARE_OPTION = {False: "--bare", True: "--efi"}
 
+def _bare_options(ctx):
+    return [_BARE_OPTION[ctx.attr.efi]] + (["--own-stack"] if ctx.attr.own_stack else [])
+
 def _check_axioms(ctx):
     """Foreign code can run with no import, as a constructor does."""
     listed = [crate_name(ctx)] + [path.partition("::")[0] for path in ctx.attr.axioms]
@@ -292,7 +295,7 @@ def _conditional_binary_impl(ctx):
         fail("a conditional verdict is for an `image` or for a `bare` program")
 
     # A program with nothing under it has the runtime's routines in place of an image.
-    foreign = ["--image", image.path] if image else [_BARE_OPTION[ctx.attr.efi]]
+    foreign = ["--image", image.path] if image else _bare_options(ctx)
     options = foreign + _level_options(ctx) + _runtime_options(ctx)
 
     listed = ctx.actions.declare_file(ctx.label.name + ".verdict.axioms")
@@ -347,6 +350,7 @@ _ATTRIBUTES = _STEP_ATTRIBUTES | _FUEL | FOREIGN_ATTRIBUTES | PROOF_ATTRIBUTES |
 _RUNTIME_CONFIG = {
     "foreign_stack": attr.string(doc = "How much stack foreign code can count on."),
     "stack_size": attr.string(doc = "The stack size to use when `ulimit -s` is too large."),
+    "report_port": attr.string(doc = "With `bare`, the I/O port of a 16550 that gets a panic's message, and a line on a stack overflow."),
     "scratch_space": attr.string(doc = "With `bare`, how much zeroed memory the routine `scratch` hands out."),
     "table_space": attr.string(doc = "Room for the tables that generic code builds."),
 }
@@ -355,6 +359,7 @@ _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
 _BARE = {
     "bare": attr.bool(doc = "Whether it is a flat image for x86-64 with nothing under it, which no theorem covers."),
     "efi": attr.bool(doc = "Whether such a program is an application that UEFI firmware loads."),
+    "own_stack": attr.bool(doc = "Whether such a program's stack is a block of its own memory, of `stack_size` bytes."),
 }
 
 _binary = rule(
@@ -456,9 +461,10 @@ def _with_shims(name, cc_deps, rust_deps, attributes):
     compile_shims(shims, name + ".shims", cc_deps, rust_deps)
     return attributes | {"shims": shims}
 
-def _sizes(stack_size, table_space, foreign_stack, scratch_space = 0):
+def _sizes(stack_size, table_space, foreign_stack, scratch_space = 0, report_port = None):
     return {
         "foreign_stack": str(foreign_stack) if foreign_stack else None,
+        "report_port": str(report_port) if report_port != None else None,
         "scratch_space": str(scratch_space) if scratch_space else None,
         "stack_size": str(stack_size) if stack_size else None,
         "table_space": str(table_space) if table_space else None,
@@ -477,7 +483,7 @@ def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core 
     _add_dev(name, attributes)
     _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
 
-def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, scratch_space = 0, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, scratch_space = 0, report_port = None, test_deps = [], unproved_tests = [], **kwargs):
     """A crate with a `main`, linked into a Linux executable.
 
     The sizes are in bytes, and 0 means the compiler's default.
@@ -488,8 +494,9 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
 
     With `bare = True` it is instead a flat image for x86-64 with nothing under it (docs/BARE.md), and with `efi = True`
     too, an application that UEFI firmware loads. Its `stack_size` is what it takes below its loader's stack pointer, and
-    `scratch_space` is what the routine `scratch` hands out. Its imports are routines of the runtime, so it has no
-    `cc_deps`, and its verdict is conditional on the `axioms` for those.
+    `scratch_space` is what the routine `scratch` hands out. With `own_stack = True` the stack is a block of the image's
+    own memory instead, and `report_port` is the I/O port of a 16550 that gets a panic's message. Its imports are routines
+    of the runtime, so it has no `cc_deps`, and its verdict is conditional on the `axioms` for those.
     """
     _export_files(name)
     of_logic, foreign = [it for it in axioms if "." in it], [it for it in axioms if "." not in it]
@@ -499,10 +506,10 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
         fail("%s is for `efi`, so it needs `bare = True`" % name)
     if bare and (cc_deps != None or rust_deps != None or foreign_stack):
         fail("%s is `bare`, so it has no `cc_deps`, `rust_deps` or `foreign_stack`" % name)
-    if scratch_space and not bare:
-        fail("%s isn't `bare`, so it has no use for `scratch_space`" % name)
+    if (scratch_space or report_port != None) and not bare:
+        fail("%s isn't `bare`, so it has no use for `scratch_space` or `report_port`" % name)
     _add_dev(name, attributes)
-    config = _sizes(stack_size, table_space, foreign_stack, scratch_space)
+    config = _sizes(stack_size, table_space, foreign_stack, scratch_space, report_port)
     is_conditional = bare.get("bare", False) and attributes.get("proved", True)
     if cc_deps == None and rust_deps == None and not is_conditional:
         if foreign_stack or foreign:

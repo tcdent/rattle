@@ -5,6 +5,7 @@ set -euo pipefail
 
 expected="hello, with a verdict
 the loader's word
+none
 ok!"
 
 found=$(tests/bare/boot.sh tests/bare/kernel/kernel)
@@ -14,3 +15,4 @@ if [ "$found" != "$expected" ]; then
   exit 1
 fi
 grep -q '^axiom kernel::ram, of the symbol `identity`$' tests/bare/kernel/kernel.verdict.axioms
+grep -q 'each `kernel::Counted` keeps `ghost small: { count < 4 }`' tests/bare/kernel/kernel.verdict.axioms
