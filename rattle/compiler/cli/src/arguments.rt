@@ -5,6 +5,7 @@
 
 use driver::Tests;
 use limits::{CompilationConfig, EffortConfig};
+use resolve::BuildTarget;
 use runtime::RuntimeConfig;
 
 pub const USAGE: &str = "\
@@ -35,6 +36,10 @@ steps:
 
 options:
   --unproved                allow an executable with no verdict; build and link require this
+  --target NAME             what the program runs on: x86_64-linux (the default), or x86_64-metal
+                            for the processor itself, with nothing under the program; each crate
+                            has to list it in `#![targets(..)]`. For x86_64-metal, build, link and
+                            verdict write what --bare does, and so far a verdict says the same
   --bare                    make build, link and verdict write a flat image for x86-64 with
                             nothing under it, which starts at its first byte and halts when main
                             returns; its stack is the --stack-size bytes below its loader's
@@ -236,6 +241,8 @@ pub struct Arguments<'a> {
     pub limits: CompilationConfig,
     stack_size: Option<u64>,
     table_space: Option<u64>,
+    /// What the program runs on, which each of its crates has to support.
+    pub target: BuildTarget,
     /// Whether the program runs with nothing under it.
     pub is_bare: bool,
     /// Whether such a program is an application for UEFI.
@@ -302,6 +309,7 @@ impl<'a> Arguments<'a> {
             limits: CompilationConfig::default(),
             stack_size: None,
             table_space: None,
+            target: BuildTarget::X64Linux,
             is_bare: false,
             is_efi: false,
             uses_avx512: false,
@@ -382,6 +390,7 @@ impl<'a> Arguments<'a> {
         if arguments.seed.is_some() && !matches!(arguments.step, Step::Interpret) {
             return Err(String::from("error: only `interpret` takes `--seed`"));
         }
+        arguments.check_target();
         arguments.check_image()?;
         arguments.check_bare()?;
         arguments.check_processor()?;
@@ -516,6 +525,16 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: `-O3` takes neither `--incremental` nor `--watch`"));
         }
         Ok(())
+    }
+
+    /// A program for the processor itself is linked as `--bare` says. Like a crate's conditions, the
+    /// target goes to every step, and one that reads no source ignores it.
+    fn check_target(&mut self) {
+        if self.target == BuildTarget::X64Metal
+            && matches!(self.step, Step::Build | Step::Link | Step::Verdict)
+        {
+            self.is_bare = true;
+        }
     }
 
     fn check_bare(&self) -> Result<(), String> {
@@ -684,6 +703,7 @@ impl<'a> Arguments<'a> {
             "--search-depth" => self.search_depth = parse_limit(value)?,
             "--stack-size" => self.stack_size = Some(parse_stack_size(value)?),
             "--table-space" => self.table_space = Some(parse_size(value)?),
+            "--target" => self.target = parse_target(value)?,
             "--processor" => self.uses_avx512 = parse_processor(value)?,
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
             "--scratch-space" => self.scratch_space = parse_size(value)?,
@@ -906,6 +926,10 @@ fn parse_stack_size(word: &str) -> Result<u64, String> {
 }
 
 /// Whether it has AVX-512.
+fn parse_target(word: &str) -> Result<BuildTarget, String> {
+    BuildTarget::named(word).ok_or_else(|| format!("error: unknown target `{word}`"))
+}
+
 fn parse_processor(word: &str) -> Result<bool, String> {
     match word {
         "x86-64-v3" => Ok(false),

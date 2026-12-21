@@ -307,6 +307,7 @@ def _conditional_binary_impl(ctx):
 _STEP_ATTRIBUTES = LIMIT_ATTRIBUTES | {
     "large": attr.bool(doc = "Its proving steps reserve more memory. Outside the library and the compiler, its theorem also has fewer threads."),
     "proof_megabytes": attr.int(doc = "The memory that each step of proving reserves, or only the theorem of a large crate, if that needs more than most."),
+    "target": attr.string(doc = "What the program runs on, if not Linux. The crate has to list it in `#![targets(..)]`.", values = ["", "x86_64-linux", "x86_64-metal"]),
     "threads": attr.int(doc = "Threads for each step, though proving uses at least 12. Raise it for a large crate.", default = 1),
     # With cfg = "exec", Bazel would build and prove the compiler a second time.
     "_rattle": attr.label(default = "//bazel:rattle", executable = True, cfg = "target"),
@@ -492,8 +493,9 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     modules, as `app::ffi::*`, whose foreign contracts that may assume, and NAME.verdict.axioms lists each one.
     Any program's `axioms` may also have the logic's, like `Prim.Axiom.lem`, which that file lists too.
 
-    With `bare = True` it is instead a flat image for x86-64 with nothing under it (docs/BARE.md), and with `efi = True`
-    too, an application that UEFI firmware loads. Its `stack_size` is what it takes below its loader's stack pointer, and
+    With `target = "x86_64-metal"` it is instead a flat image for x86-64 with nothing under it (docs/BARE.md), whose
+    crates each list that target, and with `efi = True` too, an application that UEFI firmware loads. `bare = True`
+    makes the same image of crates that list only Linux. Its `stack_size` is what it takes below its loader's stack pointer, and
     `scratch_space` is what the routine `scratch` hands out. With `own_stack = True` the stack is a block of the image's
     own memory instead, and `report_port` is the I/O port of a 16550 that gets a panic's message. Its imports are routines
     of the runtime, so it has no `cc_deps`, and its verdict is conditional on the `axioms` for those.
@@ -502,8 +504,10 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     of_logic, foreign = [it for it in axioms if "." in it], [it for it in axioms if "." not in it]
     attributes = _defaults(_root("src/main", kwargs), deps, True) | kwargs | {"axioms": of_logic}
     bare = {key: attributes.pop(key) for key in _BARE if key in attributes}
+    if attributes.get("target", "") == "x86_64-metal":
+        bare["bare"] = True
     if bare.get("efi", False) and not bare.get("bare", False):
-        fail("%s is for `efi`, so it needs `bare = True`" % name)
+        fail("%s is for `efi`, so it needs `target = \"x86_64-metal\"` or `bare = True`" % name)
     if bare and (cc_deps != None or rust_deps != None or foreign_stack):
         fail("%s is `bare`, so it has no `cc_deps`, `rust_deps` or `foreign_stack`" % name)
     if (scratch_space or report_port != None) and not bare:
@@ -527,7 +531,7 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     fallback, profile = attributes.pop("fallback", True), attributes.pop("profile", None)
     if profile and not foreign:
         fail("%s calls foreign code and isn't proved, so nothing would read its `profile`" % name)
-    common = {key: attributes[key] for key in ["tags", "threads", "visibility"] if key in attributes}
+    common = {key: attributes[key] for key in ["tags", "target", "threads", "visibility"] if key in attributes}
 
     _library(name = crate, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
     proving = _among(attributes, ["large", "logic", "proof_megabytes"])

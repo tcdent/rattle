@@ -96,6 +96,8 @@ def crate_words(ctx, library_below = []):
         words += ["--edition", "%s/%s" % (name, ctx.attr.crate_edition)]
     for variable, value in getattr(ctx.attr, "crate_env", {}).items():
         words += ["--env", "%s/%s=%s" % (name, variable, value)]
+    if getattr(ctx.attr, "target", ""):
+        words += ["--target", ctx.attr.target]
     return words + (["--tests"] if getattr(ctx.attr, "keeps_tests", False) else [])
 
 def axiom_words(ctx):
