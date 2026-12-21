@@ -18,7 +18,8 @@ from RattleLanguage.Value use BlockId, Pointer, uninit
 from RattleMachine.History use History, record_access
 from RattleMachine.World use perform_plain
 from RattleMemory.Memory use
-    Block, Memory, MemoryChoice, ThreadId, has_address, is_clear_of, is_stack, new_block,
+    Block, Memory, MemoryChoice, ThreadId, has_address, is_clear_of, is_outside, is_stack,
+    new_block,
     perform_memory, pointer_into, stack
 from RattleMemory.Result use Result, assume, done, impossible, require, undefined, ◌>>=◌
 from RattleThreads.Build use Build, setting_of
@@ -35,7 +36,8 @@ from RattleThreads.Proofs.Sharing.Recorded use memory_is_defined, or_second
 from RattleThreads.Proofs.Sharing.Rewrites use
     LocalOutcome, SharedAfter, access_made, followed, local_outcome, no_other_block, noted_range,
     on_expose, on_find_static, on_load, on_store, seen_is_current, spans_in_picture
-from RattleThreads.Proofs.Sharing.Space use both_true, locals_are_off_stack, overlapping_is_own
+from RattleThreads.Proofs.Sharing.Space use
+    both_true, locals_are_off_stack, overlapping_is_own, sane_is_outside
 from RattleThreads.Proofs.SharingLaws use IsDefined, Local, Whole
 from native.Bool use all_below_of_forall, eqb, ltb, of_all_below
 from native.List use get_elem?, length, set
@@ -66,16 +68,18 @@ repeat_length : (count : ℕ) (block : Block) → length (repeat count block) �
 repeat_length zero _ = refl
 repeat_length (suc count) block = ap suc (repeat_length count block)
 
-abbrev if_assumed : (a b c : Bool) → Pointer × Memory → Result (Pointer × Memory)
-if_assumed a b c result = assume a >>= λ _. assume b >>= λ _. assume c >>= λ _. done result
+abbrev if_assumed : (a b c d : Bool) → Pointer × Memory → Result (Pointer × Memory)
+if_assumed a b c d result =
+    assume a >>= λ _. assume b >>= λ _. assume c >>= λ _. assume d >>= λ _. done result
 
-all_assumed : (a b c : Bool) (result : Pointer × Memory)
-    → ¬ (if_assumed a b c result ≡ impossible)
-    → (a ≡ true) × (b ≡ true) × (c ≡ true)
-all_assumed true true true _ _ = (refl, refl, refl)
-all_assumed true true false _ possible = absurd (possible refl)
-all_assumed true false _ _ possible = absurd (possible refl)
-all_assumed false _ _ _ possible = absurd (possible refl)
+all_assumed : (a b c d : Bool) (result : Pointer × Memory)
+    → ¬ (if_assumed a b c d result ≡ impossible)
+    → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true)
+all_assumed true true true true _ _ = (refl, refl, refl, refl)
+all_assumed true true true false _ possible = absurd (possible refl)
+all_assumed true true false _ _ possible = absurd (possible refl)
+all_assumed true false _ _ _ possible = absurd (possible refl)
+all_assumed false _ _ _ _ possible = absurd (possible refl)
 
 abbrev IsClearOf : Range → Block → Type 0
 IsClearOf part old =
@@ -231,13 +235,15 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
       let tests =
         all_assumed (ltb 0 start && eqb (start % align) 0)
           (ltb (end_of part) (address_space x86_64)) (all (is_clear_of part) padded)
+          (all (is_outside part) padded)
           (pointer_into (length padded) start, padded ++ [ new ]) (possible skipped) in
       let allocates : (memory : Memory)
           → all (is_clear_of part) memory ≡ true
+          → all (is_outside part) memory ≡ true
           → perform_memory x86_64 o start memory
             ≡ done (pointer_into (length memory) start, memory ++ [ new ]) =
-        λ memory is_clear i.
-          if_assumed (tests.0 i) (tests.1 i) (is_clear i)
+        λ memory is_clear outside i.
+          if_assumed (tests.0 i) (tests.1 i) (is_clear i) (outside i)
             (pointer_into (length memory) start, memory ++ [ new ]) in
       let clear : (block : BlockId) → IsClearOf part (block_at own.memory block) = λ block.
         found_clear part (block_at own.memory block) (
@@ -253,8 +259,13 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
           all_blocks (is_clear_of part) whole.world.memory λ block _ found.
             sym (ap (is_clear_of part) (block_found_at whole.world.memory block found))
             ∙ tests_clear part (block_at whole.world.memory block)
-                (really_clear part lies clear block)))
-        (allocates padded tests.2 ∙ λ i.
+                (really_clear part lies clear block))
+          -- No block of a Linux program is usable memory, so the stack is outside all of it.
+          (all_blocks (is_outside part) whole.world.memory λ block _ found.
+            sym (ap (is_outside part) (block_found_at whole.world.memory block found))
+            ∙ sane_is_outside build _ (block_at whole.world.memory block) part
+                (shared.core.space.sane block)))
+        (allocates padded tests.2 tests.3 ∙ λ i.
           done (pointer_into (same_length i) start, padded ++ [ new ]))
         (some (plain_at (length whole.world.memory) part true)) refl
         λ history went.

@@ -9,13 +9,13 @@ from RattleFunction.Agreement use
     lies_on, shadow
 from RattleFunction.Processor use Processor, Setting
 from RattleFunction.Proofs.Blocks use any_at, any_found, by_equality, by_test
-from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Bytes use Range, in_range, overlap
 from RattleLanguage.Options use any
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Value use BlockId, fits
 from RattleMachine.History use Access, History, record_access
 from RattleMemory.Memory use
-    Block, Memory, ThreadId, has_address, holds_static, is_stack, thread_local
+    Block, Memory, ThreadId, has_address, holds_static, is_stack, is_usable, thread_local
 from RattleMemory.Result use done
 from RattleThreads.Build use Build, locals_in, setting_of
 from RattleThreads.Proofs.Landing.Laws use missed_write_races, record_keeps_missed
@@ -76,6 +76,10 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
         → has_address block address ≡ true
         → in_range setting.stack address || in_range (shadow setting.stack) address ≡ true
         → is_own setting block ≡ true
+    is_off_stack : (part : Range)
+        → is_usable block.kind ≡ true
+        → lies_on setting.stack part ≡ true
+        → overlap block.addresses part ≡ false
 
   off_stack : (address : ℕ)
       → is_outside_mir setting address ≡ true
@@ -95,12 +99,14 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
                 both));
       as_static = λ item. well_formed.has_statics id _ item found;
       is_owned = λ address. well_formed.owns_stack id _ address found;
+      is_off_stack = λ part. well_formed.usable_is_off_stack id _ part found;
     }
     | inr (_, unknown, _) ↦ subst IsFine (sym unknown) (record {
       is_low = λ _ never. absurd (false≢true never);
       is_apart = λ _ _. false≢true;
       as_static = λ _ never. absurd (false≢true never);
       is_owned = λ _ never. absurd (false≢true never);
+      is_off_stack = λ _ never. absurd (false≢true never);
     })
   ]
 
@@ -129,6 +135,7 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
           is_apart = old.is_apart;
           as_static = old.as_static;
           is_owned = old.is_owned;
+          is_off_stack = old.is_off_stack;
         })
   new_is_fine _ new (inr (is_mine, private)) =
       let on_stack : (address : ℕ)
@@ -145,6 +152,9 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
             grind_qf only (holds,
               (both_true (is_stack new.kind) (lies_on setting.stack new.addresses) is_mine).0));
         is_owned = λ _ _ _. is_mine;
+        is_off_stack = λ _ usable. absurd (
+            grind_qf only (usable,
+              (both_true (is_stack new.kind) (lies_on setting.stack new.addresses) is_mine).0));
       }
 
   pub stays_well_formed : {after : Memory} {id : BlockId} {new : Block}
@@ -231,6 +241,8 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
               ];
         owns_stack = λ other _ address found.
             (subst IsFine (block_found_at after other found) (fine other)).is_owned address;
+        usable_is_off_stack = λ other _ part found.
+            (subst IsFine (block_found_at after other found) (fine other)).is_off_stack part;
       }
     where
       weaken : (a other b c : Bool) → a ≡ false → a || b || c ≡ true → other || b || c ≡ true
