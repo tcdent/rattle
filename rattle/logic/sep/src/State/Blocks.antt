@@ -14,31 +14,37 @@ from RattleAssertions.Views use no_accesses
 from RattleLanguage.Bytes use Range, in_range
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Value use BlockId, Pointer
-from RattleMemory.Memory use Block, BlockKind, has_address, pages, pointer_into, stack, static
+from RattleMemory.Memory use
+    Block, BlockKind, has_address, is_granted, is_usable, pages, pointer_into, stack, static
 from RattleSep.Derived {𝓁} use anything
-from RattleSep.Ghost {𝓁} use agree, change, exclusive, halve, reset
+from RattleSep.Ghost {𝓁} use agree, change, exclusive, halve, next_name, reset
+from RattleSep.Obtaining use learn
 from RattleSep.State.Accessing {𝓁} use unnoticed, with_block
 from RattleSep.State.Addresses {𝓁} use
     give_addresses, spare_initial, spare_mono, spare_objective, take_addresses
 from RattleSep.State.Cells {𝓁} use owns_alike
+from RattleSep.State.Halves {𝓁} use all_names
 from RattleSep.State.Locals {𝓁} use locals_objective
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
     alone, along, applied, assuming, both_objective, comm, first, forget, itself, mono, same,
     second, unchanged, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
 from RattleSpecs.Proofs.SepQuantifiers use
-    choosing, exists_objective, for_each, for_each_beside, give
+    choosing, exists_objective, for_each, for_each_beside, give, there_is
 from RattleSpecs.Proofs.SepScript {𝓁} use
-    basic, begin, by, finish, have, others, update, ◌>>=◌, ◌>>◌
+    basic, begin, by, entailed, finish, have, others, update, ◌>>=◌, ◌>>◌
 from RattleTriples.Locations use located
-from RattleTriples.Memory {𝓁} use BlockState, Machine, freed, in_use, over, unmade, untouched
+from RattleTriples.Memory {𝓁} use
+    BlockState, Machine, claimed, freed, in_use, over, unmade, untouched
 from RattleTriples.State.Blocks {𝓁} use
-    AreApart, InUse, Labels, addresses_at, block_piece, blocks_state, description, exposures_state,
-    is_exposed, layout_state, locals_state, occupies, spare_addresses, unborn_piece
+    AreApart, Claims, InUse, Labels, addresses_at, block_piece, blocks_state, claims_state,
+    description, exposures_state, in_usable, is_claim, is_exposed, layout_state, locals_state,
+    occupies, spare_addresses, unborn_piece
 from RattleTriples.State.Bytes {𝓁} use Shapes
 from native.Bool use eqb
 from native.Decide use ℕ_discrete
-from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
@@ -67,7 +73,48 @@ block_elsewhere s b it j differ =
     let away : eqb j b ≡ false = grind only differ in
     ap {B = Option Block} (λ t. cond t (some it) (s j)) away
 
+-- What a block that is new or changed has to keep for the claims to stand.
+pub claims_with : (s : Shapes) (b : BlockId) (it : Block) (c : ℕ → Bool)
+    → ((a : ℕ) → occupies (some it) a ≡ true → is_claim (some it) ≡ true → c a ≡ true)
+    → ((j : BlockId) (a : ℕ)
+        → occupies (some it) a ≡ true
+        → is_claim (some it) ≡ false
+        → in_usable (s j) a ≡ false)
+    → ((j : BlockId) (a : ℕ)
+        → occupies (s j) a ≡ true
+        → is_claim (s j) ≡ false
+        → in_usable (some it) a ≡ false)
+    → ((a : ℕ)
+        → occupies (some it) a ≡ true
+        → is_claim (some it) ≡ false
+        → in_usable (some it) a ≡ false)
+    → Claims s c
+    → Claims (with_block s b it) c
+claims_with s b it c own outside others self kept =
+    (λ j a occupied is. first j a (eqb j b) occupied is,
+      λ j k a occupied is. second j k a (eqb j b) (eqb k b) occupied is)
+  where
+    first : (j a : ℕ) (t : Bool)
+        → occupies (cond t (some it) (s j)) a ≡ true
+        → is_claim (cond t (some it) (s j)) ≡ true
+        → c a ≡ true
+    first j a true occupied is = own a occupied is
+    first j a false occupied is = kept.0 j a occupied is
+
+    second : (j k a : ℕ) (t u : Bool)
+        → occupies (cond t (some it) (s j)) a ≡ true
+        → is_claim (cond t (some it) (s j)) ≡ false
+        → in_usable (cond u (some it) (s k)) a ≡ false
+    second j k a true true occupied is = self a occupied is
+    second j k a true false occupied is = outside k a occupied is
+    second j k a false true occupied is = others j a occupied is
+    second j k a false false occupied is = kept.1 j k a occupied is
+
 mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  pub claims_mono :
+      (s t : Shapes) → ((c : ℕ → Bool) → Claims s c → Claims t c) → claims_state s ⊢ claims_state t
+  claims_mono s t h = for_each λ c. for_each λ kept. choosing _ c (give (h c kept))
+
   abbrev pub described : BlockId → BlockState → Assertion
   described b = variable M.blocks b (half whole)
 
@@ -76,8 +123,10 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
   blocks_objective s =
       both_objective
         (exists_objective λ _. both_objective (M.accesses.objective _) (
-          both_objective (M.blocks.objective _)
-            (both_objective (exists_objective λ _. M.exposures.objective _) (spare_objective _))))
+          both_objective (M.blocks.objective _) (
+            both_objective (exists_objective λ _. M.exposures.objective _) (
+              both_objective (spare_objective _)
+                (exists_objective λ _. exists_objective λ _. variable_objective _ _ _ _)))))
         (exists_objective λ _. locals_objective _)
 
   -- ---- One block's cells
@@ -126,17 +175,34 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
 
   -- ---- The layout
 
+  -- The program's half of the claims comes with the first state.
   pub layout_empty :
-      M.accesses.owns (λ _ _ _. some (whole, false))
-        ∗ M.blocks.owns (λ _ _ _. some (whole, unmade))
-        ∗ M.exposures.owns (λ _ _ _. some (whole, false))
-        ∗ M.addresses.owns (λ _ _ _. some (whole, tt))
-      ⊢ layout_state λ _. none
-  unfolding layout_state
-  layout_empty =
-      choosing _ (λ i j a e _. absurd (cc only e))
-        (mono itself
-          (mono itself (mono (choosing _ (λ _. whole) itself) (spare_initial (InUse λ _. none)))))
+      Update emp
+        (M.accesses.owns (λ _ _ _. some (whole, false))
+          ∗ M.blocks.owns (λ _ _ _. some (whole, unmade))
+          ∗ M.exposures.owns (λ _ _ _. some (whole, false))
+          ∗ M.addresses.owns (λ _ _ _. some (whole, tt))
+          ∗ M.claims.owns λ _ _ _. some (whole, λ _. false))
+        (layout_state (λ _. none) ∗ claimed λ _. false)
+  unfolding layout_state claimed
+  layout_empty = by do
+    begin [ "accesses", "blocks", "exposures", "addresses", "claims" ]
+    have [ "claims" ] [ "claims", "mine" ] (
+        all_names M.claims (λ _. false)
+        ⨾ next_name _ _ _
+        ⨾ first _
+        ⨾ halve M.claims 0 whole λ _. false)
+    have [ "claims" ] [ "claims" ] (
+        give {fact = Claims (λ _. none) λ _. false} (λ _ _ occupied _. absurd (false≢true occupied),
+          λ _ _ _ occupied _. absurd (false≢true occupied))
+        ⨾ there_is
+            (λ (c : ℕ → Bool). given (Claims (λ _. none) c) (variable M.claims 0 (half whole) c))
+            λ _. false)
+    have [ "exposures" ] [ "exposures" ] (choosing _ (λ _. whole) itself)
+    have [ "addresses" ] [ "spare" ] (spare_initial (InUse λ _. none))
+    have [ "accesses", "blocks", "exposures", "spare", "claims" ] [ "state" ]
+        (give {fact = AreApart λ _. none} λ i j a e _. absurd (cc only e))
+    finish [ "state", "mine" ] itself
 
   pub layout_apart : (s : Shapes) → layout_state s ⊢ truth (AreApart s)
   unfolding layout_state
@@ -187,21 +253,25 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
       parts true true = to_first
       parts true false = to_second
 
-  pub layout_add : (s : Shapes) (b : BlockId) (it : Block)
+  -- A new live block, with whatever its kind asks of the claims.
+  layout_put : (s : Shapes) (b : BlockId) (it : Block) {In Out : Assertion}
       → s b ≡ none
       → ((a : ℕ) → in_range it.addresses a ≡ true → has_address it a ≡ true)
       → it.exposed ≡ false
       → ((a : ℕ) → in_range it.addresses a ≡ true → ¬ (InUse s a))
-      → Update emp (layout_state s) (
+      → Update emp (claims_state s ∗ In) (claims_state (with_block s b it) ∗ Out)
+      → Update emp (layout_state s ∗ In) (
           layout_state (with_block s b it)
           ∗ described b (description it)
           ∗ untouched whole (located b it.addresses.start it.addresses.size) no_accesses
-          ∗ addresses_at whole it.addresses.start it.addresses.size)
+          ∗ addresses_at whole it.addresses.start it.addresses.size
+          ∗ Out)
   unfolding layout_state variable named
-  layout_add s b it unborn complete hidden free = by do
-    begin [ "state" ]
+  layout_put s b it unborn complete hidden free step = by do
+    begin [ "state", "in" ]
     were_apart ← obtain "state" itself
-    have [ "state" ] [ "accesses", "blocks", "exposures", "spare" ] itself
+    have [ "state" ] [ "accesses", "blocks", "exposures", "spare", "claims" ] itself
+    update [ "claims", "in" ] [ "claims", "out" ] step
     have [ "accesses" ] [ "rights", "accesses" ] (
         shape_access M.accesses unborn_piece s b none it unborn
         ⨾ mono (first_rights b it.addresses) (
@@ -226,8 +296,9 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
                   cc only clash)
               ∙ used.1))
           λ a low high. (b, ap (λ o. occupies o a) (block_here s b it) ∙ inside a low high))
-    have [ "accesses", "blocks", "exposures", "spare" ] [ "state" ] (give (still_apart were_apart))
-    finish [ "state", "mine", "rights", "addresses" ] itself
+    have [ "accesses", "blocks", "exposures", "spare", "claims" ] [ "state" ]
+        (give (still_apart were_apart))
+    finish [ "state", "mine", "rights", "addresses", "out" ] itself
     where
       nothing : (t : Bool) → ◌≡◌ {A = Piece Bool} none (cond t none none)
       nothing true = refl
@@ -251,20 +322,141 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
         ]
       ]
 
+  -- A block that the machine placed, which is no claim and lies outside usable memory.
+  pub layout_add : (s : Shapes) (b : BlockId) (it : Block)
+      → s b ≡ none
+      → ((a : ℕ) → in_range it.addresses a ≡ true → has_address it a ≡ true)
+      → it.exposed ≡ false
+      → ((a : ℕ) → in_range it.addresses a ≡ true → ¬ (InUse s a))
+      → is_granted it.kind ≡ false
+      → is_usable it.kind ≡ false
+      → ((j : BlockId) (a : ℕ) → in_range it.addresses a ≡ true → in_usable (s j) a ≡ false)
+      → Update emp (layout_state s) (
+          layout_state (with_block s b it)
+          ∗ described b (description it)
+          ∗ untouched whole (located b it.addresses.start it.addresses.size) no_accesses
+          ∗ addresses_at whole it.addresses.start it.addresses.size)
+  layout_add s b it unborn complete hidden free plain not_usable outside = by do
+    begin [ "state" ]
+    have [] [ "in" ] itself
+    update [ "state", "in" ] [ "state", "mine", "rights", "addresses", "out" ] (
+        layout_put s b it {In = emp} {Out = emp} unborn complete hidden free (
+          entailed (
+            mono
+              (claims_mono s (with_block s b it) λ c kept.
+                claims_with s b it c (λ _ _ is. absurd (false≢true (sym plain ∙ is)))
+                  (λ j a occupied _. outside j a (grind_qf only occupied))
+                  (λ _ _ _ _. grind_qf only not_usable) (λ _ _ _. grind_qf only not_usable) kept)
+              itself)))
+    have [ "addresses", "out" ] [ "addresses" ] (first _)
+    finish [ "state", "mine", "rights", "addresses" ] itself
+
+  -- What the program knows to be claimed is what the machine knows.
+  pub layout_claims : (s : Shapes) (c : ℕ → Bool) → layout_state s ∗ claimed c ⊢ truth (Claims s c)
+  unfolding layout_state claimed
+  layout_claims s c = for_each_beside _ _ λ _.
+      mono (second _ ⨾ second _ ⨾ second _ ⨾ second _) itself
+      ⨾ for_each_beside _ _ λ machines. for_each_beside _ _ λ kept.
+        agree M.claims 0 (half whole) (half whole) machines c
+        ⨾ for_each λ same. give (subst (Claims s) same kept)
+
+  -- Addresses that no live block has are claimed no longer.
+  pub layout_unclaim : (s : Shapes) (r : Range) (c : ℕ → Bool)
+      → ((j : BlockId) (a : ℕ) → in_range r a ≡ true → occupies (s j) a ≡ true → ⊥)
+      → Update emp
+          (layout_state s ∗ claimed c)
+          (layout_state s ∗ claimed λ a. c a && not (in_range r a))
+  unfolding layout_state claimed
+  layout_unclaim s r c unused = by do
+    begin [ "state", "mine" ]
+    were_apart ← obtain "state" itself
+    have [ "state" ] [ "accesses", "blocks", "exposures", "spare", "claims" ] itself
+    machines ← obtain "claims" itself
+    kept ← obtain "claims" itself
+    same ← learn [ "claims", "mine" ] (agree M.claims 0 (half whole) (half whole) machines c)
+    let fewer : ℕ → Bool = λ a. c a && not (in_range r a)
+    update [ "claims", "mine" ] [ "claims", "mine" ] (reset M.claims 0 machines c fewer)
+    have [ "claims" ] [ "claims" ] (
+        give {fact = Claims s fewer}
+          (λ j a occupied is.
+              still_claimed a (c a) (in_range r a) refl
+                (sym (ap (λ (f : ℕ → Bool). f a) same) ∙ kept.0 j a occupied is)
+                λ within. unused j a within occupied,
+            kept.1)
+        ⨾ there_is (λ (d : ℕ → Bool). given (Claims s d) (variable M.claims 0 (half whole) d))
+            fewer)
+    have [ "accesses", "blocks", "exposures", "spare", "claims" ] [ "state" ] (give were_apart)
+    finish [ "state", "mine" ] itself
+    where
+      still_claimed : (a : ℕ) (was within : Bool)
+          → in_range r a ≡ within
+          → was ≡ true
+          → (in_range r a ≡ true → ⊥)
+          → (was && not within) ≡ true
+      still_claimed a true false _ _ _ = refl
+      still_claimed a true true inside _ never = absurd (never inside)
+      still_claimed a false _ _ clash _ = absurd (false≢true clash)
+
+  -- A claim, where the program knows that no claim is. Its addresses are then claimed.
+  pub layout_claim : (s : Shapes) (b : BlockId) (it : Block) (c : ℕ → Bool)
+      → s b ≡ none
+      → ((a : ℕ) → in_range it.addresses a ≡ true → has_address it a ≡ true)
+      → it.exposed ≡ false
+      → ((a : ℕ) → in_range it.addresses a ≡ true → ¬ (InUse s a))
+      → is_granted it.kind ≡ true
+      → is_usable it.kind ≡ false
+      → Update emp (layout_state s ∗ claimed c) (
+          layout_state (with_block s b it)
+          ∗ described b (description it)
+          ∗ untouched whole (located b it.addresses.start it.addresses.size) no_accesses
+          ∗ addresses_at whole it.addresses.start it.addresses.size
+          ∗ claimed λ a. in_range it.addresses a || c a)
+  unfolding claimed
+  layout_claim s b it c unborn complete hidden free is_a_claim not_usable =
+      layout_put s b it unborn complete hidden free (
+        by do
+          begin [ "claims", "mine" ]
+          machines ← obtain "claims" itself
+          kept ← obtain "claims" itself
+          same ← learn [ "claims", "mine" ] (agree M.claims 0 (half whole) (half whole) machines c)
+          let more : ℕ → Bool = λ a. in_range it.addresses a || c a
+          update [ "claims", "mine" ] [ "claims", "mine" ] (reset M.claims 0 machines c more)
+          let wider : Claims s more =
+              (λ j a occupied is.
+                  grind_qf only (ap (λ (f : ℕ → Bool). f a) same, kept.0 j a occupied is),
+                kept.1)
+          have [ "claims" ] [ "claims" ] (
+              give {fact = Claims (with_block s b it) more} (
+                claims_with s b it more (λ a occupied _. grind_qf only occupied)
+                  (λ _ _ _ is. absurd (false≢true (sym is ∙ is_a_claim)))
+                  (λ _ _ _ _. grind_qf only not_usable) (λ _ _ _. grind_qf only not_usable) wider)
+              ⨾ there_is
+                  (λ (d : ℕ → Bool).
+                    given (Claims (with_block s b it) d) (variable M.claims 0 (half whole) d))
+                  more)
+          finish [ "claims", "mine" ] itself)
+
   -- A block that is never live takes no address.
   pub layout_add_dead : (s : Shapes) (b : BlockId) (it : Block)
       → s b ≡ none
       → it.live ≡ false
       → it.exposed ≡ false
+      → ((j : BlockId) (a : ℕ) → occupies (s j) a ≡ true → in_range it.addresses a ≡ true → ⊥)
       → Update emp (layout_state s) (
           layout_state (with_block s b it)
           ∗ described b (description it)
           ∗ untouched whole (located b it.addresses.start it.addresses.size) no_accesses)
   unfolding layout_state variable named
-  layout_add_dead s b it unborn dead hidden = by do
+  layout_add_dead s b it unborn dead hidden clear = by do
     begin [ "state" ]
     were_apart ← obtain "state" itself
-    have [ "state" ] [ "accesses", "blocks", "exposures", "spare" ] itself
+    have [ "state" ] [ "accesses", "blocks", "exposures", "spare", "claims" ] itself
+    have [ "claims" ] [ "claims" ] (
+        claims_mono s (with_block s b it) λ c kept.
+          claims_with s b it c (λ a occupied _. absurd (false≢true (sym (empty a) ∙ occupied)))
+            (λ _ a occupied _. absurd (false≢true (sym (empty a) ∙ occupied)))
+            (λ j a occupied _. elsewhere j a occupied (in_range it.addresses a) refl)
+            (λ a occupied _. absurd (false≢true (sym (empty a) ∙ occupied))) kept)
     have [ "accesses" ] [ "rights", "accesses" ] (
         shape_access M.accesses unborn_piece s b none it unborn
         ⨾ mono (first_rights b it.addresses) (
@@ -286,7 +478,8 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
                 let clash = sym (ap (λ o. occupies o a) (ap s is ∙ unborn)) ∙ used.1 in
                 cc only clash)
             ∙ used.1))
-    have [ "accesses", "blocks", "exposures", "spare" ] [ "state" ] (give (still_apart were_apart))
+    have [ "accesses", "blocks", "exposures", "spare", "claims" ] [ "state" ]
+        (give (still_apart were_apart))
     finish [ "state", "mine", "rights" ] itself
     where
       nothing : (t : Bool) → ◌≡◌ {A = Piece Bool} none (cond t none none)
@@ -295,6 +488,13 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
 
       empty : (a : ℕ) → occupies (some it) a ≡ false
       empty a = grind_qf only dead
+
+      elsewhere : (j a : ℕ)
+          → occupies (s j) a ≡ true
+          → (t : Bool) → in_range it.addresses a ≡ t
+          → (is_usable it.kind && in_range it.addresses a) ≡ false
+      elsewhere j a occupied true inside = absurd (clear j a occupied inside)
+      elsewhere j a occupied false outside = grind_qf only outside
 
       still_apart : AreApart s → AreApart (with_block s b it)
       still_apart p i j a x y = elim (occupant s b it i a x) [
@@ -309,6 +509,8 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
   pub layout_change : (s : Shapes) (b : BlockId) (old it : Block) (x : BlockState) (start size : ℕ)
       → s b ≡ some old
       → old.exposed ≡ it.exposed
+      → old.kind ≡ it.kind
+      → old.addresses ≡ it.addresses
       → ((a : ℕ) → occupies (some it) a ≡ true → occupies (some old) a ≡ true)
       → ((a : ℕ)
           → occupies (some old) a ≡ true
@@ -318,10 +520,16 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
           (layout_state s ∗ described b x ∗ addresses_at whole start size)
           (layout_state (with_block s b it) ∗ described b (description it))
   unfolding layout_state variable
-  layout_change s b old it x start size got exposure fewer others = by do
+  layout_change s b old it x start size got exposure same_kind same_addresses fewer others = by do
     begin [ "state", "mine", "addresses" ]
     were_apart ← obtain "state" itself
-    have [ "state" ] [ "accesses", "blocks", "exposures", "spare" ] itself
+    have [ "state" ] [ "accesses", "blocks", "exposures", "spare", "claims" ] itself
+    have [ "claims" ] [ "claims" ] (
+        claims_mono s (with_block s b it) λ c kept.
+          claims_with s b it c (λ a occupied is. kept.0 b a (was a occupied) (as_claim is))
+            (λ j a occupied is. kept.1 b j a (was a occupied) (as_claim is))
+            (λ j a occupied is. sym (as_usable a) ∙ kept.1 j b a occupied is)
+            (λ a occupied is. sym (as_usable a) ∙ kept.1 b b a (was a occupied) (as_claim is)) kept)
     have [ "accesses" ] [ "accesses" ] (
         along (λ (f : BlockId → Piece Bool). M.accesses.owns λ j _ _. f j)
           (unnoticed unborn_piece s b it (ap unborn_piece got)))
@@ -340,7 +548,7 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
             | no differ ↦
                 (used.0, ap (λ o. occupies o a) (block_elsewhere s b it used.0 differ) ∙ used.1)
           ])
-    have [ "accesses", "blocks", "exposures", "spare" ] [ "state" ] (
+    have [ "accesses", "blocks", "exposures", "spare", "claims" ] [ "state" ] (
         give {fact = AreApart (with_block s b it)}
           λ i j a p q. were_apart i j a (before i a p) (before j a q))
     finish [ "state", "mine" ] itself
@@ -350,6 +558,16 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
         | inl u ↦ ap (λ o. occupies o a) (ap s u.0 ∙ got) ∙ fewer a u.1
         | inr u ↦ u
       ]
+
+      was : (a : ℕ) → occupies (some it) a ≡ true → occupies (s b) a ≡ true
+      was a occupied = ap (λ o. occupies o a) got ∙ fewer a occupied
+
+      as_claim : {t : Bool} → is_granted it.kind ≡ t → is_claim (s b) ≡ t
+      as_claim is = ap is_claim got ∙ ap is_granted same_kind ∙ is
+
+      as_usable : (a : ℕ) → in_usable (s b) a ≡ in_usable (some it) a
+      as_usable a = ap (λ o. in_usable o a) got ∙ λ i.
+          is_usable (same_kind i) && in_range (same_addresses i) a
 
   -- ---- Exposure
 
@@ -370,7 +588,19 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
     let it : Block = record old { exposed = true }
     let same_room = unnoticed occupies s b it (ap occupies got)
     were_apart ← obtain "state" itself
-    have [ "state" ] [ "accesses", "blocks", "exposures", "spare" ] itself
+    have [ "state" ] [ "accesses", "blocks", "exposures", "spare", "claims" ] itself
+    have [ "claims" ] [ "claims" ] (
+        claims_mono s (with_block s b it) λ c kept.
+          claims_with s b it c
+            (λ a occupied is.
+              kept.0 b a (ap (λ o. occupies o a) got ∙ occupied) (ap is_claim got ∙ is))
+            (λ j a occupied is.
+              kept.1 b j a (ap (λ o. occupies o a) got ∙ occupied) (ap is_claim got ∙ is))
+            (λ j a occupied is. sym (ap (λ o. in_usable o a) got) ∙ kept.1 j b a occupied is)
+            (λ a occupied is.
+              sym (ap (λ o. in_usable o a) got)
+              ∙ kept.1 b b a (ap (λ o. occupies o a) got ∙ occupied) (ap is_claim got ∙ is))
+            kept)
     have [ "accesses" ] [ "accesses" ] (
         along (λ (f : BlockId → Piece Bool). M.accesses.owns λ j _ _. f j)
           (unnoticed unborn_piece s b it (ap unborn_piece got)))
@@ -402,7 +632,7 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
         applied _
         ⨾ choosing _ g itself
         ⨾ same (exposures_state λ j. is_exposed (with_block s b it j)))
-    have [ "accesses", "blocks", "exposures", "spare" ] [ "state" ] (
+    have [ "accesses", "blocks", "exposures", "spare", "claims" ] [ "state" ] (
         give (
           subst (λ (has : ℕ → ℕ → Bool). (i j a : ℕ) → has i a ≡ true → has j a ≡ true → i ≡ j)
             same_room were_apart))

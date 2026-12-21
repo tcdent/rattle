@@ -4,42 +4,47 @@
 -- The rules for making and freeing blocks of stack and of pages.
 mod Allocation {𝓁} where
 from Prim.Native.Nat use ℕ, ◌%◌
-from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌, ◌⊢◌
 from RattleAssertions.Derived {𝓁} use Update
 from RattleAssertions.Ghost {𝓁} use variable
 from RattleAssertions.Quantifiers use given
 from RattleAssertions.Shares use half, whole
 from RattleDenotation.Operations use on_memory, on_world, plain, remap_pages
 from RattleDenotation.Platform use map_refused
-from RattleLanguage.Bytes use Bytes, range
-from RattleLanguage.MemoryOp use allocate_stack, free_stack, load, map_pages, store, unmap_pages
+from RattleLanguage.Bytes use Bytes, Range, in_range, is_inside, range
+from RattleLanguage.MemoryOp use
+    allocate_stack, claim, free_stack, load, map_pages, release, store, unmap_pages
 from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use BlockId, Byte, Pointer, byte, no_provenance, uninit
 from RattleMachine.World use World, perform, perform_plain
 from RattleMemory.Memory use
-    BlockKind, Memory, ThreadId, allocate, block_id, is_stack, new_block, pages, stack
+    BlockKind, Memory, ThreadId, allocate, block_id, granted, is_stack, new_block, pages, stack
 from RattleMemory.Result use Result, assumed, done, impossible, undefined, ◌>>=◌ as and_with
 from RattleSep.Operations.Requests {𝓁} use by_state, requesting
 from RattleSep.Script {𝓁} use ◌▸◌
 from RattleSep.State.Accessing {𝓁} use trimmed
-from RattleSep.State.Allocating {𝓁} use heap_allocate, heap_free, heap_unmap, heap_unmap_part
+from RattleSep.State.Allocating {𝓁} use
+    heap_allocate, heap_claim, heap_free, heap_release, heap_unmap, heap_unmap_part
 pub from RattleSep.State.Allocating {𝓁} use ArePages, Placed
 from RattleSep.State.Interpretation {𝓁} use state_ignores
 from RattleSep.State.Steps {𝓁} use
     Runs, beside, by_heap, defined_by_heap, ends_with, goes_on, heap_load, heap_step, heap_store,
     reply_by_heap, runs_from_each
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
-    along, at_mono, at_split, comm, first, forget, from_view, itself, mono, ◌⨾◌
+    along, assoc, at_mono, at_split, comm, first, forget, from_view, itself, mono, ◌⨾◌
 from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
 from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each_beside, give, there_is
 from RattleSpecs.Proofs.SepScript {𝓁} use entailed
 from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen, weaken
 from RattleSpecs.Proofs.SepTripleStarting use from_each
 from RattleTriples.Fold use Allows
-from RattleTriples.Memory {𝓁} use Machine, allocation, bytes_at, freed, in_use
+from RattleTriples.Memory {𝓁} use
+    Machine, allocation, bytes_at, claimed, freed, in_use, usable_block
 from RattleTriples.Rule {𝓁} use Claim, Logic
 from RattleTriples.State {𝓁} use heap_state, machine_state
 from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌∙◌, ◌≡◌
@@ -65,7 +70,7 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
           refl
           (as_it_is
             (allocate D.target (new_block stack (range address size) λ _. uninit) align w.memory))
-          (λ _. refl) (λ _. refl) λ p placed. give placed
+          (λ _. refl) (λ _. refl) (λ p placed. give placed) refl refl
 
   -- The operating system may refuse.
   abbrev pub mapped : (size : ℕ) → Option Pointer → Assertion
@@ -81,7 +86,7 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
       entailed (first _)
       ▸ heap_allocate me w (map_pages size) (some address) (mapped size) some pages
           (range address size) D.target.page_size (byte 0 no_provenance) refl refl (λ _. refl)
-          (λ _. refl) λ p placed. give placed
+          (λ _. refl) (λ p placed. give placed) refl refl
 
   pub map_pages_rule : {c : Claim} (size : ℕ) ⦃allowed : Allows c.fold (on_memory (map_pages size))⦄
       → Triple c emp (requesting (plain (map_pages size))) (mapped size)
@@ -114,6 +119,31 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
                 (λ (it : Option Pointer × World).
                   machine_state it.1 n ∗ mapped size it.0 at it.1.history.views c.thread)
                 both)
+
+  -- What a claim gives: its bytes, of which nothing is known, the right to release them, and the
+  -- addresses that are now claimed.
+  abbrev pub claimed_at :
+      BlockId → (usable_range : Range) (start size : ℕ) → (ℕ → Bool) → Pointer → Assertion
+  claimed_at b usable_range start size claims p = given (p.address ≡ start) (
+      bytes_at whole p size (λ _. uninit)
+      ∗ allocation granted p size
+      ∗ usable_block b usable_range
+      ∗ claimed λ a. in_range (range start size) a || claims a)
+
+  -- A claim has to lie in one range of usable memory, and where the program knows of no claim. So
+  -- no byte is claimed twice. It can't be refused.
+  pub claim_rule :
+      {c : Claim} (b : BlockId) (usable_range : Range) (start size : ℕ) (claims : ℕ → Bool)
+      → is_inside (range start size) usable_range ≡ true
+      → ltb 0 size ≡ true
+      → ((a : ℕ) → in_range (range start size) a ≡ true → claims a ≡ false)
+      → Triple c
+          (usable_block b usable_range ∗ claimed claims)
+          (requesting (plain (claim start size)))
+          (claimed_at b usable_range start size claims)
+  claim_rule {c} b usable_range start size claims inside has_bytes unclaimed =
+      by_heap (plain (claim start size)) _
+        λ w _. heap_claim c.thread w b usable_range start size claims inside has_bytes unclaimed
 
   abbrev described_as :
       BlockKind → (p : Pointer) (size : ℕ) → ((b : BlockId) × (block_id p ≡ some b)) → Assertion
@@ -187,6 +217,63 @@ mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic�
                 ▸ heap_unmap_part c.thread w z.0 (range base.address total) p size xs
                     (same_block ∙ z.1) part)
             λ _. choosing _ z itself)
+
+  -- What a release leaves: its bytes are unclaimed, and the rest of the claim, if there is any, can
+  -- still be released.
+  abbrev pub released :
+      (base : Pointer) (total : ℕ) (p : Pointer) (size : ℕ) → (ℕ → Bool) → Assertion
+  released base total p size claims =
+      cond (ltb size total) (allocation granted base total) emp
+      ∗ claimed λ a. claims a && not (in_range (range p.address size) a)
+
+  -- Any part of a claim can be released, or the whole of it. The bytes can then be claimed again.
+  pub release_rule :
+      {c : Claim} (base : Pointer) (total : ℕ) (p : Pointer) (size : ℕ) (xs : Bytes)
+      (claims : ℕ → Bool)
+      → block_id p ≡ block_id base
+      → is_inside (range p.address size) (range base.address total) ≡ true
+      → ltb 0 size ≡ true
+      → Triple c
+          (bytes_at whole p size xs ∗ allocation granted base total ∗ claimed claims)
+          (requesting (plain (release p size)))
+          λ _. released base total p size claims
+  unfolding allocation claimed
+  release_rule {c} base total p size xs claims same_block inside has_bytes =
+      strengthen
+        (comm _ _
+          ⨾ assoc _ _ _
+          ⨾ for_each_beside _ _
+              λ z. comm _ _ ⨾ assoc _ _ _ ⨾ comm _ _ ⨾ assoc _ _ _ ⨾ choosing _ z itself)
+        (from_each
+          {Φ = λ z. bytes_at whole p size xs ∗ described_as granted base total z ∗ claimed claims}
+          λ z.
+            weaken
+              (by_heap (plain (release p size))
+                (λ _.
+                  variable M.blocks z.0 (half whole) (
+                    cond (ltb size total) (in_use (granted, range base.address total))
+                      (freed (granted, range base.address total)))
+                  ∗ claimed λ a. claims a && not (in_range (range p.address size) a))
+                λ w _.
+                  entailed (
+                    mono itself (
+                      at_split _ _ _
+                      ⨾ mono itself (
+                          at_split _ _ _
+                          ⨾ mono (from_view _ (variable_objective _ _ _ _))
+                              (from_view _ (variable_objective _ _ _ _)))))
+                  ▸ heap_release c.thread w z.0 (range base.address total) p size xs claims
+                      (same_block ∙ z.1) inside has_bytes)
+              λ _. mono (rest z (ltb size total)) itself)
+    where
+      rest : (z : (b : BlockId) × (block_id base ≡ some b)) (lives : Bool)
+          → variable M.blocks z.0 (half whole) (
+              cond lives
+                (in_use (granted, range base.address total))
+                (freed (granted, range base.address total)))
+            ⊢ cond lives (allocation granted base total) emp
+      rest z true = choosing _ z itself
+      rest z false = forget
 
   -- A refusal changes nothing. Otherwise the bytes past `size` are uninitialized.
   abbrev pub remapped : Pointer → (size new_size : ℕ) → Bytes → Option Pointer → Assertion

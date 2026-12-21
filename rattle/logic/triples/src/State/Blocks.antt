@@ -6,20 +6,20 @@
 mod Blocks {𝓁} where
 from Prim.Native.Nat use ℕ, ◌+◌
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌
-from RattleAssertions.Ghost {𝓁} use Table, each_below
+from RattleAssertions.Ghost {𝓁} use Table, each_below, variable
 from RattleAssertions.Quantifiers use exists, given
 from RattleAssertions.Shares use Piece, Share, half, whole
-from RattleLanguage.Bytes use Range
+from RattleLanguage.Bytes use Range, in_range
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Value use BlockId, Pointer
 from RattleMemory.Memory use
-    Block, BlockKind, ThreadId, granted, has_address, pages, pointer_into, stack, static,
-    thread_local, usable
+    Block, BlockKind, ThreadId, granted, has_address, is_granted, is_usable, pages, pointer_into,
+    stack, static, thread_local, usable
 from RattleTriples.Memory {𝓁} use
     BlockState, Machine, ThreadLocal, address_at, freed, in_use, unmade
 from RattleTriples.State.Bytes {𝓁} use Shapes
 from native.Bool use eqb, leb
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -79,6 +79,24 @@ abbrev pub occupies : Option Block → (address : ℕ) → Bool
 occupies none _ = false
 occupies (some it) a = has_address it a
 
+abbrev pub is_claim : Option Block → Bool
+is_claim none = false
+is_claim (some it) = is_granted it.kind
+
+abbrev pub in_usable : Option Block → (address : ℕ) → Bool
+in_usable none _ = false
+in_usable (some it) a = is_usable it.kind && in_range it.addresses a
+
+-- Every byte of a live claim is among these addresses, and nothing else that is live lies in usable
+-- memory.
+abbrev pub Claims : Shapes → (ℕ → Bool) → Type 0
+Claims s c =
+    ((b : BlockId) (a : ℕ) → occupies (s b) a ≡ true → is_claim (s b) ≡ true → c a ≡ true)
+    × ((b j : BlockId) (a : ℕ)
+        → occupies (s b) a ≡ true
+        → is_claim (s b) ≡ false
+        → in_usable (s j) a ≡ false)
+
 abbrev pub InUse : Shapes → (address : ℕ) → Type 0
 InUse s a = (b : BlockId) × (occupies (s b) a ≡ true)
 
@@ -118,12 +136,16 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
       exists
         λ (f : BlockId → Share). M.exposures.owns λ b _ _. some (cond (flag b) (f b) whole, flag b)
 
+  abbrev pub claims_state : Shapes → Assertion
+  claims_state s = exists λ (c : ℕ → Bool). given (Claims s c) (variable M.claims 0 (half whole) c)
+
   unfoldable pub layout_state : Shapes → Assertion
   layout_state s = given (AreApart s) (
       M.accesses.owns (λ b _ _. unborn_piece (s b))
       ∗ M.blocks.owns (λ b _ _. block_piece (s b))
       ∗ exposures_state (λ b. is_exposed (s b))
-      ∗ spare_addresses (InUse s))
+      ∗ spare_addresses (InUse s)
+      ∗ claims_state s)
 
   abbrev pub StaticsPlaced : Labels → Type 0
   StaticsPlaced labels =
