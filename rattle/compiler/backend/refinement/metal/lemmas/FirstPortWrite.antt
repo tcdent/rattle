@@ -3,16 +3,17 @@
 -- An image that starts with `out dx, al`: on every run from the state that its loader left, that
 -- instruction writes the byte to the port and nothing else shows, until the next one begins.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
 from Rattle.metal.specs.Executable use metal, sends_none
 from Rattle.metal.specs.Lemmas.Ahead use Watches
 from Rattle.metal.specs.Lemmas.Fetching use IsCode, TreeLeadsTo
+from Rattle.metal.specs.Lemmas.LongMode use is_long, is_paging
 from Rattle.metal.specs.Lemmas.PortWrite use out_cycle, out_tree
 from Rattle.metal.specs.Lemmas.Quiet use IsUndisturbed
 from Rattle.metal.specs.Lemmas.Running use IsStill, IsUnderWay, Stage, UnderWay, follows, shown
 from Rattle.metal.specs.Lemmas.Stepping use
     Asks, IsCalm, Setting, Written, asks_of_tree, asks_out, out_write
-from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState, IsSupervisorState-after_fetch
+from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
 from Rattle.metal.specs.Loaded use Image, IsLoaded, IsOwn, Launch, WalksTo
 from Rattle.metal.specs.Observe use call, trace_of
 from RattleDenotation.Platform use Event
@@ -24,7 +25,7 @@ use X86.Base.Lts
 use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config
-from X86.Init use false, List, [], refl, some, true, ◌#◌, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Init use List, [], false, refl, some, true, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
 from X86.Isa use x86Isa
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
@@ -35,7 +36,7 @@ from X86.Machine.Platform use Platform
 from X86.Machine.Processor use EntryPoint, Processor, Status
 from X86.Machine.Prog use Prog, Unmodelled
 use X86.Machine.Walk
-from X86.Machine.Walk use PhysFrame, Walk, WalkResult
+from X86.Machine.Walk use Walk
 from X86.State.Mode use Regs-paging
 from X86.State.Regs use Gpr, Regs
 use X86.Std.BitVec
@@ -54,20 +55,6 @@ from std.Path use ap, subst, sym, ◌∙◌
 -- `IsLoaded` doesn't say these yet, and without each one some run goes wrong or isn't covered.
 pub record AlsoLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (machine : X86Machine n) : Type 0 where
-  -- No setting makes an instruction in ring 0 trap or fault.
-  pub is_supervisor : IsSupervisorState (Table.get machine.processors boot).regs
-  pub is_long : (Table.get machine.processors boot).regs.efer.lma ≡ true
-  pub is_paging : (Table.get machine.processors boot).regs.cr0.pg ≡ true
-  pub is_low : (address : PAddr) → IsOwn image launch address → address + 1 < 2 ^ 47
-  -- Every table that the loader's tables lead to is in ordinary memory, for any address.
-  pub tables_in_memory : (address : Bits 64) (walk : Walk) (table : PhysFrame)
-      → WalksTo
-          (cfg.cpu boot)
-          (Regs-paging (Table.get machine.processors boot).regs)
-          (Config.isRam cfg)
-          machine.mem.contents address walk
-      → walk.result ≡ WalkResult.table table
-      → (table.writeBack && Config.isRam cfg table.base) ≡ true
   -- The proof covers a machine with one processor.
   pub only_boot : (i : Fin n) → i ≡ boot
   -- For now: every valid entry is marked as used, so the processor has no flag to set.
@@ -160,13 +147,15 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   setting :
       Setting (cfg.cpu boot) (Config.isRam cfg) start.mem.contents (IsOwn image launch) first.regs
   setting = record {
-    is_supervisor = also.is_supervisor;
+    is_supervisor = loaded.is_supervisor;
     is_bare = (loaded.starts_clean.processors boot).virt.0;
-    is_long = also.is_long;
-    is_paging = also.is_paging;
+    is_long = is_long first.regs loaded.is_supervisor.is_long_mode;
+    is_paging =
+        is_paging first.regs loaded.is_supervisor.is_long_mode
+          (loaded.starts_clean.processors boot).consistent;
     maps_itself = λ address access is_own is_kernel is_plain.
         loaded.maps_itself address access is_own is_kernel is_plain;
-    tables_in_memory = also.tables_in_memory;
+    tables_in_memory = loaded.tables_in_memory;
     all_accessed = also.all_accessed;
   }
 
@@ -223,7 +212,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           (IsOwn image launch)
           (after_fetch first.regs next)
   setting_after next = record {
-    is_supervisor = IsSupervisorState-after_fetch also.is_supervisor next;
+    is_supervisor = IsSupervisorState-after_fetch loaded.is_supervisor next;
     is_bare = setting.is_bare;
     is_long = setting.is_long;
     is_paging = setting.is_paging;
@@ -271,7 +260,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     at_base =
         ap toNat loaded.is_at_start
         ∙ BitVec.toNat_ofNat 64 launch.base
-        ∙ mod-eq_of_lt (omega (also.is_low launch.base own_base))
+        ∙ mod-eq_of_lt (omega (loaded.is_low launch.base own_base))
 
     at_first : (index : ℕ) (byte : Byte)
         → List.get? [ 0xEE # 8 ] index ≡ some byte
@@ -295,7 +284,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             start.mem.contents
             (out_tree (after_fetch first.regs next) (Prog.ret (after_fetch first.regs next)))
             (x86Isa (cfg.cpu boot) first.regs EntryPoint.instruction)
-    cycle = out_cycle also.is_low (cfg.cpu boot) also.is_supervisor is_code
+    cycle = out_cycle loaded.is_low (cfg.cpu boot) loaded.is_supervisor is_code
 
     -- The registers when the instruction is over.
     pub regs_after : Regs

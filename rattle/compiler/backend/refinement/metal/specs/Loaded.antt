@@ -3,7 +3,7 @@
 -- What a loader leaves of a flat image, as a state of the model's machine. `docs/BARE.md` has the
 -- same five steps in words.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from X86.Base.Address use Contents, Contents-read, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte
@@ -22,21 +22,20 @@ from X86.Machine.Prog use Prog
 use X86.Machine.Walk
 from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
 from X86.State.Apic use PreemptionTimer
-from X86.State.Mode use Mode, Regs-consistent, Regs-mode, Regs-paging
+from X86.State.Mode use
+    Mode, Regs-consistent, Regs-mode, Regs-paging, Regs-runsPlainly, Regs-tracking, Regs-trapPending
 from X86.State.Paging use Paging
 from X86.State.Regs use Gpr, HiddenRegs-initial, InterruptShadow, Regs
 from X86.State.Segment use ring0
-from X86.State.Translation use
-    Access, Access-isFetch, Access-isShadow, Access-isUser, Access-stores
+from X86.State.Translation use Access, Access-isFetch, Access-isShadow, Access-isUser, Access-stores
 use X86.State.Virt
 from X86.Std.Fin use Fin
 from X86.Std.List use ◌∈◌
 from native.List use get_elem?, length
 from std.Bool use Bool, false, true
 from std.List use List, []
-from std.Logic use ◌⊎◌
+from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use none, some
-from std.Logic use ◌≢◌
 from std.Path use ◌≡◌
 
 -- ## The image and its launch
@@ -59,7 +58,7 @@ abbrev pub IsOwn : Image → Launch → PAddr → Type 0
 IsOwn image launch address =
     ((launch.base ≤ address) × (address < launch.base + image.memory_size))
     ⊎ ((Bits.toNat launch.stack_top - image.stack_size ≤ address)
-      × (address < Bits.toNat launch.stack_top))
+        × (address < Bits.toNat launch.stack_top))
 
 abbrev pub IsInput : Launch → PAddr → Type 0
 IsInput launch address =
@@ -77,8 +76,8 @@ mod _ (cpu : CpuModel) (registers : Paging) (is_ram : PAddr → Bool) (contents 
         → WalksTo before
         → before.result ≡ WalkResult.table table
         → (table.writeBack && is_ram table.base) ≡ true
-        → WalksTo
-            (Walk.next before cpu registers address
+        → WalksTo (
+            Walk.next before cpu registers address
               (Contents-read contents 64 (Walk.entry before table address)))
 
   -- The tables put `address` at the same physical address, in ordinary memory, and let `access`
@@ -101,25 +100,28 @@ HoldsNothing _ machine = Machine-Fresh machine
 -- As the model's `Processor-Fresh`, but the processor may hold look-ups that its tables still give.
 pub record AgreesWithTables (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
     (processor : Processor) : Type 0 where
-  pub is_not_running : (entry : EntryPoint) (rest : Prog Regs)
-      → processor.status ≢ Status.running entry rest
+  pub is_not_running :
+      (entry : EntryPoint) (rest : Prog Regs) → processor.status ≢ Status.running entry rest
   pub is_consistent : Regs-consistent processor.regs ≡ true
   pub hidden :
       record processor.regs.hidden { xrstorInfo = none; monitored = [] } ≡ HiddenRegs-initial
   pub walks : (walk : Walk)
       → walk ∈ processor.tlb
-      → (address : Bits 64)
-        × WalksTo cpu (Regs-paging processor.regs) is_ram contents address walk
+      → (address : Bits 64) × WalksTo cpu (Regs-paging processor.regs) is_ram contents address walk
   pub read_ahead : processor.readAhead ≡ none
   pub guest_tlb : processor.guestTlb ≡ GuestTlb.empty
-  pub is_bare : (processor.regs.virt ≡ Virt.initial)
+  pub is_bare :
+      (processor.regs.virt ≡ Virt.initial)
       × (processor.apic.preemptionTimer ≡ PreemptionTimer.stopped)
   pub timer : processor.apic.timerPending ≡ none
 
 -- Each processor's cached look-ups agree with memory, and nothing is buffered.
 pub record HoldsOnlyTheTables {n : ℕ} (cfg : Config n) (machine : X86Machine n) : Type 0 where
   pub processors : (i : Fin n)
-      → AgreesWithTables (cfg.cpu i) (Config.isRam cfg) machine.mem.contents
+      → AgreesWithTables
+          (cfg.cpu i)
+          (Config.isRam cfg)
+          machine.mem.contents
           (Table.get machine.processors i)
   pub memory : machine.mem ≡ Memory.initial machine.mem.contents
   pub in_flight : machine.platform.inFlight ≡ []
@@ -137,11 +139,29 @@ StartsClean = HoldsNothing
 -- processor's own timer will not ask for one.
 pub record IsQuiet (processor : Processor) : Type 0 where
   pub interrupts_are_off : processor.regs.systemFlags.ie ≡ false
-  pub none_is_requested :
-      (processor.apic.irr ≡ 0 # 256) × (processor.apic.extIntPending ≡ none)
+  pub none_is_requested : (processor.apic.irr ≡ 0 # 256) × (processor.apic.extIntPending ≡ none)
   pub none_is_forced : (processor.apic.nmiPending ≡ false) × (processor.apic.initPending ≡ false)
   pub none_was_masked : processor.apic.priorityRaced ≡ false
   pub timer_is_silent : Timer-silent processor.apic.timer ≡ true
+
+-- ## How the registers are set
+
+-- What the start code and the runtime keep of the registers that no compiled code writes.
+pub record IsSupervisorState (regs : Regs) : Type 0 where
+  pub is_long_mode : Regs-mode regs ≡ Mode.long64
+  pub in_ring_0 : regs.cpl ≡ ring0
+  -- Nothing makes an instruction trap.
+  pub no_breakpoints : regs.debug.dr7.enables ≡ 0 # 8
+  pub no_single_step : regs.systemFlags.tf ≡ false
+  pub no_pending_trap : Regs-trapPending regs ≡ false
+  pub no_interrupt_shadow : regs.interruptShadow ≡ InterruptShadow.none
+  -- These extensions are off. The second would keep ring 0 out of the lower half of the
+  -- addresses, where an image that is mapped at its own address lies.
+  pub no_pointer_masking : regs.efer.uaie ≡ false
+  pub no_address_split : regs.cr4.lass ≡ false
+  pub no_branch_tracking : Regs-tracking regs ≡ false
+  -- No virtual machine is in use.
+  pub runs_plainly : Regs-runsPlainly regs ≡ true
 
 -- ## The loader's contract
 
@@ -151,16 +171,10 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
   pub holds_file : (offset : ℕ) (byte : Byte)
       → get_elem? image.file offset ≡ some byte
       → Table.get machine.mem.contents (launch.base + offset) ≡ byte
-  pub is_memory : (address : PAddr)
-      → IsOwn image launch address
-      → Config.isRam cfg address ≡ true
-  -- Long mode and ring 0, with caches on and no virtual machine. The delay after a load of `ss`
-  -- is over.
-  pub is_in_long_mode : Regs-mode (Table.get machine.processors boot).regs ≡ Mode.long64
-  pub is_in_ring_0 : (Table.get machine.processors boot).regs.cpl ≡ ring0
+  pub is_memory : (address : PAddr) → IsOwn image launch address → Config.isRam cfg address ≡ true
+  -- 64-bit code in ring 0, where no setting makes an instruction trap or fault. Caches are on.
+  pub is_supervisor : IsSupervisorState (Table.get machine.processors boot).regs
   pub caches_are_on : (Table.get machine.processors boot).regs.cr0.cd ≡ false
-  pub is_not_delayed :
-      (Table.get machine.processors boot).regs.interruptShadow ≡ InterruptShadow.none
   pub is_quiet : IsQuiet (Table.get machine.processors boot)
   -- Its own bytes are mapped where they are, to read, write and run.
   pub maps_itself : (address : Bits 64) (access : Access)
@@ -172,12 +186,22 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
           (Regs-paging (Table.get machine.processors boot).regs)
           (Config.isRam cfg)
           machine.mem.contents address access
+  -- The lower half of the addresses, where four levels of tables map them.
+  pub is_low : (address : PAddr) → IsOwn image launch address → address + 1 < 2 ^ 47
+  -- Every table that the loader's tables lead to is in ordinary memory, for any address. The
+  -- processor may read an entry of any of them unasked, and the model then has it stuck.
+  pub tables_in_memory : (address : Bits 64) (walk : Walk) (table : PhysFrame)
+      → WalksTo
+          (cfg.cpu boot)
+          (Regs-paging (Table.get machine.processors boot).regs)
+          (Config.isRam cfg)
+          machine.mem.contents address walk
+      → walk.result ≡ WalkResult.table table
+      → (table.writeBack && Config.isRam cfg table.base) ≡ true
   -- It is about to run the first byte, on the loader's stack.
   pub is_ready : (Table.get machine.processors boot).status ≡ Status.ready
-  pub is_at_start :
-      (Table.get machine.processors boot).regs.rip ≡ Bits.ofNat 64 launch.base
-  pub has_stack :
-      Table.get (Table.get machine.processors boot).regs.gpr Gpr.rsp ≡ launch.stack_top
+  pub is_at_start : (Table.get machine.processors boot).regs.rip ≡ Bits.ofNat 64 launch.base
+  pub has_stack : Table.get (Table.get machine.processors boot).regs.gpr Gpr.rsp ≡ launch.stack_top
   -- The input is in memory that isn't the program's own, mapped where it is, to read. Its address
   -- and its length are where a C function finds its first two arguments. The start code doesn't
   -- read them yet, so these two registers are a placeholder.
@@ -202,7 +226,7 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
       (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rdi
         ≡ Bits.ofNat 64 launch.input_start)
       × (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rsi
-        ≡ Bits.ofNat 64 (length launch.input))
+          ≡ Bits.ofNat 64 (length launch.input))
   -- No other processor runs, or can be woken but by a device.
   pub is_alone : (other : Fin n)
       → other ≢ boot

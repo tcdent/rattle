@@ -1,6 +1,6 @@
 # An image on the processor itself
 
-What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. **Nothing here is proved yet.** [`tests`](tests) shows that the statements can be met, on one image.
+What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. **No image is proved to meet them yet.** What is proved is one instruction: whatever the order of a run's steps, an image that starts with `out dx, al` writes that byte to that port, and nothing else shows until its next instruction begins ([`FirstPortWrite.antt`](lemmas/FirstPortWrite.antt)). That takes a machine with one processor, whose page tables already have every entry marked as used. [`tests`](tests) has a machine that meets all of it.
 
 ## The theorem
 
@@ -24,7 +24,7 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 - **The processor is x86-64-v3 with an x2APIC**, which is the only interrupt controller. A machine without one isn't covered.
 - **No device writes memory or sends an interrupt,** which is what the model calls a closed machine. A port may give any value.
 - **Every device answers a port access,** as [the table of calls](../../../../logic/metal/README.md) says. In the model, a system with one that never answers has no fair run.
-- **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0; and nothing can interrupt it before its first instruction.
+- **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0, with no breakpoint, single step or other setting that makes an instruction trap or fault; the image lies below 2^47; every table that the loader's tables lead to is in ordinary memory; and nothing can interrupt the processor before its first instruction.
 - **What the processor has cached** when the image starts is `StartsClean`, one definition. Today it is that nothing is cached, which no real loader leaves. `HoldsOnlyTheTables` is the weaker form that a proof needs in any case.
 
 ## Reading order

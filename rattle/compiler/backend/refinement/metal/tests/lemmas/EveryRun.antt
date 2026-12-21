@@ -3,244 +3,29 @@
 -- What the proof about an image's first instruction takes beside the loader's contract holds of
 -- the machine of `OneImage`. So the theorem says something of every run of that machine.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ◌≤◌
 from Rattle.metal.specs.Executable use metal, sends_none
 from Rattle.metal.specs.Lemmas.FirstPortWrite use
     AlsoLoaded, IsInside, IsPast, first_port_write, regs_after
-from Rattle.metal.specs.Loaded use WalksTo
 from Rattle.metal.specs.Observe use call
 from Rattle.metal_example.specs.Lemmas.OneImage use
-    Reads, boot, cfg, contents, first, image, is_loaded, is_small, launch, low_page, paging, second,
-    start, table_at, third, word_at
-from RattleX86Words.Proofs.Words use field_value
-from X86.Base.Address use Contents-read, PAddr
-use X86.Base.Bits
+    Known, Reads, boot, cfg, image, is_loaded, known, launch, start
 from X86.Base.Bits use Bits
 use X86.Base.Lts
-use X86.Base.Table
-use X86.Config.Config
-from X86.Init use List, [], ◌#◌, ◌&&◌, ◌∷◌
+from X86.Init use List, [], ◌∷◌
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 use X86.Machine.Walk
-from X86.Machine.Walk use PhysFrame, Walk, WalkResult
+from X86.Machine.Walk use Walk
 use X86.Proofs.Unfold
-use X86.Std.BitVec
 use X86.Std.Fin
-use X86.Std.List
 from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves
 from X86User.Exec.SystemRegs use UserConfig-systemRegs
-from native.Nat use zero-div
-from std.Bool use Bool, false, true
-from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Bool use false, true
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, ◌≡◌
 
--- ## Entries that are not there
-
-zero_byte : (place_of place : ℕ)
-    → place / 8 * 8 ≡ place_of
-    → word_at place_of ≡ 0
-    → Table.get contents place ≡ 0 # 8
-unfolding Table.get Table.ofFn
-zero_byte place_of place within empty =
-    ap (λ word. Bits.ofNat 8 (word / 2 ^ (8 * (place % 8)))) (ap word_at within ∙ empty)
-    ∙ ap (Bits.ofNat 8) (zero-div (2 ^ (8 * (place % 8))))
-
-zero_word : (place_of : ℕ)
-    → place_of % 8 ≡ 0
-    → word_at place_of ≡ 0
-    → Contents-read contents 64 (List.range' place_of 8) ≡ 0 # 64
-unfolding Contents-read Bits.ofBytes Bits.ofList BitVec.ofNat BitVec.toNat
-zero_word place_of aligned empty = rw (zero_byte place_of place_of omega empty,
-    zero_byte place_of (suc place_of) omega empty,
-    zero_byte place_of (suc (suc place_of)) omega empty,
-    zero_byte place_of (suc (suc (suc place_of))) omega empty,
-    zero_byte place_of (suc (suc (suc (suc place_of)))) omega empty,
-    zero_byte place_of (suc (suc (suc (suc (suc place_of))))) omega empty,
-    zero_byte place_of (suc (suc (suc (suc (suc (suc place_of)))))) omega empty,
-    zero_byte place_of (suc (suc (suc (suc (suc (suc (suc place_of))))))) omega empty)
-
--- Only the first entry of each table is there.
-first_table : (index : ℕ)
-    → index < 512
-    → (index ≡ 0) ⊎ (Contents-read contents 64 (List.range' (0x20_0000 + 8 * index) 8) ≡ 0 # 64)
-first_table zero _ = inl refl
-first_table (suc index) below =
-    let empty : word_at (0x20_0000 + 8 * suc index) ≡ 0 = grind in
-    inr (zero_word (0x20_0000 + 8 * suc index) omega empty)
-
-second_table : (index : ℕ)
-    → index < 512
-    → (index ≡ 0) ⊎ (Contents-read contents 64 (List.range' (0x20_1000 + 8 * index) 8) ≡ 0 # 64)
-second_table zero _ = inl refl
-second_table (suc index) below =
-    let empty : word_at (0x20_1000 + 8 * suc index) ≡ 0 = grind in
-    inr (zero_word (0x20_1000 + 8 * suc index) omega empty)
-
-third_table : (index : ℕ)
-    → index < 512
-    → (index ≡ 0) ⊎ (Contents-read contents 64 (List.range' (0x20_2000 + 8 * index) 8) ≡ 0 # 64)
-third_table zero _ = inl refl
-third_table (suc index) below =
-    let empty : word_at (0x20_2000 + 8 * suc index) ≡ 0 = grind in
-    inr (zero_word (0x20_2000 + 8 * suc index) omega empty)
-
--- ## Every look-up that the tables give
-
-data Known (address : Bits 64) (walk : Walk) : Type 0 where
-  root : walk ≡ Walk.root paging → Known address walk
-  one : walk ≡ first address → Known address walk
-  two : walk ≡ second address → Known address walk
-  three : walk ≡ third address → Known address walk
-  missing : {reserved : Bool} → walk.result ≡ WalkResult.failed reserved → Known address walk
-
-past_root : (address : Bits 64) (table : PhysFrame)
-    → (Walk.root paging).result ≡ WalkResult.table table
-    → Known address (
-        Walk.next
-          (Walk.root paging)
-          (cfg.cpu boot)
-          paging address
-          (Contents-read contents 64 (Walk.entry (Walk.root paging) table address)))
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
-past_root address table reached =
-    let is_table : (Walk.root paging).result ≡ WalkResult.table (table_at 0x20_0000) = refl in
-    let same_table : table_at 0x20_0000 ≡ table = cc (is_table, reached) in
-    let index = Bits.field address 39 9 in
-    let place : Walk.entry (Walk.root paging) (table_at 0x20_0000) address
-        ≡ List.range' (0x20_0000 + 8 * index) 8 =
-      refl in
-    let step : Bits 64 → Walk =
-      λ entry. Walk.next (Walk.root paging) (cfg.cpu boot) paging address entry in
-    let below : index < 512 = rw (field_value address 39 9) omega in
-    subst
-      (λ it.
-        Known address (step (Contents-read contents 64 (Walk.entry (Walk.root paging) it address))))
-      same_table
-      (elim (first_table index below) [
-        | inl found ↦ Known.one (
-            ap (λ entry. step entry)
-              (ap (Contents-read contents 64)
-                  (place ∙ ap (λ it. List.range' (0x20_0000 + 8 * it) 8) found)
-                ∙ refl))
-        | inr empty ↦
-            Known.missing {reserved = false}
-              (ap (λ entry. (step entry).result) (ap (Contents-read contents 64) place ∙ empty))
-      ])
-
-past_first : (address : Bits 64) (table : PhysFrame)
-    → (first address).result ≡ WalkResult.table table
-    → Known address (
-        Walk.next
-          (first address)
-          (cfg.cpu boot)
-          paging address
-          (Contents-read contents 64 (Walk.entry (first address) table address)))
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
-past_first address table reached =
-    let is_table : (first address).result ≡ WalkResult.table (table_at 0x20_1000) = refl in
-    let same_table : table_at 0x20_1000 ≡ table = cc (is_table, reached) in
-    let index = Bits.field address 30 9 in
-    let place : Walk.entry (first address) (table_at 0x20_1000) address
-        ≡ List.range' (0x20_1000 + 8 * index) 8 =
-      refl in
-    let step : Bits 64 → Walk =
-      λ entry. Walk.next (first address) (cfg.cpu boot) paging address entry in
-    let below : index < 512 = rw (field_value address 30 9) omega in
-    subst
-      (λ it.
-        Known address (step (Contents-read contents 64 (Walk.entry (first address) it address))))
-      same_table
-      (elim (second_table index below) [
-        | inl found ↦ Known.two (
-            ap (λ entry. step entry)
-              (ap (Contents-read contents 64)
-                  (place ∙ ap (λ it. List.range' (0x20_1000 + 8 * it) 8) found)
-                ∙ refl))
-        | inr empty ↦
-            Known.missing {reserved = false}
-              (ap (λ entry. (step entry).result) (ap (Contents-read contents 64) place ∙ empty))
-      ])
-
-past_second : (address : Bits 64) (table : PhysFrame)
-    → (second address).result ≡ WalkResult.table table
-    → Known address (
-        Walk.next
-          (second address)
-          (cfg.cpu boot)
-          paging address
-          (Contents-read contents 64 (Walk.entry (second address) table address)))
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
-past_second address table reached =
-    let is_table : (second address).result ≡ WalkResult.table (table_at 0x20_2000) = refl in
-    let same_table : table_at 0x20_2000 ≡ table = cc (is_table, reached) in
-    let index = Bits.field address 21 9 in
-    let place : Walk.entry (second address) (table_at 0x20_2000) address
-        ≡ List.range' (0x20_2000 + 8 * index) 8 =
-      refl in
-    let step : Bits 64 → Walk =
-      λ entry. Walk.next (second address) (cfg.cpu boot) paging address entry in
-    let below : index < 512 = rw (field_value address 21 9) omega in
-    subst
-      (λ it.
-        Known address (step (Contents-read contents 64 (Walk.entry (second address) it address))))
-      same_table
-      (elim (third_table index below) [
-        | inl found ↦ Known.three (
-            ap (λ entry. step entry)
-              (ap (Contents-read contents 64)
-                  (place ∙ ap (λ it. List.range' (0x20_2000 + 8 * it) 8) found)
-                ∙ refl))
-        | inr empty ↦
-            Known.missing {reserved = false}
-              (ap (λ entry. (step entry).result) (ap (Contents-read contents 64) place ∙ empty))
-      ])
-
-known : (address : Bits 64) (walk : Walk) → Reads address walk → Known address walk
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
-known address _ WalksTo.from_root = Known.root refl
-known address _ (WalksTo.through {before} {table} prior reached _) =
-    let then : Walk → Type 0 = λ it.
-      it.result ≡ WalkResult.table table
-      → Known address (
-          Walk.next it (cfg.cpu boot) paging address
-            (Contents-read contents 64 (Walk.entry it table address))) in
-    elim (known address before prior) [
-      | Known.root same ↦ subst then (sym same) (past_root address table) reached
-      | Known.one same ↦ subst then (sym same) (past_first address table) reached
-      | Known.two same ↦ subst then (sym same) (past_second address table) reached
-      | Known.three same ↦
-          let ends : (third address).result ≡ WalkResult.page low_page = refl in
-          absurd (cc (ap (λ it. it.result) same, ends, reached))
-      | Known.missing fails ↦ absurd (cc (fails, reached))
-    ]
-
-table_of :
-    (frame other : PhysFrame) → WalkResult.table frame ≡ WalkResult.table other → frame ≡ other
-table_of _ _ same = cc same
-
-tables : (address : Bits 64) (walk : Walk) (table : PhysFrame)
-    → Reads address walk
-    → walk.result ≡ WalkResult.table table
-    → (table.writeBack && Config.isRam cfg table.base) ≡ true
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
-tables address walk table reads reached =
-    let in_memory : (base : PAddr)
-        → (Config.isRam cfg base ≡ true)
-        → WalkResult.table (table_at base) ≡ walk.result
-        → (table.writeBack && Config.isRam cfg table.base) ≡ true =
-      λ base is_ram same.
-        subst (λ it. (it.writeBack && Config.isRam cfg it.base) ≡ true)
-          (table_of (table_at base) table (same ∙ reached)) is_ram in
-    elim (known address walk reads) [
-      | Known.root same ↦ in_memory 0x20_0000 refl (ap (λ it. it.result) (sym same))
-      | Known.one same ↦ in_memory 0x20_1000 refl (ap (λ it. it.result) (sym same))
-      | Known.two same ↦ in_memory 0x20_2000 refl (ap (λ it. it.result) (sym same))
-      | Known.three same ↦
-          let ends : (third address).result ≡ WalkResult.page low_page = refl in
-          absurd (cc (ap (λ it. it.result) same, ends, reached))
-      | Known.missing fails ↦ absurd (cc (fails, reached))
-    ]
+-- ## The machine
 
 accessed : (address : Bits 64) (walk : Walk)
     → Reads address walk
@@ -257,26 +42,7 @@ accessed address walk reads valid = elim (known address walk reads) [
 
 pub is_covered : AlsoLoaded cfg boot image launch start
 unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
-is_covered = record {
-  is_supervisor = record {
-    is_long_mode = refl;
-    in_ring_0 = refl;
-    no_breakpoints = refl;
-    no_single_step = refl;
-    no_pending_trap = refl;
-    no_interrupt_shadow = refl;
-    no_pointer_masking = refl;
-    no_address_split = refl;
-    no_branch_tracking = refl;
-    runs_plainly = refl;
-  };
-  is_long = refl;
-  is_paging = refl;
-  is_low = λ address own. omega (is_small address own);
-  tables_in_memory = tables;
-  only_boot = λ i. Fin.ext i boot omega;
-  all_accessed = accessed;
-}
+is_covered = record { only_boot = λ i. Fin.ext i boot omega; all_accessed = accessed }
 
 pub has_code : 1 ≤ image.memory_size
 has_code = omega
