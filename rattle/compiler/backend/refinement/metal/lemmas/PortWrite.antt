@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `out dx, al` asks of the machine in ring 0, once it is fetched.
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌^◌
+from Rattle.metal.specs.Lemmas.Fetching use
+    IsCode, LeadsTo-instructionCycle, TreeLeadsTo, TreeLeadsTo-then
+from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState, IsSupervisorState-after_fetch
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+from RattleX86Instructions.Cycle use after_fetch
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Size
+from X86.Base.Size use Size32Down
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Cycle use instructionCycle, singleStep
+from X86.Decode.Decoder use decode
+from X86.Init use Bool, [], false, none, refl, some, true, ◌#◌, ◌∷◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+use X86.Insn.General.PortInstr as Ports
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+from X86.Insn.ReadWrite use readGpr
+from X86.Insn.StepTrap use Instr-stepTrap
+from X86.Isa use x86Isa
+from X86.Machine.Memory use Fence
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use PlatformReq, Port, Req
+from X86.Proofs.Bare use x86Isa_plain
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+use X86.Sem.Access
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>=◌, ◌>>◌
+from X86.State.Mode use Regs-awaitsEndbranch, Regs-inV86Mode, Regs-ioPrivileged
+from X86.State.Regs use Gpr, Regs
+from X86.State.Segment use ring0
+use X86.Std.BitVec
+from X86.Syntax.General use PortInstr
+from X86.Syntax.Instr use Instr
+from native.Nat use mod-one
+from std.Path use subst, subst⁻¹
+
+abbrev pub out_dx_al : Instr
+out_dx_al = Instr.port (PortInstr.outPort Size32Down.b8 none)
+
+-- Its one byte, on any processor, with APX on or off.
+decodes_out : (cpu : CpuModel) (has_apx : Bool)
+    → Parser-feed (decode (user_dialect cpu has_apx)) [ 0xEE # 8 ] ≡ some (out_dx_al, [])
+unfolding X86.Proofs.Unfold.all Parser-feed
+decodes_out cpu true = refl
+decodes_out cpu false = refl
+
+pub out_decodes : (cpu : CpuModel) → Decodes cpu [ 0xEE # 8 ] out_dx_al
+out_decodes cpu = record { out = decodes_out cpu }
+
+lowest_ring : (level : Bits 2) → Bits.ule ring0 level ≡ true
+unfolding Bits.ule BitVec.toNat BitVec.ofNat
+lowest_ring level = grind
+
+byte_is_aligned : (number : Bits 16)
+    → Ports.Port-aligned (record { number = number; width = Size32Down.b8 }) ≡ true
+unfolding Ports.Port-aligned Ports.Port-bytes BitVec.toNat Size.bytes
+byte_is_aligned number = rw (mod-one (Bits.toNat number))
+
+abbrev pub port_of : Regs → Port
+port_of regs = record { number = Bits.zext 16 (Table.get regs.gpr Gpr.rdx); width = Size32Down.b8 }
+
+-- It waits for older stores, writes the low byte of `rax` to the port, and waits again.
+abbrev pub out_tree : {A : Type 0} → Regs → Prog A → Prog A
+out_tree regs rest = Prog.ask (Req.fence Fence.drain) λ _.
+    Prog.ask
+      (Req.platform (PlatformReq.portOut (port_of regs) (Bits.zext 8 (Table.get regs.gpr Gpr.rax))))
+      λ _. Prog.ask (Req.fence Fence.drain) λ _. rest
+
+pub dispatch_out : {context : Sem.Env} {regs : Regs}
+    → IsSupervisorState regs
+    → dispatch out_dx_al context regs ≡ out_tree regs (Prog.ret (tt, regs))
+unfolding dispatch exec Instr-unit ExecUnit.enter Ports.run Ports.runAfter Ports.Port-numbered
+    Ports.Port-writing Ports.Port-authorize Ports.Port-write readGpr Access.fence Sem.askPlatform
+    Sem.ask Sem.lift Sem.when Sem.pure Sem.regs ◌>>=◌ Prog.bind Prog.request Regs-ioPrivileged
+    Regs-inV86Mode Registers.gpr
+dispatch_out is_supervisor =
+    simp (is_supervisor.in_ring_0, is_supervisor.is_long_mode, lowest_ring, byte_is_aligned)
+
+-- The whole instruction, with the checks around it.
+pub out_asks : {context : Sem.Env} {regs : Regs}
+    → IsSupervisorState regs
+    → Regs-awaitsEndbranch context.start ≡ false
+    → context.start.systemFlags.tf ≡ false
+    → regs.systemFlags.tf ≡ false
+    → (do run out_dx_al; singleStep out_dx_al context.start) context regs
+      ≡ out_tree regs (Prog.ret (tt, regs))
+unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap ◌>>=◌ Sem.when Sem.regs
+    Sem.startRegs Sem.pure Prog.bind
+out_asks is_supervisor no_tracking no_step still_off =
+    simp (no_tracking, no_step, still_off, dispatch_out is_supervisor)
+
+-- ## The whole cycle
+
+mod _ {IsOwn : PAddr → Type 0} {memory : Contents}
+    (is_low : (address : PAddr) → IsOwn address → address + 1 < 2 ^ 47) (cpu : CpuModel)
+    {regs : Regs} (is_supervisor : IsSupervisorState regs)
+    (is_code : IsCode IsOwn memory (toNat regs.rip) [ 0xEE # 8 ]) where
+  not_awaited : Regs-awaitsEndbranch regs ≡ false
+  unfolding Regs-awaitsEndbranch
+  not_awaited = rw is_supervisor.no_branch_tracking
+
+  -- A processor in ring 0 that is at an `out dx, al` fetches that byte, writes to the port, and
+  -- leaves its registers as they were but for the instruction pointer.
+  pub out_cycle :
+      (next : Bits 64) × (toNat next ≡ toNat regs.rip + 1)
+      × TreeLeadsTo IsOwn memory
+          (out_tree (after_fetch regs next) (Prog.ret (after_fetch regs next)))
+          (x86Isa cpu regs EntryPoint.instruction)
+  unfolding Sem.run Prog.bind
+  out_cycle =
+      let context : Sem.Env = record { cpu = cpu; start = regs } in
+      let (next, ends, fetched) =
+        LeadsTo-instructionCycle {context = context} is_low [ 0xEE # 8 ] is_supervisor is_code
+          (out_decodes cpu) in
+      let runs =
+        out_asks {context = context} (IsSupervisorState-after_fetch is_supervisor next) not_awaited
+          is_supervisor.no_single_step is_supervisor.no_single_step in
+      let whole =
+        TreeLeadsTo-then (λ result. Prog.ret result.1)
+          (subst (λ rest. TreeLeadsTo IsOwn memory rest (instructionCycle context regs)) runs
+            fetched.out) in
+      (next, ends,
+        subst⁻¹ (TreeLeadsTo IsOwn memory _) (x86Isa_plain regs is_supervisor.runs_plainly cpu)
+          whole)
