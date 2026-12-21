@@ -1,0 +1,72 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that an image may run in ring 0, beside those of any executable.
+-- This file is trusted, as `x86_processor`'s `Subset` is.
+--
+-- Each is one that the start code or a routine of the runtime uses today. The model leaves the
+-- processor stuck at some of their operands, such as a move to CR0 that turns caches off, which
+-- `RunsAs` rules out by `is_defined`.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.x86_processor.specs.Subset use IsInSubset
+from X86.Base.Address use Contents
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Decode.Decoder use decode
+from X86.Decode.Parser use Parser
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use Status
+from X86.State.Mode use Mode
+from X86.State.Segment use CodeSize, codeSize
+from X86.Std.Fin use Fin
+from X86.Syntax.General use FlagInstr, PortInstr
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use ControlReg
+from X86.Syntax.System use Privileged, StateInstr
+from std.Bool use Bool, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A port by the number in `dx`, the halt, turning interrupts off, and the registers that turn the
+-- vector state on.
+abbrev pub is_for_ring_0 : Instr → Bool
+is_for_ring_0 (Instr.port (PortInstr.inPort _ none)) = true
+is_for_ring_0 (Instr.port (PortInstr.outPort _ none)) = true
+is_for_ring_0 (Instr.flag FlagInstr.cli) = true
+is_for_ring_0 (Instr.privileged Privileged.hlt) = true
+is_for_ring_0 (Instr.privileged (Privileged.movFromCr _ ControlReg.cr0)) = true
+is_for_ring_0 (Instr.privileged (Privileged.movFromCr _ ControlReg.cr4)) = true
+is_for_ring_0 (Instr.privileged (Privileged.movToCr ControlReg.cr0 _)) = true
+is_for_ring_0 (Instr.privileged (Privileged.movToCr ControlReg.cr4 _)) = true
+is_for_ring_0 (Instr.state StateInstr.xgetbv) = true
+is_for_ring_0 (Instr.state StateInstr.xsetbv) = true
+is_for_ring_0 _ = false
+
+abbrev pub IsInMetalSubset : Instr → Type 0
+IsInMetalSubset it = IsInSubset false it ⊎ (is_for_ring_0 it ≡ true)
+
+-- An image runs where it was loaded, with each of its bytes mapped at its own address. So this
+-- reads the code at the instruction pointer's own number.
+abbrev pub decode_at : Contents → Parser Instr → (address : ℕ) → Option Instr
+decode_at _ (Parser.ret it) _ = some it
+decode_at contents (Parser.next rest) address =
+    decode_at contents (rest (Table.get contents address)) (suc address)
+decode_at _ _ _ = none
+
+-- The next instruction of each processor that is about to run one is in the subset.
+abbrev pub KeepsToSubset : {n : ℕ} → Config n → X86Machine n → Type 0
+KeepsToSubset {n} cfg machine =
+    (i : Fin n) (has_apx : Bool)
+    → (Table.get machine.processors i).status ≡ Status.ready
+    → let registers = (Table.get machine.processors i).regs in
+      let parser = decode (record {
+        cpu = cfg.cpu i;
+        mode = Mode.long64;
+        apxEnabled = has_apx;
+        allSegments = false;
+      }) in
+      (codeSize registers.cs ≡ CodeSize.code64)
+      × ((it : Instr) × IsInMetalSubset it
+          × (decode_at machine.mem.contents parser (Bits.toNat registers.rip) ≡ some it))
