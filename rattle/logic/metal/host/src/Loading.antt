@@ -1,0 +1,75 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value that the loader may give never makes the start fault.
+
+mod Loading {𝓁} where
+from RattleContracts.Proofs.Loading {𝓁} use bytes_for
+from RattleDenotation.Context use concrete, has_type, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use Constant, Ty
+from RattleLanguage.Types use Environment
+from RattleLanguage.Value use Value
+from RattleMachine.Statics use Placement, value_of_constant
+from RattleMetalInputs.Launch use
+    holds_no_pointer, launch_static, launch_value_id, lays_out, plain_value
+from RattleMetalInputs.Proofs use same_value
+from RattleSep.Places.Typing use has_layout_if, layout_found, stored_with, typed_by
+from RattleSep.State.Initial {𝓁} use initial_bytes
+from RattleOwnership.Values use HasLayout, HasType, layout_for
+from RattleSpecs.Loading {𝓁} use context_with, terms_of
+from RattleStatements.Linking.Statics {𝓁} use bound_in, has_bytes, is_there_with, there_with
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+something_in : {A : Type 0} (o : Option A) → is_some o ≡ true → (a : A) × (o ≡ some a)
+something_in (some a) _ = (a, refl)
+something_in none never = let clash : false ≡ true = never in absurd (cc only clash)
+
+as_there : {A : Type 0} (o : Option A) (test : A → Bool)
+    → elim o as (λ _. Bool) [ some a ↦ test a | none ↦ false ] ≡ true
+    → is_there_with o test ≡ true
+as_there (some _) _ e = e
+as_there none _ e = e
+
+mod _ (P : Program) (placement : Placement P.declarations.target) where
+  -- The loader tries one choice of a NaN's bits, and the start may make any.
+  pub launch_encodes : (launch : Ty) (value : Constant)
+      → holds_no_pointer value ≡ true
+      → lays_out P.declarations launch value ≡ true
+      → has_bytes P placement (launch_static launch value) ≡ true
+  launch_encodes launch value plain fits =
+      let D = P.declarations in
+      let s = launch_static launch value in
+      let fits_at = λ (e : Environment).
+        elim (plain_value (context_with P placement e) value) as (λ _. Bool) [
+          | some it ↦ has_type (context_with P placement e) it launch
+          | none ↦ false
+        ] in
+      let e =
+        there_with (terms_of P placement s) fits_at
+          (as_there (terms_of P placement s) fits_at fits) in
+      let C = context_with P placement e.0 in
+      let has_one = λ (it : Value). has_type C it launch in
+      let v =
+        there_with (plain_value C value) has_one (as_there (plain_value C value) has_one e.2) in
+      let at_zero = something_in (bind (type_layout C launch) λ l. l.encode 0 v.0) v.2 in
+      let l = bound_in (type_layout C launch) (λ l. l.encode 0 v.0) at_zero.0 at_zero.1 in
+      let c = bound_in (concrete C launch) (layout_of D) l.0 l.1 in
+      let laid_out : HasLayout ⦃D = D⦄ c.0 = has_layout_if ⦃D = D⦄ c.0 l.0 c.2 in
+      let same : l.0 ≡ layout_for ⦃D = D⦄ c.0 =
+        some-injective _ _ (sym c.2 ∙ layout_found ⦃D = D⦄ laid_out) in
+      let typed : HasType ⦃D = D⦄ c.0 v.0 =
+        typed_by ⦃D = D⦄ 0 laid_out
+          (subst (λ (it : Layout). it.encode 0 v.0 ≡ some at_zero.0) same l.2) in
+      let nans = placement.of_nans launch_value_id in
+      let valued : value_of_constant P placement launch_value_id C value ≡ some v.0 =
+        sym (same_value P placement launch_value_id C value plain) ∙ v.1 in
+      ap (λ o. is_some (bind o (bytes_for P placement (initial_bytes P placement) s))) e.1
+      ∙ (λ i.
+          is_some
+            (bind ((l.1 ∙ ap some same) i) λ it. bind (bind (valued i) (it.encode nans)) some))
+      ∙ ap (λ (o : Option Bytes). is_some (bind o some)) (stored_with ⦃D = D⦄ nans typed).encodes
