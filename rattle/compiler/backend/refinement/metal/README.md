@@ -8,7 +8,7 @@ Every fair run of the image corresponds to a fair run of its MIR. A read or a wr
 
 The image also runs nothing but its own code, and never writes any of it (`KeepsCode`). On Linux the file shows that, since its segments say what can't be written. A flat image has no segments, and a loader maps all of it to be written, so here it is a part of what is proved of each run. `Image.code_end` says where the code ends. The first page, whose jump is the first instruction to run, and the constants lie before that.
 
-It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says. No static of it may be aligned to more than 4,096, since a loader promises no more of the image's address.
+It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says. A loader promises that the image's address is a multiple of 4,096, so no static may ask for more. The compiler refuses such a type in source.
 
 ## Limits
 
