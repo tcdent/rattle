@@ -28,7 +28,7 @@ An x86-64 processor with nothing under it, as a platform for a program's theorem
 
 - `calls` is trusted, as `../linux/calls` is. Its rows are written by hand. Linux's are copied from a model of x86-64 and Linux, and the backend's theorem proves that Linux does no more. No model gives these rows, and nothing yet proves that the machine does no more.
 - No verdict names this host yet. The compiler states every program's theorem of Linux's table and loader.
-- `host` still uses the loader that adds nothing, so no program has a launch value yet. `inputs/src/Launch.antt` has the one that will give it, and `Proofs` there shows that it judges a value as MIR's start does. `inputs/src/Inputs.antt` is an earlier loader of plain bytes, which goes once the statement about Metal's images stops naming it.
+- `host` still uses the loader that adds nothing, so no program has a launch value yet. `inputs/src/Launch.antt` has the one that will give it, and `Proofs` there shows that it judges a value as MIR's start does.
 - Only bytes: there is no `port_in16`, `port_out16` or wider.
 - A signature that returns a number allows a negated error number, which no row here gives. So code that reads a port has a branch that never runs.
 - `report` answers how many bytes it showed, which is at most what it was sent. Where they go is the link's choice.
