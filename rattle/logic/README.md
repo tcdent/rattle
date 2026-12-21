@@ -22,6 +22,7 @@ Each library's `src/Lib.antt` lists its modules in reading order.
 | [`foreign`](foreign/README.md) | A program's theorem, given its foreign functions' contracts |
 | `linux` | Linux's system calls, and the host that programs link with |
 | [`metal`](metal/README.md) | The calls of a processor with nothing under it, and that host |
+| `platforms` | Which platforms there are, and what a crate may say of each one's calls |
 
 All of the logic beyond the choice tree, its folds and the form of a spec may still change.
 
@@ -55,7 +56,7 @@ All of the logic beyond the choice tree, its folds and the form of a spec may st
 | `triples` | The triple, and the machine's state as an assertion |
 | `ownership` | Lifetimes, borrows, what a type owns, and how a clause reads a value |
 | `specs` | Specs, calls, bounds and markers |
-| `linux/signatures`, `linux/inputs` | How a crate describes each system call, and what Linux gives a program at launch |
+| `platforms`, `linux/signatures`, `metal/signatures`, `linux/inputs` | How a crate describes each system call, and what Linux gives a program at launch |
 | `descriptions` | What the compiler's description of a function, a type or a crate means |
 | `generated` | What a header in source means |
 
