@@ -12,7 +12,7 @@ from RattleFunction.Cache use no_updates
 from RattleFunction.Processor use Processor
 from RattleFunction.Proofs.Blocks use by_test, unknown_block, when_done
 from RattleFunction.Simulation use HoldsTables
-from RattleLanguage.Bytes use Bytes, overwrite, range
+from RattleLanguage.Bytes use Bytes, Range, overwrite, range
 from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use all, any, bind, is_some
 from RattleLanguage.Syntax use Static, StaticId
@@ -20,12 +20,13 @@ from RattleLanguage.Target use Target
 from RattleLanguage.Types use Environment, instantiate
 from RattleLanguage.Value use BlockId, Pointer, uninit
 from RattleMachine.History use empty_history
-from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_memory, initial_statics, value_of_constant
 from RattleMemory.Memory use
     Block, BlockKind, Memory, ThreadId, allocate, holds_static, is_clear_of, is_thread_local,
-    new_block, static
+    new_block, set_aside, static
 from RattleMemory.Proofs.Memory use IfDone, if_done-bind, is_clear
-from RattleMemory.Result use Result, done, require, required, ◌>>=◌
+from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌
 from RattleThreads.Buffers use Buffered, Store, assigned
 from RattleThreads.Build use Build, Region, in_region, in_slots, setting_of
 from RattleThreads.Loaded use IsLaidOut, IsLoaded
@@ -175,8 +176,8 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
         add_keeps contents rest larger
           (when_done OnlyStatics _ went (add_one_keeps contents item memory before))
 
-  initially : IfDone (initial_memory program placement) OnlyStatics
-  initially =
+  statics_initially : IfDone (initial_statics program placement) OnlyStatics
+  statics_initially =
       if_done-bind OnlyStatics
         (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics []) _
         λ _ _.
@@ -190,6 +191,23 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
               disjoint = λ a _ address has _.
                   absurd (unknown_has_nothing _ address (block_past [] a omega) has);
             })
+
+  -- With no usable memory, the start is its statics and nothing more.
+  initially : program.usable ≡ [] → IfDone (initial_memory program placement) OnlyStatics
+  initially none_usable =
+      subst
+        (λ (ranges : List Range).
+          IfDone
+            (initial_statics program placement >>= set_aside program.declarations.target ranges)
+            OnlyStatics)
+        (sym none_usable) (as_it_is (initial_statics program placement) statics_initially)
+    where
+      as_it_is : (r : Result Memory)
+          → IfDone r OnlyStatics
+          → IfDone (r >>= λ memory. done memory) OnlyStatics
+      as_it_is (done _) only = only
+      as_it_is undefined _ = tt
+      as_it_is impossible _ = tt
 
 -- ## The first state
 
@@ -230,11 +248,12 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
   mod _ (placement : Placement build.source.program.declarations.target)
       (is_initial : initial_memory (as_loaded build.source.config build.source.program) placement
         ≡ done statics)
+      (none_usable : build.source.program.usable ≡ [])
       (loaded : IsLoaded build main_region statics tables real.ram) where
     only_statics : OnlyStatics statics
     only_statics =
         when_done OnlyStatics _ is_initial
-          (initially (as_loaded build.source.config build.source.program) placement)
+          (initially (as_loaded build.source.config build.source.program) placement none_usable)
 
     pub main_owns_nothing :
         (block : BlockId) → own_part (setting_of build main_region) statics block ≡ none
