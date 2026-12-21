@@ -1,0 +1,118 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a loader passes. Two bytes in memory are the launch value that MIR has, and no other two are.
+-- MIR has no start with a list of usable memory that `are_apart` refuses.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.metal.specs.Loaded use are_apart
+from Rattle.metal.specs.Passed use ArePassed, laid_out
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range, range
+from RattleLanguage.Syntax use Static, Ty, scalar_constant, u8
+from RattleLanguage.Value use Byte, Provenance, Value, byte, no_provenance, uninit
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMemory.Result use Result, done, impossible
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattleMetalInputs.Inputs use launch_bytes_id, launch_statics, read_only_array
+from RattleTrees.Tree use pure
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- No code and no statics of its own.
+abbrev pub claiming : List Range → Program
+claiming usable = record {
+  declarations = record {
+    target = x86_64_metal;
+    limits = record { max_type_depth = 2 };
+    types = λ _. none;
+    impls = λ _. none;
+    thread_locals = λ _. none;
+    any_trait = 0;
+  };
+  functions = λ _. none;
+  statics = [];
+  system_calls = metal_calls;
+  foreign = λ _ _ _. pure Value.unit;
+  usable = usable;
+}
+
+abbrev pub anywhere : Placement x86_64_metal
+anywhere = record {
+  of_static = λ _. 0;
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, omega);
+  of_table = λ _ _. (0, omega);
+}
+
+-- ## The launch value
+
+abbrev pub number_in : Byte → Option ℕ
+number_in uninit = none
+number_in (byte number _) = some number
+
+abbrev pub bytes_in : Option (ℕ × Bytes) → Bytes
+bytes_in none = λ _. uninit
+bytes_in (some (_, bytes)) = bytes
+
+abbrev pub seven_and_nine : Static
+seven_and_nine =
+    read_only_array launch_bytes_id (Ty.int u8) (map (scalar_constant (Ty.int u8)) [ 7, 9 ])
+
+pub passes : ArePassed (claiming []) (launch_statics [ 7, 9 ]) [ 7, 9 ]
+passes = record {
+  placement = anywhere;
+  nans = 0;
+  bytes = bytes_in (laid_out (claiming []) anywhere 0 seven_and_nine);
+  is_laid_out = refl;
+  agrees = agree;
+}
+  where
+    agree : (offset number : ℕ) (origin : Provenance)
+        → offset < 2
+        → bytes_in (laid_out (claiming []) anywhere 0 seven_and_nine) offset ≡ byte number origin
+        → get_elem? [ 7, 9 ] offset ≡ some number
+    agree zero _ _ _ same = ap number_in same
+    agree (suc zero) _ _ _ same = ap number_in same
+    agree (suc (suc _)) _ _ inside _ = absurd omega
+
+pub another_byte_is_wrong : ArePassed (claiming []) (launch_statics [ 7, 9 ]) [ 7, 8 ] → ⊥
+another_byte_is_wrong passed =
+    let same = ap (λ it. bytes_in it 1) passed.is_laid_out in
+    absurd (cc (passed.agrees 1 9 no_provenance omega (sym same)))
+
+pub a_byte_less_is_wrong : ArePassed (claiming []) (launch_statics [ 7, 9 ]) [ 7 ] → ⊥
+a_byte_less_is_wrong passed = absurd (cc passed.is_laid_out)
+
+-- ## Usable memory
+
+abbrev is_done : {A : Type 0} → Result A → Bool
+is_done (done _) = true
+is_done _ = false
+
+pub two_pages : are_apart [ range 0x8000 0x1000, range 0x9000 0x1000 ] ≡ true
+two_pages = refl
+
+-- One ends where the other starts, and they may stand in either order.
+pub in_any_order : are_apart [ range 0x9000 0x1000, range 0x8000 0x1000 ] ≡ true
+in_any_order = refl
+
+pub two_pages_start :
+    is_done (initial_memory (claiming [ range 0x8000 0x1000, range 0x9000 0x1000 ]) anywhere) ≡ true
+two_pages_start = refl
+
+pub page_zero_is_refused : are_apart [ range 0 0x1000 ] ≡ false
+page_zero_is_refused = refl
+
+pub no_start_with_page_zero : initial_memory (claiming [ range 0 0x1000 ]) anywhere ≡ impossible
+no_start_with_page_zero = refl
+
+pub overlaps_are_refused : are_apart [ range 0x8000 0x1000, range 0x8800 0x1000 ] ≡ false
+overlaps_are_refused = refl
+
+pub no_start_with_overlaps :
+    initial_memory (claiming [ range 0x8000 0x1000, range 0x8800 0x1000 ]) anywhere ≡ impossible
+no_start_with_overlaps = refl
