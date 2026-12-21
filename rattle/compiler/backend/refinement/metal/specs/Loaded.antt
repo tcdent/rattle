@@ -4,7 +4,7 @@
 -- same five steps in words.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from X86.Base.Address use Contents, Contents-read, PAddr
+from X86.Base.Address use ByteUpdate, Bytes, Contents, Contents-read, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte
 use X86.Base.Table
@@ -16,6 +16,10 @@ from X86.Machine.Fresh use Machine-Fresh
 use X86.Machine.Guest.GuestTlb
 from X86.Machine.Machine use X86Machine
 use X86.Machine.Memory
+from X86.Machine.Memory use Agent, Prefetched, Prefetched-bytes, eqAgent
+use X86.Machine.ReadAhead
+from X86.Machine.ReadAhead use EarlyRead, ReadAhead
+from X86.Machine.Tlb use Tlb
 from X86.Machine.Outcome use Outcome, Processor-outcome
 from X86.Machine.Processor use EntryPoint, Processor, Status
 from X86.Machine.Prog use Prog
@@ -35,7 +39,7 @@ from native.List use get_elem?, length
 from std.Bool use Bool, false, true
 from std.List use List, []
 from std.Logic use ◌≢◌, ◌⊎◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
 -- ## The image and its launch
@@ -93,44 +97,79 @@ mod _ (cpu : CpuModel) (registers : Paging) (is_ram : PAddr → Bool) (contents 
 
 -- ## What a processor has cached
 
--- Nothing is cached or buffered, and nothing is under way. This is the model's own `Fresh`.
-abbrev pub HoldsNothing : {n : ℕ} → Config n → X86Machine n → Type 0
-HoldsNothing _ machine = Machine-Fresh machine
+-- A program can't read what processors remember from before the image started, so a loader's
+-- contract has to say it. A processor may hold look-ups, copies of code and bytes that it read
+-- early, from whatever ran before.
 
--- As the model's `Processor-Fresh`, but the processor may hold look-ups that its tables still give.
-pub record AgreesWithTables (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
-    (processor : Processor) : Type 0 where
-  pub is_not_running :
-      (entry : EntryPoint) (rest : Prog Regs) → processor.status ≢ Status.running entry rest
-  pub is_consistent : Regs-consistent processor.regs ≡ true
-  pub hidden :
-      record processor.regs.hidden { xrstorInfo = none; monitored = [] } ≡ HiddenRegs-initial
-  pub walks : (walk : Walk)
-      → walk ∈ processor.tlb
-      → (address : Bits 64) × WalksTo cpu (Regs-paging processor.regs) is_ram contents address walk
-  pub read_ahead : processor.readAhead ≡ none
-  pub guest_tlb : processor.guestTlb ≡ GuestTlb.empty
-  pub is_bare :
-      (processor.regs.virt ≡ Virt.initial)
-      × (processor.apic.preemptionTimer ≡ PreemptionTimer.stopped)
-  pub timer : processor.apic.timerPending ≡ none
+abbrev pub without_dirty : WalkResult → WalkResult
+without_dirty (WalkResult.page page) = WalkResult.page (record page { dirty = false })
+without_dirty (WalkResult.table table) = WalkResult.table table
+without_dirty (WalkResult.failed reserved) = WalkResult.failed reserved
 
--- Each processor's cached look-ups agree with memory, and nothing is buffered.
-pub record HoldsOnlyTheTables {n : ℕ} (cfg : Config n) (machine : X86Machine n) : Type 0 where
-  pub processors : (i : Fin n)
-      → AgreesWithTables
-          (cfg.cpu i)
-          (Config.isRam cfg)
-          machine.mem.contents
-          (Table.get machine.processors i)
-  pub memory : machine.mem ≡ Memory.initial machine.mem.contents
-  pub in_flight : machine.platform.inFlight ≡ []
-  pub shootdowns : machine.platform.shootdowns ≡ []
+-- A look-up without what depends on the flags, and without the processor's notes on it: the parts
+-- that a page fault dropped, a look-up that failed while it was held, a shootdown under way.
+abbrev pub plain : Walk → Walk
+plain walk = record walk {
+  permissions.accessed = true;
+  result = without_dirty walk.result;
+  dropped = [];
+  stale = false;
+  failures = [];
+}
 
--- The one assumption about what processors remember from before the image started. A program
--- can't read this, so a loader's contract has to say it.
-abbrev pub StartsClean : {n : ℕ} → Config n → X86Machine n → Type 0
-StartsClean = HoldsNothing
+mod _ (cpu : CpuModel) (registers : Paging) (is_ram : PAddr → Bool) (loaded : Contents) where
+  -- The look-up is one of this address that the loader's tables give, but for the flags.
+  pub record GivenFor (address : Bits 64) (walk : Walk) : Type 0 where
+    pub look : Walk
+    pub gives : WalksTo cpu registers is_ram loaded address look
+    pub alike : plain walk ≡ plain look
+
+  -- What is cached and could be used for an address now is a look-up of it that the tables give.
+  -- What is left from another address space doesn't matter.
+  abbrev pub HeldAlike : Tlb → Type 0
+  HeldAlike cached =
+      (walk : Walk)
+      → walk ∈ cached
+      → (address : Bits 64) → Walk.covers walk registers address ≡ true
+      → GivenFor address walk
+
+mod _ (IsOwn : PAddr → Type 0) where
+  -- Of these bytes, those that are the image's own are the ones that memory holds.
+  abbrev pub AgreesOnOwn : Contents → Bytes → Type 0
+  AgreesOnOwn contents bytes =
+      (byte : PAddr × Byte) → byte ∈ bytes → IsOwn byte.0 → byte.1 ≡ Table.get contents byte.0
+
+  pub record IsTrusty (contents : Contents) (ahead : ReadAhead) : Type 0 where
+    -- What was read of the image is what memory holds.
+    pub reads : (early : EarlyRead) → early ∈ ahead.reads → AgreesOnOwn contents early.bytes
+    -- No mark was set in a byte of the image.
+    pub marked : (update : ByteUpdate) → update ∈ ahead.marked → IsOwn update.addr → ⊥
+
+  abbrev pub Trusts : Contents → Option ReadAhead → Type 0
+  Trusts _ none = Unit
+  Trusts contents (some ahead) = IsTrusty contents ahead
+
+-- Each processor's cached look-ups are what its tables give, the boot processor's early copies of
+-- the image's bytes are right, and nothing is buffered or on its way.
+pub record StartsClean {n : ℕ} (cfg : Config n) (boot : Fin n) (IsOwn : PAddr → Type 0)
+    (machine : X86Machine n) : Type 0 where
+  pub look_ups : (i : Fin n)
+      → (Table.get machine.processors i).regs.cr0.pg ≡ true
+      → HeldAlike (cfg.cpu i) (Regs-paging (Table.get machine.processors i).regs)
+          (Config.isRam cfg) machine.mem.contents (Table.get machine.processors i).tlb
+  pub copies_of_code : (copy : Prefetched)
+      → copy ∈ Table.get machine.mem.prefetched (Agent.processor boot)
+      → AgreesOnOwn IsOwn machine.mem.contents (Prefetched-bytes copy)
+  pub early_reads :
+      Trusts IsOwn machine.mem.contents (Table.get machine.processors boot).readAhead
+  pub nothing_buffered : (agent : Agent (Fin n)) → Table.get machine.mem.buffer agent ≡ []
+  pub no_signal : machine.platform.inFlight ≡ []
+  pub no_shootdown : machine.platform.shootdowns ≡ []
+  pub is_consistent : Regs-consistent (Table.get machine.processors boot).regs ≡ true
+  -- No virtual machine is in use.
+  pub is_bare : (i : Fin n)
+      → ((Table.get machine.processors i).regs.virt ≡ Virt.initial)
+        × ((Table.get machine.processors i).apic.preemptionTimer ≡ PreemptionTimer.stopped)
 
 -- ## What can interrupt
 
@@ -245,4 +284,4 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
   pub is_alone : (other : Fin n)
       → other ≢ boot
       → Processor-outcome (Table.get machine.processors other) ≡ Outcome.halted
-  pub starts_clean : StartsClean cfg machine
+  pub starts_clean : StartsClean cfg boot (IsOwn image launch) machine

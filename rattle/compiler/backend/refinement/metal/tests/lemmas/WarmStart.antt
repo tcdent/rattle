@@ -1,0 +1,160 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine of `OneImage`, as a loader might really leave it. The processor holds look-ups: two
+-- that its tables give, and one from another address space that they don't. It has copied two bytes
+-- of code early: one of the image, which is right, and one from elsewhere, which is out of date.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.metal.specs.Lemmas.Lists use first_or_later
+from Rattle.metal.specs.Lemmas.Walks use covered_walk
+use X86.Std.BitVec
+from Rattle.metal.specs.Executable use metal, sends_none
+from Rattle.metal.specs.Lemmas.FirstPortWrite use
+    AlsoLoaded, IsInside, IsPast, first_port_write, regs_after
+from Rattle.metal.specs.Loaded use
+    AgreesOnOwn, GivenFor, HeldAlike, IsLoaded, IsOwn, StartsClean, WalksTo
+from Rattle.metal.specs.Observe use call
+use Rattle.metal_example.specs.Lemmas.OneImage
+from Rattle.metal_example.specs.Lemmas.OneImage use
+    boot, cfg, contents, image, is_loaded, is_small, launch, paging, processor
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Config.Config
+from X86.Init use List, [], ◌#◌, ◌∷◌, false, true
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, Prefetched, Prefetched-bytes, eqAgent
+from X86.Machine.Processor use Processor
+use X86.Machine.Walk
+from X86.Machine.Walk use Walk
+use X86.Proofs.Unfold
+use X86.Std.Fin
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An address of the image's page, for which the processor has looked things up before.
+abbrev here : Bits 64
+here = 0x1000 # 64
+
+-- What it holds from an address space that isn't the present one.
+abbrev foreign : Walk
+foreign = record (OneImage.first here) { pcid = 5 # 12 }
+
+abbrev copy_of : PAddr → Byte → Prefetched
+copy_of place value = record {
+  addr = place;
+  val = value;
+  below = [];
+  rewritten = false;
+  missed = false;
+  streamed = false;
+}
+
+abbrev pub warm : Processor
+warm = record processor { mmu.tlb = [ foreign, OneImage.first here, OneImage.third here ] }
+
+abbrev pub start : X86Machine 1
+start = record OneImage.start {
+  processors = Table.const warm;
+  mem.prefetched = Table.const [ copy_of 0x1000 (0xEE # 8), copy_of 0x9000 (0xFF # 8) ];
+}
+
+-- ## What it holds
+
+here_is_low : Bits.toNat here < 0x20_0000
+unfolding BitVec.toNat BitVec.ofNat
+here_is_low = omega
+
+gives_first : OneImage.Reads here (OneImage.first here)
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+gives_first =
+    subst
+      (λ entry.
+        OneImage.Reads here (Walk.next (Walk.root paging) (cfg.cpu boot) paging here entry))
+      (OneImage.reads_first here here_is_low)
+      (WalksTo.through {table = OneImage.table_at 0x20_0000} WalksTo.from_root refl refl)
+
+-- The one from elsewhere can't be used for any address.
+covers_none : (address : Bits 64) → Walk.covers foreign paging address ≡ false
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+covers_none address = refl
+
+is_long : paging.efer.lma ≡ true
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+is_long = refl
+
+given : (walk : Walk) (address : Bits 64)
+    → OneImage.Reads here walk
+    → Walk.covers walk paging address ≡ true
+    → GivenFor (cfg.cpu boot) paging (Config.isRam cfg) contents address walk
+given walk address gives covers = record {
+  look = walk;
+  gives =
+      covered_walk (cfg.cpu boot) paging is_long (Config.isRam cfg) contents here address walk
+        gives covers;
+  alike = refl;
+}
+
+look_ups : HeldAlike (cfg.cpu boot) paging (Config.isRam cfg) contents warm.tlb
+look_ups walk listed address covers = elim (first_or_later listed) [
+  | inl is_foreign ↦
+      let none : Walk.covers walk paging address ≡ false =
+        subst (λ it. Walk.covers it paging address ≡ false) (sym is_foreign)
+          (covers_none address) in
+      absurd (cc (covers, none))
+  | inr later ↦ elim (first_or_later later) [
+    | inl is_first ↦
+        given walk address (subst (OneImage.Reads here) (sym is_first) gives_first) covers
+    | inr last ↦ elim (first_or_later last) [
+      | inl is_third ↦
+          given walk address
+            (subst (OneImage.Reads here) (sym is_third) (OneImage.is_read here here_is_low)) covers
+      | inr none_left ↦ elim none_left [ ]
+    ]
+  ]
+]
+
+only_byte : (place : PAddr) (value : Byte) (byte : PAddr × Byte)
+    → byte ∈ Prefetched-bytes (copy_of place value)
+    → byte ≡ (place, value)
+unfolding Prefetched-bytes
+only_byte place value byte inside = elim (first_or_later inside) [
+  | inl same ↦ same
+  | inr none_left ↦ elim none_left [ ]
+]
+
+is_right : Table.get contents 0x1000 ≡ 0xEE # 8
+unfolding X86.Proofs.Unfold.all
+is_right = refl
+
+elsewhere : IsOwn image launch 0x9000 → ⊥
+unfolding X86.Proofs.Unfold.all
+elsewhere (inl within) = absurd (omega (within.0, within.1))
+elsewhere (inr within) = absurd (omega (within.0, within.1))
+
+copies : (copy : Prefetched)
+    → copy ∈ [ copy_of 0x1000 (0xEE # 8), copy_of 0x9000 (0xFF # 8) ]
+    → AgreesOnOwn (IsOwn image launch) contents (Prefetched-bytes copy)
+copies copy listed byte inside is_own = elim (first_or_later listed) [
+  | inl is_first ↦
+      let same : byte ≡ (0x1000, 0xEE # 8) =
+        only_byte 0x1000 (0xEE # 8) byte
+          (subst (λ it. byte ∈ Prefetched-bytes it) is_first inside) in
+      subst (λ it. it.1 ≡ Table.get contents it.0) (sym same) (sym is_right)
+  | inr later ↦ elim (first_or_later later) [
+    | inl is_second ↦
+        let same : byte ≡ (0x9000, 0xFF # 8) =
+          only_byte 0x9000 (0xFF # 8) byte
+            (subst (λ it. byte ∈ Prefetched-bytes it) is_second inside) in
+        absurd (elsewhere (subst (λ it. IsOwn image launch it.0) same is_own))
+    | inr none_left ↦ elim none_left [ ]
+  ]
+]

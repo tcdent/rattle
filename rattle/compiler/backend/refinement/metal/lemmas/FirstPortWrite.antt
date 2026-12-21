@@ -4,11 +4,10 @@
 -- instruction writes the byte to the port and nothing else shows, until the next one begins.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.metal.specs.Loaded use Trusts, HeldAlike
 from Rattle.metal.specs.Executable use metal, sends_none
 from Rattle.metal.specs.Lemmas.Aligned use entry_aligned
-from Rattle.metal.specs.Lemmas.EarlyReads use Trusts
 from Rattle.metal.specs.Lemmas.Fetching use IsCode, TreeLeadsTo
-from Rattle.metal.specs.Lemmas.Held use HeldAlike
 from Rattle.metal.specs.Lemmas.LongMode use is_long, is_paging
 from Rattle.metal.specs.Lemmas.Marks use marked_not_yet
 from Rattle.metal.specs.Lemmas.Parked use IsStopped, Walker
@@ -285,7 +284,6 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       Others cfg boot start.mem.contents (IsOwn image launch) IsEntry apart aligned start.processors
   others other differs =
       let stays = also.others_stay_stopped other differs in
-      let clean = loaded.starts_clean.processors other in
       record {
         stopped = stopped_of (Table.get start.processors other) (loaded.is_alone other differs);
         undisturbed = record {
@@ -293,10 +291,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           no_nmi = stays.none_is_forced.0;
           no_init = stays.none_is_forced.1;
           timer_is_silent = stays.timer_is_silent;
-          guest_timer_is_off = clean.virt.1;
+          guest_timer_is_off = (loaded.starts_clean.is_bare other).1;
         };
         not_started = stays.no_start_is_sent;
-        is_bare = clean.virt.0;
+        is_bare = (loaded.starts_clean.is_bare other).0;
         walker =
             by_cases (Table.get start.processors other).regs.cr0.pg
               (λ is_on.
@@ -304,7 +302,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                   λ address walk table gives reached.
                     IsEntry.read_by_other other differs is_on gives reached refl)
               λ off. Walker.unpaged off;
-        holds_tables = λ walk listed. elim (subst (λ all. walk ∈ all) clean.tlb listed) [ ];
+        holds_tables = loaded.starts_clean.look_ups other;
       }
 
   setting :
@@ -316,11 +314,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         IsEntry first.regs
   setting = record {
     is_supervisor = loaded.is_supervisor;
-    is_bare = (loaded.starts_clean.processors boot).virt.0;
+    is_bare = (loaded.starts_clean.is_bare boot).0;
     is_long = is_long first.regs loaded.is_supervisor.is_long_mode;
     is_paging =
         is_paging first.regs loaded.is_supervisor.is_long_mode
-          (loaded.starts_clean.processors boot).consistent;
+          loaded.starts_clean.is_consistent;
     maps_itself = λ address access is_own is_kernel is_plain.
         loaded.maps_itself address access is_own is_kernel is_plain;
     tables_in_memory = loaded.tables_in_memory;
@@ -333,32 +331,17 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     no_nmi = loaded.is_quiet.none_is_forced.0;
     no_init = loaded.is_quiet.none_is_forced.1;
     timer_is_silent = loaded.is_quiet.timer_is_silent;
-    guest_timer_is_off = (loaded.starts_clean.processors boot).virt.1;
+    guest_timer_is_off = (loaded.starts_clean.is_bare boot).1;
   }
 
   calm :
       IsCalm (cfg.cpu boot) (Config.isRam cfg) start.mem.contents (IsOwn image launch) IsEntry first
   calm = record {
     setting = setting;
-    holds_tables = λ walk listed.
-        elim (subst (λ all. walk ∈ all) (loaded.starts_clean.processors boot).tlb listed) [ ];
-    trusts =
-        subst (Trusts (IsOwn image launch) start.mem.contents)
-          (sym (loaded.starts_clean.processors boot).readAhead) tt;
+    holds_tables = loaded.starts_clean.look_ups boot setting.is_paging;
+    trusts = loaded.starts_clean.early_reads;
     undisturbed = undisturbed;
   }
-
-  empty_buffer : (agent : Agent (Fin n)) → Table.get start.mem.buffer agent ≡ []
-  unfolding Memory.initial
-  empty_buffer agent =
-      ap (λ memory. Table.get memory.buffer agent) loaded.starts_clean.mem
-      ∙ Table.get_const [] agent
-
-  no_copies : (agent : Agent (Fin n)) → Table.get start.mem.prefetched agent ≡ []
-  unfolding Memory.initial
-  no_copies agent =
-      ap (λ memory. Table.get memory.prefetched agent) loaded.starts_clean.mem
-      ∙ Table.get_const [] agent
 
   still :
       IsStill cfg boot start.mem.contents
@@ -366,14 +349,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         IsEntry apart aligned start.mem start.platform
   still = record {
     code = record {
-      nothing_buffered = empty_buffer (Agent.processor boot);
-      copies = λ copy listed.
-          elim (subst (λ all. copy ∈ all) (no_copies (Agent.processor boot)) listed) [ ];
+      nothing_buffered = loaded.starts_clean.nothing_buffered (Agent.processor boot);
+      copies = loaded.starts_clean.copies_of_code;
     };
     marked = marked_not_yet start.mem.contents;
-    drained = empty_buffer;
-    no_signal = loaded.starts_clean.inFlight;
-    no_shootdown = loaded.starts_clean.shootdowns;
+    drained = loaded.starts_clean.nothing_buffered;
+    no_signal = loaded.starts_clean.no_signal;
+    no_shootdown = loaded.starts_clean.no_shootdown;
   }
 
   -- The instruction moves only the instruction pointer.

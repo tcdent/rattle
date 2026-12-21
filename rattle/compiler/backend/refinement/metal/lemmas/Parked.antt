@@ -3,7 +3,8 @@
 -- A processor that is stopped and that nothing wakes. It still looks up addresses unasked, and may
 -- mark the entries that it reads, but it does nothing else that anyone can see.
 
-from Rattle.metal.specs.Lemmas.Held use Fills, HeldAlike, fill_alike
+from Rattle.metal.specs.Loaded use HeldAlike
+from Rattle.metal.specs.Lemmas.Held use Fills, fill_alike
 from Rattle.metal.specs.Lemmas.Lists use mem_of_parts
 from Rattle.metal.specs.Lemmas.Marks use MarkedFrom
 from Rattle.metal.specs.Lemmas.Quiet use IsUndisturbed
@@ -65,6 +66,11 @@ pub data Walker (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
           → IsEntry (Walk.entryAddress walk table address))
       → Walker cpu is_ram contents IsEntry registers
 
+-- What it has cached is what its tables give, if its paging is on. With paging off it uses none.
+abbrev pub Holds : CpuModel → (PAddr → Bool) → Contents → Paging → Tlb → Type 0
+Holds cpu is_ram contents registers cached =
+    registers.cr0.pg ≡ true → HeldAlike cpu registers is_ram contents cached
+
 pub record IsParked (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
     (IsEntry : PAddr → Type 0) (processor : Processor) : Type 0 where
   pub stopped : IsStopped processor.status
@@ -72,7 +78,7 @@ pub record IsParked (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Conte
   pub not_started : processor.apic.sipiVector ≡ none
   pub is_bare : processor.regs.virt ≡ Virt.initial
   pub walker : Walker cpu is_ram contents IsEntry (Regs-paging processor.regs)
-  pub holds_tables : HeldAlike cpu (Regs-paging processor.regs) is_ram contents processor.tlb
+  pub holds_tables : Holds cpu is_ram contents (Regs-paging processor.regs) processor.tlb
 
 if_off : {A : Type 0} (test : Bool) (yes no : A) → test ≡ false → (if test then yes else no) ≡ no
 if_off false _ _ _ = refl
@@ -152,7 +158,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
 
   mod _ {processor : Processor} (parked : Parked processor) where
     with_cache : (mmu : Mmu)
-        → HeldAlike cpu (Regs-paging processor.regs) is_ram contents mmu.tlb
+        → Holds cpu is_ram contents (Regs-paging processor.regs) mmu.tlb
         → Parked (record processor { mmu = mmu })
     with_cache mmu held = record {
       stopped = parked.stopped;
@@ -200,7 +206,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
     walks_on : {event : MemEvent} {after : Mmu}
         → Mmu.Fill profile cpu (Regs-paging processor.regs) processor.mmu event after
         → Shows now event
-        → HeldAlike cpu (Regs-paging processor.regs) is_ram contents after.tlb
+        → Holds cpu is_ram contents (Regs-paging processor.regs) after.tlb
           × Leaves IsEntry now event
     walks_on (Mmu.Fill.guest _ inside) _ = absurd (cc (inside, outside_guest))
     walks_on (Mmu.Fill.host {t = after} fill _) shows = elim parked.walker [
@@ -208,8 +214,8 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
       | Walker.long is_long is_paging in_memory reads_entries ↦
           let (held, fills) =
             fill_alike cpu (Regs-paging processor.regs) is_long is_paging is_ram contents IsEntry
-              now marked in_memory reads_entries parked.holds_tables fill shows in
-          (held, leaves_of is_long is_paging in_memory reads_entries fills)
+              now marked in_memory reads_entries (parked.holds_tables is_paging) fill shows in
+          (λ _. held, leaves_of is_long is_paging in_memory reads_entries fills)
     ]
 
     not_running :
@@ -227,12 +233,12 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
 
     forgets : {after : Mmu}
         → Mmu.Evict processor.mmu after
-        → HeldAlike cpu (Regs-paging processor.regs) is_ram contents after.tlb
-    forgets (Mmu.Evict.host first rest walk split) other listed =
-        parked.holds_tables other
+        → Holds cpu is_ram contents (Regs-paging processor.regs) after.tlb
+    forgets (Mmu.Evict.host first rest walk split) is_on other listed =
+        parked.holds_tables is_on other
           (subst (λ all. other ∈ all) (sym split) (mem_of_parts first listed))
-    forgets (Mmu.Evict.linear _ _) other listed = parked.holds_tables other listed
-    forgets (Mmu.Evict.nested _ _) other listed = parked.holds_tables other listed
+    forgets (Mmu.Evict.linear _ _) is_on other listed = parked.holds_tables is_on other listed
+    forgets (Mmu.Evict.nested _ _) is_on other listed = parked.holds_tables is_on other listed
 
     -- Whatever step it takes, it stays as it is, and at most marks an entry.
     pub parked_steps : {event : ProcessorEvent} {after : Processor}

@@ -6,7 +6,8 @@
 
 from Prim.Native.Nat use suc, zero, ℕ
 from Rattle.metal.specs.Lemmas.Lists use first_or_later, mem_of_mapped
-from Rattle.metal.specs.Lemmas.OwnCode use AgreesOnOwn, values_of
+from Rattle.metal.specs.Lemmas.OwnCode use values_of
+from Rattle.metal.specs.Loaded use AgreesOnOwn, IsTrusty, Trusts
 from X86.Base.Address use ByteUpdate, Bytes, Bytes-loc, Contents, Loc, PAddr
 from X86.Base.Bits use Bits, Byte
 use X86.Base.Table
@@ -93,28 +94,18 @@ reversed_listed (first ∷ items) rest item (inr listed) =
 -- ## What was read early
 
 mod _ (IsOwn : PAddr → Type 0) where
-  pub record IsTrusty (contents : Contents) (ahead : ReadAhead) : Type 0 where
-    -- What was read of the image is what memory holds.
-    pub reads : (early : EarlyRead) → early ∈ ahead.reads → AgreesOnOwn IsOwn contents early.bytes
-    -- No mark was set in a byte of the image.
-    pub marked : (update : ByteUpdate) → update ∈ ahead.marked → IsOwn update.addr → ⊥
-
-  abbrev pub Trusts : Contents → Option ReadAhead → Type 0
-  Trusts _ none = Unit
-  Trusts contents (some ahead) = IsTrusty contents ahead
-
-  mod _ {contents : Contents} {ahead : ReadAhead} (trusty : IsTrusty contents ahead) where
+  mod _ {contents : Contents} {ahead : ReadAhead} (trusty : IsTrusty IsOwn contents ahead) where
     -- Memory may change anywhere but in the image.
     pub trusty_after : {now : Contents}
         → ((place : PAddr) → IsOwn place → Table.get now place ≡ Table.get contents place)
-        → IsTrusty now ahead
+        → IsTrusty IsOwn now ahead
     trusty_after same = record {
       reads = λ early listed byte inside is_own.
           trusty.reads early listed byte inside is_own ∙ sym (same byte.0 is_own);
       marked = trusty.marked;
     }
 
-    pub trusty_pop : IsTrusty contents (ReadAhead.pop ahead)
+    pub trusty_pop : IsTrusty IsOwn contents (ReadAhead.pop ahead)
     unfolding ReadAhead.pop
     trusty_pop = record {
       reads = λ early listed. trusty.reads early (mem_of_drop 1 ahead.reads listed);
@@ -127,7 +118,7 @@ mod _ (IsOwn : PAddr → Type 0) where
             → (update : ByteUpdate) → update ∈ changes
             → IsOwn update.addr
             → ⊥)
-        → IsTrusty contents (ReadAhead.note ahead event)
+        → IsTrusty IsOwn contents (ReadAhead.note ahead event)
     unfolding ReadAhead.note
     trusty_note (MemEvent.walkUpdate changes) apart = record {
       reads = trusty.reads;
@@ -164,7 +155,7 @@ mod _ (IsOwn : PAddr → Type 0) where
 
     pub trusty_push : (early : EarlyRead) (missed : ℕ)
         → AgreesOnOwn IsOwn contents early.bytes
-        → IsTrusty contents (ReadAhead.push ahead early missed)
+        → IsTrusty IsOwn contents (ReadAhead.push ahead early missed)
     unfolding ReadAhead.push
     trusty_push early missed agrees = record {
       reads = λ other listed. elim (mem_of_joined ahead.reads _ listed) [
@@ -248,8 +239,8 @@ mod _ (IsOwn : PAddr → Type 0) where
   -- ## Steps that read ahead
 
   trusty_see : (contents : Contents) (place : PAddr) (value : PageEntry) (found : Option ReadAhead)
-      → Trusts contents found
-      → IsTrusty contents (ReadAhead.see place value found)
+      → Trusts IsOwn contents found
+      → IsTrusty IsOwn contents (ReadAhead.see place value found)
   unfolding ReadAhead.see
   trusty_see contents place value none _ = record {
     reads = λ _ listed. elim listed [ ];
@@ -265,8 +256,8 @@ mod _ (IsOwn : PAddr → Type 0) where
   pub trusty_translate :
       (contents : Contents) (found : Option ReadAhead) (registers : Paging) (marks : Bool)
       (address : Bits 64) (access : Access)
-      → Trusts contents found
-      → Trusts contents (
+      → Trusts IsOwn contents found
+      → Trusts IsOwn contents (
           Option.bind found
             λ ahead. ReadAhead.after ahead registers marks (Req.translate address access))
   unfolding ReadAhead.after ReadAhead.EarlyRead-claim
@@ -306,15 +297,15 @@ mod _ (IsOwn : PAddr → Type 0) where
     pub trusty_step :
         {found : Option ReadAhead} {event : MemEvent} {after : Mmu} {ahead : ReadAhead}
         → ReadAhead.Step profile cpu is_ram registers address access cached found event after ahead
-        → Trusts contents found
+        → Trusts IsOwn contents found
         → ShowsAhead contents event
-        → IsTrusty contents ahead
+        → IsTrusty IsOwn contents ahead
     trusty_step {found} (ReadAhead.Step.watch place level entry _) trusts _ =
         trusty_see contents place _ found trusts
     trusty_step (ReadAhead.Step.fill ahead event _ watching _) trusts shows =
-        trusty_note (subst (Trusts contents) watching trusts) event shows.marks
+        trusty_note (subst (Trusts IsOwn contents) watching trusts) event shows.marks
     trusty_step (ReadAhead.Step.dirty ahead event _ watching _) trusts shows =
-        trusty_note (subst (Trusts contents) watching trusts) event shows.marks
+        trusty_note (subst (Trusts IsOwn contents) watching trusts) event shows.marks
     trusty_step (ReadAhead.Step.read ahead _ _ place values missed code watching _ _) trusts shows =
-        trusty_push (subst (Trusts contents) watching trusts) _ missed
+        trusty_push (subst (Trusts IsOwn contents) watching trusts) _ missed
           (shown_ahead (ReadAhead.Bytes-from place values) code shows)
