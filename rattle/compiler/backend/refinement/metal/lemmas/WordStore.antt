@@ -1,0 +1,263 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `mov [address], register` asks of the machine in ring 0, for an aligned word: one look-up
+-- and one store. `RattleX86Instructions.Proofs.Atomicity` has the same for a user's thread.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal.specs.Lemmas.Fetching use
+    IsCode, LeadsTo, LeadsTo-Yields, LeadsTo-bind, LeadsTo-instructionCycle, LeadsTo-lift,
+    TreeLeadsTo, TreeLeadsTo-bind, TreeLeadsTo-then, TreeLeadsTo-trans, TreeLeadsTo-translate,
+    Yields-linearAligned, arrives
+from Rattle.metal.specs.Lemmas.Supervisor use
+    IsSupervisorState-after_fetch, Yields-programAccess, supervisor_access
+from Rattle.metal.specs.Loaded use IsSupervisorState
+from RattleLemmas.Proofs.Tests use eqb_of_eq, leb_of_le
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.User use IsFlat
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Instructions.Operands use offset_of
+from RattleX86Instructions.Proofs.Addresses use Yields-effectiveAddress
+from RattleX86Words.Proofs.Lists use length-range'
+from X86.Base.Address use Bytes, Contents, Loc, Loc-place, PAddr
+from X86.Base.Bits use Bits, Byte, toNat, zext
+from X86.Base.Size use Size, bits, bytes
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Cycle use singleStep
+from X86.Init use List, false, none, refl, ◌>>>◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+use X86.Insn.General.Move as Moves
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+from X86.Insn.ReadWrite use
+    RegImm-read, RegMem-write, TwoOperands-left, TwoOperands-readRight, locateMem, readGpr, readReg,
+    writeMem
+from X86.Insn.StepTrap use Instr-stepTrap
+from X86.Isa use x86Isa
+from X86.Machine.Memory use StoreKind
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Bare use x86Isa_plain
+use X86.Sem.Access
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity
+from X86.Sem.Registers use gpr
+use X86.Sem.Sem
+from X86.Sem.Sem use pure, ◌>>=◌, ◌>>◌
+from X86.State.Mode use Regs-awaitsEndbranch
+from X86.State.Regs use Gpr, Regs
+from X86.State.Translation use Access-isShadow, AccessKind
+from X86.Std.List use headD, length, range'
+from X86.Syntax.General use Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Address, Reg, RegImm, TwoOperands
+from std.Bool use and-false
+from std.Path use subst, subst⁻¹
+
+-- The bytes of a word stay within an aligned eight.
+stays_within : (size : Size) (first : ℕ) → first % bytes size ≡ 0 → first % 8 + bytes size ≤ 8
+unfolding bytes
+stays_within Size.b64 _ is_aligned = omega
+stays_within _ _ is_aligned = omega
+
+pub not_empty : (size : Size) → 0 < bytes size
+unfolding bytes
+not_empty Size.b8 = omega
+not_empty Size.b16 = omega
+not_empty Size.b32 = omega
+not_empty Size.b64 = omega
+
+-- The bytes of a value, each at its place.
+abbrev pub word_at : (first : ℕ) (size : Size) → Bits (bits size) → Bytes
+word_at first size value = Loc-place (range' first (bytes size)) (value >>> 0)
+
+mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env} {regs : Regs}
+    (is_supervisor : IsSupervisorState regs) {size : Size} (address : Address)
+    (is_flat : IsFlat address.seg) (is_aligned : toNat (offset_of address regs) % bytes size ≡ 0)
+    (is_low : toNat (offset_of address regs) + bytes size ≤ 2 ^ 47) where
+  abbrev pub first : ℕ
+  first = toNat (offset_of address regs)
+
+  abbrev pub places : Loc
+  places = range' first (bytes size)
+
+  -- It lies in one page and one cache line, so it is translated once.
+  pub LeadsTo-locateMem : (kind : AccessKind)
+      → Access-isShadow (supervisor_access regs kind) ≡ false
+      → IsOwn first
+      → LeadsTo IsFetched IsOwn memory context
+          (locateMem address (bytes size) kind)
+          regs
+          (pure places)
+          regs
+  unfolding locateMem Access.locate Physical.locate Physical.locateLines Physical.locateInPage
+  LeadsTo-locateMem kind is_plain is_own =
+      let offset = offset_of address regs in
+      let some_bytes = not_empty size in
+      let within = stays_within size first is_aligned in
+      let one_page = eqb_of_eq (min (bytes size) (4096 - first % 4096)) (bytes size) omega in
+      let one_line = leb_of_le (bytes size) (64 - first % 64) omega in
+      LeadsTo-Yields (Yields-effectiveAddress address) (
+        LeadsTo-Yields (Yields-linearAligned is_supervisor is_flat offset (bytes size) kind omega) (
+          LeadsTo-Yields (Yields-programAccess is_supervisor kind) (
+            LeadsTo-lift (
+              rw (one_page, one_line)
+                (TreeLeadsTo-bind (TreeLeadsTo-translate regs offset kind is_plain is_own)
+                  (arrives refl))))))
+
+  never_tears : (cpu : CpuModel)
+      → Physical.tearing cpu Atomicity.ordinary (headD places 0) (length places) ≡ none
+  unfolding Physical.tearing Physical.within
+  never_tears cpu = rw (length-range', starts_there (bytes size) (not_empty size),
+      leb_of_le _ 8 (stays_within size first is_aligned))
+    where
+      starts_there : (count : ℕ) → 0 < count → headD (range' first count) 0 ≡ first
+      starts_there zero nothing = elim nothing [ ]
+      starts_there (suc _) _ = refl
+
+  -- The word is stored in one piece, once.
+  pub LeadsTo-writeMem : (value : Bits (bits size))
+      → IsOwn first
+      → LeadsTo IsFetched IsOwn memory context
+          (writeMem size address value)
+          regs
+          (Sem.ask (Req.store StoreKind.plain (word_at first size value)))
+          regs
+  unfolding Access.store Access.storeAs Physical.store Physical.split Physical.tears
+      Physical.storePieces Physical.storePiece Physical.mayRepeat Prog.forM ◌>>=◌ pure Sem.cpu
+      Sem.lift Sem.ask Prog.bind Prog.request Access-isShadow
+  LeadsTo-writeMem value is_own =
+      LeadsTo-bind (LeadsTo-locateMem AccessKind.write refl is_own)
+        (record { out = arrives (rw (never_tears context.cpu, and-false) refl) })
+
+-- ## The instruction
+
+abbrev pub mov_to_memory : Size → Address → Gpr → Instr
+mov_to_memory size address register =
+    Instr.move (Move.mov size (TwoOperands.mem address (RegImm.reg (Reg.low register))))
+
+abbrev pub value_of : Regs → (size : Size) → Gpr → Bits (bits size)
+value_of regs size register = zext (bits size) (Table.get regs.gpr register)
+
+mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env} {regs : Regs}
+    (is_supervisor : IsSupervisorState regs) (size : Size) (address : Address) (register : Gpr)
+    (is_flat : IsFlat address.seg) (is_aligned : toNat (offset_of address regs) % bytes size ≡ 0)
+    (is_low : toNat (offset_of address regs) + bytes size ≤ 2 ^ 47)
+    (is_own : IsOwn (toNat (offset_of address regs))) where
+  abbrev store_request : Req
+  store_request =
+      Req.store StoreKind.plain
+        (word_at (toNat (offset_of address regs)) size (value_of regs size register))
+
+  LeadsTo-dispatch :
+      LeadsTo IsFetched IsOwn memory context
+        (dispatch (mov_to_memory size address register))
+        regs
+        (Sem.ask store_request)
+        regs
+  unfolding dispatch exec Instr-unit ExecUnit.enter Moves.run TwoOperands-left TwoOperands-readRight
+      RegImm-read RegMem-write readReg readGpr gpr ◌>>=◌ pure Sem.regs Prog.bind
+  LeadsTo-dispatch = record {
+    out =
+        (LeadsTo-writeMem {context = context} is_supervisor address is_flat is_aligned is_low
+          (value_of regs size register) is_own).out;
+  }
+
+-- ## The whole cycle
+
+-- It stores the word, and ends with these registers.
+abbrev pub store_tree : {A : Type 0} → Bytes → Prog A → Prog A
+store_tree bytes rest = Prog.ask (Req.store StoreKind.plain bytes) λ _. rest
+
+mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env} {regs : Regs}
+    (is_supervisor : IsSupervisorState regs) (size : Size) (address : Address) (register : Gpr)
+    (is_flat : IsFlat address.seg) (is_aligned : toNat (offset_of address regs) % bytes size ≡ 0)
+    (is_low : toNat (offset_of address regs) + bytes size ≤ 2 ^ 47)
+    (is_own : IsOwn (toNat (offset_of address regs)))
+    (not_awaited : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) where
+  abbrev moving : Instr
+  moving = mov_to_memory size address register
+
+  steps_over :
+      (do run moving; singleStep moving context.start) context regs
+      ≡ Prog.bind
+          (dispatch moving context regs)
+          λ result. singleStep moving context.start context result.1
+  unfolding run isBranchTarget checkEndbranch ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure
+      Prog.bind
+  steps_over = simp not_awaited
+
+  ends : singleStep moving context.start context regs ≡ Prog.ret (tt, regs)
+  unfolding singleStep Instr-stepTrap ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure Prog.bind
+  ends = simp (no_step, is_supervisor.no_single_step)
+
+  store_asks :
+      TreeLeadsTo IsFetched IsOwn memory
+        (store_tree
+          (word_at (toNat (offset_of address regs)) size (value_of regs size register))
+          (Prog.ret (tt, regs)))
+        ((do run moving; singleStep moving context.start) context regs)
+  unfolding Sem.ask Sem.lift Prog.bind Prog.request
+  store_asks = rw steps_over (
+      subst
+        (λ rest.
+          TreeLeadsTo IsFetched IsOwn memory
+            (store_tree
+              (word_at (toNat (offset_of address regs)) size (value_of regs size register)) rest)
+            (Prog.bind (dispatch moving context regs)
+              λ result. singleStep moving context.start context result.1))
+        ends
+        (TreeLeadsTo-then (λ result. singleStep moving context.start context result.1)
+          (LeadsTo-dispatch {context = context} is_supervisor size address register is_flat
+            is_aligned is_low is_own).out))
+
+-- The word that the instruction stores, by the registers once it is fetched.
+abbrev pub word_of : (size : Size) (address : Address) (register : Gpr) → Regs → Bytes
+word_of size address register regs =
+    word_at (toNat (offset_of address regs)) size (value_of regs size register)
+
+mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
+    (low_code : (place : PAddr) → IsFetched place → place + 1 < 2 ^ 47)
+    (fetched_is_own : (place : PAddr) → IsFetched place → IsOwn place) (cpu : CpuModel)
+    {regs : Regs} (is_supervisor : IsSupervisorState regs) (code : List Byte) (size : Size)
+    (address : Address) (register : Gpr)
+    (decodes : Decodes cpu code (mov_to_memory size address register))
+    (is_code : IsCode IsFetched memory (toNat regs.rip) code) (is_flat : IsFlat address.seg)
+    -- The address may depend on where the instruction ends.
+    (is_word : (next : Bits 64)
+      → toNat next ≡ toNat regs.rip + length code
+      → let first = toNat (offset_of address (after_fetch regs next)) in
+        (first % bytes size ≡ 0) × (first + bytes size ≤ 2 ^ 47) × IsOwn first) where
+  not_awaited : Regs-awaitsEndbranch regs ≡ false
+  unfolding Regs-awaitsEndbranch
+  not_awaited = rw is_supervisor.no_branch_tracking
+
+  -- A processor in ring 0 that is at a `mov [address], register` fetches it, stores the word, and
+  -- leaves its registers as they were but for the instruction pointer.
+  pub store_cycle :
+      (next : Bits 64) × (toNat next ≡ toNat regs.rip + length code)
+      × TreeLeadsTo IsFetched IsOwn memory
+          (store_tree
+            (word_of size address register (after_fetch regs next))
+            (Prog.ret (after_fetch regs next)))
+          (x86Isa cpu regs EntryPoint.instruction)
+  unfolding Sem.run Prog.bind
+  store_cycle =
+      let context : Sem.Env = record { cpu = cpu; start = regs } in
+      let (next, ends, fetched) =
+        LeadsTo-instructionCycle {context = context} low_code fetched_is_own code is_supervisor
+          is_code decodes in
+      let (is_aligned, is_low, is_own) = is_word next ends in
+      let runs =
+        store_asks {memory = memory} {context = context}
+          (IsSupervisorState-after_fetch is_supervisor next) size address register is_flat
+          is_aligned is_low is_own not_awaited is_supervisor.no_single_step in
+      let whole =
+        TreeLeadsTo-then (λ result. Prog.ret result.1) (TreeLeadsTo-trans runs fetched.out) in
+      (next, ends,
+        subst⁻¹ (TreeLeadsTo IsFetched IsOwn memory _)
+          (x86Isa_plain regs is_supervisor.runs_plainly cpu) whole)

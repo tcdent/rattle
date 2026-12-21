@@ -105,10 +105,11 @@ out_asks is_supervisor no_tracking no_step still_off =
 
 -- ## The whole cycle
 
-mod _ {IsOwn : PAddr → Type 0} {memory : Contents}
-    (is_low : (address : PAddr) → IsOwn address → address + 1 < 2 ^ 47) (cpu : CpuModel)
+mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
+    (is_low : (address : PAddr) → IsFetched address → address + 1 < 2 ^ 47)
+    (fetched_is_own : (address : PAddr) → IsFetched address → IsOwn address) (cpu : CpuModel)
     {regs : Regs} (is_supervisor : IsSupervisorState regs)
-    (is_code : IsCode IsOwn memory (toNat regs.rip) [ 0xEE # 8 ]) where
+    (is_code : IsCode IsFetched memory (toNat regs.rip) [ 0xEE # 8 ]) where
   not_awaited : Regs-awaitsEndbranch regs ≡ false
   unfolding Regs-awaitsEndbranch
   not_awaited = rw is_supervisor.no_branch_tracking
@@ -117,22 +118,22 @@ mod _ {IsOwn : PAddr → Type 0} {memory : Contents}
   -- leaves its registers as they were but for the instruction pointer.
   pub out_cycle :
       (next : Bits 64) × (toNat next ≡ toNat regs.rip + 1)
-      × TreeLeadsTo IsOwn memory
+      × TreeLeadsTo IsFetched IsOwn memory
           (out_tree (after_fetch regs next) (Prog.ret (after_fetch regs next)))
           (x86Isa cpu regs EntryPoint.instruction)
   unfolding Sem.run Prog.bind
   out_cycle =
       let context : Sem.Env = record { cpu = cpu; start = regs } in
       let (next, ends, fetched) =
-        LeadsTo-instructionCycle {context = context} is_low [ 0xEE # 8 ] is_supervisor is_code
-          (out_decodes cpu) in
+        LeadsTo-instructionCycle {context = context} is_low fetched_is_own [ 0xEE # 8 ]
+          is_supervisor is_code (out_decodes cpu) in
       let runs =
         out_asks {context = context} (IsSupervisorState-after_fetch is_supervisor next) not_awaited
           is_supervisor.no_single_step is_supervisor.no_single_step in
       let whole =
         TreeLeadsTo-then (λ result. Prog.ret result.1)
-          (subst (λ rest. TreeLeadsTo IsOwn memory rest (instructionCycle context regs)) runs
-            fetched.out) in
+          (subst (λ rest. TreeLeadsTo IsFetched IsOwn memory rest (instructionCycle context regs))
+            runs fetched.out) in
       (next, ends,
-        subst⁻¹ (TreeLeadsTo IsOwn memory _) (x86Isa_plain regs is_supervisor.runs_plainly cpu)
-          whole)
+        subst⁻¹ (TreeLeadsTo IsFetched IsOwn memory _)
+          (x86Isa_plain regs is_supervisor.runs_plainly cpu) whole)
