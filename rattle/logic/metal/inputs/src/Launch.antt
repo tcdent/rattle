@@ -1,0 +1,94 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program's launch value: one read-only static, of the type that the program's `main` names.
+
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Expressions use scalar_value
+from RattleGuarantees.Verified use Loader
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use bind, repeat
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, function_constant, next_constant,
+    no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use Declarations, instantiate
+from RattleLanguage.Value use Value, Values, aggregate, next_value, no_values, to_values
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub launch_value_id : StaticId
+launch_value_id = 2010
+
+-- Another image made the value, where a function, a table or a static of this one means nothing.
+abbrev mutual
+  pub holds_no_pointer : Constant → Bool
+  holds_no_pointer (scalar_constant _ _) = true
+  holds_no_pointer (aggregate_constant _ _ fields) = hold_no_pointer fields
+  holds_no_pointer (repeat_constant _ _ element) = holds_no_pointer element
+  holds_no_pointer (function_constant _ _) = false
+  holds_no_pointer (table_constant _) = false
+  holds_no_pointer (static_constant _ _) = false
+
+  pub hold_no_pointer : Constants → Bool
+  hold_no_pointer no_constants = true
+  hold_no_pointer (next_constant first rest) = holds_no_pointer first && hold_no_pointer rest
+
+abbrev pub launch_static : Ty → Constant → Static
+launch_static launch value = record {
+  id = launch_value_id;
+  terms = [];
+  type = launch;
+  initial = value;
+  writable = false;
+}
+
+-- What the start makes of a constant that holds no pointer. It is `value_of_constant`, in
+-- `semantics/machine/src/Statics.antt`, without the cases that need a placement.
+mod _ (context : Context) where
+  abbrev mutual
+    pub plain_value : Constant → Option Value
+    plain_value (scalar_constant ty bits) = scalar_value context ty bits
+    plain_value (aggregate_constant ty variant constants) =
+        bind (concrete context ty)
+          λ own. bind (plain_values constants) λ fields. some (aggregate own variant fields)
+    plain_value (repeat_constant ty count element) = bind (concrete context ty) λ own.
+        bind (plain_value element) λ value. some (aggregate own 0 (to_values (repeat count value)))
+    plain_value (function_constant _ _) = none
+    plain_value (table_constant _) = none
+    plain_value (static_constant _ _) = none
+
+    pub plain_values : Constants → Option Values
+    plain_values no_constants = some no_values
+    plain_values (next_constant first rest) =
+        bind (plain_value first)
+          λ value. bind (plain_values rest) λ values. some (next_value value values)
+
+-- The start can lay the value out at the type: it has a value there, which has bytes.
+abbrev pub lays_out : Declarations → Ty → Constant → Bool
+lays_out declarations launch value =
+    elim (instantiate declarations (record { parameter_count = 0; terms = [] }) []) [
+      | some environment ↦
+          let context : Context = record {
+            declarations = declarations;
+            environment = environment;
+          } in
+          elim (plain_value context value) [ some it ↦ has_type context it launch | none ↦ false ]
+      | none ↦ false
+    ]
+
+-- Metal's loader gives a program one read-only static. Its type is the launch type that the program's
+-- `main` names. Its first value may be any constant that holds no pointer, that MIR's start can lay out
+-- at that type, and that keeps the type's invariant. The program's claim is stated for each such value.
+-- The memory that the program may claim is what the launch type says of that value.
+--
+-- `Keeps` is that invariant, and `usable_of` says which memory. Both are read from the type.
+abbrev pub typed_loader :
+    Declarations
+    → (launch : Ty) (Keeps : Constant → Type 0) (usable_of : Constant → List Range)
+    → Loader ((value : Constant) × Keeps value)
+typed_loader declarations launch Keeps usable_of = record {
+  may_give = λ input. holds_no_pointer input.0 && lays_out declarations launch input.0;
+  statics = λ input. [ launch_static launch input.0 ];
+  exports = [ launch_value_id ];
+  usable = λ input. usable_of input.0;
+}
