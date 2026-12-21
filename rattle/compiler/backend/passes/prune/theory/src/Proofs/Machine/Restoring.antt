@@ -6,34 +6,35 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
 from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, is_inside, overlap, range
 from RattleLanguage.MemoryOp use
-    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
-    free_thread_local, load, map_pages, store, unmap_pages
+    MemoryAnswer, MemoryOp, adopt, allocate_stack, claim, expose, find_exposed, find_static,
+    free_stack, free_thread_local, load, map_pages, release, store, unmap_pages
 from RattleLanguage.Options use all, any
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance, uninit
 from RattleMemory.Memory use
     Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, cast_pointer,
-    deallocate, exposes, find_block, has_address, holds_static, is_clear_of, is_outside, is_pages,
-    is_stack, is_thread_local, is_usable, load_bytes, mark_exposed, new_block, pages,
-    perform_memory, pointer_into,
-    stack, store_bytes, thread_local, unmap, write_block
+    claim_range, deallocate, exposes, find_block, granted, has_address, holds_static, is_clear_of,
+    is_granted, is_memory, is_outside, is_pages, is_stack, is_thread_local, is_usable,
+    is_usable_at, load_bytes, mark_exposed, new_block, pages, perform_memory, pointer_into,
+    release_range, set_aside, stack, store_bytes, thread_local, unmap, usable, write_block
 from RattleMemory.Proofs.Memory use is_clear
 from RattleMemory.Result use Result, assume, done, require, required, ◌>>=◌, ◌>>◌
 from RattleMemory.ThreadLocals use is_copy_of, own_copy
 from RattlePruning.Proofs.Live use
     Clear, ClearMemoryOp, IfSome, LiveMemory, Scene, Visible, hidden, restored
 from RattlePruning.Proofs.Machine.Hidden use
-    finds_same, holds_another, is_no_copy, is_unexposed, named_is_visible, restores_more,
+    Misses, finds_same, holds_another, is_no_copy, is_unexposed, named_is_visible, restores_more,
     restores_set, same_block, same_length
-from RattlePruning.Proofs.Machine.Memory use Accessed, access_is_live, misses, next_is_visible
+from RattlePruning.Proofs.Machine.Memory use
+    Accessed, access_is_live, misses, next_is_visible, usable_is_live
 from RattlePruning.Proofs.Machine.Results use
     Follows, anyway, follows_after, follows_any, follows_assumed, follows_either, follows_with
 from RattlePruning.Proofs.Options use if_found
 from native.Bool use all_below, all_below_of_forall, eqb, ltb
 from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
-from std.List use [], ◌++◌, ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -63,7 +64,71 @@ passes_at test (first ∷ _) zero block passes found =
 passes_at test (_ ∷ rest) (suc id) block passes found =
     passes_at test rest id block (grind_qf only passes) found
 
+follows_required : {B : Type 0} (g : B → B) (new old : Bool) (next other : Result B)
+    → old ≡ new
+    → (new ≡ true → Follows g next other)
+    → Follows g (require new >> next) (require old >> other)
+follows_required g true old next other same rest =
+    subst (λ it. Follows g next (require it >> other)) (sym same) (rest refl)
+follows_required g false old next other same _ = ap (λ it. require it >> other) same
+
+both_ways : (a b : Bool) → (a ≡ true → b ≡ true) → (b ≡ true → a ≡ true) → a ≡ b
+both_ways true true _ _ = refl
+both_ways false false _ _ = refl
+both_ways true false there _ = sym (there refl)
+both_ways false true _ back = back refl
+
+and_more : (m a b : Bool) → (a ≡ true → b ≡ true) → (m && a) ≡ true → (m && b) ≡ true
+and_more true _ _ more both = more both
+and_more false _ _ _ never = absurd (false≢true never)
+
+any_found : (test : Block → Bool) (memory : Memory)
+    → any test memory ≡ true
+    → (id : BlockId) × (block : Block) × (get_elem? memory id ≡ some block) × (test block ≡ true)
+any_found test [] never = absurd (false≢true never)
+any_found test (first ∷ rest) found = by_test (test first) refl found (any_found test rest)
+  where
+    by_test : (passes : Bool)
+        → test first ≡ passes
+        → (passes || any test rest) ≡ true
+        → (any test rest ≡ true
+            → (id : BlockId) × (block : Block) × (get_elem? rest id ≡ some block)
+              × (test block ≡ true))
+        → (id : BlockId) × (block : Block) × (get_elem? (first ∷ rest) id ≡ some block)
+          × (test block ≡ true)
+    by_test true is _ _ = (0, first, refl, is)
+    by_test false _ later next = let (id, block, has, passes) = next later in (suc id, block, has, passes)
+
+all_from : (test : Block → Bool) (memory : Memory)
+    → ((id : BlockId) (block : Block) → get_elem? memory id ≡ some block → test block ≡ true)
+    → all test memory ≡ true
+all_from _ [] _ = refl
+all_from test (first ∷ rest) each =
+    λ i. each 0 first refl i && all_from test rest (λ id. each (suc id)) i
+
+abbrev aside_block : Range → Block
+aside_block r = record (new_block usable r λ _. uninit) { live = false }
+
 mod _ (scene : Scene) where
+  -- A test that fails of every hidden block finds as much in the old memory.
+  anys_same : (test : Block → Bool) (first : BlockId) (memory : Memory)
+      → Misses scene test first memory
+      → any test (restored scene first memory) ≡ any test memory
+  anys_same _ _ [] _ = refl
+  anys_same test first (block ∷ rest) misses =
+      by_test (hidden scene first) refl misses.0 (anys_same test (first + 1) rest misses.1)
+    where
+      by_test : (is : Bool)
+          → hidden scene first ≡ is
+          → (hidden scene first ≡ true
+              → (test block ≡ false) × (test (scene.attic.was first) ≡ false))
+          → any test (restored scene (first + 1) rest) ≡ any test rest
+          → (test (cond is (scene.attic.was first) block)
+              || any test (restored scene (first + 1) rest))
+            ≡ (test block || any test rest)
+      by_test false _ _ later = ap (λ t. test block || t) later
+      by_test true is fails later = let (now, was) = fails is in grind_qf only (now, was, later)
+
   all_pass : (test : Block → Bool)
       → ((id : BlockId) → hidden scene id ≡ true → test (scene.attic.was id) ≡ true)
       → (first : BlockId) (memory : Memory) → all test memory ≡ true
@@ -218,6 +283,64 @@ mod _ (scene : Scene) where
             ap (λ (kind : BlockKind). not (is_usable kind && overlap (scene.attic.was id).addresses new))
               (live.stored id is).was.is_static
 
+    release_follows : (pointer : Pointer) (size : ℕ)
+        → Clear scene pointer
+        → Follows restore
+            (release_range memory pointer size)
+            (release_range (restore memory) pointer size)
+    release_follows pointer size at =
+        follows_with restore (Accessed scene memory live) (access memory pointer size) _ _ _
+          (same_access pointer size at) (access_is_live scene memory live pointer size at)
+          λ found it.
+            follows_any restore (require (is_granted found.1.kind && ltb 0 size)) _ _
+              λ _. sets_too memory found.0 _ it.1
+
+    -- Where usable memory is, the hole has no byte, so what is clear of the old blocks is clear.
+    now_clear : (r : Range)
+        → any (is_usable_at r) memory ≡ true
+        → all (is_clear_of r) (restore memory) ≡ true
+        → all (is_clear_of r) memory ≡ true
+    now_clear r is_usable_there old_clear =
+        let (other, under, has, is_under) =
+          any_found (is_usable_at r) memory is_usable_there in
+        all_from (is_clear_of r) memory λ id block found.
+          one other under has is_under id block found (hidden scene id) refl
+      where
+        one : (other : BlockId) (under : Block)
+            → get_elem? memory other ≡ some under
+            → is_usable_at r under ≡ true
+            → (id : BlockId) (block : Block) → get_elem? memory id ≡ some block
+            → (is : Bool) → hidden scene id ≡ is
+            → is_clear_of r block ≡ true
+        one _ _ _ _ id block found false visible =
+            passes_at (is_clear_of r) (restore memory) id block old_clear
+              (same_at memory id visible ∙ found)
+        one other under has is_under id block found true is =
+            let same : scene.attic.now id ≡ block =
+              some-injective _ _ (sym (live.stored id is).found ∙ found) in
+            subst (λ (b : Block). is_clear_of r b ≡ true) same (
+              clear_if r (scene.attic.now id) λ address within.
+                (live.stored id is).apart other under address has (grind_qf only is_under)
+                  (grind only (is_under, within)))
+
+    claim_follows : (r : Range)
+        → Follows beside (claim_range r memory) (claim_range r (restore memory))
+    claim_follows r =
+        let new = new_block granted r λ _. uninit in
+        follows_required beside (ltb 0 r.size && any (is_usable_at r) memory)
+          (ltb 0 r.size && any (is_usable_at r) (restore memory)) _ _
+          (ap (λ t. ltb 0 r.size && t)
+            (anys_same (is_usable_at r) 0 memory
+              (misses scene memory live (is_usable_at r) λ block unseen.
+                ap (λ (kind : BlockKind). is_usable kind && is_inside r block.addresses)
+                  unseen.is_static)))
+          λ inside.
+            follows_required beside (all (is_clear_of r) memory)
+              (all (is_clear_of r) (restore memory)) _ _
+              (both_ways _ _ (now_clear r (grind_qf only inside)) (still_clear r))
+              λ _ i. done (pointer_into (same_length scene 0 memory i) r.start,
+                restores_more scene 0 memory new (from_zero (next_is_visible scene memory live)) i)
+
     allocate_follows : (target : Target) (new : Block) (align : ℕ)
         → Follows beside
             (allocate target new align memory)
@@ -272,32 +395,88 @@ mod _ (scene : Scene) where
         by_search _ (some _) = refl
         by_search new none = allocate_follows target new align
 
+  -- Usable memory is set aside in the old memory as in the new.
+  aside_follows : (target : Target) (ranges : List Range) (memory : Memory)
+      → LiveMemory scene memory
+      → Follows restore (set_aside target ranges memory) (set_aside target ranges (restore memory))
+  aside_follows target [] memory live = refl
+  aside_follows target (r ∷ rest) memory live =
+      follows_assumed restore (is_memory target r && all (is_outside r) memory)
+        (is_memory target r && all (is_outside r) (restore memory)) _ _
+        (and_more (is_memory target r) _ _ (still_outside memory live r))
+        (by_clear (all (is_clear_of r) memory) refl λ is_clear.
+          subst
+            (λ m.
+              Follows restore
+                (set_aside target rest (memory ++ [ aside_block r ]))
+                (set_aside target rest m))
+            (sym
+              (restores_more scene 0 memory (aside_block r)
+                (from_zero (next_is_visible scene memory live))))
+            (aside_follows target rest (memory ++ [ aside_block r ])
+              (usable_is_live scene memory live r is_clear)))
+    where
+      by_clear : (clear : Bool)
+          → all (is_clear_of r) memory ≡ clear
+          → (clear ≡ true
+              → Follows restore
+                  (set_aside target rest (memory ++ [ aside_block r ]))
+                  (set_aside target rest (restore memory ++ [ aside_block r ])))
+          → Follows restore
+              (assume clear >>= λ _. set_aside target rest (memory ++ [ aside_block r ]))
+              (assume (all (is_clear_of r) (restore memory))
+                >>= λ _. set_aside target rest (restore memory ++ [ aside_block r ]))
+      by_clear true is next =
+          subst
+            (λ it.
+              Follows restore
+                (set_aside target rest (memory ++ [ aside_block r ]))
+                (assume it >>= λ _. set_aside target rest (restore memory ++ [ aside_block r ])))
+            (sym (still_clear memory live r is)) (next refl)
+      by_clear false _ _ = tt
+
+  mod _ (memory : Memory) (live : LiveMemory scene memory) where
     pub memory_op_follows : (target : Target) (o : MemoryOp) (choice : MemoryChoice o)
         → ClearMemoryOp scene o
         → Follows beside
             (perform_memory target o choice memory)
             (perform_memory target o choice (restore memory))
     memory_op_follows _ (load pointer size align) _ at =
-        rw (same_load pointer size align at)
+        rw (same_load memory live pointer size align at)
           (follows_any beside (load_bytes memory pointer size align) _ _ λ _. refl)
     memory_op_follows _ (store pointer size align bytes) _ holds =
-        changes _ _ (store_follows pointer size align bytes holds.0)
+        changes _ _ (store_follows memory live pointer size align bytes holds.0)
     memory_op_follows target (allocate_stack size align) address _ =
-        allocate_follows target (new_block stack (range address size) λ _. uninit) align
+        allocate_follows memory live target (new_block stack (range address size) λ _. uninit) align
     memory_op_follows _ (free_stack pointer size) _ at =
-        changes _ _ (free_follows pointer size is_stack at)
+        changes _ _ (free_follows memory live pointer size is_stack at)
     memory_op_follows _ (free_thread_local pointer size) _ at =
-        changes _ _ (free_follows pointer size is_thread_local at)
+        changes _ _ (free_follows memory live pointer size is_thread_local at)
     memory_op_follows _ (map_pages _) none _ = refl
     memory_op_follows target (map_pages size) (some address) _ =
         let new = new_block pages (range address size) λ _. byte 0 no_provenance in
         follows_after beside beside (λ _. Unit) (allocate target new target.page_size memory) _ _ _
-          (allocate_follows target new target.page_size) (anyway _) λ _ _. refl
+          (allocate_follows memory live target new target.page_size) (anyway _) λ _ _. refl
     memory_op_follows target (unmap_pages pointer size) _ at =
-        changes _ _ (unmap_follows pointer target.page_size size at)
+        changes _ _ (unmap_follows memory live pointer target.page_size size at)
+    memory_op_follows _ (claim address size) _ _ = claim_follows memory live (range address size)
+    memory_op_follows _ (release pointer size) _ at =
+        changes _ _ (release_follows memory live pointer size at)
+    memory_op_follows _ (adopt _) false _ = refl
+    memory_op_follows target (adopt ranges) true _ =
+        follows_assumed beside (not (any (λ (block : Block). is_usable block.kind) memory))
+          (not (any (λ (block : Block). is_usable block.kind) (restore memory))) _ _
+          (λ p.
+            ap not
+                (anys_same (λ (block : Block). is_usable block.kind) 0 memory
+                  (misses scene memory live _ λ _ unseen. ap is_usable unseen.is_static))
+            ∙ p)
+          (follows_after beside restore (λ _. Unit) (set_aside target ranges memory)
+            (set_aside target ranges (restore memory)) _ _
+            (aside_follows target ranges memory live) (anyway _) λ _ _. refl)
     memory_op_follows _ (expose pointer) _ at =
         ap (λ it. done (tt, it))
-          (exposes_too (block_id pointer)
+          (exposes_too memory live (block_id pointer)
             (if_found (Visible scene) _ λ id. named_is_visible scene pointer id at))
     memory_op_follows _ (find_exposed address) _ _ =
         ap (λ it. done (cast_pointer address it, restore memory))
