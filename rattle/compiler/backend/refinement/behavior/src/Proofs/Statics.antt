@@ -1,11 +1,12 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- A step never reads the program's list of statics.
+-- A step never reads the program's list of statics, or which memory its launch calls usable.
 
 from Prim.Native.Nat use ℕ
 from RattleDenotation.Operations use Invocation
 from RattleDenotation.Program use Program, enter, tree_for
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use Static
 from RattleMachine.Fairness use IsFair, MayHang, Run, access_count, missed_writes, mover
@@ -22,31 +23,31 @@ from std.List use List, [], ◌∷◌
 from std.Option use none, some
 from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
 
-abbrev pub holding : Program → List Static → Program
-holding program statics = record program { statics = statics }
+abbrev pub holding : Program → List Static → List Range → Program
+holding program statics usable = record program { statics = statics; usable = usable }
 
-mod _ (program : Program) (statics : List Static) where
-  same_tree : (i : Invocation) → enter (holding program statics) i ≡ enter program i
+mod _ (program : Program) (statics : List Static) (usable : List Range) where
+  same_tree : (i : Invocation) → enter (holding program statics usable) i ≡ enter program i
   same_tree (Invocation.call callee arguments result) =
       let i = Invocation.call callee arguments result in
       elim (program.functions callee.id)
-        as (λ f. tree_for (holding program statics) f i ≡ tree_for program f i) [
+        as (λ f. tree_for (holding program statics usable) f i ≡ tree_for program f i) [
           | some _ ↦ refl
           | none ↦ refl
         ]
 
-  pub same_move : {a b : Thread} → ThreadStep program a b → ThreadStep (holding program statics) a b
+  pub same_move : {a b : Thread} → ThreadStep program a b → ThreadStep (holding program statics usable) a b
   same_move (chooses arity next callers choice) = chooses arity next callers choice
   same_move (reserves room next callers) = reserves room next callers
   same_move {a} (calls i next callers) =
-      subst (λ tree. ThreadStep (holding program statics) a (at_node (root tree) (next ∷ callers)))
+      subst (λ tree. ThreadStep (holding program statics usable) a (at_node (root tree) (next ∷ callers)))
         (same_tree i) (calls i next callers)
   same_move (returns value caller callers) = returns value caller callers
 
   abbrev same_step_by :
       {threads : List Thread} {world : World} {me : ℕ} {thread : Thread} {after : State}
       → StepBy program threads world me thread after
-      → StepBy (holding program statics) threads world me thread after
+      → StepBy (holding program statics usable) threads world me thread after
   same_step_by (moves it) = moves (same_move it)
   same_step_by (halts thread outcome e) = halts thread outcome e
   same_step_by (performs request next callers choice answer after e) =
@@ -61,7 +62,7 @@ mod _ (program : Program) (statics : List Static) where
   same_step_by (spawns i next callers) = spawns i next callers
   same_step_by (spawn_fails i next callers) = spawn_fails i next callers
 
-  abbrev pub same_step : {a b : State} → Step program a b → Step (holding program statics) a b
+  abbrev pub same_step : {a b : State} → Step program a b → Step (holding program statics usable) a b
   same_step (schedules threads world me thread found awake it) =
       schedules threads world me thread found awake (same_step_by it)
   same_step (wakes_up threads world id e) = wakes_up threads world id e
@@ -76,11 +77,11 @@ mod _ (program : Program) (statics : List Static) where
   same_misses (schedules _ _ _ _ _ _ (performs _ _ _ _ _ _ _)) = refl
   same_misses _ = refl
 
-  pub same_steps : {a b : State} → Steps program a b → Steps (holding program statics) a b
+  pub same_steps : {a b : State} → Steps program a b → Steps (holding program statics usable) a b
   same_steps (no_steps a) = no_steps a
   same_steps (first_step step later) = first_step (same_step step) (same_steps later)
 
-  abbrev pub same_run : Run program → Run (holding program statics)
+  abbrev pub same_run : Run program → Run (holding program statics usable)
   same_run run = record { state = run.state; step = λ time. same_step (run.step time) }
 
   pub still_fair : (may_hang : MayHang) (run : Run program)
