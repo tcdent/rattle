@@ -7,7 +7,7 @@ use base::ItemId;
 use ids::{At, FnId, Label, Run, Signature, Signatures};
 use low_func::build;
 use machine::{Reg, Width};
-use o3_emit::{Tables, emit};
+use o3_emit::{RED_ZONE, Tables, emit};
 use o3_graph::{Callee, Graph, Target};
 use object::{Runtime, Symbol};
 use wide_low::Loc;
@@ -28,6 +28,8 @@ const SUB_RSP_FAR: [u8; 2] = [0x48, 0x81];
 const CMP_RSP_R15: [u8; 3] = [0x49, 0x3b, 0xe7];
 
 const CMP_RAX_R15: [u8; 3] = [0x49, 0x3b, 0xc7];
+
+const PUSH_RDI: u8 = 0x57;
 
 /// Each callee takes rdi and returns in rax, but for the trap.
 fn tables() -> (Graph, &'static Signatures) {
@@ -125,14 +127,21 @@ fn main() {
     ];
     for (name, callee, slots, saves) in cases {
         write(f, callee, slots, saves);
-        let code = emit(&graph, f, sigs, &[], scratch).unwrap();
+        let code = emit(&graph, f, sigs, &[], RED_ZONE, scratch).unwrap();
         let (opens, checks) = (opens(code.bytes()), checks(code.bytes()));
         println!("{}: framed at the entry {}, checks {}", name, opens, checks);
     }
 
     write(f, PANIC, 500, false);
-    let code = emit(&graph, f, sigs, &[], scratch).unwrap();
+    let code = emit(&graph, f, sigs, &[], RED_ZONE, scratch).unwrap();
     println!("a trap from a large frame: checks {}", checks(code.bytes()));
+
+    // What may arrive on the stack spares nothing, so the save can't go below the stack pointer. It
+    // is a push.
+    write(f, FUNCTION, 1, true);
+    let code = emit(&graph, f, sigs, &[], 0, scratch).unwrap();
+    let pushes = code.bytes()[0] == PUSH_RDI;
+    println!("a save at the entry with nothing spared: pushes {}", pushes);
 }
 
 fn zeroed<T: Drop + 'static>() -> &'static mut T {
