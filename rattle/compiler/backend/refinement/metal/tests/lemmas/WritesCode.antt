@@ -1,0 +1,50 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `KeepsCode` refuses a step that writes a byte of `OneImage`'s code, and one that runs a byte
+-- outside it. It allows a store to the stack.
+
+from Rattle.metal.specs.Executable use KeepsCode, written_by
+from Rattle.metal.specs.Loaded use IsCode
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, image, launch
+from X86.Base.Address use Bytes-loc, PAddr
+from X86.Init use [], some, ◌#◌, ◌∷◌
+from X86.Machine.Label use Label, access
+from X86.Machine.Memory use Agent, MemEvent, StoreKind
+from X86.Machine.Processor use ProcessorEvent, ProcessorEvent-access
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub storing : PAddr → Label 1
+storing place =
+    Label.processor boot
+      (ProcessorEvent.memory (MemEvent.store StoreKind.plain [ (place, 0x90 # 8) ]))
+
+abbrev pub running : PAddr → Label 1
+running place =
+    Label.processor boot (ProcessorEvent.memory (MemEvent.fetch [ place ] (some [ 0x90 # 8 ])))
+
+pub writing_code_is_wrong : KeepsCode (IsCode image launch) (storing 0x1001) → ⊥
+unfolding access ProcessorEvent-access Bytes-loc
+writing_code_is_wrong keeps = keeps.writes_none _ _ refl 0x1001 ◌∈◌.head (omega, omega)
+
+pub running_data_is_wrong : KeepsCode (IsCode image launch) (running 0x1002) → ⊥
+running_data_is_wrong keeps =
+    let is_code = keeps.runs_only_code boot _ _ refl 0x1002 ◌∈◌.head in absurd omega
+
+pub storing_on_the_stack : KeepsCode (IsCode image launch) (storing 0x2ff8)
+unfolding access ProcessorEvent-access Bytes-loc
+storing_on_the_stack = record {
+  runs_only_code = λ _ _ _ same. absurd (cc same);
+  writes_none = λ _ event same place among is_code.
+      is_on_stack place (subst (λ it. place ∈ written_by it) (is_event event same) among) is_code;
+}
+  where
+    is_event : {who : Agent (Fin 1)} (event : MemEvent)
+        → access (storing 0x2ff8) ≡ some (who, event)
+        → event ≡ MemEvent.store StoreKind.plain [ (0x2ff8, 0x90 # 8) ]
+    is_event event same = sym (cc same)
+
+    is_on_stack : (place : PAddr) → place ∈ [ 0x2ff8 ] → IsCode image launch place → ⊥
+    is_on_stack _ ◌∈◌.head (_, below) = omega below
+    is_on_stack _ (◌∈◌.tail later) _ = elim later [ ]
