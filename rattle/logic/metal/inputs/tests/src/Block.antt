@@ -1,0 +1,95 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A larger launch type: why a program ended, as Metal's runtime keeps it. Another program can take it.
+--
+--     #[repr(C)]
+--     struct Last { length: usize, text: [u8; 1024], ended: Ended }    // length is at most 1,024
+--     #[repr(u32)]
+--     enum Ended { NotYet, Panicked, RanOut }
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleGuarantees.Crates use any_trait_id
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Shapes use Field
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    Constant, Ty, TypeDefinition, aggregate_constant, default_repr, next_constant, no_constants,
+    repeat_constant, scalar_constant, u32, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations, instance_of, no_args
+from RattleMetalInputs.Launch use holds_no_pointer, lays_out, typed_loader
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use [], map, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev ended_type : TypeDefinition
+ended_type = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ [], [], [] ];
+  repr = record default_repr { tag = some u32 };
+  hides_niche = false;
+}
+
+abbrev block_type : TypeDefinition
+block_type = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ [ Ty.usize, Ty.array (Ty.int u8) 1024, Ty.named 0 ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev declarations : Declarations
+declarations = record {
+  target = x86_64;
+  limits = record { max_type_depth = 16 };
+  types = get_elem? [ ended_type, block_type ];
+  impls = λ _. none;
+  any_trait = any_trait_id;
+  thread_locals = λ _. none;
+}
+
+abbrev block : (length ended : ℕ) → Constant
+block length ended = aggregate_constant (Ty.named 1) 0 (
+    next_constant (scalar_constant Ty.usize length) (
+      next_constant
+        (repeat_constant (Ty.array (Ty.int u8) 1024) 1024 (scalar_constant (Ty.int u8) 33))
+        (next_constant (aggregate_constant (Ty.named 0) ended no_constants) no_constants)))
+
+-- What the runtime writes at.
+offsets :
+    bind
+      (shape_of declarations (instance_of 1 no_args))
+      (λ shape. some (map (map λ (field : Field). field.offset) shape.variants))
+    ≡ some [ [ 0, 8, 1032 ] ]
+offsets = refl
+
+size_and_align :
+    bind (layout_of declarations (instance_of 1 no_args)) (λ it. some [ it.size, it.align ])
+    ≡ some [ 1040, 8 ]
+size_and_align = refl
+
+-- Each way to end, 0 among them, can be given. A fourth can't.
+each_end :
+    map (λ ended. lays_out declarations (Ty.named 1) (block 5 ended)) [ 0, 1, 2, 3 ]
+    ≡ [ true, true, true, false ]
+each_end = refl
+
+no_pointer : holds_no_pointer (block 5 1) ≡ true
+no_pointer = refl
+
+-- The invariant is of the value, so the loader gives a length of 1,024 and no more.
+abbrev length_of : Constant → ℕ
+length_of (aggregate_constant _ _ (next_constant (scalar_constant _ length) _)) = length
+length_of _ = 0
+
+abbrev Fits : Constant → Type 0
+Fits value = length_of value ≤ 1024
+
+may_give_it :
+    (typed_loader declarations (Ty.named 1) Fits λ _. []).may_give (block 1024 1, omega) ≡ true
+may_give_it = refl
+
+never_longer : ¬ (Fits (block 1025 1))
+never_longer it = omega it

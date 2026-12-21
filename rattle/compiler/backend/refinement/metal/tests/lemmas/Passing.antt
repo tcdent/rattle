@@ -7,18 +7,20 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from Rattle.metal.specs.Loaded use are_apart
 from Rattle.metal.specs.Passed use ArePassed, laid_out
 from RattleDenotation.Program use Program
+from RattleGuarantees.Verified use Loader
 from RattleLanguage.Bytes use Bytes, Range, range
-from RattleLanguage.Syntax use Static, Ty, scalar_constant, u8
+from RattleLanguage.Syntax use
+    Constant, Static, Ty, aggregate_constant, next_constant, no_constants, scalar_constant, u8
 from RattleLanguage.Value use Byte, Provenance, Value, byte, no_provenance, uninit
 from RattleMachine.Statics use Placement, initial_memory
 from RattleMemory.Result use Result, done, impossible
 from RattleMetal.Calls use metal_calls
 from RattleMetal.Target use x86_64_metal
-from RattleMetalInputs.Inputs use launch_bytes_id, launch_statics, read_only_array
+from RattleMetalInputs.Launch use launch_static, typed_loader
 from RattleTrees.Tree use pure
 from native.List use get_elem?
 from std.Bool use Bool, false, true
-from std.List use List, [], map, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌≡◌
 
@@ -58,11 +60,31 @@ abbrev pub bytes_in : Option (ℕ × Bytes) → Bytes
 bytes_in none = λ _. uninit
 bytes_in (some (_, bytes)) = bytes
 
-abbrev pub seven_and_nine : Static
-seven_and_nine =
-    read_only_array launch_bytes_id (Ty.int u8) (map (scalar_constant (Ty.int u8)) [ 7, 9 ])
+-- The launch type is `[u8; 2]`.
+abbrev pub pair : Ty
+pair = Ty.array (Ty.int u8) 2
 
-pub passes : ArePassed (claiming []) (launch_statics [ 7, 9 ]) [ 7, 9 ]
+abbrev pub value : Constant
+value = aggregate_constant pair 0 (
+    next_constant (scalar_constant (Ty.int u8) 7)
+      (next_constant (scalar_constant (Ty.int u8) 9) no_constants))
+
+-- It says of its two bytes that they are the first page that the program may claim.
+abbrev pub loader : Loader ((given : Constant) × (given ≡ value))
+loader =
+    typed_loader (claiming []).declarations pair (λ given. given ≡ value)
+      λ _. [ range 0x8000 0x1000 ]
+
+pub may_be_given : loader.may_give (value, refl) ≡ true
+may_be_given = refl
+
+pub gives_a_page : loader.usable (value, refl) ≡ [ range 0x8000 0x1000 ]
+gives_a_page = refl
+
+abbrev pub seven_and_nine : Static
+seven_and_nine = launch_static pair value
+
+pub passes : ArePassed (claiming []) (loader.statics (value, refl)) [ 7, 9 ]
 passes = record {
   placement = anywhere;
   nans = 0;
@@ -79,12 +101,12 @@ passes = record {
     agree (suc zero) _ _ _ same = ap number_in same
     agree (suc (suc _)) _ _ inside _ = absurd omega
 
-pub another_byte_is_wrong : ArePassed (claiming []) (launch_statics [ 7, 9 ]) [ 7, 8 ] → ⊥
+pub another_byte_is_wrong : ArePassed (claiming []) (loader.statics (value, refl)) [ 7, 8 ] → ⊥
 another_byte_is_wrong passed =
     let same = ap (λ it. bytes_in it 1) passed.is_laid_out in
     absurd (cc (passed.agrees 1 9 no_provenance omega (sym same)))
 
-pub a_byte_less_is_wrong : ArePassed (claiming []) (launch_statics [ 7, 9 ]) [ 7 ] → ⊥
+pub a_byte_less_is_wrong : ArePassed (claiming []) (loader.statics (value, refl)) [ 7 ] → ⊥
 a_byte_less_is_wrong passed = absurd (cc passed.is_laid_out)
 
 -- ## Usable memory
