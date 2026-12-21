@@ -1,0 +1,348 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An image of two instructions, and a machine that a loader could leave it in. So `IsLoaded` asks
+-- for nothing impossible.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.metal.specs.Loaded use Image, IsLoaded, IsOwn, Launch, MapsItself, WalksTo
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+use X86.Base.Table
+from X86.Chip.Claim use Evidence
+use X86.Config.Config
+from X86.Config.Config use Config
+from X86.Init use ◌#◌, ◌>>>◌, ◌∷◌
+from RattleX86Words.Proofs.Words use toNat-shr, toNat-zext
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+use X86.Machine.Mmu
+use X86.Machine.Walk
+from X86.Machine.Walk use Page, PhysFrame, Walk
+from X86.State.Translation use Access, Access-isShadow, Access-isUser, AccessKind, Privilege
+from X86.Base.Size use Size32Up
+from std.Bool use true≢false
+from X86User.Exec.PlainHost use plainCpu, plainLeaves
+use X86.Std.List
+from X86.Base.Address use Contents-read
+from std.Logic use inl, inr
+from std.Path use ap, subst, ◌∙◌
+from X86.State.Paging use Paging
+from X86.State.Mode use Regs-paging
+from X86.Machine.Processor use Processor, Status
+use X86.State.Apic
+from X86.State.Control use Flags-ofBits, SystemFlags-ofBits
+use X86.State.Mxcsr
+from X86.State.Regs use Gpr, HiddenRegs-initial, Regs, eqGpr
+use X86.State.Segment
+from X86.State.Segment use Selector-ofBits, ring0
+use X86.State.Tiles
+use X86.State.X87
+use X86.Std.Fin
+from X86.Std.Fin use Fin
+from X86User.Exec.PlainHost use plainHost
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use []
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from native.List use get_elem?
+from X86.Machine.Fresh use Machine-Fresh
+from X86.Machine.Outcome use Outcome, Processor-outcome
+from X86.State.Mode use Mode, Regs-mode
+use X86.Proofs.Unfold
+from std.Path use refl, ◌≡◌
+
+-- ## The machine
+
+-- One processor with the features of x86-64-v3, which the model's own claim covers.
+abbrev pub cfg : Config 1
+unfolding plainHost
+cfg = (plainHost 0 Evidence.manual).config.cfg
+
+-- `out dx, al` and `hlt`, in the low two bytes.
+abbrev pub code : ℕ
+code = 0xf4ee
+
+-- Each aligned word of memory. The top table is at 2 MiB, and each table's first entry leads to
+-- the next: present, writable and accessed. The last is one page of 2 MiB at address 0, which is
+-- dirty too.
+abbrev pub word_at : PAddr → ℕ
+word_at address =
+    cond (eqb address 0x1000) code
+      (cond (eqb address 0x20_0000) 0x20_1023
+        (cond (eqb address 0x20_1000) 0x20_2023 (cond (eqb address 0x20_2000) 0xe3 0)))
+
+abbrev pub contents : Contents
+contents = Table.ofFn λ address. Bits.ofNat 8 (word_at (address / 8 * 8) / 2 ^ (8 * (address % 8)))
+
+abbrev pub image : Image
+image = record { file = [ 0xee # 8, 0xf4 # 8 ]; memory_size = 4096; stack_size = 4096 }
+
+abbrev pub launch : Launch
+launch = record { base = 0x1000; stack_top = 0x3000 # 64 }
+
+-- Ring 0 in 64-bit mode, with the top table at frame 0x200. `al` holds a `!` for port 0x3f8.
+abbrev pub registers : Regs
+registers =
+    let flat = Segment.flatData (Selector-ofBits (0x10 # 16)) ring0 in
+    record {
+      user = record {
+        gpr =
+            Table.set
+              (Table.set (Table.set (Table.const (0 # 64)) Gpr.rsp (0x3000 # 64)) Gpr.rdx
+                (0x3f8 # 64))
+              Gpr.rax (0x21 # 64);
+        vec = Table.const (0 # 512);
+        mask = Table.const (0 # 64);
+        rip = Bits.ofNat 64 0x1000;
+        flags = Flags-ofBits (0 # 64);
+        systemFlags = SystemFlags-ofBits (0 # 64);
+        mxcsr = Mxcsr.initial;
+        pkru = 0 # 32;
+        ssp = 0 # 64;
+        x87 = X87.initial;
+        tiles = Tiles.initial;
+        cs = Segment.flatCode64 (Selector-ofBits (8 # 16)) ring0;
+        ss = flat;
+        ds = flat;
+        es = flat;
+        fs = flat;
+        gs = flat;
+      };
+      system = record (UserConfig-systemRegs (plainHost 0 Evidence.manual).config 0x200) {
+        cpl = ring0;
+      };
+      hidden = HiddenRegs-initial;
+    }
+
+abbrev pub processor : Processor
+processor = record {
+  mmu = Mmu.empty;
+  regs = registers;
+  status = Status.ready;
+  apic = Apic.idle;
+  readAhead = none;
+}
+
+abbrev pub start : X86Machine 1
+start = record {
+  processors = Table.const processor;
+  mem = Memory.initial contents;
+  platform = record {
+    msr = Table.const (Table.const (0 # 64));
+    time = Table.const 0;
+    inFlight = [];
+    shootdowns = [];
+  };
+}
+
+abbrev pub boot : Fin 1
+boot = Fin.first 0
+
+-- ## It is loaded
+
+holds_file : (offset : ℕ) (byte : Byte)
+    → get_elem? image.file offset ≡ some byte
+    → Table.get contents (0x1000 + offset) ≡ byte
+unfolding X86.Proofs.Unfold.all
+holds_file zero byte found =
+    let first : Table.get contents 0x1000 ≡ 0xee # 8 = refl in
+    cc (first, found)
+holds_file (suc zero) byte found =
+    let second : Table.get contents 0x1001 ≡ 0xf4 # 8 = refl in
+    cc (second, found)
+holds_file (suc (suc offset)) byte found = absurd (cc found)
+
+is_memory : (address : PAddr) → IsOwn image launch address → Config.isRam cfg address ≡ true
+unfolding X86.Proofs.Unfold.all plainHost
+is_memory address own = grind
+
+is_in_long_mode : Regs-mode registers ≡ Mode.long64
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+is_in_long_mode = refl
+
+is_alone : (other : Fin 1) → other ≢ boot → Processor-outcome processor ≡ Outcome.halted
+is_alone other differs = absurd (differs (Fin.ext other boot omega))
+
+starts_clean : Machine-Fresh start
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+starts_clean = record {
+  processors = λ _. record {
+    notRunning = λ entry rest same. absurd (cc same);
+    consistent = refl;
+    hidden = refl;
+    tlb = refl;
+    readAhead = refl;
+    guestTlb = refl;
+    virt = (refl, refl);
+    timer = refl;
+  };
+  mem = refl;
+  inFlight = refl;
+  shootdowns = refl;
+}
+
+-- An address below 2 MiB has nothing in the bits that pick an entry of the upper three tables.
+picks_first : (address : Bits 64)
+    → Bits.toNat address < 0x20_0000
+    → (Bits.field address 39 9 ≡ 0) × (Bits.field address 30 9 ≡ 0) × (Bits.field address 21 9 ≡ 0)
+unfolding Bits.field Bits.slice
+picks_first address small =
+    (rw (toNat-zext 9 (address >>> 39), toNat-shr address 39) omega,
+      rw (toNat-zext 9 (address >>> 30), toNat-shr address 30) omega,
+      rw (toNat-zext 9 (address >>> 21), toNat-shr address 21) omega)
+
+abbrev paging : Paging
+paging = Regs-paging registers
+
+-- The look-up of an address, one table at a time.
+abbrev first : Bits 64 → Walk
+first address = Walk.next (Walk.root paging) (cfg.cpu boot) paging address (0x20_1023 # 64)
+
+abbrev second : Bits 64 → Walk
+second address = Walk.next (first address) (cfg.cpu boot) paging address (0x20_2023 # 64)
+
+abbrev third : Bits 64 → Walk
+third address = Walk.next (second address) (cfg.cpu boot) paging address (0xe3 # 64)
+
+abbrev table_at : PAddr → PhysFrame
+table_at base = record { base = base; type = 0; writeBack = true }
+
+-- The 2 MiB of memory from address 0.
+abbrev low_page : Page
+low_page = record {
+  toPhysFrame = table_at 0;
+  global = false;
+  writable = true;
+  dirty = true;
+  key = 0 # 4;
+}
+
+is_small : (address : PAddr) → IsOwn image launch address → address < 0x20_0000
+unfolding X86.Proofs.Unfold.all
+is_small address (inl within) = omega (within.0, within.1)
+is_small address (inr within) = omega (within.0, within.1)
+
+-- What each table holds for an address below 2 MiB.
+reads_first : (address : Bits 64)
+    → Bits.toNat address < 0x20_0000
+    → Contents-read contents 64 (Walk.entry (Walk.root paging) (table_at 0x20_0000) address)
+      ≡ 0x20_1023 # 64
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+reads_first address small =
+    let place : Walk.entry (Walk.root paging) (table_at 0x20_0000) address
+        ≡ List.range' (0x20_0000 + 8 * Bits.field address 39 9) 8 = refl in
+    ap (Contents-read contents 64)
+      (place ∙ ap (λ index. List.range' (0x20_0000 + 8 * index) 8) (picks_first address small).0)
+
+reads_second : (address : Bits 64)
+    → Bits.toNat address < 0x20_0000
+    → Contents-read contents 64 (Walk.entry (first address) (table_at 0x20_1000) address)
+      ≡ 0x20_2023 # 64
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+reads_second address small =
+    let place : Walk.entry (first address) (table_at 0x20_1000) address
+        ≡ List.range' (0x20_1000 + 8 * Bits.field address 30 9) 8 = refl in
+    ap (Contents-read contents 64)
+      (place ∙ ap (λ index. List.range' (0x20_1000 + 8 * index) 8) (picks_first address small).1)
+
+reads_third : (address : Bits 64)
+    → Bits.toNat address < 0x20_0000
+    → Contents-read contents 64 (Walk.entry (second address) (table_at 0x20_2000) address)
+      ≡ 0xe3 # 64
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+reads_third address small =
+    let place : Walk.entry (second address) (table_at 0x20_2000) address
+        ≡ List.range' (0x20_2000 + 8 * Bits.field address 21 9) 8 = refl in
+    ap (Contents-read contents 64)
+      (place ∙ ap (λ index. List.range' (0x20_2000 + 8 * index) 8) (picks_first address small).2)
+
+abbrev Reads : Bits 64 → Walk → Type 0
+Reads address = WalksTo (cfg.cpu boot) paging (Config.isRam cfg) contents address
+
+is_read : (address : Bits 64) → Bits.toNat address < 0x20_0000 → Reads address (third address)
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+is_read address small =
+    let one : Reads address (first address) =
+      subst (λ entry. Reads address (Walk.next (Walk.root paging) (cfg.cpu boot) paging address entry))
+        (reads_first address small)
+        (WalksTo.through {table = table_at 0x20_0000} WalksTo.from_root refl refl) in
+    let two : Reads address (second address) =
+      subst (λ entry. Reads address (Walk.next (first address) (cfg.cpu boot) paging address entry))
+        (reads_second address small)
+        (WalksTo.through {table = table_at 0x20_1000} one refl refl) in
+    subst (λ entry. Reads address (Walk.next (second address) (cfg.cpu boot) paging address entry))
+      (reads_third address small)
+      (WalksTo.through {table = table_at 0x20_2000} two refl refl)
+
+low_bits : (address : Bits 64) → Bits.toNat address < 0x20_0000
+    → 0 + Bits.field address 0 21 ≡ Bits.toNat address
+unfolding Bits.field Bits.slice
+low_bits address small = rw (toNat-zext 21 (address >>> 0), toNat-shr address 0) omega
+
+is_same : (address : Bits 64) → Bits.toNat address < 0x20_0000
+    → Walk.target (third address) low_page address ≡ Bits.toNat address
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+is_same address small =
+    let sum : Walk.target (third address) low_page address ≡ 0 + Bits.field address 0 21 = refl in
+    sum ∙ low_bits address small
+
+allows : (address : Bits 64) (kind : AccessKind) (privilege : Privilege) (width : Size32Up)
+    → let access : Access = record { kind = kind; privilege = privilege; width = width } in
+      Access-isUser access ≡ false
+      → Access-isShadow access ≡ false
+      → Walk.faultCause (third address) paging access ≡ none
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+allows address _ Privilege.user _ kernel _ = absurd (true≢false kernel)
+allows address AccessKind.shadowRead _ _ _ plain = absurd (true≢false plain)
+allows address AccessKind.shadowWrite _ _ _ plain = absurd (true≢false plain)
+allows address AccessKind.read (Privilege.supervisor _) _ _ _ = refl
+allows address AccessKind.write (Privilege.supervisor _) _ _ _ = refl
+allows address AccessKind.execute (Privilege.supervisor _) _ _ _ = refl
+allows address AccessKind.read Privilege.implicit _ _ _ = refl
+allows address AccessKind.write Privilege.implicit _ _ _ = refl
+allows address AccessKind.execute Privilege.implicit _ _ _ = refl
+
+is_allowed : (address : Bits 64) (access : Access)
+    → Access-isUser access ≡ false
+    → Access-isShadow access ≡ false
+    → Walk.faultCause (third address) paging access ≡ none
+is_allowed address access kernel plain =
+    allows address access.kind access.privilege access.width kernel plain
+
+maps_itself : (address : Bits 64) (access : Access)
+    → IsOwn image launch (Bits.toNat address)
+    → Access-isUser access ≡ false
+    → Access-isShadow access ≡ false
+    → MapsItself (cfg.cpu boot) paging (Config.isRam cfg) contents address access
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+maps_itself address access own kernel plain =
+    let small = is_small (Bits.toNat address) own in
+    record {
+      walk = third address;
+      page = low_page;
+      is_read = is_read address small;
+      is_found = refl;
+      is_allowed = is_allowed address access kernel plain;
+      is_same = is_same address small;
+      is_ordinary = is_memory (Bits.toNat address) own;
+    }
+
+pub is_loaded : IsLoaded cfg boot image launch start
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+is_loaded = record {
+  holds_file = holds_file;
+  is_memory = is_memory;
+  is_in_long_mode = is_in_long_mode;
+  is_in_ring_0 = refl;
+  caches_are_on = refl;
+  is_not_delayed = refl;
+  maps_itself = maps_itself;
+  is_ready = refl;
+  is_at_start = refl;
+  has_stack = refl;
+  is_alone = is_alone;
+  starts_clean = starts_clean;
+}

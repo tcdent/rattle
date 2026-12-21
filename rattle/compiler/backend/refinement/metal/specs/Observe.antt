@@ -17,7 +17,7 @@ from X86.Machine.Processor use ProcessorEvent
 from X86.Machine.Request use PlatformReq
 from X86.State.Regs use Gpr
 from X86.Std.Fin use Fin
-from native.Bool use eqb, ltb
+from native.Bool use eqb
 from std.Bool use cond
 from std.List use List, [], ◌++◌, ◌∷◌
 
@@ -55,22 +55,25 @@ trace_of (first ∷ rest) = events_of first ++ trace_of rest
 
 -- ## A snapshot
 
--- A return, a panic and an overflow all end in the same halt today. This reads the difference from
--- `rax`, which the start code doesn't set yet: `main`'s result, or 256 for a panic, or more for an
--- overflow. A shutdown, or leaving what the model covers, is a crash.
-abbrev pub status_of : Outcome → (rax : ℕ) → Status
-status_of Outcome.running _ = running
-status_of Outcome.halted word =
-    cond (ltb word 256) (exited word) (cond (eqb word 256) panicked overflowed)
-status_of Outcome.shutdown _ = crashed
-status_of (Outcome.stuck _) _ = crashed
+-- Every end reaches the same halt, and two registers say which it was: `rax` is 0 after `main`
+-- returns or the program halts, with the status in `rdx`, 1 after a panic, and 2 when it ran out
+-- of stack. The start code doesn't set these yet, so the numbers are a placeholder. Any other
+-- value, a shutdown, or leaving what the model covers is a crash.
+abbrev pub status_of : Outcome → (rax rdx : ℕ) → Status
+status_of Outcome.running _ _ = running
+status_of Outcome.halted kind status =
+    cond (eqb kind 0) (exited status)
+      (cond (eqb kind 1) panicked (cond (eqb kind 2) overflowed crashed))
+status_of Outcome.shutdown _ _ = crashed
+status_of (Outcome.stuck _) _ _ = crashed
 
 -- The program asks for no pages or threads, so nothing is refused.
 abbrev pub observe : {n : ℕ} (boot : Fin n) → List (Label n) → X86Machine n → Snapshot
 observe boot labels machine = record {
   status =
       status_of (Machine-outcome machine)
-        (Bits.toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rax));
+        (Bits.toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rax))
+        (Bits.toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rdx));
   trace = trace_of labels;
   ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
 }
