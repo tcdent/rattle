@@ -6,11 +6,14 @@ from Prim.Native.Nat use suc, zero, ℕ
 from Rattle.metal.specs.Loaded use Image, IsLoaded, Launch
 from Rattle.metal.specs.Observe use observe
 from Rattle.metal.specs.Subset use KeepsToSubset
-from RattleBehavior.Behavior use Allows, Explains, HangingCalls, IsSafe, Snapshot, Source, StartsIn
+from RattleBehavior.Behavior use
+    Behavior, Explains, Explanation, HangingCalls, IsSafe, Snapshot, Source, StartsIn
 from RattleBehavior.Budget use RuntimeConfig
 from RattleDenotation.Operations use call
 from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use is_of_report
 from RattleGuarantees.Verified use loaded
+from RattleLanguage.Options use without
 from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
 from RattleLanguage.Types use scalar
 use RattleMachine.Fairness as Mir
@@ -66,11 +69,23 @@ abbrev pub labels_until : {n : ℕ} (label : ℕ → Label n) (time : ℕ) → L
 labels_until _ zero = []
 labels_until label (suc time) = labels_until label time ++ [ label time ]
 
--- Some run of MIR looks like this at some time.
+-- A panic's text is a call in MIR's trace. An image shows none, and ends all the same.
+abbrev pub apart_from_reports : Snapshot → Snapshot
+apart_from_reports seen = record seen { trace = without is_of_report seen.trace }
+
+-- Some run of MIR looks like this at some time, apart from reports.
 abbrev pub MayShow : Source → Snapshot → Type 0
 MayShow source seen = ∥ (
-    (run : Mir.Run source.program) × (time : ℕ) × StartsIn source (run.state 0)
-    × Explains source run time seen) ∥₁
+    (run : Mir.Run source.program) × (time : ℕ) × (whole : Snapshot)
+    × StartsIn source (run.state 0)
+    × Explains source run time whole
+    × (apart_from_reports whole ≡ seen)) ∥₁
+
+-- One fair run of MIR looks like the whole of this, apart from reports.
+abbrev pub AllowsApart : Source → HangingCalls → Behavior → Type 0
+AllowsApart source may_hang seen = ∥ (
+    (whole : Behavior) × Explanation source may_hang whole
+    × ((time : ℕ) → apart_from_reports (whole time) ≡ seen time)) ∥₁
 
 pub record RunsAs {n : ℕ} (source : Source) (cfg : Config n) (boot : Fin n)
     (interrupts : ApicMessage → Bool) (may_hang : HangingCalls) (start : X86Machine n)
@@ -86,7 +101,7 @@ pub record RunsAs {n : ℕ} (source : Source) (cfg : Config n) (boot : Fin n)
   pub is_allowed : (run : Lts.Run (metal cfg interrupts))
       → run.state 0 ≡ start
       → Fair run.state run.label
-      → Allows source may_hang λ time. observe boot (labels_until run.label time) (run.state time)
+      → AllowsApart source may_hang λ time. observe boot (labels_until run.label time) (run.state time)
 
 pub record IsExecutableOf (source : Source) (image : Image) (input : List ℕ) : Type 0 where
   pub runs :

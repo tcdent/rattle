@@ -4,7 +4,7 @@ What a backend has to prove of a flat image that runs with no operating system, 
 
 ## The theorem
 
-Every fair run of the image corresponds to a fair run of its MIR. A read or a write of a port shows as a call, in the same order, and both runs end the same way.
+Every fair run of the image corresponds to a fair run of its MIR. A read or a write of a port shows as a call, in the same order, and both runs end the same way. A panic's text is left out.
 
 It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says.
 
@@ -14,7 +14,7 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 - **One processor runs.** The others are stopped when the image starts, and nothing here keeps them so.
 - **No device sends an interrupt, and none is not maskable.** A program that takes interrupts needs more than these statements have.
 - **How a run ended is read from two registers** that the start code doesn't set yet.
-- **A panic's `report` isn't accounted for yet.** MIR's trace has one call with the text, and the processor's has the bytes that the runtime sends to a port, or nothing. So `IsCompiledFrom` is false of a program that can panic, and of one that can run out of stack if its image reports that.
+- **An image that reports isn't covered.** A panic makes the call `report` in MIR's trace. The theorem compares the traces apart from it, so a panic shows as an end, and its text doesn't. An image that is linked with a report port also writes the text to that port, and `stack overflow` when it runs out of stack. Those writes would show as the program's own, so no such image meets the statement.
 - **The loader's input is passed in two registers** that the start code doesn't read yet.
 - **A program can't claim memory by its address yet.** `IsLoaded` says nothing of memory besides the image, its stack and the input.
 
