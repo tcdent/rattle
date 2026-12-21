@@ -8,13 +8,16 @@ from Prim.Native.Nat use suc, zero, ◌≤◌
 from Rattle.metal.specs.Executable use metal, sends_none
 from Rattle.metal.specs.Lemmas.FirstPortWrite use
     AlsoLoaded, IsInside, IsPast, StaysStopped, first_port_write, regs_after
-from Rattle.metal.specs.Loaded use IsLoaded
+from Rattle.metal.specs.Loaded use IsLoaded, WalksTo
 from Rattle.metal.specs.Observe use call
 use Rattle.metal_example.specs.Lemmas.OneImage
 from Rattle.metal_example.specs.Lemmas.OneImage use image, launch, processor
 use X86.Base.Bits
+from X86.Base.Bits use Bits
 use X86.Base.Lts
 use X86.Base.Table
+from X86.Chip.Claim use Config-Valid, Evidence
+use X86.Config.Config
 from X86.Config.Config use Config
 from X86.Init use List, [], ◌∷◌
 from X86.Machine.Fresh use Processor-Fresh
@@ -22,25 +25,30 @@ from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 use X86.Machine.Memory
 from X86.Machine.Outcome use Outcome, Processor-outcome
+from X86.Machine.PageEntry use PageEntry
 from X86.Machine.Processor use Processor, Status
 from X86.Machine.Prog use Stop
+use X86.Machine.Walk
+from X86.Machine.Walk use Walk
 use X86.Proofs.Unfold
+from X86.State.Paging use Paging
 use X86.Std.Fin
 from X86.Std.Fin use Fin
-from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves
+from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves, plainVendor
 from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from X86User.Proofs.ValidHost use valid
 from std.Logic use ◌≢◌, ◌⊎◌
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, sym, ◌≡◌
 
--- Two of the processors of `OneImage`.
+-- The model's own plain machine with two cores. They differ in the ID of their controller.
 abbrev pub cfg : Config 2
-cfg = record {
-  cpu = λ _. OneImage.cfg.cpu OneImage.boot;
-  topology = record { core = λ i. i.val; socket = λ _. 0 };
-  msrScope = OneImage.cfg.msrScope;
-  ramPage = OneImage.cfg.ramPage;
-  profile = OneImage.cfg.profile;
-}
+unfolding plainHost
+cfg = (plainHost 1 Evidence.manual).config.cfg
+
+-- It is a machine that the model's claim about real systems covers.
+pub is_valid : Config-Valid cfg Evidence.manual
+unfolding plainHost
+is_valid = (valid 1 Evidence.manual omega).config.config
 
 abbrev pub boot : Fin 2
 boot = Fin.first 1
@@ -66,6 +74,23 @@ start = record {
 
 -- ## The second processor
 
+-- A look-up doesn't depend on which of the two makes it.
+same_step :
+    (other : Fin 2) (walk : Walk) (registers : Paging) (address : Bits 64) (entry : PageEntry)
+    → Walk.next walk (cfg.cpu other) registers address entry
+      ≡ Walk.next walk (OneImage.cfg.cpu OneImage.boot) registers address entry
+unfolding X86.Proofs.Unfold.all plainHost plainCpu plainLeaves plainVendor
+same_step other walk registers address entry = refl
+
+same_walks : (other : Fin 2) (address : Bits 64) (walk : Walk)
+    → WalksTo (cfg.cpu other) OneImage.paging (Config.isRam cfg) OneImage.contents address walk
+    → OneImage.Reads address walk
+unfolding plainHost Config.isRam
+same_walks other address _ WalksTo.from_root = WalksTo.from_root
+same_walks other address _ (WalksTo.through {before} {table} prior reached in_memory) =
+    subst (OneImage.Reads address) (sym (same_step other before OneImage.paging address _))
+      (WalksTo.through (same_walks other address before prior) reached in_memory)
+
 clean : (i : Fin 2) → Processor-Fresh (on_two i)
 unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
 clean (record { val = zero; isLt = _ }) = OneImage.is_loaded.starts_clean.processors OneImage.boot
@@ -90,14 +115,18 @@ stay : (other : Fin 2)
     → StaysStopped cfg image launch OneImage.contents other (on_two other)
 unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
 stay (record { val = zero; isLt = below }) differs = absurd (differs (Fin.ext _ boot refl))
-stay (record { val = suc _; isLt = _ }) _ = record {
+stay (record { val = suc id; isLt = below }) _ = record {
   interrupts_are_off = refl;
   none_is_forced = (refl, refl);
   no_start_is_sent = refl;
   timer_is_silent = refl;
   is_in_long_mode = λ _. refl;
-  tables_in_memory = λ _. OneImage.is_loaded.tables_in_memory;
-  tables_apart = λ _. OneImage.is_loaded.tables_apart;
+  tables_in_memory = λ _ address walk table reads.
+      OneImage.is_loaded.tables_in_memory address walk table
+        (same_walks (record { val = suc id; isLt = below }) address walk reads);
+  tables_apart = λ _ place is_own address walk table reads.
+      OneImage.is_loaded.tables_apart place is_own address walk table
+        (same_walks (record { val = suc id; isLt = below }) address walk reads);
 }
 
 -- ## It is loaded
