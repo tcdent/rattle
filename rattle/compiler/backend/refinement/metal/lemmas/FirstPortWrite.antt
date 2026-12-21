@@ -7,7 +7,8 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.metal.specs.Executable use metal, sends_none
 from Rattle.metal.specs.Lemmas.Aligned use entry_aligned
 from Rattle.metal.specs.Lemmas.Buffered use nothing_waits
-from Rattle.metal.specs.Lemmas.Fetching use IsCode, TreeLeadsTo
+from Rattle.metal.specs.Lemmas.EarlyReads use Trusts, right_is_own
+from Rattle.metal.specs.Lemmas.Fetching use IsCode as Runs, TreeLeadsTo
 from Rattle.metal.specs.Lemmas.LongMode use is_long, is_paging
 from Rattle.metal.specs.Lemmas.Marks use marked_not_yet
 from Rattle.metal.specs.Lemmas.Parked use IsStopped, Walker
@@ -18,7 +19,8 @@ from Rattle.metal.specs.Lemmas.Running use
 from Rattle.metal.specs.Lemmas.Stepping use
     Asks, IsCalm, Setting, Written, asks_of_tree, asks_out, out_write
 from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
-from Rattle.metal.specs.Loaded use HeldAlike, Image, IsLoaded, IsOwn, Launch, WalksTo
+use Rattle.metal.specs.Loaded
+from Rattle.metal.specs.Loaded use HeldAlike, Image, IsCode, IsLoaded, IsOwn, Launch, WalksTo
 from Rattle.metal.specs.Observe use call, trace_of
 from RattleDenotation.Platform use Event
 from RattleX86Instructions.Cycle use after_fetch
@@ -31,7 +33,8 @@ use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config
 from X86.Init use
-    Bool, List, [], eqFin, false, refl, some, true, if◌then◌else◌, ◌#◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌
+    Bool, List, Option, [], eqFin, false, none, refl, some, true, if◌then◌else◌, ◌#◌, ◌++◌, ◌==◌,
+    ◌∷◌, ◌≡◌
 from X86.Isa use x86Isa
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
@@ -41,9 +44,11 @@ from X86.Machine.Outcome use Machine-NotStuck, Outcome, Processor-outcome
 from X86.Machine.Platform use Platform
 from X86.Machine.Processor use EntryPoint, Processor, Status
 from X86.Machine.Prog use Exit, Prog, Stop, Unmodelled
+from X86.Machine.ReadAhead use ReadAhead
 use X86.Machine.Walk
 from X86.Machine.Walk use PhysFrame, Walk, WalkResult
 from X86.Proofs.Basics use by_cases, eq_of_beq
+from X86.Proofs.Bytes use empty_drained, seenBy_drained
 from X86.State.Mode use Regs-paging
 from X86.State.Regs use Gpr, Regs
 use X86.Std.BitVec
@@ -98,15 +103,17 @@ nothing_or_all (_ ∷ _ ∷ _ ∷ _) (_ ∷ _) all = absurd (cc all)
 
 -- What is left of the instruction is a request or its end, which isn't stuck.
 runs_on :
-    {Own : PAddr → Type 0} {contents : Contents} {last : Regs} {left : List Written}
+    {Code Own Data : PAddr → Type 0} {last : Regs} {final seen : Contents} {left : List Written}
     {rest : Prog Regs} (processor : Processor)
     → processor.status ≡ Status.running EntryPoint.instruction rest
-    → Asks Own contents last left rest
+    → Asks Code Own Data last final seen left rest
     → Processor-outcome processor ≡ Outcome.running
 unfolding Processor-outcome
-runs_on processor running Asks.returns = rw running
-runs_on processor running (Asks.translates _ _ _ _ _) = rw running
+runs_on processor running (Asks.returns _) = rw running
+runs_on processor running (Asks.translates _ _ _ _) = rw running
 runs_on processor running (Asks.fetches _ _) = rw running
+runs_on processor running (Asks.loads _ _) = rw running
+runs_on processor running (Asks.stores _ _) = rw running
 runs_on processor running (Asks.drains _) = rw running
 runs_on processor running (Asks.sends _ _ _) = rw running
 
@@ -163,7 +170,10 @@ stopped_of : (processor : Processor)
 stopped_of processor = stopped_by processor processor.status refl
 
 never_stuck :
-    {n : ℕ} {cfg : Config n} {boot : Fin n} {contents : Contents} {Own Entry : PAddr → Type 0}
+    {n : ℕ} {cfg : Config n} {boot : Fin n} {contents seen final : Contents}
+    {Code Own Data Entry : PAddr → Type 0} {code_is_own : (place : PAddr) → Code place → Own place}
+    {data_is_own : (place : PAddr) → Data place → Own place}
+    {not_data : (place : PAddr) → Code place → Data place → ⊥}
     {apart : (place : PAddr)
       → Own place
       → (start : PAddr) → Entry start
@@ -171,8 +181,8 @@ never_stuck :
     {aligned : (start : PAddr) → Entry start → start % 8 ≡ 0} {one last : Regs}
     {left : List Written} {processor : Processor} {processors : Table.Table (Fin n) Processor}
     {memory : Memory.Memory (Fin n)} {platform : Platform n}
-    → IsUnderWay cfg boot contents Own Entry apart aligned one last left processor processors memory
-        platform
+    → IsUnderWay cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+        aligned one last final seen left processor processors memory platform
     → (reason : Unmodelled) → Processor-outcome processor ≢ Outcome.stuck reason
 never_stuck {processor} way reason stuck = elim way.stage [
   | Stage.begins ready _ ↦ absurd (cc (waits_ready processor ready, stuck))
@@ -180,9 +190,29 @@ never_stuck {processor} way reason stuck = elim way.stage [
 ]
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
-    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start) where
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) where
   abbrev first : Processor
   first = Table.get start.processors boot
+
+  abbrev pub Code : PAddr → Type 0
+  Code = IsCode image launch
+
+  abbrev pub Own : PAddr → Type 0
+  Own = IsOwn image launch
+
+  -- What the program may write: all that is its own but the code.
+  abbrev pub Data : PAddr → Type 0
+  Data place = Own place × (Code place → ⊥)
+
+  code_is_own : (place : PAddr) → Code place → Own place
+  code_is_own place is_code = inl (is_code.0, omega (is_code.1, code_fits))
+
+  data_is_own : (place : PAddr) → Data place → Own place
+  data_is_own _ is_data = is_data.0
+
+  not_data : (place : PAddr) → Code place → Data place → ⊥
+  not_data _ is_code is_data = is_data.1 is_code
 
   -- An entry that a look-up of some processor can read, in the tables that the loader left it.
   data IsEntry (place : PAddr) : Type 0 where
@@ -233,7 +263,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           start.mem.contents address walk table gives reached
 
   others :
-      Others cfg boot start.mem.contents (IsOwn image launch) IsEntry apart aligned start.processors
+      Others cfg boot start.mem.contents Code Own Data IsEntry code_is_own data_is_own not_data
+        apart aligned start.processors
   others other differs =
       let stays = loaded.others_stay_stopped other differs in
       record {
@@ -256,13 +287,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         holds_tables = loaded.starts_clean.look_ups other;
       }
 
-  setting :
-      Setting
-        (cfg.cpu boot)
-        (Config.isRam cfg)
-        start.mem.contents
-        (IsOwn image launch)
-        IsEntry first.regs
+  setting : Setting (cfg.cpu boot) (Config.isRam cfg) start.mem.contents Own IsEntry first.regs
   setting = record {
     is_supervisor = loaded.is_supervisor;
     is_bare = (loaded.starts_clean.is_bare boot).0;
@@ -284,26 +309,46 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     guest_timer_is_off = (loaded.starts_clean.is_bare boot).1;
   }
 
+  -- What the loader left read early is right on all that is the image's, so also where it matters.
+  trusts_code : (found : Option ReadAhead)
+      → Loaded.Trusts Own start.mem.contents found
+      → Trusts Code Own start.mem.contents found
+  trusts_code none _ = tt
+  trusts_code (some ahead) trusty = record {
+    reads = λ early listed byte inside is_right.
+        trusty.reads early listed byte inside
+          (right_is_own Code Own code_is_own early.code byte.0 is_right);
+    marked = trusty.marked;
+  }
+
   calm :
-      IsCalm (cfg.cpu boot) (Config.isRam cfg) start.mem.contents (IsOwn image launch) IsEntry first
+      IsCalm
+        (cfg.cpu boot)
+        (Config.isRam cfg)
+        start.mem.contents start.mem.contents Code Own IsEntry first
   calm = record {
     setting = setting;
     holds_tables = loaded.starts_clean.look_ups boot setting.is_paging;
-    trusts = loaded.starts_clean.early_reads;
+    trusts = trusts_code first.readAhead loaded.starts_clean.early_reads;
     undisturbed = undisturbed;
   }
 
   still :
-      IsStill cfg boot start.mem.contents
-        (IsOwn image launch)
-        IsEntry apart aligned start.mem start.platform
+      IsStill cfg boot start.mem.contents Code Own Data IsEntry code_is_own data_is_own not_data
+        apart aligned start.mem.contents start.mem start.platform
   still = record {
     code = record {
       buffered = nothing_waits (loaded.starts_clean.nothing_buffered (Agent.processor boot));
-      copies = loaded.starts_clean.copies_of_code;
+      copies = λ copy listed byte inside is_code.
+          loaded.starts_clean.copies_of_code copy listed byte inside (code_is_own byte.0 is_code);
     };
+    sees = λ place _.
+        ap (λ it. Table.get it place)
+          (seenBy_drained start.mem (Agent.processor boot) (
+            empty_drained start.mem (Agent.processor boot)
+              (loaded.starts_clean.nothing_buffered (Agent.processor boot))));
     marked = marked_not_yet start.mem.contents;
-    drained = loaded.starts_clean.nothing_buffered;
+    drained = λ agent _. loaded.starts_clean.nothing_buffered agent;
     no_signal = loaded.starts_clean.no_signal;
     no_shootdown = loaded.starts_clean.no_shootdown;
   }
@@ -313,9 +358,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → Setting
           (cfg.cpu boot)
           (Config.isRam cfg)
-          start.mem.contents
-          (IsOwn image launch)
-          IsEntry
+          start.mem.contents Own IsEntry
           (after_fetch first.regs next)
   setting_after next = record {
     is_supervisor = IsSupervisorState-after_fetch loaded.is_supervisor next;
@@ -331,16 +374,12 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → IsCalm
           (cfg.cpu boot)
           (Config.isRam cfg)
-          start.mem.contents
-          (IsOwn image launch)
-          IsEntry processor
+          start.mem.contents start.mem.contents Code Own IsEntry processor
       → processor.regs ≡ first.regs
       → IsCalm
           (cfg.cpu boot)
           (Config.isRam cfg)
-          start.mem.contents
-          (IsOwn image launch)
-          IsEntry
+          start.mem.contents start.mem.contents Code Own IsEntry
           (record processor { regs = after_fetch first.regs next; status = Status.ready })
   leaves next processor calm same = record {
     setting = setting_after next;
@@ -362,9 +401,12 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
 
   -- ## The instruction
 
-  mod _ (is_out : get_elem? image.file 0 ≡ some (0xEE # 8)) (has_code : 1 ≤ image.memory_size) where
-    own_base : IsOwn image launch launch.base
-    own_base = inl (omega, omega has_code)
+  mod _ (is_out : get_elem? image.file 0 ≡ some (0xEE # 8)) (has_code : 1 ≤ image.code_end) where
+    code_base : Code launch.base
+    code_base = (omega, omega has_code)
+
+    own_base : Own launch.base
+    own_base = code_is_own launch.base code_base
 
     at_base : toNat first.regs.rip ≡ launch.base
     at_base =
@@ -374,27 +416,27 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
 
     at_first : (index : ℕ) (byte : Byte)
         → List.get? [ 0xEE # 8 ] index ≡ some byte
-        → IsOwn image launch (toNat first.regs.rip + index)
+        → Code (toNat first.regs.rip + index)
           × (Table.get start.mem.contents (toNat first.regs.rip + index) ≡ byte)
     at_first zero byte listed =
         let here : toNat first.regs.rip + 0 ≡ launch.base = omega at_base in
         let there : launch.base + 0 ≡ toNat first.regs.rip + 0 = omega at_base in
-        (subst (IsOwn image launch) (sym here) own_base,
+        (subst Code (sym here) code_base,
           subst (λ place. Table.get start.mem.contents place ≡ byte) there
             (loaded.holds_file 0 (0xEE # 8) is_out ∙ some-injective _ _ listed))
     at_first (suc index) byte listed = absurd (cc listed)
 
-    is_code : IsCode (IsOwn image launch) start.mem.contents (toNat first.regs.rip) [ 0xEE # 8 ]
+    is_code : Runs Code start.mem.contents (toNat first.regs.rip) [ 0xEE # 8 ]
     is_code index byte listed = at_first index byte listed
 
     cycle :
         (next : Bits 64) × (toNat next ≡ toNat first.regs.rip + 1)
-        × TreeLeadsTo
-            (IsOwn image launch)
-            start.mem.contents
+        × TreeLeadsTo Code start.mem.contents
             (out_tree (after_fetch first.regs next) (Prog.ret (after_fetch first.regs next)))
             (x86Isa (cfg.cpu boot) first.regs EntryPoint.instruction)
-    cycle = out_cycle loaded.is_low (cfg.cpu boot) loaded.is_supervisor is_code
+    cycle =
+        out_cycle (λ place is_code. loaded.is_low place (code_is_own place is_code)) (cfg.cpu boot)
+          loaded.is_supervisor is_code
 
     -- The registers when the instruction is over.
     pub regs_after : Regs
@@ -405,9 +447,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     moves_on = cycle.1 ∙ ap (λ at. at + 1) at_base
 
     way :
-        UnderWay cfg boot start.mem.contents
-          (IsOwn image launch)
-          IsEntry apart aligned first.regs regs_after
+        UnderWay cfg boot start.mem.contents Code Own Data IsEntry code_is_own data_is_own not_data
+          apart aligned first.regs regs_after start.mem.contents start.mem.contents
           [ out_write first.regs ]
           start
     unfolding regs_after
@@ -415,7 +456,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       calm = calm;
       still = still;
       regs = refl;
-      stage = Stage.begins loaded.is_ready (asks_of_tree (asks_out regs_after) cycle.2);
+      stage = Stage.begins loaded.is_ready (asks_of_tree code_is_own (asks_out regs_after) cycle.2);
       others = others;
     }
 
@@ -425,8 +466,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           ⊎ IsPast cfg boot start (written first.regs) regs_after labels now
     unfolding regs_after
     first_port_write {now} steps =
-        elim (follows cfg boot start.mem.contents (IsOwn image launch) IsEntry apart aligned
-          first.regs regs_after (leaves cycle.0) way steps) [
+        elim (follows cfg boot start.mem.contents Code Own Data IsEntry code_is_own data_is_own
+          not_data apart aligned first.regs regs_after start.mem.contents (leaves cycle.0) way
+          steps) [
             | inl stays ↦ inl (record {
               showed = nothing_or_all _ stays.left stays.showed;
               not_stuck = λ i reason.

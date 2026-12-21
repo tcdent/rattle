@@ -7,7 +7,7 @@ from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
 from Rattle.metal.specs.Lemmas.Buffered use
     ArePlain, IsPlain, lands, nothing_waits, stores, view_elsewhere
 from Rattle.metal.specs.Lemmas.Lists use first_or_later, mem_of_mapped
-from Rattle.metal.specs.Lemmas.Marks use outside_entry
+from Rattle.metal.specs.Lemmas.Marks use is_listed, outside_entry
 from Rattle.metal.specs.Lemmas.Settled use IsHarmless, IsWalkRead, Shows
 from Rattle.metal.specs.Loaded use AgreesOnOwn
 from X86.Base.Address use
@@ -16,7 +16,7 @@ from X86.Base.Bits use Byte
 use X86.Base.Table
 from X86.Config.Profile use Profile
 from X86.Init use
-    Bool, DecidableEq, List, Option, [], eqBits, false, modNat, none, some, subNat, true,
+    Bool, DecidableEq, List, Option, [], eqBits, eqNat, false, modNat, none, some, subNat, true,
     if◌then◌else◌, ◌%◌, ◌-◌, ◌==◌, ◌∷◌
 use X86.Machine.Memory
 from X86.Machine.Memory use
@@ -24,11 +24,11 @@ from X86.Machine.Memory use
     Prefetched-miss, Prefetched-note, StoreKind, eqAgent
 from X86.Machine.PageEntry use PageEntry
 from X86.Proofs.Basics use
-    and_left, and_right, eq_of_beq, get_set_other, get_set_same, map_congr_left, mem_of_take,
-    mem_split
+    and_left, and_right, any_mem, beq_self, eq_of_beq, get_set_other, get_set_same, map_congr_left,
+    mem_of_take, mem_split
 from X86.Proofs.Bytes use
-    Current, Kept, Unqueued, codeView_free, empty_drained, fetch_fresh, fetch_kept, land_buffer,
-    land_contents, land_prefetched, seenBy_drained
+    Current, Kept, Unqueued, codeView_free, fetch_fresh, fetch_kept, land_buffer, land_contents,
+    land_prefetched
 use X86.Std.List
 from X86.Std.List use ◌∈◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -51,7 +51,7 @@ not_failed : (fails : Bool) (one other : List Byte)
 not_failed false one other same = some-injective one other same
 not_failed true _ _ same = absurd (cc same)
 
-held_byte : (contents : Contents) (bytes : Bytes)
+pub held_byte : (contents : Contents) (bytes : Bytes)
     → Contents-holds contents bytes ≡ true
     → (byte : PAddr × Byte) → byte ∈ bytes
     → byte.1 ≡ Table.get contents byte.0
@@ -63,6 +63,26 @@ held_byte contents (first ∷ rest) holds byte listed = elim (first_or_later lis
         (sym (eq_of_beq _ _ (and_left _ _ holds)))
   | inr later ↦ held_byte contents rest (and_right _ _ holds) byte later
 ]
+
+-- Contents that agree on some bytes hold them alike.
+pub holds_alike : (one other : Contents) (bytes : Bytes)
+    → ((place : PAddr) → place ∈ Bytes-loc bytes → Table.get one place ≡ Table.get other place)
+    → Contents-holds one bytes ≡ true
+    → Contents-holds other bytes ≡ true
+unfolding Contents-holds Bytes-loc
+holds_alike one other [] _ _ = refl
+holds_alike one other (first ∷ rest) same holds =
+    let here : (Table.get other first.0 == first.1) ≡ true =
+      subst (λ value. (value == first.1) ≡ true) (same first.0 ◌∈◌.head) (and_left _ _ holds) in
+    let later =
+      holds_alike one other rest (λ place listed. same place (◌∈◌.tail listed))
+        (and_right _ _ holds) in
+    rw (here, later) refl
+
+listed_in :
+    (start place : PAddr) → place ∈ List.range' start 8 → (start ≤ place) × (place < start + 8)
+listed_in start place listed =
+    is_listed start place (any_mem (λ it. place == it) listed (beq_self place))
 
 as_read : (seen : PAddr → Byte) (bytes : Bytes)
     → values_of bytes ≡ List.map seen (Bytes-loc bytes)
@@ -403,22 +423,35 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
 
 -- ## What another agent does
 
--- The walker sees what memory holds, if its processor has nothing waiting.
-pub walker_sees : {π : Type 0} ⦃eqπ : DecidableEq π⦄ {memory : Memory π} {agent : Agent π}
-    → Table.get memory.buffer agent ≡ []
+-- What a processor's page walker sees of an entry of the tables, if its waiting stores are to none.
+pub walker_sees :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (IsEntry IsData : PAddr → Type 0) {memory : Memory π}
+    {agent : Agent π}
+    → ArePlain IsData (Table.get memory.buffer agent)
+    → ((place : PAddr)
+        → IsData place
+        → (start : PAddr) → IsEntry start
+        → (place < start) ⊎ (start + 8 ≤ place))
     → {profile : Profile} (event : MemEvent) {after : Memory π}
     → Memory.Serve profile memory agent event after
-    → Shows memory.contents event
-walker_sees {memory} {agent} empty (MemEvent.walkRead _ _) (Memory.Serve.walkRead _ current) =
-    rw (seenBy_drained memory agent (empty_drained memory agent empty)) at current
-walker_sees _ (MemEvent.walkRead _ _) (Memory.Serve.walkReadPastBuffer _ _ current) = current
-walker_sees _ (MemEvent.walkUpdate _) (Memory.Serve.walkUpdate _ _ current) = current
-walker_sees _ (MemEvent.fetch _ _) _ = tt
-walker_sees _ (MemEvent.load _) _ = tt
-walker_sees _ (MemEvent.store _ _) _ = tt
-walker_sees _ (MemEvent.rmw _ _) _ = tt
-walker_sees _ (MemEvent.fence _) _ = tt
-walker_sees _ (MemEvent.prefetch _) _ = tt
+    → Shows IsEntry memory.contents event
+walker_sees _ _ {memory} {agent} are_plain apart (MemEvent.walkRead _ bytes)
+      (Memory.Serve.walkRead _ current) =
+    λ start is_entry at_entry.
+      holds_alike _ _ bytes
+        (λ place listed. view_elsewhere memory agent are_plain place λ is_data.
+          let (from, until) = listed_in start place (subst (λ all. place ∈ all) at_entry listed) in
+          absurd (omega (from, until, apart place is_data start is_entry)))
+        current
+walker_sees _ _ _ _ (MemEvent.walkRead _ _) (Memory.Serve.walkReadPastBuffer _ _ current) =
+    λ _ _ _. current
+walker_sees _ _ _ _ (MemEvent.walkUpdate _) (Memory.Serve.walkUpdate _ _ current) = current
+walker_sees _ _ _ _ (MemEvent.fetch _ _) _ = tt
+walker_sees _ _ _ _ (MemEvent.load _) _ = tt
+walker_sees _ _ _ _ (MemEvent.store _ _) _ = tt
+walker_sees _ _ _ _ (MemEvent.rmw _ _) _ = tt
+walker_sees _ _ _ _ (MemEvent.fence _) _ = tt
+walker_sees _ _ _ _ (MemEvent.prefetch _) _ = tt
 
 -- An agent that has stored nothing has none of the image's code that could be wrong, if nothing is
 -- the image's.
