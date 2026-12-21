@@ -9,9 +9,10 @@ from RattleX86Execution.Environment use Environment, HasBytes, context_of, permi
 from RattleX86Execution.Proofs.Addresses use
     Yields-checkLass, Yields-linearAddress, Yields-programAccess, wrap-b64
 from RattleX86Execution.Proofs.Places use can_read_of_permits
-from RattleX86Execution.Proofs.User use IsUserState-addressWidth, IsUserState_of_fixed
+from RattleX86Execution.Proofs.User use IsProgramState-addressWidth, IsProgramState_of_fixed
 from RattleX86Execution.Proofs.Yields use Yields-regs, bind_of_Yields
-from RattleX86Execution.User use IsFlat, IsUserState, Yields, fixed_part, user_access, with_rip
+from RattleX86Execution.User use
+    IsFlat, IsProgramState, Yields, fixed_part, program_access, with_rip
 from RattleX86Instructions.Cycle use
     IsAt, IsCode, LeadsTo, TreeLeadsTo, after_fetch, arrives, fetches, pages, translates
 from RattleX86Instructions.Proofs.Checks use
@@ -41,7 +42,7 @@ from X86.Sem.Physical use aligned, translate
 use X86.Sem.Sem
 from X86.Sem.Sem use Sem, pure, ◌>>=◌, ◌>>◌
 from X86.State.Regs use Regs, Seg
-from X86.State.Translation use Access-isShadow, Access-isUser, AccessKind, Translation
+from X86.State.Translation use Access-isShadow, Access-isUser, AccessKind, Privilege, Translation
 from X86.Std.BitVec use add, ext
 from X86.Std.List use length, map
 from X86.Syntax.Instr use Instr
@@ -67,7 +68,7 @@ mod _ {env : Environment} {memory : Contents} where
       → permits kind (env.permissions (toNat address)) ≡ true
       → TreeLeadsTo env memory
           (Prog.ret (place_of env (toNat address)))
-          (translate address (user_access kind))
+          (translate address (program_access env.space.privilege kind))
   unfolding translate Prog.request Prog.bind Access-isUser Access-isShadow
   TreeLeadsTo-translate address kind permitted =
       let (_, is_low) = env.in_user_space _ (can_read_of_permits kind _ permitted) in
@@ -110,18 +111,20 @@ mod _ {env : Environment} {memory : Contents} where
 
 -- ## Fetching moves only the instruction pointer
 
-mod _ {regs : Regs} (is_user : IsUserState regs) (next : Bits 64) where
+mod _ {privilege : Privilege} {regs : Regs} (is_program : IsProgramState privilege regs)
+    (next : Bits 64) where
   unfolding fixed_part
 
   pub fixed_part-after_fetch : fixed_part (after_fetch regs next) ≡ fixed_part regs
-  fixed_part-after_fetch = rw (← is_user.no_interrupt_shadow)
+  fixed_part-after_fetch = rw (← is_program.no_interrupt_shadow)
 
-  pub IsUserState-after_fetch : IsUserState (after_fetch regs next)
-  IsUserState-after_fetch =
-      IsUserState_of_fixed (after_fetch regs next) fixed_part-after_fetch is_user
+  pub IsProgramState-after_fetch : IsProgramState privilege (after_fetch regs next)
+  IsProgramState-after_fetch =
+      IsProgramState_of_fixed (after_fetch regs next) fixed_part-after_fetch is_program
 
-  IsUserState-with_rip : IsUserState (with_rip regs next)
-  IsUserState-with_rip = IsUserState_of_fixed {old = regs} (with_rip regs next) refl is_user
+  IsProgramState-with_rip : IsProgramState privilege (with_rip regs next)
+  IsProgramState-with_rip =
+      IsProgramState_of_fixed {old = regs} (with_rip regs next) refl is_program
 
 mod _ {env : Environment} {memory : Contents} where
   -- With each byte the model fetches the earlier ones of its 8-byte block again, and starts over if
@@ -149,7 +152,7 @@ mod _ {env : Environment} {memory : Contents} where
   IsCurrent_in_block true _ _ = IsCurrent-nil
   IsCurrent_in_block false _ is_current = is_current
 
-  mod _ {regs : Regs} (is_user : IsUserState regs)
+  mod _ {regs : Regs} (is_program : IsProgramState env.space.privilege regs)
       (may_run : can_fetch (env.permissions (toNat regs.rip)) ≡ true) where
     abbrev place : PAddr
     place = place_of env (toNat regs.rip)
@@ -160,9 +163,9 @@ mod _ {env : Environment} {memory : Contents} where
     LeadsTo-locateCode : LeadsTo env memory (locateCode regs.rip) regs (pure place) regs
     unfolding locateCode
     LeadsTo-locateCode =
-        LeadsTo-Yields (Yields-linearAddress is_user IsFlat.cs regs.rip 1 _ (omega rip_is_low)) (
-          LeadsTo-Yields (Yields-checkLass is_user Seg.cs regs.rip 1 _ (omega rip_is_low)) (
-            LeadsTo-Yields (Yields-programAccess is_user _)
+        LeadsTo-Yields (Yields-linearAddress is_program IsFlat.cs regs.rip 1 _ (omega rip_is_low)) (
+          LeadsTo-Yields (Yields-checkLass is_program Seg.cs regs.rip 1 _ (omega rip_is_low)) (
+            LeadsTo-Yields (Yields-programAccess is_program _)
               (LeadsTo-lift (TreeLeadsTo-translate regs.rip AccessKind.execute may_run))))
 
     LeadsTo-nextByte : (held : Bytes)
@@ -187,7 +190,7 @@ mod _ {env : Environment} {memory : Contents} where
 
   mod _ {bytes : ℕ → ℕ} (has_bytes : HasBytes env bytes memory) {instruction : Instr} where
     LeadsTo-fetch : (parser : Parser Instr) (code seen : List Byte) (held : Bytes) (regs : Regs)
-        → IsUserState regs
+        → IsProgramState env.space.privilege regs
         → IsCurrent held
         → IsCode env bytes (toNat regs.rip) code
         → Parser-feed parser code ≡ some (instruction, [])
@@ -201,7 +204,7 @@ mod _ {env : Environment} {memory : Contents} where
     LeadsTo-fetch (Parser.ret result) code _ _ regs _ _ _ decodes =
         let same : (result ≡ instruction) × (code ≡ []) = grind_qf only decodes in
         (regs.rip, rw same.1 omega, rw same.0 LeadsTo_refl)
-    LeadsTo-fetch (Parser.next parser) (byte ∷ code) seen held regs is_user is_current is_code
+    LeadsTo-fetch (Parser.next parser) (byte ∷ code) seen held regs is_program is_current is_code
           decodes =
         let may_run : can_fetch (env.permissions (toNat regs.rip)) ≡ true =
           grind_qf only (is_code 0 byte refl) in
@@ -209,36 +212,37 @@ mod _ {env : Environment} {memory : Contents} where
           grind_qf only (is_code 0 byte refl,
             has_bytes.out _ (can_read_of_permits AccessKind.execute _ may_run))) in
         let second = add regs.rip (1 # 64) in
-        let advances = toNat-add-ofNat_of_lt regs.rip 1 (omega (rip_is_low is_user may_run)) in
-        let (more, still_current, takes_byte) = LeadsTo-nextByte is_user may_run held is_current in
+        let advances = toNat-add-ofNat_of_lt regs.rip 1 (omega (rip_is_low is_program may_run)) in
+        let (more, still_current, takes_byte) =
+          LeadsTo-nextByte is_program may_run held is_current in
         let (next, ends, takes_rest) =
           LeadsTo-fetch (parser byte) code (seen ++ [ byte ]) more (with_rip regs second)
-            (IsUserState-with_rip is_user second) still_current
+            (IsProgramState-with_rip is_program second) still_current
             (λ index other listed. grind_qf only (advances, is_code (suc index) other listed))
             decodes in
         (next, omega, LeadsTo-bind takes_byte (rw finds takes_rest))
     LeadsTo-fetch _ _ _ _ _ _ _ _ decodes = absurd (grind_qf only decodes)
 
   pub LeadsTo-instructionCycle : {regs : Regs} {instruction : Instr} {end : ℕ}
-      → IsUserState regs
+      → IsProgramState env.space.privilege regs
       → IsAt env regs memory instruction end
       → (next : Bits 64) × (toNat next ≡ end)
         × LeadsTo env memory instructionCycle regs
             (do run instruction; singleStep instruction regs)
             (after_fetch regs next)
   unfolding instructionCycle cycleWithin cycleWith
-  LeadsTo-instructionCycle {regs} is_user is_at =
+  LeadsTo-instructionCycle {regs} is_program is_at =
       let (next, ends, takes_code) =
-        LeadsTo-fetch is_at.has_bytes _ is_at.bytes [] [] regs is_user IsCurrent-nil is_at.is_code
-          (is_at.decodes.out (regs.cr4.osxsave && regs.xcr0.apx)) in
-      let no_wrapping = IsUserState-addressWidth (IsUserState-with_rip is_user next) in
+        LeadsTo-fetch is_at.has_bytes _ is_at.bytes [] [] regs is_program IsCurrent-nil
+          is_at.is_code (is_at.decodes.out (regs.cr4.osxsave && regs.xcr0.apx)) in
+      let no_wrapping = IsProgramState-addressWidth (IsProgramState-with_rip is_program next) in
       let unwatched =
         watchingAccesses_unwatched {context = context_of env}
-          (IsUserState-after_fetch is_user next) in
+          (IsProgramState-after_fetch is_program next) in
       (next, ends ∙ sym is_at.ends,
         LeadsTo-Yields Yields-regs (
-          LeadsTo-Yields (Yields-beforeFetch is_user) (
-            LeadsTo-Yields (Yields-dialectOf is_user) (
+          LeadsTo-Yields (Yields-beforeFetch is_program) (
+            LeadsTo-Yields (Yields-dialectOf is_program) (
               LeadsTo-bind takes_code
                 unfold runFetched Instr-runWithTraps Instr-runWithTrapsAs ◌>>=◌ Sem.modifyRegs
                     Prog.bind in
