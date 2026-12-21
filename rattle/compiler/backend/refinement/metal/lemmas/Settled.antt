@@ -1,0 +1,196 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory as a processor sees it while it has stored nothing: its buffer is empty, and each byte of
+-- code that it copied early is the byte that memory holds. Then a look-up and a fetch read memory.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal.specs.Lemmas.Lists use first_or_later
+from Rattle.metal.specs.Lemmas.Walks use long_level
+from X86.Base.Address use
+    Bytes, Contents, Contents-holds, Contents-read, Loc, Loc-place, PAddr, oldBytes
+from X86.Base.Bits use Bits, Byte
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use
+    Bool, DecidableEq, List, Option, [], mulNat, refl, some, subNat, true, ◌-◌, ◌∷◌, ◌≡◌
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, MemEvent, Memory, Prefetched, Prefetched-bytes, eqAgent
+use X86.Machine.PageEntry
+from X86.Machine.PageEntry use PageEntry, PageLevel, PageLevel-entryBytes, PageLevel-is32
+use X86.Machine.Walk
+from X86.Machine.Walk use PhysFrame, Walk
+from X86.Proofs.Basics use get_set_same
+from X86.Proofs.Bytes use
+    Contents-holds_place, Current, Kept, Unqueued, codeView_free, empty_drained, fetch_fresh,
+    seenBy_drained
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ## What an event of the page walker shows
+
+-- The bytes that it read, or that it found where it set a flag, are those of memory.
+abbrev pub Shows : Contents → MemEvent → Type 0
+Shows contents (MemEvent.walkRead _ bytes) = Contents-holds contents bytes ≡ true
+Shows contents (MemEvent.walkUpdate changes) = Contents-holds contents (oldBytes changes) ≡ true
+Shows _ _ = Unit
+
+entry_bytes : (is_wide : Bool) (level : PageLevel)
+    → long_level is_wide level ≡ true
+    → PageLevel-entryBytes level ≡ 8
+unfolding PageLevel-entryBytes PageLevel-is32
+entry_bytes _ PageLevel.pml5 _ = refl
+entry_bytes _ PageLevel.pml4 _ = refl
+entry_bytes _ PageLevel.pdpt _ = refl
+entry_bytes _ PageLevel.pd _ = refl
+entry_bytes _ PageLevel.pt _ = refl
+entry_bytes _ PageLevel.paePdpt is_long = absurd (cc is_long)
+entry_bytes _ PageLevel.pt32 is_long = absurd (cc is_long)
+entry_bytes _ PageLevel.pd32 is_long = absurd (cc is_long)
+
+-- In long mode an entry has eight bytes, so its bytes determine it.
+pub bytes_shown : (is_wide : Bool) (contents : Contents) (level : PageLevel) (start : PAddr)
+    (entry : PageEntry)
+    → long_level is_wide level ≡ true
+    → Contents-holds contents
+        (Loc-place (List.range' start (PageLevel-entryBytes level)) entry)
+      ≡ true
+    → entry ≡ Contents-read contents 64 (List.range' start 8)
+bytes_shown is_wide contents level start entry is_long holds =
+    (Contents-holds_place contents (List.range' start 8) refl entry).0
+      (subst
+        (λ count. Contents-holds contents (Loc-place (List.range' start count) entry) ≡ true)
+        (entry_bytes is_wide level is_long) holds)
+
+pub entry_shown : (is_wide : Bool) (contents : Contents) (walk : Walk) (table : PhysFrame)
+    (address : Bits 64) (entry : PageEntry)
+    → long_level is_wide walk.level ≡ true
+    → Contents-holds contents (Loc-place (Walk.entry walk table address) entry) ≡ true
+    → entry ≡ Contents-read contents 64 (Walk.entry walk table address)
+unfolding Walk.entry
+entry_shown is_wide contents walk table address entry is_long holds =
+    let start = Walk.entryAddress walk table address in
+    bytes_shown is_wide contents walk.level start entry is_long holds
+    ∙ ap (λ count. Contents-read contents 64 (List.range' start count))
+      (sym (entry_bytes is_wide walk.level is_long))
+
+pub whole_entry : (is_wide : Bool) (level : PageLevel) (entry : PageEntry)
+    → long_level is_wide level ≡ true
+    → PageEntry.trim entry level ≡ entry
+unfolding PageEntry.trim PageLevel-is32
+whole_entry _ PageLevel.pml5 _ _ = refl
+whole_entry _ PageLevel.pml4 _ _ = refl
+whole_entry _ PageLevel.pdpt _ _ = refl
+whole_entry _ PageLevel.pd _ _ = refl
+whole_entry _ PageLevel.pt _ _ = refl
+whole_entry _ PageLevel.paePdpt _ is_long = absurd (cc is_long)
+whole_entry _ PageLevel.pt32 _ is_long = absurd (cc is_long)
+whole_entry _ PageLevel.pd32 _ is_long = absurd (cc is_long)
+
+-- ## A settled memory
+
+-- Each of these bytes is the one that memory holds there.
+abbrev pub Agrees : Contents → Bytes → Type 0
+Agrees contents bytes = (byte : PAddr × Byte) → byte ∈ bytes → byte.1 ≡ Table.get contents byte.0
+
+agrees_first : (contents : Contents) (first : PAddr × Byte) (rest : Bytes)
+    → first.1 ≡ Table.get contents first.0
+    → Agrees contents rest
+    → Agrees contents (first ∷ rest)
+agrees_first contents first rest here later byte listed = elim (first_or_later listed) [
+  | inl same ↦ subst (λ it. it.1 ≡ Table.get contents it.0) (sym same) here
+  | inr after ↦ later byte after
+]
+
+agrees_mapped : (contents seen : Contents) (place : ℕ → PAddr) (steps : List ℕ)
+    → seen ≡ contents
+    → Agrees contents (List.map (λ step. (place step, Table.get seen (place step))) steps)
+agrees_mapped contents seen place [] same byte listed = elim listed [ ]
+agrees_mapped contents seen place (step ∷ steps) same byte listed =
+    agrees_first contents _ _ (ap (λ it. Table.get it (place step)) same)
+      (agrees_mapped contents seen place steps same) byte listed
+
+-- The page walker read an entry, and set no flag.
+abbrev pub IsWalkRead : MemEvent → Type 0
+IsWalkRead (MemEvent.walkRead _ _) = Unit
+IsWalkRead _ = ⊥
+
+mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ where
+  pub record IsSettled (memory : Memory π) (agent : Agent π) : Type 0 where
+    pub nothing_buffered : Table.get memory.buffer agent ≡ []
+    pub copies : (copy : Prefetched)
+        → copy ∈ Table.get memory.prefetched agent
+        → Agrees memory.contents (Prefetched-bytes copy)
+
+  mod _ {memory : Memory π} {agent : Agent π} (settled : IsSettled memory agent) where
+    pub sees_memory : Memory.view memory agent ≡ memory.contents
+    sees_memory = seenBy_drained memory agent (empty_drained memory agent settled.nothing_buffered)
+
+    pub walk_shows : {profile : Profile} {event : MemEvent} {after : Memory π}
+        → Memory.Serve profile memory agent event after
+        → Shows memory.contents event
+    walk_shows (Memory.Serve.walkRead bytes current) = rw sees_memory at current
+    walk_shows (Memory.Serve.walkReadPastBuffer bytes _ current) = current
+    walk_shows (Memory.Serve.walkUpdate changes _ current) = current
+    walk_shows _ = tt
+
+    pub walk_read_keeps : {profile : Profile} {event : MemEvent} {after : Memory π}
+        → Memory.Serve profile memory agent event after
+        → IsWalkRead event
+        → after ≡ memory
+    walk_read_keeps (Memory.Serve.walkRead _ _) _ = refl
+    walk_read_keeps (Memory.Serve.walkReadPastBuffer _ _ _) _ = refl
+    walk_read_keeps _ is_read = absurd is_read
+
+    with_copies : (kept : List Prefetched)
+        → ((copy : Prefetched) → copy ∈ kept → Agrees memory.contents (Prefetched-bytes copy))
+        → IsSettled (Memory.setPrefetched memory agent kept) agent
+    unfolding Memory.setPrefetched
+    with_copies kept current = record {
+      nothing_buffered = settled.nothing_buffered;
+      copies = λ copy listed.
+          current copy
+            (subst (λ all. copy ∈ all) (get_set_same memory.prefetched agent kept) listed);
+    }
+
+    unqueued : (place : PAddr) → Unqueued memory agent place
+    unqueued _ entry listed _ =
+        elim (subst (λ all. entry ∈ all) settled.nothing_buffered listed) [ ]
+
+    -- Dropping copies changes nothing else.
+    kept_settled : {after : Memory π}
+        → Kept memory agent after
+        → IsSettled after agent × (after.contents ≡ memory.contents)
+    unfolding Memory.setPrefetched
+    kept_settled (kept, among, same) =
+        subst (λ it. IsSettled it agent × (it.contents ≡ memory.contents)) (sym same)
+          (with_copies kept λ copy listed. settled.copies copy (among copy listed), refl)
+
+    pub fetch_reads :
+        {profile : Profile} {places : Loc} {bytes : Option (List Byte)} {after : Memory π}
+        → Memory.Serve profile memory agent (MemEvent.fetch places bytes) after
+        → (bytes ≡ some (List.map (Table.get memory.contents) places))
+          × IsSettled after agent
+          × (after.contents ≡ memory.contents)
+    fetch_reads {places} served =
+        let current : Current memory agent places = λ copy listed byte inside _.
+          settled.copies copy listed byte inside
+          ∙ sym (ap (λ seen. Table.get seen byte.0) sees_memory) in
+        let (reads, kept) = fetch_fresh memory agent served current λ place _. unqueued place in
+        (reads ∙ ap (λ seen. some (List.map (Table.get seen) places)) sees_memory,
+          (kept_settled kept).0, (kept_settled kept).1)
+
+    pub prefetch_settled :
+        (place : PAddr) → IsSettled (Memory.addPrefetched memory agent place) agent
+    unfolding Memory.addPrefetched Prefetched-bytes
+    prefetch_settled place =
+        let unread = codeView_free memory agent place (unqueued place) in
+        let first = unread ∙ ap (λ seen. Table.get seen place) sees_memory in
+        with_copies _ λ copy listed. elim (first_or_later listed) [
+          | inl same ↦
+              subst (λ it. Agrees memory.contents (Prefetched-bytes it)) (sym same)
+                (agrees_first memory.contents _ _ first
+                  (agrees_mapped memory.contents _ (λ step. place - 1 - step) _ sees_memory))
+          | inr later ↦ settled.copies copy later
+        ]
