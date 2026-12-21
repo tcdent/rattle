@@ -4,10 +4,10 @@
 -- Memory stays live, and gives live answers.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
-from RattleLanguage.Bytes use Bytes, end_of, from_offset, is_inside, overlap, range
+from RattleLanguage.Bytes use Bytes, Range, end_of, from_offset, in_range, is_inside, overlap, range
 from RattleLanguage.MemoryOp use
-    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
-    free_thread_local, load, map_pages, store, unmap_pages
+    MemoryAnswer, MemoryOp, adopt, allocate_stack, claim, expose, find_exposed, find_static,
+    free_stack, free_thread_local, load, map_pages, release, store, unmap_pages
 from RattleLanguage.Options use all, any
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Target use Target, address_space
@@ -15,12 +15,13 @@ from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance, uninit
 from RattleLists.Elements use at_front, at_other, is_below
 from RattleMemory.Memory use
     Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, cast_pointer,
-    deallocate, exposes, find_block, holds_static, is_clear_of, is_outside, is_pages, is_stack,
-    is_thread_local,
-    load_bytes, mark_exposed, new_block, pages, perform_memory, pointer_into, stack, store_bytes,
-    thread_local, unmap, write_block
-from RattleMemory.Proofs.Memory use IfDone
-from RattleMemory.Result use Result, assume, done, require, required
+    claim_range, deallocate, exposes, find_block, granted, has_address, holds_static, is_clear_of,
+    is_granted,
+    is_memory, is_outside, is_pages, is_stack, is_thread_local, is_usable, is_usable_at,
+    load_bytes, mark_exposed, new_block, pages, perform_memory, pointer_into, release_range,
+    set_aside, stack, store_bytes, thread_local, unmap, usable, write_block
+from RattleMemory.Proofs.Memory use IfDone, is_clear
+from RattleMemory.Result use Result, assume, done, require, required, ◌>>◌
 from RattleMemory.ThreadLocals use is_copy_of, own_copy
 from RattlePruning.Proofs.Code.Encoding use from_offset_is_live, overwrite_is_live
 from RattlePruning.Proofs.Live use
@@ -32,10 +33,12 @@ from RattlePruning.Proofs.Machine.Results use after, after_any, after_found, eit
 from RattlePruning.Proofs.Options use
     every_at, every_both, every_cons, every_head, every_tail, found_holds, if_found, no_element
 from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
 from native.List use get_elem?, length, set
 from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
-from std.Option use Option, none, some, some-injective
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 every_set : {A : Type 0} {P : A → Type 0} (list : List A) (index : ℕ) (a : A)
@@ -47,6 +50,30 @@ every_set (_ ∷ _) zero _ it holds = every_cons holds (every_tail it)
 every_set (_ ∷ rest) (suc index) a it holds =
     every_cons (every_head it) (every_set rest index a (every_tail it) holds)
 
+set_at : (memory : Memory) (id : BlockId) (old block : Block)
+    → get_elem? memory id ≡ some old
+    → get_elem? (set memory id block) id ≡ some block
+set_at [] _ old _ never = absurd (none-ne-some old never)
+set_at (_ ∷ _) zero _ _ _ = refl
+set_at (_ ∷ rest) (suc id) old block found = set_at rest id old block found
+
+all_passes : (test : Block → Bool) (memory : Memory) (id : BlockId) (block : Block)
+    → all test memory ≡ true
+    → get_elem? memory id ≡ some block
+    → test block ≡ true
+all_passes _ [] _ block _ never = absurd (none-ne-some block never)
+all_passes test (first ∷ rest) zero block passes found = grind_qf
+all_passes test (first ∷ rest) (suc id) block passes found =
+    all_passes test rest id block grind_qf found
+
+in_snoc : (memory : Memory) (id : BlockId) (new block : Block)
+    → get_elem? (memory ++ [ new ]) id ≡ some block
+    → (get_elem? memory id ≡ some block) ⊎ (new ≡ block)
+in_snoc [] zero new block found = inr (some-injective new block found)
+in_snoc [] (suc _) _ block never = absurd (none-ne-some block never)
+in_snoc (_ ∷ _) zero _ _ found = inl found
+in_snoc (_ ∷ rest) (suc id) new block found = in_snoc rest id new block found
+
 mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
   abbrev LiveBlock : Block → Type 0
   LiveBlock block = LiveBytes scene block.contents
@@ -55,23 +82,67 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
       (id : BlockId) (block : Block) → get_elem? memory id ≡ some block → LiveBlock block
   found_is_live id _ found = found_holds LiveBlock found (every_at memory id live.blocks)
 
+  -- The usable blocks of the later memory were there, or lie apart from the hidden blocks too.
+  abbrev StillApart : Memory → BlockId → Type 0
+  StillApart later id =
+      (other : BlockId) (block : Block) (address : ℕ)
+      → get_elem? later other ≡ some block
+      → is_usable block.kind ≡ true
+      → in_range block.addresses address ≡ true
+      → has_address (scene.attic.now id) address ≡ false
+
   still_stored : (later : Memory) (id : BlockId)
       → hidden scene id ≡ true
       → get_elem? later id ≡ get_elem? memory id
+      → StillApart later id
       → IsStored scene later id
-  still_stored _ id is same =
+  still_stored _ id is same apart =
       let it = live.stored id is in
-      record { found = same ∙ it.found; now = it.now; was = it.was; taken = it.taken }
+      record { found = same ∙ it.found; now = it.now; was = it.was; taken = it.taken; apart = apart }
 
-  set_is_live : (id : BlockId) (block : Block)
+  -- A block that is added and isn't usable memory changes nothing for the hidden ones.
+  pub added_is_live : (new : Block)
+      → is_usable new.kind ≡ false
+      → LiveBlock new
+      → LiveMemory scene (memory ++ [ new ])
+  added_is_live new plain contents = record {
+    blocks = every_both memory [ new ] live.blocks (every_cons contents no_element);
+    stored = λ id is.
+        still_stored _ id is
+          (at_front memory [ new ] id (is_below memory id (live.stored id is).found))
+          λ other block address found usable inside. elim (in_snoc memory other new block found) [
+            | inl before ↦ (live.stored id is).apart other block address before usable inside
+            | inr same ↦ absurd (false≢true (sym plain ∙ ap (λ (b : Block). is_usable b.kind) same ∙ usable))
+          ];
+  }
+
+  set_is_live : (id : BlockId) (old block : Block)
+      → get_elem? memory id ≡ some old
+      → block.kind ≡ old.kind
+      → block.addresses ≡ old.addresses
       → Visible scene id
       → LiveBlock block
       → LiveMemory scene (set memory id block)
-  set_is_live id block visible holds = record {
+  set_is_live id old block was same_kind same_addresses visible holds = record {
     blocks = every_set memory id block live.blocks holds;
-    stored = λ other is. still_stored _ other is (
-        at_other memory id other block
-          λ same. false≢true (sym visible ∙ ap (hidden scene) (sym same) ∙ is));
+    stored = λ other is.
+        still_stored _ other is
+          (at_other memory id other block
+            λ same. false≢true (sym visible ∙ ap (hidden scene) (sym same) ∙ is))
+          λ third found address has usable inside. elim (ℕ_discrete third id) [
+            | yes here ↦
+                let it : block ≡ found =
+                  some-injective block found (
+                    sym (set_at memory id old block was) ∙ ap (get_elem? (set memory id block)) (sym here) ∙ has) in
+                (live.stored other is).apart id old address was
+                  (ap is_usable (sym same_kind) ∙ ap (λ (b : Block). is_usable b.kind) it ∙ usable)
+                  (ap (λ r. in_range r address) (sym same_addresses)
+                    ∙ ap (λ (b : Block). in_range b.addresses address) it
+                    ∙ inside)
+            | no differ ↦
+                (live.stored other is).apart third found address
+                  (sym (at_other memory id third block differ) ∙ has) usable inside
+          ];
   }
 
   pub next_is_visible : Visible scene (length memory)
@@ -93,7 +164,8 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
         rw same (fails _ it.was))
 
   abbrev pub Accessed : BlockId × Block → Type 0
-  Accessed found = LiveBlock found.1 × Visible scene found.0
+  Accessed found =
+      LiveBlock found.1 × Visible scene found.0 × (get_elem? memory found.0 ≡ some found.1)
 
   pub access_is_live : (pointer : Pointer) (size : ℕ)
       → Clear scene pointer
@@ -105,7 +177,7 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
           λ _.
             after_any Accessed
               (require (not (any (overlap (range pointer.address size)) block.holes))) _
-              λ _. (found_is_live id block found, named_is_visible scene pointer id at named)
+              λ _. (found_is_live id block found, named_is_visible scene pointer id at named, found)
 
   pub load_is_live : (pointer : Pointer) (size align : ℕ)
       → Clear scene pointer
@@ -130,7 +202,7 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
           after (LiveMemory scene) Accessed (access memory pointer size)
             (write_block memory pointer size bytes) (access_is_live pointer size at)
             λ found it. after_any (LiveMemory scene) (require found.1.writable) _ λ _.
-              set_is_live found.0 _ it.1 (
+              set_is_live found.0 found.1 _ it.2 refl refl it.1 (
                 overwrite_is_live scene (range pointer.address size) bytes found.1.contents holds
                   it.0))
 
@@ -138,21 +210,45 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
   Allocated it = LivePointer scene it.0 × LiveMemory scene it.1
 
   pub allocate_is_live : (target : Target) (new : Block) (align : ℕ)
+      → is_usable new.kind ≡ false
       → LiveBytes scene new.contents
       → IfDone (allocate target new align memory) Allocated
-  allocate_is_live target new align contents =
+  allocate_is_live target new align plain contents =
       after_any Allocated
         (assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)) _
         λ _. after_any Allocated (assume (ltb (end_of new.addresses) (address_space target))) _ λ _.
           after_any Allocated (assume (all (is_clear_of new.addresses) memory)) _ λ _.
-            after_any Allocated (assume (all (is_outside new.addresses) memory)) _ λ _.
-            (next_is_visible,
-              record {
-                blocks = every_both memory [ new ] live.blocks (every_cons contents no_element);
-                stored = λ id is.
-                    still_stored _ id is
-                      (at_front memory [ new ] id (is_below memory id (live.stored id is).found));
-              })
+            after_any Allocated (assume (all (is_outside new.addresses) memory)) _
+              λ _. (next_is_visible, added_is_live new plain contents)
+
+  pub claim_is_live : (r : Range) → IfDone (claim_range r memory) Allocated
+  claim_is_live r =
+      after_any Allocated (require (ltb 0 r.size && any (is_usable_at r) memory)) _ λ _.
+        after_any Allocated (require (all (is_clear_of r) memory)) _
+          λ _. (next_is_visible, added_is_live (new_block granted r λ _. uninit) refl λ _. tt)
+
+  -- Usable memory that is set aside is clear of every block, the hidden ones too.
+  pub usable_is_live : (r : Range)
+      → all (is_clear_of r) memory ≡ true
+      → LiveMemory scene (memory ++ [ record (new_block usable r λ _. uninit) { live = false } ])
+  usable_is_live r clear =
+      let new : Block = record (new_block usable r λ _. uninit) { live = false } in
+      record {
+        blocks = every_both memory [ new ] live.blocks (every_cons (λ _. tt) no_element);
+        stored = λ id is.
+            still_stored _ id is
+              (at_front memory [ new ] id (is_below memory id (live.stored id is).found))
+              λ other block address found is_usable_one inside.
+                elim (in_snoc memory other new block found) [
+                  | inl before ↦
+                      (live.stored id is).apart other block address before is_usable_one inside
+                  | inr same ↦
+                      is_clear r (scene.attic.now id) address
+                        (all_passes (is_clear_of r) memory id (scene.attic.now id) clear
+                          (live.stored id is).found)
+                        (ap (λ (b : Block). in_range b.addresses address) same ∙ inside)
+                ];
+      }
 
   free_is_live : (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
       → Clear scene pointer
@@ -163,7 +259,7 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
         λ found it.
           after_any (LiveMemory scene)
             (require (eqb size found.1.addresses.size && may_free found.1.kind)) _
-            λ _. set_is_live found.0 _ it.1 it.0
+            λ _. set_is_live found.0 found.1 _ it.2 refl refl it.1 it.0
 
   unmap_is_live : (pointer : Pointer) (page_size size : ℕ)
       → Clear scene pointer
@@ -178,22 +274,34 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
               && eqb (pointer.address % page_size) 0
               && (eqb (size % page_size) 0
                   || eqb (pointer.address + size) (end_of found.1.addresses))))
-            _ λ _. set_is_live found.0 _ it.1 it.0
+            _ λ _. set_is_live found.0 found.1 _ it.2 refl refl it.1 it.0
+
+  release_is_live : (pointer : Pointer) (size : ℕ)
+      → Clear scene pointer
+      → IfDone (release_range memory pointer size) (LiveMemory scene)
+  release_is_live pointer size at =
+      after (LiveMemory scene) Accessed (access memory pointer size) _
+        (access_is_live pointer size at)
+        λ found it.
+          after_any (LiveMemory scene) (require (is_granted found.1.kind && ltb 0 size)) _
+            λ _. set_is_live found.0 found.1 _ it.2 refl refl it.1 it.0
 
   expose_is_live : (found : Option BlockId)
       → IfSome (Visible scene) found
       → LiveMemory scene (mark_exposed found memory)
   expose_is_live none _ = live
-  expose_is_live (some id) visible = by_block (get_elem? memory id) (every_at memory id live.blocks)
+  expose_is_live (some id) visible =
+      by_block (get_elem? memory id) refl (every_at memory id live.blocks)
     where
       by_block : (found : Option Block)
+          → get_elem? memory id ≡ found
           → IfSome LiveBlock found
           → LiveMemory scene (elim found [
             | some block ↦ set memory id (record block { exposed = true })
             | none ↦ memory
           ])
-      by_block (some block) holds = set_is_live id _ visible holds
-      by_block none _ = live
+      by_block (some block) is holds = set_is_live id block _ is refl refl visible holds
+      by_block none _ _ = live
 
   cast_is_live : (address : ℕ) (found : Option (BlockId × Block))
       → IfSome (λ it. Visible scene it.0) found
@@ -224,8 +332,34 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
               ])
               Allocated
       by_search (some _) visible = (visible, live)
-      by_search none _ = allocate_is_live target _ align λ _. tt
+      by_search none _ = allocate_is_live target _ align refl λ _. tt
 
+-- Each range that is set aside leaves memory as live as it was.
+pub set_aside_is_live : (scene : Scene) (target : Target) (ranges : List Range) (memory : Memory)
+    → LiveMemory scene memory
+    → IfDone (set_aside target ranges memory) (LiveMemory scene)
+set_aside_is_live scene target [] memory live = live
+set_aside_is_live scene target (r ∷ rest) memory live =
+    after_any (LiveMemory scene) (assume (is_memory target r && all (is_outside r) memory)) _ λ _.
+      by_test (all (is_clear_of r) memory) refl λ is_clear.
+        set_aside_is_live scene target rest _ (usable_is_live scene memory live r is_clear)
+  where
+    by_test : (clear : Bool)
+        → all (is_clear_of r) memory ≡ clear
+        → (clear ≡ true
+            → IfDone
+                (set_aside target rest
+                  (memory ++ [ record (new_block usable r λ _. uninit) { live = false } ]))
+                (LiveMemory scene))
+        → IfDone
+            (assume clear
+              >> set_aside target rest
+                  (memory ++ [ record (new_block usable r λ _. uninit) { live = false } ]))
+            (LiveMemory scene)
+    by_test true _ rest_is_live = rest_is_live refl
+    by_test false _ _ = tt
+
+mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
   abbrev pub Performed : (o : MemoryOp) → MemoryAnswer o × Memory → Type 0
   Performed o it = LiveMemoryAnswer scene o it.0 × LiveMemory scene it.1
 
@@ -241,7 +375,7 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
         (store_bytes memory pointer size align bytes) _
         (store_is_live pointer size align bytes holds.0 holds.1) λ _ it. (tt, it)
   memory_op_is_live target (allocate_stack size align) address _ =
-      allocate_is_live target (new_block stack (range address size) λ _. uninit) align λ _. tt
+      allocate_is_live target (new_block stack (range address size) λ _. uninit) align refl λ _. tt
   memory_op_is_live _ (free_stack pointer size) _ at =
       after (Performed (free_stack pointer size)) (LiveMemory scene)
         (deallocate memory pointer size is_stack) _ (free_is_live pointer size is_stack at)
@@ -254,11 +388,22 @@ mod _ (scene : Scene) (memory : Memory) (live : LiveMemory scene memory) where
   memory_op_is_live target (map_pages size) (some address) _ =
       let new = new_block pages (range address size) λ _. byte 0 no_provenance in
       after (Performed (map_pages size)) Allocated (allocate target new target.page_size memory) _
-        (allocate_is_live target new target.page_size λ _. tt) λ _ it. it
+        (allocate_is_live target new target.page_size refl λ _. tt) λ _ it. it
   memory_op_is_live target (unmap_pages pointer size) _ at =
       after (Performed (unmap_pages pointer size)) (LiveMemory scene)
         (unmap memory pointer target.page_size size) _
         (unmap_is_live pointer target.page_size size at) λ _ it. (tt, it)
+  memory_op_is_live _ (claim address size) _ _ = claim_is_live (range address size)
+  memory_op_is_live _ (release pointer size) _ at =
+      after (Performed (release pointer size)) (LiveMemory scene)
+        (release_range memory pointer size) _ (release_is_live pointer size at)
+        λ _ it. (tt, it)
+  memory_op_is_live _ (adopt _) false _ = (tt, live)
+  memory_op_is_live target (adopt ranges) true _ =
+      after_any (Performed (adopt ranges))
+        (assume (not (any (λ (block : Block). is_usable block.kind) memory))) _ λ _.
+          after (Performed (adopt ranges)) (LiveMemory scene) (set_aside target ranges memory) _
+            (set_aside_is_live scene target ranges memory live) λ _ it. (tt, it)
   memory_op_is_live _ (expose pointer) _ at = (tt,
       expose_is_live (block_id pointer)
         (if_found (Visible scene) _ λ id. named_is_visible scene pointer id at))
