@@ -13,7 +13,8 @@ use RattleDenotation.Program as Mir
 from RattleInstances.Behavior use as_loaded
 from RattleInstances.Machine use Starts, Steps, first_step, pauses, schedules, wakes_up
 from RattleInstances.Program use Program, bare, initial_memory
-from RattleLanguage.Bytes use Bytes, end_of, from_offset, is_inside, overlap, overwrite, range
+from RattleLanguage.Bytes use
+    Bytes, Range, end_of, from_offset, is_inside, overlap, overwrite, range
 from RattleLanguage.Layout use Layout, layout_of
 from RattleLanguage.MemoryOp use allocate_stack, find_static, load
 from RattleLanguage.Options use all, any, bind
@@ -26,13 +27,14 @@ from RattleLanguage.Types use Declarations, Environment, instantiate
 from RattleLanguage.Value use BlockId, Pointer, Value, to_block, uninit
 from RattleMachine.History use History, record_access
 from RattleMachine.Machine use State, halted, running, start
-from RattleMachine.Statics use Placement, add_static, add_statics, position_of, value_of_constant
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_statics, position_of, value_of_constant
 from RattleMachine.Thread use Thread
 from RattleMachine.World use World, plain_access
 from RattleMemory.Memory use
-    Block, Memory, access, allocate, block_id, find_block, holds_static, is_clear_of, is_outside,
-    load_bytes,
-    new_block, perform_memory, pointer_into, stack, static
+    Block, Memory, access, allocate, block_id, find_block, holds_static, is_clear_of, is_memory,
+    is_outside, load_bytes, new_block, perform_memory, pointer_into, set_aside, stack, static,
+    usable
 from RattleMemory.Result use
     Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
 from RattleMirOptimizer.Proofs.Discipline.Sleepers use done_parts
@@ -80,6 +82,19 @@ ends_inside chip new align memory it p =
 last_of : {A : Type 0} (list : List A) (a : A) → get_elem? (list ++ [ a ]) (length list) ≡ some a
 last_of [] _ = refl
 last_of (_ ∷ rest) a = last_of rest a
+
+-- Usable memory is set aside after the blocks that are there, which stay where they are.
+kept_aside : (chip : Target) (ranges : List Range) (memory after : Memory)
+    → set_aside chip ranges memory ≡ done after
+    → (i : ℕ) (block : Block) → get_elem? memory i ≡ some block
+    → get_elem? after i ≡ some block
+kept_aside chip [] memory after p i block found =
+    ap (λ m. get_elem? m i) (sym (result_of p)) ∙ found
+kept_aside chip (r ∷ rest) memory after p i block found =
+    let new : Block = record (new_block usable r λ _. uninit) { live = false } in
+    let (_, _, q) = done_parts (assume (is_memory chip r && all (is_outside r) memory)) _ p in
+    let (_, _, later) = done_parts (assume (all (is_clear_of r) memory)) _ q in
+    kept_aside chip rest (memory ++ [ new ]) after later i block (snoc_old memory i block new found)
 
 in_front : {A : Type 0} (front back : List A) (i : ℕ) (a : A)
     → get_elem? front i ≡ some a
@@ -648,16 +663,22 @@ mod _ (program : Program) (config : RuntimeConfig) (main : Invocation)
       let (has, unique) =
         at_start a (initial_memory (as_loaded config program) placement)
           (λ memory made.
+            let (statics, first, aside) =
+              done_parts (initial_statics loaded placement)
+                (set_aside loaded.declarations.target loaded.usable) made in
             let (_, _, added) =
               done_parts
                 (add_statics loaded placement (λ _ _ _. some λ _. uninit) loaded.statics []) _
-                made in
+                first in
             (λ (position, item, listed).
                 let (block, at, fits) =
-                  adds_each loaded placement loaded.statics [] memory added position item listed in
+                  adds_each loaded placement loaded.statics [] statics added position item listed in
                 let here : position ≡ 0 + position = omega in
-                (block, ap (get_elem? memory) here ∙ at, fits),
-              are_found loaded placement loaded.statics [] memory added))
+                (block,
+                  kept_aside loaded.declarations.target loaded.usable statics memory aside position
+                    block (ap (get_elem? statics) here ∙ at),
+                  fits),
+              are_found loaded placement loaded.statics [] statics added))
           starts in
       as_expected placement.of_static program loaded.statics w
         (is_loaded config.inputs program.statics) (was_running steps unique)

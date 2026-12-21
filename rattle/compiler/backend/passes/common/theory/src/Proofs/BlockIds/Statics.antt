@@ -6,7 +6,7 @@
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleDenotation.Context use Context, concrete, type_layout
 from RattleDenotation.Program use Program
-from RattleLanguage.Bytes use Bytes, end_of, overwrite, range
+from RattleLanguage.Bytes use Bytes, Range, end_of, overwrite, range
 from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Options use all, bind, repeat, traverse
 from RattleLanguage.Proofs.Options use All
@@ -17,10 +17,11 @@ from RattleLanguage.Target use address_space
 from RattleLanguage.Types use Environment, instantiate, lookup
 from RattleLanguage.Value use BlockId, Pointer, Value, aggregate, next_value, ptr, to_values, uninit
 from RattleMachine.Statics use
-    Placement, add_static, add_statics, initial_memory, position_of, value_of_constant,
-    values_of_constants
+    Placement, add_static, add_statics, initial_memory, initial_statics, position_of,
+    value_of_constant, values_of_constants
 from RattleMemory.Memory use
-    Block, Memory, allocate, holds_static, is_clear_of, is_outside, new_block, pointer_into, static
+    Block, Memory, allocate, holds_static, is_clear_of, is_memory, is_outside, new_block,
+    pointer_into, set_aside, static, usable
 from RattleMemory.Proofs.Memory use IfDone, if_done-bind
 from RattleMemory.Result use Result, assume, done, require, required, ◌>>=◌, ◌>>◌
 from RattleMirOptimizer.BlockIds use KeepsApart, in_value, in_values, map_some
@@ -221,10 +222,31 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
           subst (λ it. IfDone it (Placed (suc count))) found
             (static_is_placed count item memory placed))
 
+  -- Usable memory comes after the statics, and has no bytes that an id could be in.
+  usable_is_placed : (count total : ℕ) (ranges : List Range) (memory : Memory)
+      → count + length ranges ≡ total
+      → Placed count memory
+      → IfDone (set_aside program.declarations.target ranges memory) (Placed total)
+  usable_is_placed _ _ [] _ e placed = (omega only (e, placed.0), placed.1)
+  usable_is_placed count total (r ∷ rest) memory e placed =
+      let block : Block = record (new_block usable r λ _. uninit) { live = false } in
+      if_done-bind (Placed total)
+        (assume (is_memory program.declarations.target r && all (is_outside r) memory)) _ λ _ _.
+          if_done-bind (Placed total) (assume (all (is_clear_of r) memory)) _ λ _ _.
+            usable_is_placed (suc count) total rest (memory ++ [ block ]) (omega only e)
+              (one_more count memory block placed λ _ _ _. refl)
+
   pub statics_are_fixed :
-      IfDone (initial_memory program placement) (Placed (length program.statics))
+      IfDone
+        (initial_memory program placement)
+        (Placed (length program.statics + length program.usable))
   statics_are_fixed =
-      if_done-bind (Placed (length program.statics))
-        (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics [])
-        (λ _. add_statics program placement initial_bytes program.statics [])
-        λ _ _. statics_are_placed 0 (length program.statics) program.statics [] omega (refl, tt)
+      let total = length program.statics + length program.usable in
+      if_done-bind (Placed total) (initial_statics program placement) _ λ memory loaded.
+        usable_is_placed (length program.statics) total program.usable memory refl (
+          subst (λ it. IfDone it (Placed (length program.statics))) loaded (
+            if_done-bind (Placed (length program.statics))
+              (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics [])
+              (λ _. add_statics program placement initial_bytes program.statics [])
+              λ _ _.
+                statics_are_placed 0 (length program.statics) program.statics [] omega (refl, tt)))

@@ -15,9 +15,9 @@ from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Value use BlockId, Byte, Pointer, byte, no_provenance, to_block, uninit
 from RattleMemory.Memory use
     Block, BlockKind, Memory, MemoryChoice, access, allocate, cast_pointer, exposes, find_block,
-    granted, has_address, holds_static, is_clear_of, is_outside, is_stack, is_usable_at,
-    load_bytes, mark_exposed, new_block, pages,
-    perform_memory, pointer_into, stack, static, store_bytes
+    granted, has_address, holds_static, is_clear_of, is_memory, is_outside, is_stack, is_usable,
+    is_usable_at, load_bytes, mark_exposed, new_block, pages,
+    perform_memory, pointer_into, set_aside, stack, static, store_bytes, usable
 from RattleMemory.Result use
     Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
 from RattleMirOptimizer.Proofs.BlockIds.Renumbering use Reply, memory_reply, no_reply, pointer_reply
@@ -31,7 +31,7 @@ from RattleMirOptimizer.Proofs.Lists use
     found_below, found_in_set, found_in_snoc, set_keeps_length, snoc_length
 from RattleMirOptimizer.Proofs.Programs.Histories use
     Mirrors, both_done, last_element, mirrors_after, mirrors_assume, mirrors_bind, mirrors_require,
-    source_undefined
+    source_undefined, target_impossible
 from native.Bool use eqb, eqb-eq-true_iff, ltb
 from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
@@ -367,6 +367,25 @@ mod _ {known : Known} {target source : Memory} (same : SameButPrivate known targ
             (by_lists xs ys (omega only p) λ id. each (suc id))
       by_lists _ _ never _ = absurd (omega only never)
 
+  -- Both have usable memory, or neither has.
+  same_kinds : any (λ (block : Block). is_usable block.kind) target
+      ≡ any (λ (block : Block). is_usable block.kind) source
+  same_kinds = by_lists target source same.same_count λ id a b p q. (same.each id a b p q).0
+    where
+      by_lists : (xs ys : Memory)
+          → length xs ≡ length ys
+          → ((id : BlockId) (a b : Block)
+              → get_elem? xs id ≡ some a
+              → get_elem? ys id ≡ some b
+              → a ≡ record b { contents = a.contents })
+          → any (λ (block : Block). is_usable block.kind) xs
+            ≡ any (λ (block : Block). is_usable block.kind) ys
+      by_lists [] [] _ _ = refl
+      by_lists (x ∷ xs) (y ∷ ys) p each =
+          ap₂ ◌||◌ (ap (λ (block : Block). is_usable block.kind) (each 0 x y refl refl))
+            (by_lists xs ys (omega only p) λ id. each (suc id))
+      by_lists _ _ never _ = absurd (omega only never)
+
   -- A search that ignores contents, and finds no private block.
   pub same_find : (test : Block → Bool)
       → ((b : Block) (contents : ℕ → Byte) → test (record b { contents = contents }) ≡ test b)
@@ -412,6 +431,50 @@ mod _ {known : Known} {target source : Memory} (same : SameButPrivate known targ
             (by_lists (first + 1) xs ys (omega only p)
               λ id a b q r. subst (λ n. Pair known n a b) omega (each (suc id) a b q r))
       by_lists _ _ _ never _ = absurd (omega only never)
+
+-- Two memories after the same blocks were added to both: code knows more, and what it didn't know
+-- before is as it was.
+abbrev Extended : Known → (source new old : Memory) → Type 0
+Extended known source new old =
+    (more : Known) × IsWithin known more
+    × ((id : BlockId) → id < length source → more.has id ≡ known.has id)
+    × SameButPrivate more new old
+    × KeepsPrivate known source old
+
+mirrors_weaker : {A B : Type 0} {P Q : A → B → Type 0} {r : Result A} {r' : Result B}
+    → ((a : A) (b : B) → P a b → Q a b)
+    → Mirrors P r r'
+    → Mirrors Q r r'
+mirrors_weaker _ (source_undefined _) = source_undefined _
+mirrors_weaker _ (target_impossible _) = target_impossible _
+mirrors_weaker weaker (both_done a b p) = both_done a b (weaker a b p)
+
+-- The blocks that are set aside are the same in both memories, and code knows them.
+set_aside_mirrors : (chip : Target) (ranges : List Range) {known : Known} {target source : Memory}
+    → SameButPrivate known target source
+    → Mirrors (Extended known source) (set_aside chip ranges target) (set_aside chip ranges source)
+set_aside_mirrors chip [] {known} same =
+    both_done _ _ (known, λ _ p. p, λ _ _. refl, same, λ _ _ _ p. p)
+set_aside_mirrors chip (r ∷ rest) {known} {target} {source} same =
+    let block : Block = record (new_block usable r λ _. uninit) { live = false } in
+    let more = with_block (length source) known in
+    let larger : SameButPrivate more (target ++ [ block ]) (source ++ [ block ]) =
+      after_snoc same more block (λ _ p. grind_qf only p) (λ _ p. grind_qf only p)
+        (λ id p. grind_qf only (p, same.exist id))
+        (refl, λ _. refl, λ never. absurd (grind_qf only never), λ _ _. tt) in
+    mirrors_assume _ _ _ _
+      (λ p. sym (ap (λ t. is_memory chip r && t) (same_outside same r)) ∙ p) (
+      mirrors_assume _ _ _ _ (λ p. sym (same_clear same r) ∙ p) (
+        mirrors_weaker
+          (λ new old (further, within, as_before, same_after, keeps).
+            (further, (λ id p. within id (grind_qf only p)),
+              (λ id p.
+                as_before id (omega only (p, snoc_length source block)) ∙ grind_qf only p),
+              same_after,
+              λ id contents hidden (b, found, holds).
+                keeps id contents (grind_qf only (hidden, index_in_bounds source id b found))
+                  (b, snoc_old source id b block found, holds)))
+          (set_aside_mirrors chip rest larger)))
 
 mod _ (chip : Target) {known : Known} {target source : Memory}
     (same : SameButPrivate known target source) where
@@ -599,7 +662,12 @@ mod _ (chip : Target) {known : Known} {target source : Memory}
   -- A platform that refuses changes nothing.
   known_operation (adopt _) false _ =
       both_done _ _ (refl, known, λ _ p. p, λ _ _. refl, tt, unchanged.0, unchanged.1)
-  known_operation (adopt ranges) true _ = ?adopted
+  -- A platform that gives memory up gives the same to both.
+  known_operation (adopt ranges) true _ =
+      mirrors_assume _ _ _ _ (λ p. sym (ap not (same_kinds same)) ∙ p) (
+        mirrors_bind (set_aside_mirrors chip ranges same) _ _
+          λ _ _ (more, within, as_before, same_after, keeps).
+            both_done _ _ (refl, more, within, as_before, tt, same_after, keeps))
   known_operation (expose record { address = _; provenance = to_block id }) _ knows =
       let it = exposing id knows in
       both_done _ _ (refl, known, λ _ p. p, λ _ _. refl, tt, it.0, it.1)
