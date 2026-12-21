@@ -15,19 +15,21 @@ from RattleLanguage.Types use Environment
 from RattleLanguage.Value use Pointer, uninit
 from RattleLists.Elements use at_end, front_or_end, is_below
 from RattleMachine.Statics use Placement, add_static, add_statics
-from RattleMemory.Memory use Block, Memory, allocate, has_address, is_clear_of, pointer_into, static
+from RattleMemory.Memory use
+    Block, Memory, allocate, has_address, is_clear_of, is_outside, is_usable, pointer_into, static
 from RattleMemory.Proofs.Memory use is_clear
 from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
 from RattleMirOptimizer.Proofs.Lists use snoc_length
 from RattlePruning.Proofs.Code.Encoding use overwrite_is_live
-from RattlePruning.Proofs.Live use LiveBytes, Scene, Unseen, Visible, hidden, old, old_context
+from RattlePruning.Proofs.Live use
+    Every, LiveBytes, Scene, Unseen, Visible, hidden, old, old_context
 from RattlePruning.Proofs.Machine.Laid use
     Holed, Laid, clear_of_both, clear_of_filled, clear_of_old, fills, lacks, lacks-snoc, lays,
     still_holed
 from RattlePruning.Proofs.Machine.Restoring use clear_if, passes_at
 from RattlePruning.Proofs.Machine.Statics use LiveStatic, block_of, filling, laying, placing
 from RattlePruning.Proofs.Machine.Zeros use bytes_layout, bytes_terms, has_layout
-from RattlePruning.Proofs.Options use no_element
+from RattlePruning.Proofs.Options use every_both, every_cons, every_head, every_tail, no_element
 from RattlePruning.Pruned use static_terms
 from RattlePruning.Vacated use
     MayGo, Vacates, empties, keeps, none_left, opens, room_for, static_layout, zeros
@@ -64,8 +66,18 @@ begins_then {Q} (done a) _ next other (inr (b, is, holds)) rest =
 begins_then undefined _ _ other faults _ = ap (◌>>= other) faults
 begins_then impossible _ _ _ _ _ = tt
 
-abbrev assuming : (x y z : Bool) → Pointer × Memory → Result (Pointer × Memory)
-assuming x y z it = assume x >>= λ _. assume y >>= λ _. assume z >>= λ _. done it
+abbrev assuming : (x y z w : Bool) → Pointer × Memory → Result (Pointer × Memory)
+assuming x y z w it =
+    assume x >>= λ _. assume y >>= λ _. assume z >>= λ _. assume w >>= λ _. done it
+
+-- Memory with no usable block has every range outside usable memory.
+all_outside : (r : Range) (memory : Memory)
+    → Every (λ (block : Block). is_usable block.kind ≡ false) memory
+    → all (is_outside r) memory ≡ true
+all_outside _ [] _ = refl
+all_outside r (first ∷ rest) plain =
+    let own : is_outside r first ≡ true = grind_qf only (every_head plain) in
+    λ i. own i && all_outside r rest (every_tail plain) i
 
 abbrev aligned : (next align : ℕ) → ℕ
 aligned next align = next + (align - next % align)
@@ -142,6 +154,8 @@ mod _ (scene : Scene) (placement : Placement (old scene).target) where
       count : length new + length rest ≡ total
       hole : Hole has_hole next rest new was
       marks : Marks (length new) rest
+      -- The old program has no usable memory before its statics are placed.
+      plain : Every (λ (block : Block). is_usable block.kind ≡ false) was
       places : (id : StaticId)
           → scene.shown id ≡ false
           → lacks id was ≡ true
@@ -206,8 +220,9 @@ mod _ (scene : Scene) (placement : Placement (old scene).target) where
         ∙ ap (λ found. required found >>= filling source placement it new contents terms) b
         ∙ ap (λ found. required found >>= placing source placement it new layout) c)
 
-    -- The three things that an allocation assumes.
+    -- What an allocation assumes. The old program's memory has no usable block yet.
     if_placed : {Q : Memory → Memory → Type 0} (a b : Block) (align other : ℕ) (new was : Memory)
+        → Every (λ (block : Block). is_usable block.kind ≡ false) was
         → (ltb 0 a.addresses.start && eqb (a.addresses.start % align) 0 ≡ true
             → ltb (end_of a.addresses) (address_space (old scene).target) ≡ true
             → all (is_clear_of a.addresses) new ≡ true
@@ -218,9 +233,9 @@ mod _ (scene : Scene) (placement : Placement (old scene).target) where
         → Begins Q
             (allocate (old scene).target a align new >>= λ it. done it.1)
             (allocate (old scene).target b other was >>= λ it. done it.1)
-    if_placed {Q} a b align other new was each = by_tests _ _ _ each
+    if_placed {Q} a b align other new was plain each = by_tests _ _ _ _ each
       where
-        by_tests : (x y z : Bool)
+        by_tests : (x y z w : Bool)
             → (x ≡ true
                 → y ≡ true
                 → z ≡ true
@@ -229,14 +244,16 @@ mod _ (scene : Scene) (placement : Placement (old scene).target) where
                   × (all (is_clear_of b.addresses) was ≡ true)
                   × Q (new ++ [ a ]) (was ++ [ b ]))
             → Begins Q
-                (assuming x y z (pointer_into (length new) a.addresses.start, new ++ [ a ])
+                (assuming x y z w (pointer_into (length new) a.addresses.start, new ++ [ a ])
                   >>= λ it. done it.1)
                 (allocate (old scene).target b other was >>= λ it. done it.1)
-        by_tests false _ _ _ = tt
-        by_tests true false _ _ = tt
-        by_tests true true false _ = tt
-        by_tests true true true holds =
-            let (x, y, z, it) = holds refl refl refl in inr (was ++ [ b ], rw (x, y, z), it)
+        by_tests false _ _ _ _ = tt
+        by_tests true false _ _ _ = tt
+        by_tests true true false _ _ = tt
+        by_tests true true true false _ = tt
+        by_tests true true true true holds =
+            let (x, y, z, it) = holds refl refl refl in
+            inr (was ++ [ b ], rw (x, y, z, all_outside b.addresses was plain), it)
 
     by_ids :
         {Q : Memory → Memory → Type 0} (id : StaticId) (new was : Memory)
@@ -298,7 +315,7 @@ mod _ (scene : Scene) (placement : Placement (old scene).target) where
               Begins (Stage has_hole rest) first (placing source elsewhere it was layout bytes) in
             subst goal (gets_to_placing it new terms layout bytes a b c) (
               rw (same_place it.id shown) (
-                if_placed block block layout.align layout.align new was λ x y z.
+                if_placed block block layout.align layout.align new was stage.plain λ x y z.
                   let (clear, hole) =
                     kept_hole has_hole stage.next it rest block stage.laid shown visible stage.hole
                       z in
@@ -313,6 +330,7 @@ mod _ (scene : Scene) (placement : Placement (old scene).target) where
                       count = omega only (stage.count, snoc_length new block);
                       hole = hole;
                       marks = later_marks new block it rest stage.marks;
+                      plain = every_both was [ block ] stage.plain (every_cons refl no_element);
                       places = λ id is lacking.
                           rw shown at
                             (stage.places id is (grind_qf only (lacking, lacks-snoc id was block)));
@@ -380,7 +398,8 @@ mod _ (scene : Scene) (placement : Placement (old scene).target) where
             subst goal
               (gets_to_placing (zeros it.id count) new (bytes_terms count) laid_out zero_bytes refl
                 has filled)
-              (if_placed (blank it count) block laid_out.align layout.align new was λ x y z.
+              (if_placed (blank it count) block laid_out.align layout.align new was stage.plain
+                λ x y z.
                 let (possible, inside, clear, hole) =
                   fits (grind_qf only x) (grind_qf only y) z block more (omega only spot)
                     (omega only (spot, room)) in
@@ -400,6 +419,7 @@ mod _ (scene : Scene) (placement : Placement (old scene).target) where
                     count = omega only (stage.count, snoc_length new (blank it count));
                     hole = hole;
                     marks = later_marks new (blank it count) it rest stage.marks;
+                    plain = every_both was [ block ] stage.plain (every_cons refl no_element);
                     places = λ id is later.
                         let both = lacks-snoc id was block in
                         let differs : eqb it.id id ≡ false = grind_qf only (later, both) in
@@ -506,6 +526,7 @@ mod _ (scene : Scene) (placement : Placement (old scene).target) where
       count = omega only count;
       hole = (refl, λ _ never. absurd (omega only never));
       marks = marks;
+      plain = no_element;
       places = λ id is _. places id is;
     })
 
