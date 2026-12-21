@@ -15,10 +15,11 @@ from Rattle.object.types use Runtime, Table
 from Rattle.table_listings.types use Bind, Emit, Goto, Line as Listed, LoadLimit
 from Rattle.tables.specs.Lemmas.Running.Lines use IsLineAt, x86_rules
 from Rattle.tables.specs.Lemmas.Running.Matching use
-    Entry, Grown, activation, high, is_shared, low, low_is_positive, world_with
+    Entry, Grown, activation, high, is_shared, lift, low, low_is_positive, world_with
 from Rattle.tables.specs.Lemmas.Running.Shared use Site, placement_of
 from Rattle.tables.specs.Lemmas.Running.Words use IsSaved, exactly, is_code, unwrapped
 from Rattle.tables.specs.Listings use AreListed, IsListed, before, expanded, listed, physical
+from Rattle.tables.specs.Object use lift_if
 from RattleFunction.Cache use no_updates
 from RattleLanguage.Limits use CompilationConfig
 from RattleTableAssembly.Assembly use Code, Label, emit, nothing, rax, rsp, ◌▸◌
@@ -33,32 +34,41 @@ from RattleTableRuntime.Procedures use max_calls, names, procedure_named
 from RattleTableRuntime.Runtime use Calls
 from RattleTables.Stored use Tables
 from native.List use get_elem?, length
-from std.Bool use false, true
+from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use none-ne-some, some
 from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
-procedure_is_listed : (name : Name)
-    → let code = compile (procedure_named name).body 0 in
-      (get_elem? listings (number_of name) ≡ some code) × (is_code code ≡ true)
+procedure_is_listed : (is_lifted : Bool) (name : Name)
+    → let code = compile (lift_if is_lifted) (procedure_named name).body 0 in
+      (get_elem? (listings (lift_if is_lifted)) (number_of name) ≡ some code)
+      × (is_code code ≡ true)
 unfolding listings number_of RattleTableAssembly.Compile.power_of_two
-procedure_is_listed Name.intern = (refl, refl)
-procedure_is_listed _ = (refl, refl)
+procedure_is_listed false Name.intern = (refl, refl)
+procedure_is_listed false _ = (refl, refl)
+procedure_is_listed true Name.intern = (refl, refl)
+procedure_is_listed true _ = (refl, refl)
 
-comes_first : (first : List Name) (rest : List Code) (index : ℕ) (name : Name)
+comes_first : (lift : ℕ) (first : List Name) (rest : List Code) (index : ℕ) (name : Name)
     → get_elem? first index ≡ some name
-    → get_elem? (with_entrances first rest) index ≡ some (entrance name)
-comes_first [] _ _ name found = absurd (none-ne-some name found)
-comes_first (own ∷ _) _ zero name found =
-    let same : own ≡ name = cc only found in ap (λ n. some (entrance n)) same
-comes_first (_ ∷ others) rest (suc index) name found = comes_first others rest index name found
+    → get_elem? (with_entrances lift first rest) index ≡ some (entrance lift name)
+comes_first _ [] _ _ name found = absurd (none-ne-some name found)
+comes_first lift (own ∷ _) _ zero name found =
+    let same : own ≡ name = cc only found in ap (λ n. some (entrance lift n)) same
+comes_first lift (_ ∷ others) rest (suc index) name found =
+    comes_first lift others rest index name found
 
-entrance_is_listed : (index : ℕ) (name : Name)
+entrance_is_listed : (lift index : ℕ) (name : Name)
     → get_elem? entered index ≡ some name
-    → get_elem? listings index ≡ some (entrance name)
+    → get_elem? (listings lift) index ≡ some (entrance lift name)
 unfolding listings
-entrance_is_listed = comes_first entered (bodies names)
+entrance_is_listed lift = comes_first lift entered (bodies lift names)
+
+entrance_is_code :
+    (is_lifted : Bool) (name : Name) → is_code (entrance (lift_if is_lifted) name) ≡ true
+entrance_is_code false _ = refl
+entrance_is_code true _ = refl
 
 mod _ (limits : CompilationConfig) (bound : Label → Bound) (at : Placement) where
   stays_low : (line : Listed) (from to : ℕ)
@@ -123,7 +133,7 @@ mod _ (it : Entry) where
       (middle, (between, one, two), still_low, late)
 
   has_lines : (index : ℕ) (code : Code)
-      → (get_elem? listings index ≡ some code) × (is_code code ≡ true)
+      → (get_elem? (listings (lift it.host)) index ≡ some code) × (is_code code ≡ true)
       → HasLines (activation it) (x86_rules it) code (it.linked.address (Runtime (Table index)))
   has_lines index code facts =
       let found = it.host.has_runtime.has_listing index code facts.0 in
@@ -176,10 +186,14 @@ mod _ (it : Entry) where
         let lands : stack (high it) ≡ back = ap stack (sym has_top) ∙ is_back in
         let goes =
           entrance_is_safe (activation it) (x86_rules it)
-            (λ own. has_lines (number_of own) _ (procedure_is_listed own)) name
+            (λ own.
+              has_lines (number_of own) _ (procedure_is_listed it.host.has_runtime.is_lifted own))
+            name
             (it.linked.address (Runtime (Table index))) room arguments Return now stack
             it.world.tables
-            (has_lines index (entrance name) (entrance_is_listed index name is_entered, refl))
+            (has_lines index (entrance (lift it.host) name)
+              (entrance_is_listed (lift it.host) index name is_entered,
+                entrance_is_code it.host.has_runtime.is_lifted name))
             (limits.0, limits.1, has_top, omega only (low_is_positive it), refl)
             (λ own. words.register (physical own)) passed called
             λ after later _ returned facts. record {

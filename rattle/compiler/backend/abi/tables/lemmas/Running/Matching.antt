@@ -15,6 +15,7 @@ from Rattle.assembler.types use Rsp
 from Rattle.object.types use Runtime, Table
 from Rattle.tables.specs.Lemmas.Running.Words use HasRegisters, is_place, load_digits, unwrapped
 from Rattle.tables.specs.Linking use HasConstant, HasRuntime
+from Rattle.tables.specs.Object use lift_if
 from RattleFunction.Agreement use is_private
 from RattleFunction.Cache use Cache, Updates, no_updates, then_update
 from RattleFunction.Frames use call_frame
@@ -25,6 +26,7 @@ from RattleLanguage.Options use is_some
 from RattleLanguage.Syntax use stack_overflow, table_overflow
 from RattleLanguage.Value use Provenance, Value
 from RattleMachine.Machine use runs_out
+from RattleTableAssembly.Compile use frame_bytes
 from RattleTableAssembly.Listings use number_of
 from RattleTableAssembly.Machine use
     Activation, IsFixed, IsWellFormed as IsSound, Registers, Stack, changed
@@ -68,7 +70,16 @@ pub record Host (linked : Linked) (caller : Caller) : Type 1 where
   pub has_code : HasCode setting.image linked
   pub has_runtime : HasRuntime caller.executable linked setting
 
+-- Either place of `rsp` in a frame is one that the runtime's proofs allow.
+pub either_lift : (is_lifted : Bool) → (lift_if is_lifted ≡ 0) ⊎ (lift_if is_lifted ≡ frame_bytes)
+either_lift false = inl refl
+either_lift true = inr refl
+
 mod _ {linked : Linked} {caller : Caller} (host : Host linked caller) where
+  -- Where `rsp` stands in a frame of the runtime that is linked.
+  abbrev pub lift : ℕ
+  lift = lift_if host.has_runtime.is_lifted
+
   abbrev pub our_cache : Cache Tables
   our_cache = table_cache caller.is_linked host.IsConstant
 
@@ -96,11 +107,12 @@ mod _ {linked : Linked} {caller : Caller} (host : Host linked caller) where
     pub is_valid : IsValidWorld w start.bytes
     pub depth : ℕ
     pub is_running : get_elem? w.frames depth ≡ some call_frame
-    pub has_top : start.register Rsp ≡ caller.scratch_address - frames_bytes + stack_bytes
+    pub has_top :
+        start.register Rsp ≡ caller.scratch_address - frames_bytes lift + stack_bytes lift
     pub has_stack :
         AllPass
           (is_private host.setting w.memory)
-          (range (caller.scratch_address - frames_bytes) (stack_bytes + 8))
+          (range (caller.scratch_address - frames_bytes lift) (stack_bytes lift + 8))
     pub has_word : (address n : ℕ)
         → caller.word address ≡ some n
         → start.register Rsp ≤ address
@@ -130,10 +142,10 @@ private_is_apart a b c d e = grind_qf
 
 mod _ (it : Entry) where
   abbrev pub low : ℕ
-  low = it.caller.scratch_address - frames_bytes
+  low = it.caller.scratch_address - frames_bytes (lift it.host)
 
   abbrev pub high : ℕ
-  high = low + stack_bytes
+  high = low + stack_bytes (lift it.host)
 
   abbrev pub is_shared : (address : ℕ) → Bool
   is_shared = in_cache it.host.setting.image
@@ -162,7 +174,8 @@ mod _ (it : Entry) where
   activation = record {
     caller = it.caller;
     address_of = λ name. it.linked.address (Runtime (Table (number_of name)));
-    first_frame = it.caller.scratch_address - 8;
+    lift = lift it.host;
+    first_frame = it.caller.scratch_address - lift it.host - 8;
     handler = 0;
     IsSafe = Goes;
   }
@@ -413,6 +426,7 @@ mod _ (it : Entry) where
               ∙ sym (changed-other stack address n other differs)
         ];
         keeps = λ other outside apart.
-            writes.keeps other (omega only (outside, bounds, is_place))
+            writes.keeps other
+              (omega only (outside, bounds, is_place, either_lift it.host.has_runtime.is_lifted))
             ∙ has.keeps other outside apart;
       }
