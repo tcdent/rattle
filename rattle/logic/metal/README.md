@@ -6,6 +6,7 @@ An x86-64 processor with nothing under it, as a platform for a program's theorem
 |---|---|---|
 | `calls` | The target, and the table of calls | `calls` |
 | `signatures` | How a crate describes each call | `signatures` |
+| `inputs` | A loader that gives a program its launch input as bytes | `inputs` |
 | `host` | That the table has what crates ask of a host | `host` |
 
 `../statements/tests/src/System/Ports.antt` has a program on this host, whose claim is about a port.
@@ -21,7 +22,7 @@ An x86-64 processor with nothing under it, as a platform for a program's theorem
 
 - `calls` is trusted, as `../linux/calls` is. Its rows are written by hand. Linux's are copied from a model of x86-64 and Linux, and the backend's theorem proves that Linux does no more. No model gives these rows, and nothing yet proves that the machine does no more.
 - No verdict names this host yet. The compiler states every program's theorem of Linux's table and loader.
-- The loader adds nothing, so a program has no input.
+- `host` still uses the loader that adds nothing, so a program has no input. `inputs` has the loader that gives bytes, which nothing proves anything of yet.
 - Only bytes: there is no `port_in16`, `port_out16` or wider.
 - A signature that returns a number allows a negated error number, which no row here gives. So code that reads a port has a branch that never runs.
 - `report` answers how many bytes it showed, which is at most what it was sent. Where they go is the link's choice.
