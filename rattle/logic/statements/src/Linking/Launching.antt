@@ -14,7 +14,7 @@ from RattleDescriptions.Crate {𝓁} use
     AllHold, AnyStatic, AreAmong, Contents, Every, IsInListing, Listing, MeetIfAsked
 from RattleDescriptions.Use {𝓁} use HasStaticName, Use
 from RattleGuarantees.Guarantee use main_call
-from RattleGuarantees.Verified use Loader, LoadsAlone, StartsWith, with_statics
+from RattleGuarantees.Verified use Loader, LoadsAlone, StartsWith, loaded, with_statics
 from RattleLanguage.Options use bind
 from RattleLanguage.Syntax use Function, Static
 from RattleLanguage.Target use Target
@@ -43,7 +43,7 @@ from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some
-from std.Path use ap, refl, subst, sym, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- The types that every thread shares the loader's statics at.
 pub record Sharing : Type (𝓁 + 2) where
@@ -89,7 +89,10 @@ pub record KnownLoader : Type (𝓁 + 3) where
       → Every (MeetIfAsked bodies markers callees) uses
   -- `refl` proves that this holds of a program.
   pub fits : Program → Bool
+  -- Until a loader with usable memory has its own rule for the start, none names any.
+  pub no_usable : (input : launcher.Input) → launcher.loader.usable input ≡ []
   pub loads : (P : Program)
+      → P.usable ≡ []
       → HaveOwnIds P.statics
       → fits P ≡ true
       → ((more : List Static) (placement : Placement P.declarations.target)
@@ -120,15 +123,24 @@ launch_of it input = record {
   started = it.launcher.model input;
 }
 
+-- A program with no usable memory is as its loader leaves it, if that names none either.
+pub as_loaded : {Input : Type 0} (loader : Loader Input) (P : Program) (main : ℕ) (input : Input)
+    → P.usable ≡ []
+    → loader.usable input ≡ []
+    → with_statics (loader.statics input) P ≡ loaded loader P main input
+as_loaded loader P main input none_here none_given =
+    λ i. record (with_statics (loader.statics input) P) { usable = (none_here ∙ sym none_given) i }
+
 -- For checks that read no input.
 abbrev pub unlaunched : KnownLoader → Launch
 unlaunched it = record { sharing = it.sharing; statics = []; started = nil }
 
 pub loads_alone : (P : Program)
+    → P.usable ≡ []
     → HaveOwnIds P.statics
     → ((placement : Placement P.declarations.target) → load_before P [] placement ≡ true)
     → Loads P
-loads_alone P ids loads = all_load P ids λ a.
+loads_alone P none_usable ids loads = all_load P none_usable ids λ a.
     subst
       (λ (items : List Static).
         (have_room P.declarations P.statics
@@ -141,20 +153,20 @@ pub starts_somewhere :
 starts_somewhere _ main it =
     (_, (it.somewhere.0, ap (RattleMachine.Machine.start main) it.somewhere.2))
 
+abbrev adds_nothing : Loader (Unit {0})
+adds_nothing = record { may_give = λ _. true; statics = λ _. []; exports = []; usable = λ _. [] }
+
 -- A bare machine adds nothing.
 abbrev pub no_loader : KnownLoader
 no_loader = record {
-  launcher = record {
-    Input = Unit {0};
-    loader = record { may_give = λ _. true; statics = λ _. []; exports = [] };
-    model = λ _. nil;
-  };
+  launcher = record { Input = Unit {0}; loader = adds_nothing; model = λ _. nil };
   sharing = record { definitions = []; entries = [] };
   uses = [];
   gives_no_body = λ ⦃R⦄ ⦃S⦄ _ _ _. tt;
   fits = λ _. true;
-  loads = λ P ids _ each.
-      let own = loads_alone P ids (each []) in
+  no_usable = λ _. refl;
+  loads = λ P none_usable ids _ each.
+      let own = loads_alone P none_usable ids (each []) in
       let same =
         subst (λ (items : List Static). Loads (record P { statics = items }))
           (sym (append-nil P.statics)) own in
@@ -164,7 +176,10 @@ no_loader = record {
         starts = λ main. (tt,
             record {
               is_given = refl;
-              starts = starts_somewhere (with_statics [] P) (main_call main) same;
+              starts =
+                  subst (λ (Q : Program). (first : State) × Starts Q (main_call main) first)
+                    (as_loaded adds_nothing P main tt none_usable refl)
+                    (starts_somewhere (with_statics [] P) (main_call main) same);
             });
         given = λ _ _ _. same;
       };

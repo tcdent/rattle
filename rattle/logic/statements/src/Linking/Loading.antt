@@ -19,9 +19,11 @@ from RattleLanguage.Syntax use Static, StaticId
 from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Types use Declarations, Environment
 from RattleLanguage.Value use Pointer, uninit
-from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, position_of
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_memory, initial_statics, position_of
 from RattleMemory.Memory use
-    Block, Memory, allocate, has_address, holds_static, is_clear_of, new_block, pointer_into, static
+    Block, Memory, allocate, has_address, holds_static, is_clear_of, is_outside, is_usable,
+    new_block, pointer_into, set_aside, static
 from RattleMemory.Result use
     Result, assume, done, impossible, require, required, undefined, ◌>>=◌ as and_then
 from RattleSep.State.Initial {𝓁} use initial_bytes
@@ -152,8 +154,10 @@ mod _ {A B : Type 0} (Q : B → Type 0) (next : A → Result B) where
   possible_with_any (some a) k = k a
   possible_with_any none _ = tt
 
+-- Every block ends at or below `start`, and none is usable memory.
 abbrev IsBelow : (start : ℕ) → Memory → Type 0
-IsBelow start m = (r : Range) → start ≤ r.start → all (is_clear_of r) m ≡ true
+IsBelow start m =
+    (r : Range) → start ≤ r.start → (all (is_clear_of r) m ≡ true) × (all (is_outside r) m ≡ true)
 
 all_with_last : (test : Block → Bool) (b : Block) (m : Memory)
     → all test m ≡ true
@@ -172,13 +176,14 @@ clear_above b r h =
 allocates : (target : Target) (b : Block) (l : Layout) (m : Memory) (size : ℕ)
     → let start = b.addresses.start in
       0 < start × start + size < address_space target
+      → is_usable b.kind ≡ false
       → b.addresses.size ≡ l.size
       → fits_in (range start size) l ≡ true
       → IsBelow start m
       → Possible
           (λ (r : Pointer × Memory). IsBelow (start + size) r.1)
           (allocate target b l.align m)
-allocates target b l m size in_space same_size room is_below =
+allocates target b l m size in_space is_plain same_size room is_below =
     let start = b.addresses.start in
     let it = both_true (leb l.size size) (eqb (start % l.align) 0) room in
     let is_small : end_of b.addresses ≤ start + size = grind only (same_size, it.0) in
@@ -188,13 +193,18 @@ allocates target b l m size in_space same_size room is_below =
     let made : Pointer × Memory = (pointer_into (length m) start, m ++ [ b ]) in
     let Q = λ (r : Pointer × Memory). IsBelow (start + size) r.1 in
     subst
-      (λ (c : Bool × Bool × Bool). Possible Q (
-        and_then (assume c.0) λ _. and_then (assume c.1) λ _. and_then (assume c.2) λ _. done made))
-      {x = (true, true, true)}
-      (sym λ i. (is_positive i && it.1 i, is_low i, is_below b.addresses omega i))
+      (λ (c : Bool × Bool × Bool × Bool). Possible Q (
+        and_then (assume c.0) λ _.
+          and_then (assume c.1)
+            λ _. and_then (assume c.2) λ _. and_then (assume c.3) λ _. done made))
+      {x = (true, true, true, true)}
+      (sym λ i. (is_positive i && it.1 i, is_low i, (is_below b.addresses omega).0 i,
+        (is_below b.addresses omega).1 i))
       λ r above.
-        all_with_last (is_clear_of r) b m (is_below r (omega only above))
-          (clear_above b r (omega only (above, is_small)))
+        (all_with_last (is_clear_of r) b m (is_below r (omega only above)).0
+            (clear_above b r (omega only (above, is_small))),
+          all_with_last (is_outside r) b m (is_below r (omega only above)).1
+            (grind_qf only is_plain))
 
 mod _ (P : Program) (placement : Placement P.declarations.target) where
   abbrev ArePacked : (start : ℕ) → List Static → Type 0
@@ -239,8 +249,8 @@ mod _ (P : Program) (placement : Placement P.declarations.target) where
                       λ l fit. possible_with_any Q (with_bytes l) (filled e l) λ xs.
                         possible_then {A = Pointer × Memory} Q (λ r. done r.1) (λ r. Q r.1)
                           (placing l xs)
-                          (allocates P.declarations.target (made l xs) l m size in_space refl fit
-                            is_below)
+                          (allocates P.declarations.target (made l xs) l m size in_space refl refl
+                            fit is_below)
                           λ _ it. it
           ]
 
@@ -311,17 +321,20 @@ mod _ (P : Program) (placement : Placement P.declarations.target) where
             ap (address id) (sym differs) ∙ is_at id (m + 1) λ i. found (differs i) (e i))
           (omega only still_positive))
 
+-- Only for a program with no usable memory. With some, a start exists only if the ranges miss the
+-- statics, which is for that platform's loader to show.
 pub load_if_defined : (P : Program)
+    → P.usable ≡ []
     → HaveOwnIds P.statics
     → have_room P.declarations P.statics ≡ true
     → ((placement : Placement P.declarations.target) → ¬ (initial_memory P placement ≡ undefined))
     → Loads P
-load_if_defined P ids room never_fails =
+load_if_defined P none_usable ids room never_fails =
     let a = packed P in
     let are = are_packed P a 1 P.statics ids (λ _ _ _. refl) omega in
     let pass = λ (f : Static → Context → Layout → Option Bytes). add_statics P a f P.statics [] in
     let fit = λ (f : Static → Context → Layout → Option Bytes).
-      all_fit P a f 1 P.statics [] are room λ _ _. refl in
+      all_fit P a f 1 P.statics [] are room λ _ _. (refl, refl) in
     (elim (initial_memory P a)
         as (λ r. initial_memory P a ≡ r → Possible (λ _. Unit {0}) r → Loads P) [
           | done memory ↦ λ e _. record { never_fails = never_fails; somewhere = (a, memory, e) }
@@ -329,17 +342,23 @@ load_if_defined P ids room never_fails =
           | impossible ↦ λ _ h. absurd h
         ])
       refl
-      (possible_then (λ _. Unit {0}) (λ _. pass (initial_bytes P a)) (λ _. Unit {0})
-        (pass (blank P a)) (fit (blank P a)) λ _ _. fit (initial_bytes P a))
+      (possible_then (λ _. Unit {0}) (set_aside P.declarations.target P.usable) (λ _. Unit {0})
+        (initial_statics P a)
+        (possible_then (λ _. Unit {0}) (λ _. pass (initial_bytes P a)) (λ _. Unit {0})
+          (pass (blank P a)) (fit (blank P a)) λ _ _. fit (initial_bytes P a))
+        λ memory _.
+          subst (λ ranges. Possible (λ _. Unit {0}) (set_aside P.declarations.target ranges memory))
+            (sym none_usable) tt)
 
 -- The last premise is `λ _. refl`.
 pub all_load : (P : Program)
+    → P.usable ≡ []
     → HaveOwnIds P.statics
     → ((placement : Placement P.declarations.target) → loads_anywhere P placement ≡ true)
     → Loads P
-all_load P ids loads =
+all_load P none_usable ids loads =
     let both = λ (a : Placement P.declarations.target).
       both_true (have_room P.declarations P.statics) (have_values P a P.statics) (loads a) in
-    load_if_defined P ids (both (packed P)).0 λ a.
+    load_if_defined P none_usable ids (both (packed P)).0 λ a.
       placed_never_fails P a (all_laid_out P a 1 P.statics ids (both a).0)
         λ addresses _ _. all_encode P a addresses P.statics ids (both a).1

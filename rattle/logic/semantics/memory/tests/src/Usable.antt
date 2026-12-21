@@ -1,0 +1,172 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory that a platform calls usable, which a program claims by its address.
+
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Bytes use number_bytes, range, read_number
+from RattleLanguage.MemoryOp use
+    MemoryOp, adopt, allocate_stack, claim, free_stack, load, map_pages, release, store, unmap_pages
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use Pointer, no_provenance
+from RattleMemory.Memory use Memory, MemoryChoice, perform_memory, pointer_into, set_aside
+from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev after : (o : MemoryOp) → MemoryChoice o → Result Memory → Result Memory
+after o choice before = before >>= perform_memory x86_64 o choice >>= λ result. done result.1
+
+-- What a loader gives: two pages at 4096, and one at 65536. They are blocks 0 and 1, so the first
+-- claim is block 2.
+abbrev launched : Result Memory
+launched = set_aside x86_64 [ range 4096 8192, range 65536 4096 ] []
+
+abbrev low : Pointer
+low = pointer_into 2 4096
+
+abbrev one_page : Result Memory
+one_page = after (claim 4096 4096) tt launched
+
+abbrev read : Pointer → Result Memory → Result (Option ℕ)
+read pointer memory = memory >>= perform_memory x86_64 (load pointer 8 8) tt >>= λ result.
+    done (read_number little_endian 8 result.0)
+
+abbrev write : Pointer → Result Memory → Result Memory
+write pointer = after (store pointer 8 8 (number_bytes little_endian 8 7 no_provenance)) tt
+
+abbrev answer : (address size : ℕ) → Result Memory → Result Pointer
+answer address size memory =
+    memory >>= perform_memory x86_64 (claim address size) tt >>= λ result. done result.0
+
+a_claim_is_where_it_was_asked : answer 4096 4096 launched ≡ done low
+a_claim_is_where_it_was_asked = refl
+
+it_holds_what_is_stored : read low (write low one_page) ≡ done (some 7)
+it_holds_what_is_stored = refl
+
+nothing_is_known_of_its_bytes : read low one_page ≡ done none
+nothing_is_known_of_its_bytes = refl
+
+it_ends_where_it_ends : read (pointer_into 2 8192) one_page ≡ undefined
+it_ends_where_it_ends = refl
+
+-- The page after the first range, a claim that runs past its end, one that joins two ranges, and
+-- one of no bytes.
+only_usable_memory_can_be_claimed :
+    [ after (claim 12288 4096) tt launched, after (claim 8192 8192) tt launched,
+      after (claim 4096 65536) tt launched, after (claim 4096 0) tt launched,
+      after (claim 4096 4096) tt (done []) ]
+    ≡ [ undefined, undefined, undefined, undefined, undefined ]
+only_usable_memory_can_be_claimed = refl
+
+no_byte_can_be_claimed_twice :
+    [ after (claim 4096 4096) tt one_page, after (claim 6144 4096) tt one_page,
+      after (claim 4096 8192) tt one_page ]
+    ≡ [ undefined, undefined, undefined ]
+no_byte_can_be_claimed_twice = refl
+
+the_rest_can_be_claimed :
+    [ read (pointer_into 3 8192) (after (claim 8192 4096) tt one_page),
+      read (pointer_into 3 65536) (after (claim 65536 4096) tt one_page) ]
+    ≡ [ done none, done none ]
+the_rest_can_be_claimed = refl
+
+-- Usable memory that nobody has claimed can't be reached, even by a pointer that names its block.
+unclaimed_memory_has_no_bytes :
+    [ read (pointer_into 0 4096) launched, read (pointer_into 0 4096) one_page,
+      read (pointer_into 0 8192) one_page ]
+    ≡ [ undefined, undefined, undefined ]
+unclaimed_memory_has_no_bytes = refl
+
+abbrev released : Result Memory
+released = after (release low 4096) tt (write low one_page)
+
+use_after_release : read low released ≡ undefined
+use_after_release = refl
+
+it_cannot_be_released_twice : after (release low 4096) tt released ≡ undefined
+it_cannot_be_released_twice = refl
+
+-- The new claim is another block, which doesn't hold what the old one did.
+released_memory_can_be_claimed_again :
+    [ read (pointer_into 3 4096) (after (claim 4096 4096) tt released),
+      read low (after (claim 4096 4096) tt released),
+      read (pointer_into 3 4096) (after (claim 4096 8192) tt released) ]
+    ≡ [ done none, undefined, done none ]
+released_memory_can_be_claimed_again = refl
+
+abbrev two_pages : Result Memory
+two_pages = write low (after (claim 4096 8192) tt launched)
+
+abbrev half_released : Result Memory
+half_released = after (release (pointer_into 2 8192) 4096) tt two_pages
+
+a_part_can_be_released :
+    [ read low half_released, read (pointer_into 2 8192) half_released,
+      read (pointer_into 3 8192) (after (claim 8192 4096) tt half_released),
+      read low (after (claim 8192 4096) tt half_released) ]
+    ≡ [ done (some 7), undefined, done none, done (some 7) ]
+a_part_can_be_released = refl
+
+-- Not across the end of a claim, not of no bytes, and not by the other ways to free memory.
+only_a_claim_can_be_released :
+    [ after (release low 8192) tt one_page, after (release low 0) tt one_page,
+      after (unmap_pages low 4096) tt one_page, after (free_stack low 4096) tt one_page,
+      after (release (pointer_into 0 8) 8) tt (after (allocate_stack 8 8) 8 (done [])),
+      after (release (pointer_into 0 4096) 4096) tt launched ]
+    ≡ [ undefined, undefined, undefined, undefined, undefined, undefined ]
+only_a_claim_can_be_released = refl
+
+-- This is the machine's mistake, and not the program's. Next to usable memory is fine.
+the_machine_places_nothing_in_usable_memory :
+    [ after (allocate_stack 8 8) 4096 launched, after (allocate_stack 8 8) 12280 launched,
+      after (map_pages 4096) (some 8192) launched, after (allocate_stack 8 8) 4096 one_page,
+      after (allocate_stack 8 8) 4096 released ]
+    ≡ [ impossible, impossible, impossible, impossible, impossible ]
+the_machine_places_nothing_in_usable_memory = refl
+
+next_to_it_is_fine :
+    read (pointer_into 2 12288) (after (allocate_stack 8 8) 12288 launched) ≡ done none
+next_to_it_is_fine = refl
+
+-- ---- Memory that a platform gives up as the program runs
+
+abbrev adopted : Result Memory
+adopted = after (adopt [ range 4096 8192 ]) true (after (allocate_stack 8 8) 64 (done []))
+
+then_it_can_be_claimed : read (pointer_into 2 4096) (after (claim 4096 4096) tt adopted) ≡ done none
+then_it_can_be_claimed = refl
+
+-- A refusal changes nothing, so nothing can be claimed after it.
+the_platform_may_refuse :
+    after (claim 4096 4096) tt (after (adopt [ range 4096 8192 ]) false (done [])) ≡ undefined
+the_platform_may_refuse = refl
+
+-- Not twice, and not when the loader has named usable memory. It can still refuse.
+it_gives_memory_up_only_once :
+    [ after (adopt [ range 65536 4096 ]) true adopted,
+      after (adopt [ range 131072 4096 ]) true launched, after (adopt []) true launched ]
+    ≡ [ impossible, impossible, impossible ]
+it_gives_memory_up_only_once = refl
+
+a_refusal_is_always_possible :
+    read low (after (adopt [ range 131072 4096 ]) false (write low one_page)) ≡ done (some 7)
+a_refusal_is_always_possible = refl
+
+-- What a platform calls usable is free memory, whether its loader says it or its own code does: not
+-- under a block that is live, at address 0, past the address space, of no bytes, or a range twice.
+-- With anything else there is no run, and the program is not at fault.
+a_platform_cannot_be_wrong :
+    [ after (adopt [ range 60 8 ]) true (after (allocate_stack 8 8) 64 (done [])),
+      after (adopt [ range 0 4096 ]) true (done []),
+      after (adopt [ range 18446744073709547520 4096 ]) true (done []),
+      after (adopt [ range 4096 0 ]) true (done []),
+      after (adopt [ range 4096 8192, range 8192 4096 ]) true (done []),
+      set_aside x86_64 [ range 0 4096 ] [],
+      set_aside x86_64 [ range 4096 8192, range 8192 4096 ] [],
+      after (allocate_stack 8 8) 64 (done []) >>= set_aside x86_64 [ range 60 8 ] ]
+    ≡ [ impossible, impossible, impossible, impossible, impossible, impossible, impossible,
+        impossible ]
+a_platform_cannot_be_wrong = refl

@@ -15,20 +15,24 @@ from RattleLanguage.Bytes use Bytes, Range, overwrite, range
 from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use all, bind
 from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use Target
 from RattleLanguage.Types use Environment, instantiate
 from RattleLanguage.Value use BlockId, Pointer, uninit
-from RattleMachine.History use Location, empty_history
+from RattleMachine.History use History, Location, empty_history
 from RattleMachine.Statics use
-    Placement, add_static, add_statics, initial_memory, position_of, value_of_constant
+    Placement, add_static, add_statics, initial_memory, initial_statics, position_of,
+    value_of_constant
 from RattleMemory.Memory use
-    Block, BlockKind, Memory, allocate, holds_static, is_clear_of, pointer_into, static
+    Block, BlockKind, Memory, allocate, holds_static, is_clear_of, is_memory, is_outside, new_block,
+    pointer_into, set_aside, static, usable
 from RattleMemory.Result use
-    Result, done, impossible, require, required, ◌>>=◌ as and_with, ◌>>◌ as and_next
+    Result, assume, done, impossible, require, required, ◌>>=◌ as and_with, ◌>>◌ as and_next
 from RattleSep.Ghost {𝓁} use each_mono
 from RattleSep.State.Accessing {𝓁} use overwrite_is, succeeds
 from RattleSep.State.Addresses {𝓁} use address_split
 from RattleSep.State.Allocating {𝓁} use
-    Placed, allocate_cases, core_add, fresh_block, get_snoc, heap_core, heap_together, labels_of
+    Placed, allocate_cases, core_add, core_add_dead, fresh_block, get_snoc, heap_apart, heap_core,
+    heap_together, labels_of, same_labels, unborn
 from RattleSep.State.Blocks {𝓁} use layout_empty
 from RattleSep.State.Blocks.Exposing {𝓁} use static_label
 from RattleSep.State.Cells {𝓁} use over_split
@@ -44,7 +48,8 @@ from RattleSpecs.Proofs.SepScript {𝓁} use
 from RattleTriples.Locations use located
 from RattleTriples.Memory {𝓁} use Machine, address_at, bytes_at, unmade, unseen_pieces, untouched
 from RattleTriples.State {𝓁} use heap_state
-from RattleTriples.State.Blocks {𝓁} use StaticsPlaced, addresses_at, label_of
+from RattleSep.Script {𝓁} use ◌▸◌
+from RattleTriples.State.Blocks {𝓁} use StaticsPlaced, addresses_at, label_of, lasting_state
 from RattleTriples.State.Bytes {𝓁} use
     Coherent, bytes_state, contents_of, shape_of, shapes, share_of
 from native.Bool use eqb
@@ -110,6 +115,48 @@ has_or_lacks id (it ∷ rest) = by_test (has_or_lacks id rest) (holds_static id 
           ⊎ ((not t && lacks id rest) ≡ true)
     by_test _ true e = inl (0, it.addresses, static_label id it e)
     by_test later false _ = elim later [ inl z ↦ inl (suc z.0, z.1, z.2) | inr e ↦ inr e ]
+
+was_assumed : {B : Type 0} (t : Bool) (next : Result B) (y : B)
+    → and_next (assume t) next ≡ done y
+    → (t ≡ true) × (next ≡ done y)
+was_assumed true next y e = (refl, e)
+was_assumed false next y e = absurd (cc only e)
+
+-- A range of usable memory, as the block that the start adds for it.
+abbrev usable_block : Range → Block
+usable_block r = record (new_block usable r λ _. uninit) { live = false }
+
+-- The rest of a start, once one range is set aside.
+later_ranges : (target : Target) (r : Range) (rest : List Range) (memory later : Memory)
+    → set_aside target (r ∷ rest) memory ≡ done later
+    → set_aside target rest (memory ++ [ usable_block r ]) ≡ done later
+later_ranges target r rest memory later e =
+    let next = set_aside target rest (memory ++ [ usable_block r ]) in
+    let first =
+      was_assumed (is_memory target r && all (is_outside r) memory)
+        (and_next (assume (all (is_clear_of r) memory)) next) later e in
+    (was_assumed (all (is_clear_of r) memory) next later first.1).1
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  usable_core : (target : Target) (h : History) (ranges : List Range) (memory later : Memory)
+      → set_aside target ranges memory ≡ done later
+      → Update emp (heap_core memory h) (heap_core later h)
+  usable_core target h [] memory later e =
+      entailed (along (λ m. heap_core m h) (done_alike memory later e))
+  usable_core target h (r ∷ rest) memory later e =
+      core_add_dead memory h (usable_block r) refl refl
+      ▸ usable_core target h rest (memory ++ [ usable_block r ]) later
+          (later_ranges target r rest memory later e)
+
+  usable_labels : (target : Target) (ranges : List Range) (memory later : Memory)
+      → set_aside target ranges memory ≡ done later
+      → labels_of memory ≡ labels_of later
+  usable_labels target [] memory later e = ap labels_of (done_alike memory later e)
+  usable_labels target (r ∷ rest) memory later e =
+      same_labels memory (memory ++ [ usable_block r ]) (length memory) (usable_block r)
+        (get_snoc (usable_block r) memory) (ap (λ o. label_of (shape_of o)) (unborn memory))
+      ∙ usable_labels target rest (memory ++ [ usable_block r ]) later
+          (later_ranges target r rest memory later e)
 
 mod _ (program : Program) (placement : Placement program.declarations.target) where
   -- Where each of these statics is, if their blocks are numbered from n.
@@ -407,15 +454,15 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
         ∗ M.locals.owns (λ _ _ _. some (whole, []))
         ∗ M.addresses.owns λ _ _ _. some (whole, tt)
 
-    pub heap_initial : (memory : Memory)
-        → initial_memory program placement ≡ done memory
+    heap_statics : (memory : Memory)
+        → initial_statics program placement ≡ done memory
         → ((id : StaticId) → M.static_pointer id ≡ static_from 0 program.statics id)
         → Update emp heap_fresh (
             heap_state memory empty_history
             ∗ statics_bytes program.statics at no_accesses
             ∗ M.locals.owns λ _ _ _. some (half whole, []))
     unfolding bytes_state
-    heap_initial memory e pointers = by do
+    heap_statics memory e pointers = by do
       begin [ "values", "accesses", "snapshots", "blocks", "exposures", "locals", "addresses" ]
       let coherent : Coherent (contents_of []) empty_history = record {
         views = λ _ _ h. absurd (cc only h);
@@ -448,3 +495,27 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
             ⨾ give (all_placed memory loaded))
           ⨾ heap_together memory empty_history)
       finish [ "heap", "statics", "threads" ] itself
+
+    -- What the platform calls usable comes after the statics, and is nothing that a thread owns.
+    pub heap_initial : (memory : Memory)
+        → initial_memory program placement ≡ done memory
+        → ((id : StaticId) → M.static_pointer id ≡ static_from 0 program.statics id)
+        → Update emp heap_fresh (
+            heap_state memory empty_history
+            ∗ statics_bytes program.statics at no_accesses
+            ∗ M.locals.owns λ _ _ _. some (half whole, []))
+    heap_initial memory e pointers =
+        let target = program.declarations.target in
+        let split =
+          was_done (initial_statics program placement) (set_aside target program.usable) memory e in
+        by do
+          begin [ "fresh" ]
+          update [ "fresh" ] [ "heap", "statics", "threads" ]
+              (heap_statics split.0 split.1 pointers)
+          have [ "heap" ] [ "core", "lasting" ] (heap_apart split.0 empty_history)
+          update [ "core" ] [ "core" ]
+              (usable_core target empty_history program.usable split.0 memory split.2)
+          have [ "lasting" ] [ "lasting" ]
+              (along lasting_state (usable_labels target program.usable split.0 memory split.2))
+          have [ "core", "lasting" ] [ "heap" ] (heap_together memory empty_history)
+          finish [ "heap", "statics", "threads" ] itself

@@ -1,0 +1,123 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Claiming usable memory. A program starts with what its platform calls usable, and other threads
+-- have to hear of a claim before they use it.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use Request, fence, plain
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use number_bytes, range, read_number
+from RattleLanguage.MemoryOp use allocate_stack, claim, load, release, store
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use Pointer, no_provenance
+from RattleMachine.History use empty_history
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.World use RequestChoice, World, perform
+from RattleMachineTests.Build use program
+from RattleMemory.Memory use Memory, pointer_into
+from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌
+from native.Bool use eqb
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- No functions and no statics, and two pages of usable memory at 4096.
+abbrev kernel : Program
+kernel = record (program x86_64 [] []) { usable = [ range 4096 8192 ] }
+
+abbrev anywhere : Placement kernel.declarations.target
+anywhere = record {
+  of_static = λ _. 0;
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, native.Nat.zero-lt-suc _);
+  of_table = λ _ _. (0, native.Nat.zero-lt-suc _);
+}
+
+abbrev Act : Type 0
+Act = World → Result World
+
+abbrev doing : (request : Request) → RequestChoice request → (thread : ℕ) → Act
+doing request choice me w = perform x86_64 me request choice w >>= λ reply. done reply.1
+
+abbrev in_turn : List Act → Act
+in_turn [] w = done w
+in_turn (first ∷ rest) w = first w >>= in_turn rest
+
+abbrev first_world : Memory → World
+first_world memory = record { memory = memory; history = empty_history; sleepers = []; trace = [] }
+
+data Verdict : Type 0 where
+  ok faults never : Verdict
+
+abbrev tried : List Act → Verdict
+tried acts = elim (initial_memory kernel anywhere >>= λ memory. in_turn acts (first_world memory)) [
+  | done _ ↦ ok
+  | undefined ↦ faults
+  | impossible ↦ never
+]
+
+-- The start's one block is the usable range, so the first claim is block 1.
+abbrev page : Pointer
+page = pointer_into 1 4096
+
+abbrev claims : (address size thread : ℕ) → Act
+claims address size = doing (plain (claim address size)) tt
+
+abbrev releases : Pointer → (size thread : ℕ) → Act
+releases p size = doing (plain (release p size)) tt
+
+abbrev writes : Pointer → ℕ → Act
+writes p = doing (plain (store p 4 4 (number_bytes little_endian 4 7 no_provenance))) tt
+
+abbrev reads : Pointer → ℕ → Act
+reads p = doing (plain (load p 4 4)) tt
+
+abbrev holds : (n : ℕ) → Pointer → Act
+holds n p w = do
+  found ← perform x86_64 0 (plain (load p 4 4)) tt w
+  held ← required (read_number little_endian 4 found.0)
+  _ ← require (eqb held n)
+  done found.1
+
+abbrev syncs : (from to : ℕ) → Act
+syncs from to = in_turn [ doing fence tt from, doing fence tt to ]
+
+abbrev quiet : Act
+quiet w = require (eqb (length w.trace) 0) >>= λ _. done w
+
+a_program_starts_with_usable_memory :
+    [ tried [ claims 4096 4096 0, writes page 0, holds 7 page ], tried [ claims 16384 4096 0 ],
+      tried [ claims 4096 4096 0, claims 4096 4096 0 ],
+      tried [ doing (plain (allocate_stack 8 8)) 4096 0 ] ]
+    ≡ [ ok, faults, faults, never ]
+a_program_starts_with_usable_memory = refl
+
+-- A claim leaves nothing in the trace, since it can't be refused.
+a_claim_is_no_event : tried [ claims 4096 4096 0, releases page 4096 0, quiet ] ≡ ok
+a_claim_is_no_event = refl
+
+-- Like a mapping, a claim counts as a write of its bytes, and so does a release.
+another_thread_has_to_hear_of_it :
+    [ tried [ claims 4096 4096 0, reads page 1 ], tried [ claims 4096 4096 0, writes page 1 ],
+      tried [ claims 4096 4096 0, syncs 0 1, writes page 1 ],
+      tried [ claims 4096 4096 0, syncs 0 1, writes page 1, releases page 4096 0 ],
+      tried [ claims 4096 4096 0, syncs 0 1, writes page 1, syncs 1 0, releases page 4096 0 ] ]
+    ≡ [ faults, faults, ok, faults, ok ]
+another_thread_has_to_hear_of_it = refl
+
+-- Two threads can't both claim a byte, in either order, and each can claim its own.
+threads_claim_apart :
+    [ tried [ claims 4096 4096 0, claims 4096 4096 1 ],
+      tried [ claims 4096 4096 1, claims 6144 4096 0 ],
+      tried
+        [ claims 4096 4096 0, claims 8192 4096 1, writes page 0, writes (pointer_into 2 8192) 1 ] ]
+    ≡ [ faults, faults, ok ]
+threads_claim_apart = refl
+
+-- One thread releases, and another claims the same bytes as a new block.
+released_memory_changes_hands :
+    [ tried [ claims 4096 4096 0, releases page 4096 0, claims 4096 4096 1,
+        writes (pointer_into 2 4096) 1 ],
+      tried [ claims 4096 4096 0, releases page 4096 0, claims 4096 4096 1, reads page 0 ] ]
+    ≡ [ ok, faults ]
+released_memory_changes_hands = refl

@@ -19,7 +19,7 @@ from RattleMachine.History use History, record_access
 from RattleMachine.World use World, access_at, perform_plain, plain_access, refusals
 from RattleMemory.Memory use
     Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, deallocate,
-    has_address, is_clear_of, is_pages, new_block, pages, perform_memory, pointer_into
+    has_address, is_clear_of, is_outside, is_pages, new_block, pages, perform_memory, pointer_into
 from RattleMemory.Proofs.Memory use is_clear
 from RattleMemory.Result use
     Result, assume, done, impossible, require, ◌>>=◌ as and_with, ◌>>◌ as and_next
@@ -29,7 +29,8 @@ from RattleSep.Obtaining use learn
 from RattleSep.Script {𝓁} use ◌▸◌
 from RattleSep.State.Accessing {𝓁} use
     Found, access_done, get_set, shapes_with, stored_there, succeeds, unnoticed, with_block
-from RattleSep.State.Blocks {𝓁} use described, layout_add, layout_change, layout_knows
+from RattleSep.State.Blocks {𝓁} use
+    described, layout_add, layout_add_dead, layout_change, layout_knows
 from RattleSep.State.Bytes {𝓁} use change_values, own_access, replaced_keeps, state_contains
 from RattleSep.State.Log {𝓁} use accessed
 from RattleSep.State.Spans {𝓁} use by_address, bytes_close, bytes_open
@@ -125,9 +126,9 @@ mod _ ⦃D : Declarations⦄ where
             × Placed (pointer_into (length memory) new.addresses.start) new.addresses.size align
             × (all (is_clear_of new.addresses) memory ≡ true))
   allocate_cases new align memory =
-      elim (three (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+      elim (four (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
         (ltb (end_of new.addresses) (address_space D.target))
-        (all (is_clear_of new.addresses) memory)
+        (all (is_clear_of new.addresses) memory) (all (is_outside new.addresses) memory)
         (done (pointer_into (length memory) new.addresses.start, memory ++ [ new ]))) [
           | inl e ↦ inl e
           | inr h ↦
@@ -142,16 +143,21 @@ mod _ ⦃D : Declarations⦄ where
                 h.3)
         ]
     where
-      three : (a b c : Bool) (r : Result (Pointer × Memory))
-          → (and_next (assume a) (and_next (assume b) (and_next (assume c) r)) ≡ impossible)
-            ⊎ ((and_next (assume a) (and_next (assume b) (and_next (assume c) r)) ≡ r)
+      four : (a b c d : Bool) (r : Result (Pointer × Memory))
+          → (and_next (assume a) (and_next (assume b) (and_next (assume c) (and_next (assume d) r)))
+              ≡ impossible)
+            ⊎ ((and_next
+                    (assume a)
+                    (and_next (assume b) (and_next (assume c) (and_next (assume d) r)))
+                  ≡ r)
                 × (a ≡ true)
                 × (b ≡ true)
                 × (c ≡ true))
-      three false b c r = inl refl
-      three true false c r = inl refl
-      three true true false r = inl refl
-      three true true true r = inr (refl, refl, refl, refl)
+      four false b c d r = inl refl
+      four true false c d r = inl refl
+      four true true false d r = inl refl
+      four true true true false r = inl refl
+      four true true true true r = inr (refl, refl, refl, refl)
 
 -- The contents of memory once one block is replaced.
 contents_with :
@@ -269,6 +275,36 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
               sym (ap (λ o. stored_in o a) (ap (get_elem? memory) is ∙ unborn memory)) ∙ e in
             cc only clash in
           grind only differ
+
+  -- A block that is never live adds nothing that a thread can own.
+  pub core_add_dead : (memory : Memory) (h : History) (it : Block)
+      → it.live ≡ false
+      → it.exposed ≡ false
+      → Update emp (heap_core memory h) (heap_core (memory ++ [ it ]) h)
+  core_add_dead memory h it dead hidden = by do
+    begin [ "bytes", "layout" ]
+    update [ "layout" ] [ "layout", "token", "rights" ] (
+        layout_add_dead (shapes memory) (length memory) (shape it) (ap shape_of (unborn memory))
+          dead hidden)
+    have [ "bytes", "layout" ] [ "core" ] (
+        mono
+          (along (λ d. bytes_state d h)
+            λ i j a.
+              (one j a (eqb j (length memory)) refl
+                  ∙ ap (λ o. stored_in o a) (sym (get_snoc it memory j)))
+                i)
+          (along layout_state
+            (shapes_with memory (memory ++ [ it ]) (length memory) it (get_snoc it memory))))
+    finish [ "core", "token", "rights" ] (first _)
+    where
+      one : (j a : ℕ) (t : Bool)
+          → eqb j (length memory) ≡ t
+          → stored_in (get_elem? memory j) a ≡ stored_in (cond t (some it) (get_elem? memory j)) a
+      one j a false _ = refl
+      one j a true here =
+          let is : j ≡ length memory = grind only here in
+          let gone : stored_in (some it) a ≡ absent = grind_qf only dead in
+          ap (λ o. stored_in o a) (ap (get_elem? memory) is ∙ unborn memory) ∙ sym gone
 
   pub core_knows : (memory : Memory) (h : History) (b : BlockId) (kind : BlockKind) (r : Range)
       → heap_core memory h ∗ described b (in_use (kind, r)) ⊢ truth (Described memory b kind r)

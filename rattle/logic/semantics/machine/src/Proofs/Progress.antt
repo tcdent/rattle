@@ -16,8 +16,8 @@ from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Bytes use
     Bytes, end_of, from_list, is_inside, overlap, overwrite, range, read_number
 from RattleLanguage.MemoryOp use
-    MemoryOp, allocate_stack, find_static, free_stack, free_thread_local, load, map_pages, store,
-    unmap_pages
+    MemoryOp, adopt, allocate_stack, claim, find_static, free_stack, free_thread_local, load,
+    map_pages, release, store, unmap_pages
 from RattleLanguage.Options use all, any, is_some
 from RattleLanguage.Syntax use AbortKind, acquire_release, i32, seq_cst
 from RattleLanguage.Target use PointerSize, Target, bits32, bits64, signed_word
@@ -36,10 +36,11 @@ from RattleMachine.World use
     skips_nothing_fenced, start_call, written
 from RattleMemory.Memory use
     BlockKind, Memory, MemoryChoice, ThreadId, access, block_id, deallocate, find_block,
-    holds_static, is_pages, is_stack, is_thread_local, load_bytes, perform_memory, store_bytes
+    holds_static, is_clear_of, is_granted, is_pages, is_stack, is_thread_local, is_usable_at,
+    load_bytes, perform_memory, store_bytes
 from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
 from RattleTrees.Node use choose, fault, fin, op, ret
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, take
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -303,6 +304,19 @@ mod _ (target : Target) (me : ThreadId) (world : World) where
           λ _. finishes))
   has_choice (plain (map_pages size)) _ _ =
       inl (none, plain_goes target me world (map_pages size) none finishes)
+  has_choice (plain (claim address size)) _ _ = inl (tt,
+      plain_goes target me world (claim address size) tt (
+        checking (ltb 0 size && any (is_usable_at (range address size)) world.memory) _
+          (checking (all (is_clear_of (range address size)) world.memory) _ finishes)))
+  has_choice (plain (release pointer size)) _ _ = inl (tt,
+      plain_goes target me world (release pointer size) tt (
+        after _ _
+          (after (access world.memory pointer size) _ (access_goes world.memory pointer size)
+            λ found. checking (is_granted found.1.kind && ltb 0 size) _ finishes)
+          λ _. finishes))
+  -- The platform may always refuse.
+  has_choice (plain (adopt ranges)) _ _ =
+      inl (false, plain_goes target me world (adopt ranges) false finishes)
   has_choice (plain (find_static id)) _ _ = inl (tt,
       plain_goes target me world (find_static id) tt
         (needing (find_block (holds_static id) 0 world.memory) _ λ _. finishes))

@@ -39,7 +39,7 @@ from RattleLinuxInputs.Inputs use
 from RattleMachine.Machine use Starts, State
 from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, position_of
 from RattleMemory.Memory use
-    Block, Memory, allocate, holds_static, is_clear_of, new_block, pointer_into, static
+    Block, Memory, allocate, holds_static, is_clear_of, is_outside, new_block, pointer_into, static
 from RattleMemory.Result use
     Result, assume, done, impossible, require, required, undefined, ◌>>=◌ as and_then
 from RattleOwnership.Meaning {𝓁} use mean
@@ -63,7 +63,7 @@ from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, update, ◌>>=◌, ◌>>◌
 from RattleStatements.Io.Inputs {𝓁} use inputs_start
 from RattleStatements.Linking.Launching {𝓁} use
-    KnownLoader, LoadsWithInputs, load_before, loads_alone, starts_somewhere
+    KnownLoader, LoadsWithInputs, as_loaded, load_before, loads_alone, starts_somewhere
 from RattleStatements.Linking.Loading {𝓁} use
     HaveOwnIds, all_encode, all_laid_out, blank, have_room, have_values, load_if_defined
 from RattleStatements.Linking.Statics {𝓁} use bound_in, is_there_with, there_with
@@ -181,7 +181,8 @@ mod _ (P : Program) (placement : Placement P.declarations.target) where
         done_in {B = Memory} (allocate target made l.align before) {next = λ r. done r.1}
           (ap (placing id before) (sym found) ∙ is_new.2) in
       let result : Result (Pointer × Memory) =
-        done (pointer_into (length before) address, before ++ [ made ]) in
+        and_then (assume (all (is_outside made.addresses) before))
+          λ _. done (pointer_into (length before) address, before ++ [ made ]) in
       let if_clear = and_then (assume (all (is_clear_of made.addresses) before)) λ _. result in
       let is_low = ltb (address + l.size) (address_space target) in
       let low =
@@ -229,12 +230,14 @@ has_no_position id (one ∷ rest) e =
     λ i. cond (differs i) (some 0) (bind {B = ℕ} (has_no_position id rest it.1 i) λ k. some (k + 1))
 
 load_with_three : (P : Program)
+    → P.usable ≡ []
     → HaveOwnIds P.statics
     → inputs_fit P ≡ true
     → ((more : List Static) (placement : Placement P.declarations.target)
         → load_before P more placement ≡ true)
     → LoadsWithInputs (record linux_loader { statics = three_statics }) P
-load_with_three P ids fit loads =
+load_with_three P none_usable ids fit loads =
+    let three_loader = record linux_loader { statics = three_statics } in
     let D = P.declarations in
     let are_free =
       (is_other input_bytes_id P.statics && is_other input_pointers_id P.statics)
@@ -319,27 +322,40 @@ load_with_three P ids fit loads =
                     && ((are_encoded i && true) && true)) in
     record {
       are_free = (has_no_position input_bounds_id P.statics free.1, tt);
-      alone = (loads_alone P ids (loads [])).somewhere;
+      alone = (loads_alone P none_usable ids (loads [])).somewhere;
       starts = λ main.
           let Q = with_three no_inputs P in
-          let it = load_if_defined Q (all_ids no_inputs) third.1 (never_fails no_inputs refl) in
-          (no_inputs, record { is_given = refl; starts = starts_somewhere Q (main_call main) it });
+          let it =
+            load_if_defined Q none_usable (all_ids no_inputs) third.1
+              (never_fails no_inputs refl) in
+          (no_inputs,
+            record {
+              is_given = refl;
+              starts =
+                  subst (λ (Q : Program). (first : State) × Starts Q (main_call main) first)
+                    (as_loaded three_loader P main no_inputs none_usable refl)
+                    (starts_somewhere Q (main_call main) it);
+            });
       given = λ main inputs it.
-          loads_if_started (with_three inputs P) (main_call main) it.starts.0
-            (never_fails inputs it.is_given) it.starts.1;
+          let starts =
+            subst (λ (Q : Program). (first : State) × Starts Q (main_call main) first)
+              (sym (as_loaded three_loader P main inputs none_usable refl)) it.starts in
+          loads_if_started (with_three inputs P) (main_call main) starts.0
+            (never_fails inputs it.is_given) starts.1;
     }
 
 pub load_with_inputs : (P : Program)
+    → P.usable ≡ []
     → HaveOwnIds P.statics
     → inputs_fit P ≡ true
     → ((more : List Static) (placement : Placement P.declarations.target)
         → load_before P more placement ≡ true)
     → LoadsWithInputs linux_loader P
-load_with_inputs P ids fit loads =
+load_with_inputs P none_usable ids fit loads =
     subst
       (λ (statics : Inputs → List Static).
         LoadsWithInputs (record linux_loader { statics = statics }) P)
-      (λ i inputs. sym (same_statics inputs) i) (load_with_three P ids fit loads)
+      (λ i inputs. sym (same_statics inputs) i) (load_with_three P none_usable ids fit loads)
 
 -- ---- Starting
 
@@ -404,6 +420,7 @@ known_linux_loader = record {
   uses = input_uses;
   gives_no_body = λ ⦃R⦄ ⦃S⦄ _ _ _. (tt, (tt, tt));
   fits = inputs_fit;
+  no_usable = λ _. refl;
   loads = load_with_inputs;
   starts = λ P placement inputs is_given same_types sees.
       let are_strings = all is_string (inputs.arguments ++ inputs.environment) in

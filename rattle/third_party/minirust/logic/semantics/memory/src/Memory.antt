@@ -1,14 +1,18 @@
 -- Modified by Anthropic, 2026-12-14
+-- Modified in the fork tcdent/rattle, 2026-12-21
 
 -- Memory is a list of blocks, which the machine places wherever it likes. A pointer can access only
 -- the block that its provenance names, even if another block has its address.
+--
+-- A platform may also call some memory usable. There the program picks where a block goes, and the
+-- machine places nothing.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
 from RattleLanguage.Bytes use
     Bytes, Range, end_of, from_offset, in_range, is_inside, overlap, overwrite, range
 from RattleLanguage.MemoryOp use
-    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
-    free_thread_local, load, map_pages, store, unmap_pages
+    MemoryAnswer, MemoryOp, adopt, allocate_stack, claim, expose, find_exposed, find_static,
+    free_stack, free_thread_local, load, map_pages, release, store, unmap_pages
 from RattleLanguage.Options use all, any
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Target use Target, address_space
@@ -27,6 +31,10 @@ pub data BlockKind : Type 0 where
   stack pages : BlockKind
   static : StaticId → BlockKind
   thread_local : StaticId → (owner : ThreadId) → BlockKind
+  -- A range that the platform calls usable. It is never live, so it has no bytes.
+  usable : BlockKind
+  -- What the program has claimed of one.
+  granted : BlockKind
 
 abbrev pub is_stack : BlockKind → Bool
 is_stack stack = true
@@ -39,6 +47,14 @@ is_pages _ = false
 abbrev pub is_thread_local : BlockKind → Bool
 is_thread_local (thread_local _ _) = true
 is_thread_local _ = false
+
+abbrev pub is_usable : BlockKind → Bool
+is_usable usable = true
+is_usable _ = false
+
+abbrev pub is_granted : BlockKind → Bool
+is_granted granted = true
+is_granted _ = false
 
 pub record Block : Type 0 where
   pub kind : BlockKind
@@ -79,7 +95,11 @@ is_clear_of new old = elim (old.live && overlap old.addresses new) [
 abbrev pub pointer_into : BlockId → (address : ℕ) → Pointer
 pointer_into id address = record { address = address; provenance = to_block id }
 
--- A block may go anywhere that is aligned, not null and clear of the live blocks.
+abbrev pub is_outside : Range → Block → Bool
+is_outside new old = not (is_usable old.kind && overlap old.addresses new)
+
+-- A block may go anywhere that is aligned, not null, clear of the live blocks and outside usable
+-- memory.
 --
 -- With no such place, a stack allocation can only abort. So a pass that removes one has to assume
 -- that the address space never fills up.
@@ -88,7 +108,32 @@ allocate target new align memory = do
   assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
   assume (ltb (end_of new.addresses) (address_space target))
   assume (all (is_clear_of new.addresses) memory)
+  assume (all (is_outside new.addresses) memory)
   done (pointer_into (length memory) new.addresses.start, memory ++ [ new ])
+
+-- ---- Usable memory
+
+abbrev pub is_memory : Target → Range → Bool
+is_memory target r = ltb 0 r.start && ltb 0 r.size && ltb (end_of r) (address_space target)
+
+-- One block for each range. Each is memory, apart from the others and from every live block. The
+-- platform says which memory is usable, so with a wrong answer there is no run.
+abbrev pub set_aside : Target → List Range → Memory → Result Memory
+set_aside _ [] memory = done memory
+set_aside target (r ∷ rest) memory = do
+  assume (is_memory target r && all (is_outside r) memory)
+  assume (all (is_clear_of r) memory)
+  set_aside target rest (memory ++ [ record (new_block usable r λ _. uninit) { live = false } ])
+
+abbrev pub is_usable_at : Range → Block → Bool
+is_usable_at r block = is_usable block.kind && is_inside r block.addresses
+
+-- Claiming outside usable memory is undefined, and so is claiming a byte that is still claimed.
+abbrev pub claim_range : Range → Memory → Result (Pointer × Memory)
+claim_range r memory = do
+  require (ltb 0 r.size && any (is_usable_at r) memory)
+  require (all (is_clear_of r) memory)
+  done (pointer_into (length memory) r.start, memory ++ [ new_block granted r λ _. uninit ])
 
 abbrev pub block_id : Pointer → Option BlockId
 block_id pointer = elim pointer.provenance [ to_block id ↦ some id | _ ↦ none ]
@@ -146,6 +191,18 @@ mod _ (memory : Memory) (pointer : Pointer) where
           live = block.live && ltb size block.addresses.size;
         }))
 
+  -- Any part of a claim can be released, and can then be claimed again.
+  abbrev pub release_range : (size : ℕ) → Result Memory
+  release_range size = do
+    found ← access size
+    let (id, block) = found
+    require (is_granted block.kind && ltb 0 size)
+    done (
+        set memory id (record block {
+          holes = range pointer.address size ∷ block.holes;
+          live = block.live && ltb size block.addresses.size;
+        }))
+
 abbrev pub mark_exposed : Option BlockId → Memory → Memory
 mark_exposed none memory = memory
 mark_exposed (some id) memory = elim (get_elem? memory id) [
@@ -175,6 +232,7 @@ cast_pointer address none = record { address = address; provenance = no_provenan
 abbrev pub MemoryChoice : MemoryOp → Type 0
 MemoryChoice (allocate_stack _ _) = ℕ
 MemoryChoice (map_pages _) = Option ℕ
+MemoryChoice (adopt _) = Bool  -- whether the platform gives the memory up, and only once
 MemoryChoice _ = Unit
 
 abbrev pub perform_memory :
@@ -202,6 +260,15 @@ perform_memory target (map_pages size) (some address) memory = do
 perform_memory target (unmap_pages pointer size) _ memory = do
   changed ← unmap memory pointer target.page_size size
   done (tt, changed)
+perform_memory _ (claim address size) _ memory = claim_range (range address size) memory
+perform_memory _ (release pointer size) _ memory = do
+  changed ← release_range memory pointer size
+  done (tt, changed)
+perform_memory _ (adopt _) false memory = done (false, memory)
+perform_memory target (adopt ranges) true memory = do
+  assume (not (any (λ (block : Block). is_usable block.kind) memory))
+  changed ← set_aside target ranges memory
+  done (true, changed)
 perform_memory _ (expose pointer) _ memory = done (tt, mark_exposed (block_id pointer) memory)
 perform_memory _ (find_exposed address) _ memory =
     done (cast_pointer address (find_block (exposes address) 0 memory), memory)

@@ -21,7 +21,9 @@ from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Types use Concrete, Declarations, Environment
 from RattleLanguage.Value use Pointer, Value, uninit
 from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
-from RattleMemory.Memory use Block, Memory, allocate, holds_static, is_clear_of
+from RattleMemory.Memory use
+    Block, Memory, allocate, holds_static, is_clear_of, is_memory, is_outside, new_block, set_aside,
+    usable
 from RattleMemory.Result use
     Result, assume, done, impossible, require, required, undefined, ◌>>=◌ as and_then
 from RattleOwnership.Place {𝓁} use points
@@ -59,6 +61,32 @@ defined_then P Q (done a) next p q = q a p
 defined_then P Q undefined next p q = p
 defined_then P Q impossible next p q = tt
 
+-- Setting usable memory aside at a start is never undefined.
+set_aside_defined : (target : Target) (ranges : List Range) (memory : Memory)
+    → Defined (λ _. Unit {0}) (set_aside target ranges memory)
+set_aside_defined target [] memory = tt
+set_aside_defined target (r ∷ rest) memory =
+    by_tests (is_memory target r && all (is_outside r) memory) (all (is_clear_of r) memory)
+      (set_aside target rest
+        (memory ++ [ record (new_block usable r λ _. uninit) { live = false } ]))
+      (set_aside_defined target rest _)
+  where
+    by_tests : (a b : Bool) (next : Result Memory)
+        → Defined (λ _. Unit {0}) next
+        → Defined {A = Memory}
+            (λ _. Unit {0})
+            (and_then (assume a) λ _. and_then (assume b) λ _. next)
+    by_tests true true _ rest_defined = rest_defined
+    by_tests true false _ _ = tt
+    by_tests false _ _ _ = tt
+
+with_usable : (target : Target) (ranges : List Range) (statics : Result Memory)
+    → Defined (λ _. Unit {0}) statics
+    → Defined (λ _. Unit {0}) (and_then statics (set_aside target ranges))
+with_usable target ranges statics is_defined =
+    defined_then (λ _. Unit {0}) (λ _. Unit {0}) statics (set_aside target ranges) is_defined
+      λ memory _. set_aside_defined target ranges memory
+
 after_required :
     {A B C : Type 0} (Q : B → Type 0) (o : Option A) (later : A → Option C) (next : A → Result B)
     → is_some (bind o later) ≡ true
@@ -70,17 +98,19 @@ after_required Q none later next h k = absurd cc
 allocated : (target : Target) (new : Block) (align : ℕ) (memory : Memory)
     → Defined (λ (r : Pointer × Memory). memory ++ [ new ] ≡ r.1) (allocate target new align memory)
 allocated target new align memory =
-    three_checks _ (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+    four_checks _ (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
       (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory)
+      (all (is_outside new.addresses) memory)
   where
-    three_checks : (p : Pointer) (a b c : Bool)
+    four_checks : (p : Pointer) (a b c d : Bool)
         → Defined
             (λ (r : Pointer × Memory). memory ++ [ new ] ≡ r.1)
-            (and_then
-              (assume a)
-              λ _. and_then (assume b) λ _. and_then (assume c) λ _. done (p, memory ++ [ new ]))
-    three_checks p true true true = refl
-    three_checks p _ _ _ = tt
+            (and_then (assume a) λ _.
+              and_then
+                (assume b)
+                λ _. and_then (assume c) λ _. and_then (assume d) λ _. done (p, memory ++ [ new ]))
+    four_checks p true true true true = refl
+    four_checks p _ _ _ _ = tt
 
 abbrev pub is_other : ℕ → List Static → Bool
 is_other id [] = true
@@ -208,12 +238,13 @@ never_undefined program placement is_ready bad =
       both_true (can_add program placement blank program.statics)
         (can_add program placement real program.statics) is_ready in
     subst (Defined {A = Memory} λ _. Unit {0}) bad (
-      defined_then (λ _. Unit {0}) (λ _. Unit {0})
-        (add_statics program placement blank program.statics [])
-        (λ _. add_statics program placement real program.statics [])
-        (all_added program placement blank program.statics [] parts.0 (none_yet program.statics))
-        λ _ _.
-          all_added program placement real program.statics [] parts.1 (none_yet program.statics))
+      with_usable program.declarations.target program.usable _ (
+        defined_then (λ _. Unit {0}) (λ _. Unit {0})
+          (add_statics program placement blank program.statics [])
+          (λ _. add_statics program placement real program.statics [])
+          (all_added program placement blank program.statics [] parts.0 (none_yet program.statics))
+          λ _ _.
+            all_added program placement real program.statics [] parts.1 (none_yet program.statics)))
 
 pub some_address : (target : Target) → 0 < suc (address_space target - 2)
 some_address target = omega
@@ -300,19 +331,18 @@ IsAddress target address = 0 < address × address < address_space target
 has_an_address : (target : Target) (new : Block) (align : ℕ) (memory : Memory)
     → IfDone (IsAddress target new.addresses.start) (allocate target new align memory)
 has_an_address target new align memory =
-    three_checks _ (ltb 0 new.addresses.start) (eqb (new.addresses.start % align) 0)
+    four_checks _ (ltb 0 new.addresses.start) (eqb (new.addresses.start % align) 0)
       (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory)
-      refl refl
+      (all (is_outside new.addresses) memory) refl refl
   where
-    three_checks : (made : Pointer × Memory) (a aligned b c : Bool)
+    four_checks : (made : Pointer × Memory) (a aligned b c d : Bool)
         → ltb 0 new.addresses.start ≡ a
         → ltb (end_of new.addresses) (address_space target) ≡ b
         → IfDone (IsAddress target new.addresses.start) (
-            and_then
-              (assume (a && aligned))
-              λ _. and_then (assume b) λ _. and_then (assume c) λ _. done made)
-    three_checks _ true true true true low high = (grind only low, grind only high)
-    three_checks _ _ _ _ _ _ _ = tt
+            and_then (assume (a && aligned)) λ _.
+              and_then (assume b) λ _. and_then (assume c) λ _. and_then (assume d) λ _. done made)
+    four_checks _ true true true true true low high = (grind only low, grind only high)
+    four_checks _ _ _ _ _ _ _ _ = tt
 
 mod _ (program : Program) (placement : Placement program.declarations.target) where
   abbrev pub HaveAddresses : List Static → Type 0
@@ -376,22 +406,23 @@ placed_never_fails program placement have_layouts have_values bad =
       add_statics program placement (initial_bytes program placement) program.statics [] in
     let IsDefined = Defined {A = Memory} λ _. Unit {0} in
     subst IsDefined bad (
-      (elim first_pass
-          as (λ r.
-            first_pass ≡ r
-            → IsDefined r
-            → IfDone (HaveAddresses program placement program.statics) r
-            → IsDefined (and_then r λ _. second_pass)) [
-              | done memory ↦ λ e _ placed.
-                  all_added program placement (initial_bytes program placement) program.statics []
-                    (have_values placed memory e) (none_yet program.statics)
-              | undefined ↦ λ _ never _. never
-              | impossible ↦ λ _ _ _. tt
-            ])
-        refl
-        (all_added program placement (no_bytes program placement) program.statics [] have_layouts
-          (none_yet program.statics))
-        (all_addresses program placement program.statics []))
+      with_usable program.declarations.target program.usable _ (
+        (elim first_pass
+            as (λ r.
+              first_pass ≡ r
+              → IsDefined r
+              → IfDone (HaveAddresses program placement program.statics) r
+              → IsDefined (and_then r λ _. second_pass)) [
+                | done memory ↦ λ e _ placed.
+                    all_added program placement (initial_bytes program placement) program.statics []
+                      (have_values placed memory e) (none_yet program.statics)
+                | undefined ↦ λ _ never _. never
+                | impossible ↦ λ _ _ _. tt
+              ])
+          refl
+          (all_added program placement (no_bytes program placement) program.statics [] have_layouts
+            (none_yet program.statics))
+          (all_addresses program placement program.statics [])))
 
 -- The first two premises are `refl`.
 pub addresses_load : (program : Program)
