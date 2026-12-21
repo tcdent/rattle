@@ -1,0 +1,83 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The theorem about an image: on the x86-64 processor itself, it does only what its MIR allows.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.metal.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal.specs.Observe use observe
+from RattleBehavior.Behavior use Allows, Explains, HangingCalls, IsSafe, Snapshot, Source, StartsIn
+use RattleMachine.Fairness as Mir
+use X86.Base.Lts
+from X86.Base.Lts use Lts
+from X86.Chip.Claim use Config-Valid, Evidence
+from X86.Config.Config use Config, CpuModel-has
+from X86.Config.Feature use
+    avx, avx2, bmi1, bmi2, fma, lzcnt, popcnt, sse3, sse41, sse42, ssse3, xsave
+from X86.Machine.Fair use Fair
+from X86.Machine.Label use Label, Lts-closed
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Lts-Defined
+from X86.Model use x86
+from X86.State.Apic use ApicMessage
+from X86.Std.Fin use Fin
+from X86.Std.List use all
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ## What is assumed
+
+-- A machine that the model's own claim about real systems covers.
+pub record IsHost {n : ℕ} (cfg : Config n) : Type 0 where
+  pub evidence : Evidence
+  pub is_modeled : Config-Valid cfg evidence
+  pub has_features : (i : Fin n)
+      → all [ sse3, ssse3, sse41, sse42, popcnt, lzcnt, bmi1, bmi2, avx, avx2, fma, xsave ]
+          (CpuModel-has (cfg.cpu i))
+        ≡ true
+
+-- No device sends an interrupt. A program that takes none runs with them off.
+abbrev pub sends_none : ApicMessage → Bool
+sends_none _ = false
+
+-- The machine whose devices touch no memory and send only these interrupts. A port may still give
+-- any value, and a write to one changes nothing that the machine keeps.
+abbrev pub metal : {n : ℕ} → Config n → (interrupts : ApicMessage → Bool)
+    → Lts (Label n) (X86Machine n)
+metal cfg interrupts = Lts-closed (x86 cfg) interrupts
+
+-- ## What is proved
+
+-- The labels of a run's first steps.
+abbrev pub labels_until : {n : ℕ} → (label : ℕ → Label n) → (time : ℕ) → List (Label n)
+labels_until _ zero = []
+labels_until label (suc time) = labels_until label time ++ [ label time ]
+
+-- Some run of MIR looks like this at some time.
+abbrev pub MayShow : Source → Snapshot → Type 0
+MayShow source seen = ∥ (
+    (run : Mir.Run source.program) × (time : ℕ) × StartsIn source (run.state 0)
+    × Explains source run time seen) ∥₁
+
+pub record RunsAs {n : ℕ} (source : Source) (cfg : Config n) (boot : Fin n)
+    (interrupts : ApicMessage → Bool) (may_hang : HangingCalls) (start : X86Machine n)
+    : Type 0 where
+  -- No run does anything that the model doesn't describe.
+  pub is_defined : Lts-Defined (metal cfg interrupts) start
+  -- On any run, whatever the order of its steps.
+  pub is_explained : (labels : List (Label n)) (now : X86Machine n)
+      → Lts.Steps (metal cfg interrupts) start labels now
+      → MayShow source (observe boot labels now)
+  pub is_allowed : (run : Lts.Run (metal cfg interrupts))
+      → run.state 0 ≡ start
+      → Fair run.state run.label
+      → Allows source may_hang
+          λ time. observe boot (labels_until run.label time) (run.state time)
+
+pub record IsExecutableOf (source : Source) (image : Image) : Type 0 where
+  pub runs : {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch) (may_hang : HangingCalls)
+      (start : X86Machine n)
+      → IsSafe source
+      → IsHost cfg
+      → IsLoaded cfg boot image launch start
+      → RunsAs source cfg boot sends_none may_hang start

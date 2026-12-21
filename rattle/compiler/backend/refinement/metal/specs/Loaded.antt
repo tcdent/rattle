@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a loader leaves of a flat image, as a state of the model's machine. `docs/BARE.md` has the
+-- same five steps in words.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from X86.Base.Address use Contents, Contents-read, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+use X86.Base.Table
+use X86.Config.Config
+from X86.Config.Config use Config, CpuModel
+from X86.Init use ◌&&◌
+from X86.Machine.Fresh use Machine-Fresh
+use X86.Machine.Guest.GuestTlb
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+from X86.Machine.Outcome use Outcome, Processor-outcome
+from X86.Machine.Processor use EntryPoint, Processor, Status
+from X86.Machine.Prog use Prog
+use X86.Machine.Walk
+from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
+from X86.State.Apic use PreemptionTimer
+from X86.State.Mode use Mode, Regs-consistent, Regs-mode, Regs-paging
+from X86.State.Paging use Paging
+from X86.State.Regs use Gpr, HiddenRegs-initial, InterruptShadow, Regs
+from X86.State.Segment use ring0
+from X86.State.Translation use Access, Access-isShadow, Access-isUser
+use X86.State.Virt
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- ## The image and its launch
+
+-- A flat file, and the sizes that its first page gives or that the link chose.
+pub record Image : Type 0 where
+  pub file : List Byte
+  pub memory_size : ℕ  -- of the file and the zeros after it
+  pub stack_size : ℕ
+
+pub record Launch : Type 0 where
+  pub base : PAddr  -- where the file was copied
+  pub stack_top : Bits 64
+
+-- The bytes that the program takes as its own: the image's memory, and the stack below the
+-- loader's pointer.
+abbrev pub IsOwn : Image → Launch → PAddr → Type 0
+IsOwn image launch address =
+    ((launch.base ≤ address) × (address < launch.base + image.memory_size))
+    ⊎ ((Bits.toNat launch.stack_top - image.stack_size ≤ address)
+      × (address < Bits.toNat launch.stack_top))
+
+-- ## What the page tables say
+
+mod _ (cpu : CpuModel) (registers : Paging) (is_ram : PAddr → Bool) (contents : Contents)
+    (address : Bits 64) where
+  -- A look-up of `address` that reads these bytes from the root down, through tables in ordinary
+  -- memory. The model has this only as steps of a processor (`Tlb.Fill`).
+  pub data WalksTo : Walk → Type 0 where
+    from_root : WalksTo (Walk.root registers)
+    through : {before : Walk} {table : PhysFrame}
+        → WalksTo before
+        → before.result ≡ WalkResult.table table
+        → (table.writeBack && is_ram table.base) ≡ true
+        → WalksTo
+            (Walk.next before cpu registers address
+              (Contents-read contents 64 (Walk.entry before table address)))
+
+  -- The tables put `address` at the same physical address, in ordinary memory, and let `access`
+  -- through. A flag that only says whether an entry was used may still be clear.
+  pub record MapsItself (access : Access) : Type 0 where
+    pub walk : Walk
+    pub page : Page
+    pub is_read : WalksTo walk
+    pub is_found : walk.result ≡ WalkResult.page page
+    pub is_allowed : Walk.faultCause walk registers access ≡ none
+    pub is_same : Walk.target walk page address ≡ Bits.toNat address
+    pub is_ordinary : (page.writeBack && is_ram (Bits.toNat address)) ≡ true
+
+-- ## What a processor has cached
+
+-- Nothing is cached or buffered, and nothing is under way. This is the model's own `Fresh`.
+abbrev pub HoldsNothing : {n : ℕ} → Config n → X86Machine n → Type 0
+HoldsNothing _ machine = Machine-Fresh machine
+
+-- As the model's `Processor-Fresh`, but the processor may hold look-ups that its tables still give.
+pub record AgreesWithTables (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
+    (processor : Processor) : Type 0 where
+  pub is_not_running : (entry : EntryPoint) (rest : Prog Regs)
+      → processor.status ≢ Status.running entry rest
+  pub is_consistent : Regs-consistent processor.regs ≡ true
+  pub hidden :
+      record processor.regs.hidden { xrstorInfo = none; monitored = [] } ≡ HiddenRegs-initial
+  pub walks : (walk : Walk)
+      → walk ∈ processor.tlb
+      → (address : Bits 64)
+        × WalksTo cpu (Regs-paging processor.regs) is_ram contents address walk
+  pub read_ahead : processor.readAhead ≡ none
+  pub guest_tlb : processor.guestTlb ≡ GuestTlb.empty
+  pub is_bare : (processor.regs.virt ≡ Virt.initial)
+      × (processor.apic.preemptionTimer ≡ PreemptionTimer.stopped)
+  pub timer : processor.apic.timerPending ≡ none
+
+-- Each processor's cached look-ups agree with memory, and nothing is buffered.
+pub record HoldsOnlyTheTables {n : ℕ} (cfg : Config n) (machine : X86Machine n) : Type 0 where
+  pub processors : (i : Fin n)
+      → AgreesWithTables (cfg.cpu i) (Config.isRam cfg) machine.mem.contents
+          (Table.get machine.processors i)
+  pub memory : machine.mem ≡ Memory.initial machine.mem.contents
+  pub in_flight : machine.platform.inFlight ≡ []
+  pub shootdowns : machine.platform.shootdowns ≡ []
+
+-- The one assumption about what processors remember from before the image started. A program
+-- can't read this, so a loader's contract has to say it.
+abbrev pub StartsClean : {n : ℕ} → Config n → X86Machine n → Type 0
+StartsClean = HoldsNothing
+
+-- ## The loader's contract
+
+pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (machine : X86Machine n) : Type 0 where
+  -- The file is in memory, at an address that is its own.
+  pub holds_file : (offset : ℕ) (byte : Byte)
+      → get_elem? image.file offset ≡ some byte
+      → Table.get machine.mem.contents (launch.base + offset) ≡ byte
+  pub is_memory : (address : PAddr)
+      → IsOwn image launch address
+      → Config.isRam cfg address ≡ true
+  -- Long mode and ring 0, with caches on and no virtual machine. The interrupt flag may be
+  -- either, but the delay after `sti` or a load of `ss` is over.
+  pub is_in_long_mode : Regs-mode (Table.get machine.processors boot).regs ≡ Mode.long64
+  pub is_in_ring_0 : (Table.get machine.processors boot).regs.cpl ≡ ring0
+  pub caches_are_on : (Table.get machine.processors boot).regs.cr0.cd ≡ false
+  pub is_not_delayed :
+      (Table.get machine.processors boot).regs.interruptShadow ≡ InterruptShadow.none
+  -- Its own bytes are mapped where they are, to read, write and run.
+  pub maps_itself : (address : Bits 64) (access : Access)
+      → IsOwn image launch (Bits.toNat address)
+      → Access-isUser access ≡ false
+      → Access-isShadow access ≡ false
+      → MapsItself
+          (cfg.cpu boot)
+          (Regs-paging (Table.get machine.processors boot).regs)
+          (Config.isRam cfg)
+          machine.mem.contents address access
+  -- It is about to run the first byte, on the loader's stack.
+  pub is_ready : (Table.get machine.processors boot).status ≡ Status.ready
+  pub is_at_start :
+      (Table.get machine.processors boot).regs.rip ≡ Bits.ofNat 64 launch.base
+  pub has_stack :
+      Table.get (Table.get machine.processors boot).regs.gpr Gpr.rsp ≡ launch.stack_top
+  -- No other processor runs, or can be woken but by a device.
+  pub is_alone : (other : Fin n)
+      → other ≢ boot
+      → Processor-outcome (Table.get machine.processors other) ≡ Outcome.halted
+  pub starts_clean : StartsClean cfg machine
