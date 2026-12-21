@@ -1,13 +1,60 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! How much stack the runtime needs. `assembly/src/Reserve.antt` explains the terms.
+//! How much stack the runtime needs, and what a target promises of a stack.
+//! `assembly/src/Reserve.antt` explains the terms.
 
 ghost { use RattleTableAssembly.Reserve as spec };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
 
 /// How much room has to lie below each stack's limit.
 pub fn stack_reserve() -> u32
     ensures { result ≡ spec.stack_reserve }
 {
     4112
+}
+
+/// What may arrive on a stack while code runs on it, between any two instructions. Sizes are in
+/// bytes.
+#[derive(Clone, Copy)]
+pub struct Stack {
+    /// What it leaves alone below `rsp`, where code may then keep values.
+    pub spared: u32,
+    /// The room below the stack's limit: for the routines that don't check it, and for what
+    /// arrives.
+    pub reserve: u32,
+}
+
+impl Stack {
+    /// On Linux a signal's handler spares 128 bytes. Only foreign code has one, and it runs in the
+    /// room that the link gives foreign code.
+    pub fn linux() -> Self
+        ensures { (result.spared ≡ 128) × (result.reserve ≡ spec.stack_reserve) }
+    {
+        Stack {
+            spared: 128,
+            reserve: stack_reserve(),
+        }
+    }
+
+    /// With nothing under the program, an interrupt spares nothing. It takes up to `interrupts`
+    /// bytes of the stack that it arrives on, which may be while foreign code runs there, in the
+    /// `foreign` bytes that the link gives it.
+    pub fn metal(foreign: u32, interrupts: u32) -> Option<Self>
+        ensures {
+            IfSome result (λ it.
+              (it.spared ≡ 0) × (it.reserve ≡ max spec.stack_reserve foreign + interrupts))
+        }
+    {
+        let reserve = stack_reserve().max(foreign).checked_add(interrupts)?;
+        Some(Stack { spared: 0, reserve })
+    }
+
+    /// Code that was compiled for one runs on the other.
+    pub fn is_same(self, other: Self) -> bool
+        ensures { IsTrue result → self ≡ other }
+    {
+        self.spared == other.spared && self.reserve == other.reserve
+    }
 }

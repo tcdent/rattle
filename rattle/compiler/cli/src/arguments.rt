@@ -100,7 +100,8 @@ options:
   --unproved-module MODULE  prove only as much of it as the other modules use
   --bodies FILE             a crate's bodies, which guide a verdict's optimizations
   --foreign-stack BYTES     with --image, how much stack foreign code can count on
-                            (default: 100 KiB)
+                            (default: 100 KiB); with --bare or --efi, the same for firmware, with
+                            no default: a program that has an import by efiapi needs it
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
 
@@ -248,7 +249,8 @@ pub struct Arguments<'a> {
     /// Whether such a program is an application for UEFI.
     pub is_efi: bool,
     pub uses_avx512: bool,
-    pub foreign_stack: u64,
+    /// What `--foreign-stack` names.
+    pub named_foreign_stack: Option<u64>,
     /// How many zeroed bytes the routine `scratch` hands out, in a program with nothing under it.
     pub scratch_space: u64,
     /// Whether such a program's stack is a block of its own memory.
@@ -313,7 +315,7 @@ impl<'a> Arguments<'a> {
             is_bare: false,
             is_efi: false,
             uses_avx512: false,
-            foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
+            named_foreign_stack: None,
             scratch_space: 0,
             own_stack: false,
             report_port: None,
@@ -618,6 +620,31 @@ impl<'a> Arguments<'a> {
             .with_table_space(self.table_space.unwrap_or(tables))
     }
 
+    /// How much stack foreign code can count on, in a program that libc starts.
+    pub fn foreign_stack(&self) -> u64 {
+        self.named_foreign_stack.unwrap_or(limits::DEFAULT_FOREIGN_STACK_BYTES)
+    }
+
+    /// What may lie below the stack's limit in a program with nothing under it: the room that
+    /// `--foreign-stack` gives firmware, or that of the runtime's own routines if that is more. The
+    /// code is compiled as for Linux, and keeps values below `rsp`.
+    pub fn bare_stack(&self) -> Result<tables::Stack, String> {
+        let foreign = u32::try_from(self.named_foreign_stack.unwrap_or(0)).ok();
+        match foreign.and_then(|it| tables::Stack::metal(it, 0)) {
+            // The stack's size is known here, where on Linux such a program traps as it starts.
+            Some(with_room) if with_room.reserve as u64 >= self.runtime().stack_size() => Err(
+                String::from(
+                    "error: `--foreign-stack` leaves the program no stack; it comes out of `--stack-size`",
+                ),
+            ),
+            Some(with_room) => Ok(tables::Stack {
+                reserve: with_room.reserve,
+                ..tables::Stack::linux()
+            }),
+            None => Err(String::from("error: `--foreign-stack` has to be less than 2 GiB")),
+        }
+    }
+
     /// What `--bare` or `--efi` links with.
     pub fn bare(&self) -> runtime::BareConfig {
         runtime::BareConfig {
@@ -705,7 +732,7 @@ impl<'a> Arguments<'a> {
             "--table-space" => self.table_space = Some(parse_size(value)?),
             "--target" => self.target = parse_target(value)?,
             "--processor" => self.uses_avx512 = parse_processor(value)?,
-            "--foreign-stack" => self.foreign_stack = parse_size(value)?,
+            "--foreign-stack" => self.named_foreign_stack = Some(parse_size(value)?),
             "--scratch-space" => self.scratch_space = parse_size(value)?,
             "--report-port" => self.report_port = Some(parse_port(value)?),
             "--threads" => self.threads = Some(parse_count(value)?),

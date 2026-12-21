@@ -2,7 +2,7 @@
 
 //! An application for UEFI. Firmware passes its system table in `rdx`, and this calls two of its
 //! functions: one that writes to the console, and one that says how large the memory map is. Each is
-//! an import of the routine `call_win64`, with the types of that function's arguments.
+//! an import of an `extern "efiapi"` block, which calls the address that it is given first.
 
 use bare::EntryRegister;
 
@@ -15,18 +15,26 @@ const OUTPUT_STRING: usize = 8;
 
 const GET_MEMORY_MAP: usize = 56;
 
+const OPEN_PROTOCOL: usize = 280;
+
+/// The protocol that describes a loaded image, which every application's handle has.
+const LOADED_IMAGE: [u8; 16] = [
+    0xa1, 0x31, 0x1b, 0x5b, 0x62, 0x95, 0xd2, 0x11, 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b,
+];
+
+/// Asks only for the protocol's interface.
+const GET_PROTOCOL: u32 = 2;
+
 /// The top bit marks an error, and 5 says that the buffer is too small.
 const BUFFER_TOO_SMALL: usize = (1 << 63) + 5;
 
-unsafe extern "C" {
+unsafe extern "efiapi" {
     /// Assumed: `function` writes text to the console `this`, and touches nothing of the program's but
     /// the text that it reads.
-    #[link_name = "call_win64"]
     unsafe fn output_string(function: usize, this: usize, text: &[u16; 64]) -> usize
         requires { ⊤ };
 
     /// Assumed: `function` is firmware's `GetMemoryMap`. With no buffer it writes only these four.
-    #[link_name = "call_win64"]
     unsafe fn memory_map_size(
         function: usize,
         size: &mut usize,
@@ -36,6 +44,19 @@ unsafe extern "C" {
         version: &mut u32,
     ) -> usize
         requires { buffer ≡ 0 };
+
+    /// Assumed: `function` is firmware's `OpenProtocol`, which writes only `interface`. It takes six
+    /// arguments, so two are on the stack.
+    unsafe fn open_protocol(
+        function: usize,
+        handle: usize,
+        protocol: &[u8; 16],
+        interface: &mut usize,
+        agent: usize,
+        controller: usize,
+        attributes: u32,
+    ) -> usize
+        requires { attributes ≡ 2 };
 }
 
 unsafe fn word_at(address: usize) -> usize {
@@ -72,6 +93,16 @@ fn main() -> u8 {
         say(console, b"the memory map has a size\r\n");
     } else {
         say(console, b"the memory map call FAILED\r\n");
+    }
+    let (image, mut interface) = (bare::entry_register(EntryRegister::Rcx), 0usize);
+    let function = unsafe { word_at(services + OPEN_PROTOCOL) };
+    let status = unsafe {
+        open_protocol(function, image, &LOADED_IMAGE, &mut interface, image, 0, GET_PROTOCOL)
+    };
+    if status == 0 && interface != 0 {
+        say(console, b"the image has its protocol\r\n");
+    } else {
+        say(console, b"the protocol call FAILED\r\n");
     }
     say(console, b"halting\r\n");
     bare::halt()

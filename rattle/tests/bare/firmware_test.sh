@@ -5,6 +5,7 @@ set -euo pipefail
 
 expected="hello from firmware's console
 the memory map has a size
+the image has its protocol
 halting"
 
 found=$(tests/bare/boot_efi.sh tests/bare/firmware/firmware)
