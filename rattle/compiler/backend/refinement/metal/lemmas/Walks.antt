@@ -1,0 +1,73 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Look-ups that the page tables give in long mode. A look-up of one address is also the look-up
+-- of every address that it covers.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, false, true
+from X86.Machine.PageEntry use PageEntry, PageLevel, PageLevel-indexBits, PageLevel-shift
+use X86.Machine.Walk
+from X86.Machine.Walk use PhysFrame, Walk
+from X86.State.Paging use Paging
+from std.Bool use cond
+from std.Path use ◌≡◌
+
+-- ## Levels
+
+-- The tables of long mode, with five levels if `is_wide`.
+pub data IsLongLevel (is_wide : Bool) : PageLevel → Type 0 where
+  pml5 : is_wide ≡ true → IsLongLevel is_wide PageLevel.pml5
+  pml4 : IsLongLevel is_wide PageLevel.pml4
+  pdpt : IsLongLevel is_wide PageLevel.pdpt
+  pd : IsLongLevel is_wide PageLevel.pd
+  pt : IsLongLevel is_wide PageLevel.pt
+
+-- The bits of an address that a look-up has used.
+abbrev pub width_of : Bool → ℕ
+width_of is_wide = cond is_wide 57 48
+
+abbrev pub bits_from : (address low width : ℕ) → ℕ
+bits_from address low width = address / 2 ^ low % 2 ^ (width - low)
+
+-- Two addresses that agree above a level's entry pick the same entry at that level, and agree
+-- above the level over it.
+pub same_entry : (is_wide : Bool) (level : PageLevel)
+    → IsLongLevel is_wide level
+    → (first second : ℕ)
+    → bits_from first (PageLevel-shift level) (width_of is_wide)
+      ≡ bits_from second (PageLevel-shift level) (width_of is_wide)
+    → (first / 2 ^ PageLevel-shift level % 2 ^ PageLevel-indexBits level
+        ≡ second / 2 ^ PageLevel-shift level % 2 ^ PageLevel-indexBits level)
+      × (bits_from first (PageLevel-shift level + PageLevel-indexBits level) (width_of is_wide)
+          ≡ bits_from second (PageLevel-shift level + PageLevel-indexBits level) (width_of is_wide))
+unfolding PageLevel-shift PageLevel-indexBits
+same_entry true _ (IsLongLevel.pml5 _) first second same = (omega, omega)
+same_entry false _ (IsLongLevel.pml5 is_wide) _ _ _ = absurd (cc is_wide)
+same_entry true _ IsLongLevel.pml4 first second same = (omega, omega)
+same_entry false _ IsLongLevel.pml4 first second same = (omega, omega)
+same_entry true _ IsLongLevel.pdpt first second same = (omega, omega)
+same_entry false _ IsLongLevel.pdpt first second same = (omega, omega)
+same_entry true _ IsLongLevel.pd first second same = (omega, omega)
+same_entry false _ IsLongLevel.pd first second same = (omega, omega)
+same_entry true _ IsLongLevel.pt first second same = (omega, omega)
+same_entry false _ IsLongLevel.pt first second same = (omega, omega)
+
+-- ## One step of a look-up
+
+mod _ (cpu : CpuModel) (registers : Paging) (first second : Bits 64) (before : Walk) where
+  pub next_of_same_tag : (entry : PageEntry)
+      → Walk.tagOf registers first (PageLevel-shift before.level)
+        ≡ Walk.tagOf registers second (PageLevel-shift before.level)
+      → Walk.next before cpu registers first entry ≡ Walk.next before cpu registers second entry
+  unfolding Walk.next
+  next_of_same_tag _ same = rw same
+
+  pub entry_of_same_index : (table : PhysFrame)
+      → Bits.field first (PageLevel-shift before.level) (PageLevel-indexBits before.level)
+        ≡ Bits.field second (PageLevel-shift before.level) (PageLevel-indexBits before.level)
+      → Walk.entry before table first ≡ Walk.entry before table second
+  unfolding Walk.entry Walk.entryAddress
+  entry_of_same_index _ same = rw same
