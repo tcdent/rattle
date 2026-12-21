@@ -1,0 +1,147 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A processor that nothing can interrupt stays so while its timers run.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState, IsSupervisorState-inUserMode
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use Bool, Option, eqBits, false, none, refl, some, true, !◌, ◌#◌, ◌&&◌, ◌==◌, ◌≡◌
+from X86.Machine.Accept use Accept, Accepted, Regs-takesInterrupts, Regs-takesUser
+from X86.Machine.ApicRules use
+    Apic-preemptionStep, Apic-timerSignal, Apic-timerStep, Countdown-expires, Countdown-step,
+    PreemptionTimer-step, Timer-silent
+from X86.Machine.Guest.Route use Regs-interruptFlag
+from X86.Machine.Processor use Status, Status-accepts
+from X86.Machine.Timers use Apic-pulse
+from X86.Proofs.Bare use diverts_bare, interruptFlag_off
+from X86.Proofs.Basics use eq_of_beq
+from X86.State.Apic use Apic, ApicSignal, Countdown, PreemptionTimer, Timer, TimerKind
+use X86.State.Regs
+from X86.State.Regs use Regs
+use X86.State.Virt
+use X86.Std.BitVec
+use X86.Std.Option
+from std.Bool use and-false
+from std.Path use subst, sym, ◌∙◌
+
+-- Interrupts are off, none that ignores the flag is waiting, and no timer will ask for one.
+pub record IsUndisturbed (regs : Regs) (apic : Apic) : Type 0 where
+  pub interrupts_are_off : regs.systemFlags.ie ≡ false
+  pub no_nmi : apic.nmiPending ≡ false
+  pub no_init : apic.initPending ≡ false
+  pub timer_is_silent : Timer-silent apic.timer ≡ true
+  pub guest_timer_is_off : apic.preemptionTimer ≡ PreemptionTimer.stopped
+
+mod _ {profile : Profile} {regs : Regs} {apic : Apic} (is_supervisor : IsSupervisorState regs)
+    (is_bare : regs.virt ≡ Virt.initial) (quiet : IsUndisturbed regs apic) where
+  flag_is_off : Regs-interruptFlag regs ≡ false
+  flag_is_off = interruptFlag_off regs is_bare ∙ quiet.interrupts_are_off
+
+  takes_no_interrupt : Regs-takesInterrupts regs apic ≡ true → ⊥
+  unfolding Regs-takesInterrupts
+  takes_no_interrupt taken = absurd (cc (rw flag_is_off at taken))
+
+  takes_no_user : Regs-takesUser regs apic ≡ true → ⊥
+  unfolding Regs-takesUser
+  takes_no_user taken =
+      let never : Regs-takesUser regs apic ≡ false =
+        simp (IsSupervisorState-inUserMode is_supervisor, and-false) in
+      absurd (cc (taken, never))
+
+  -- Between two instructions, nothing is let in.
+  pub accepts_nothing : {event : Accepted} {after : Apic}
+      → Accept profile regs apic event after
+      → Status-accepts Status.ready event ≡ true
+      → ⊥
+  unfolding Status-accepts Virt.isBare Virt.initial
+  accepts_nothing (Accept.external _ taken _ _) _ = takes_no_interrupt taken
+  accepts_nothing (Accept.earlier _ _ _ taken _ _ _ _) _ = takes_no_interrupt taken
+  accepts_nothing (Accept.spurious taken _ _) _ = takes_no_interrupt taken
+  accepts_nothing (Accept.extInt _ taken _) _ = takes_no_interrupt taken
+  accepts_nothing (Accept.nmi _ pending) _ = absurd (cc (pending, quiet.no_nmi))
+  accepts_nothing (Accept.user taken _) _ = takes_no_user taken
+  accepts_nothing (Accept.init _ pending) _ = absurd (cc (pending, quiet.no_init))
+  accepts_nothing (Accept.ignoredInit _ _ _ pending) _ = absurd (cc (pending, quiet.no_init))
+  accepts_nothing (Accept.sipi _ _ _ _) admitted = absurd (cc admitted)
+  accepts_nothing (Accept.diverted which diverts) _ =
+      absurd (cc (diverts, diverts_bare regs (rw is_bare) apic which))
+
+-- ## Timers
+
+-- A timer that is off, or whose count has ended.
+mod _ (now : ℕ) where
+  unfolding Timer-silent Countdown-expires Countdown-step BitVec.toNat BitVec.ofNat
+
+  never_fires : (timer : Timer)
+      → Timer-silent timer ≡ true
+      → Countdown-expires now timer.countdown && ! timer.masked ≡ false
+  never_fires (record { countdown = _; vector = _; masked = true }) _ = and-false _
+  never_fires
+        (record {
+          countdown = Countdown.counting periodic initial current;
+          vector = _;
+          masked = false;
+        })
+        silent =
+      rw (eq_of_beq current (0 # 32) silent)
+  never_fires (record { countdown = Countdown.deadline time; vector = _; masked = false }) silent =
+      rw (eq_of_beq time (0 # 64) silent)
+
+  masked_silent : (vector : Bits 8) (countdown : Countdown)
+      → Timer-silent (record { countdown = countdown; vector = vector; masked = true }) ≡ true
+  masked_silent _ (Countdown.counting _ _ _) = refl
+  masked_silent _ (Countdown.deadline _) = refl
+
+  still_silent : (timer : Timer)
+      → Timer-silent timer ≡ true
+      → Timer-silent (record timer { countdown = Countdown-step timer.countdown now }) ≡ true
+  still_silent (record { countdown = countdown; vector = vector; masked = true }) _ =
+      masked_silent vector (Countdown-step countdown now)
+  still_silent
+        (record {
+          countdown = Countdown.counting periodic initial current;
+          vector = _;
+          masked = false;
+        })
+        silent =
+      rw (eq_of_beq current (0 # 32) silent)
+  still_silent (record { countdown = Countdown.deadline time; vector = _; masked = false }) silent =
+      rw (eq_of_beq time (0 # 64) silent)
+
+  asks_nothing : (apic : Apic) → Timer-silent apic.timer ≡ true → Apic-timerSignal apic now ≡ none
+  unfolding Apic-timerSignal
+  asks_nothing apic silent = rw (never_fires apic.timer silent)
+
+  step_is : (apic : Apic)
+      → Timer-silent apic.timer ≡ true
+      → Apic-timerStep apic now
+        ≡ record apic { timer.countdown = Countdown-step apic.timer.countdown now }
+  unfolding Apic-timerStep
+  step_is apic silent = rw (asks_nothing apic silent)
+
+pub pulse_is_silent : (regs : Regs) (apic : Apic) (now : ℕ) (which : TimerKind)
+    → IsUndisturbed regs apic
+    → IsUndisturbed regs (Apic-pulse apic regs now which).0
+      × ((Apic-pulse apic regs now which).1 ≡ none)
+unfolding Apic-pulse Apic-preemptionStep PreemptionTimer-step
+pulse_is_silent regs apic now TimerKind.apic quiet =
+    let time = Regs.timerTime regs now in
+    (subst (IsUndisturbed regs) (sym (step_is time apic quiet.timer_is_silent)) (record {
+      interrupts_are_off = quiet.interrupts_are_off;
+      no_nmi = quiet.no_nmi;
+      no_init = quiet.no_init;
+      timer_is_silent = still_silent time apic.timer quiet.timer_is_silent;
+      guest_timer_is_off = quiet.guest_timer_is_off;
+    }),
+      asks_nothing time apic quiet.timer_is_silent)
+pulse_is_silent regs apic now TimerKind.preemption quiet =
+    (record {
+      interrupts_are_off = quiet.interrupts_are_off;
+      no_nmi = quiet.no_nmi;
+      no_init = quiet.no_init;
+      timer_is_silent = quiet.timer_is_silent;
+      guest_timer_is_off = rw quiet.guest_timer_is_off;
+    },
+      refl)
