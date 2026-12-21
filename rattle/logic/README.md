@@ -21,6 +21,7 @@ Each library's `src/Lib.antt` lists its modules in reading order.
 | [`routines`](routines/README.md), `swapping` | A program's theorem with an `asm fn`'s code in it |
 | [`foreign`](foreign/README.md) | A program's theorem, given its foreign functions' contracts |
 | `linux` | Linux's system calls, and the host that programs link with |
+| [`metal`](metal/README.md) | The calls of a processor with nothing under it, and that host |
 
 All of the logic beyond the choice tree, its folds and the form of a spec may still change.
 
@@ -213,6 +214,7 @@ Each of these is argued, not tried.
 - `linux/calls` is the table of system calls that the backend's theorem shares. `linux/signatures` repeats it for crates, and the link checks that copy. `linux/generate.sh` writes the copies. The rows come from `linux/table`, which the build takes from the model of x86-64 and Linux. `linux/host/src/Host.antt` is trusted.
 - `linux/inputs` has the three statics that hold a program's arguments and environment. It is trusted. The link takes any loader, and `linux/host/src/Loading.antt` shows what it needs of this one.
 - `linux/descriptors` says which numbers the kernel may give as descriptors. No verdict assumes that, and the compiler's theorem proves it. With it and `reordering`, which lists its limits, a claim says which file each call reached.
+- `metal/calls` is the table of calls for an x86-64 processor with nothing under it. It is trusted, and written by hand: no model gives its rows. No verdict names that host yet.
 - Most tests' platform is a toy Linux. It is trusted, and isn't checked against Linux. `Io/Connections` needs it to give new descriptors from 3 up, which Linux's `open` doesn't if standard input is closed.
 - A claim sees only the calls that the program makes, and not what they do outside it:
   - An answer that counts as a setback is assumed to come finitely often, so if `poll`'s does, a loop on it with a timeout of 0 is proved to end.
