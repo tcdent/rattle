@@ -4,41 +4,37 @@
 -- that its tables give, and one from another address space that they don't. It has copied two bytes
 -- of code early: one of the image, which is right, and one from elsewhere, which is out of date.
 
-from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+from Rattle.metal.specs.Executable use metal, sends_none
+from Rattle.metal.specs.Lemmas.FirstPortWrite use IsInside, IsPast, first_port_write, regs_after
 from Rattle.metal.specs.Lemmas.Lists use first_or_later
 from Rattle.metal.specs.Lemmas.Walks use covered_walk
-use X86.Std.BitVec
-from Rattle.metal.specs.Executable use metal, sends_none
-from Rattle.metal.specs.Lemmas.FirstPortWrite use
-    AlsoLoaded, IsInside, IsPast, first_port_write, regs_after
-from Rattle.metal.specs.Loaded use
-    AgreesOnOwn, GivenFor, HeldAlike, IsLoaded, IsOwn, StartsClean, WalksTo
+from Rattle.metal.specs.Loaded use AgreesOnOwn, GivenFor, HeldAlike, IsLoaded, IsOwn, WalksTo
 from Rattle.metal.specs.Observe use call
 use Rattle.metal_example.specs.Lemmas.OneImage
 from Rattle.metal_example.specs.Lemmas.OneImage use
-    boot, cfg, contents, image, is_loaded, is_small, launch, paging, processor
+    boot, cfg, contents, image, is_loaded, launch, paging, processor
 from X86.Base.Address use PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte
 use X86.Base.Lts
 use X86.Base.Table
 use X86.Config.Config
-from X86.Init use List, [], ◌#◌, ◌∷◌, false, true
+from X86.Init use List, [], false, true, ◌#◌, ◌∷◌
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
-use X86.Machine.Memory
-from X86.Machine.Memory use Agent, Prefetched, Prefetched-bytes, eqAgent
+from X86.Machine.Memory use Prefetched, Prefetched-bytes, eqAgent
 from X86.Machine.Processor use Processor
 use X86.Machine.Walk
 from X86.Machine.Walk use Walk
 use X86.Proofs.Unfold
+use X86.Std.BitVec
 use X86.Std.Fin
-from X86.Std.Fin use Fin
 from X86.Std.List use ◌∈◌
 from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves
 from X86User.Exec.SystemRegs use UserConfig-systemRegs
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use refl, subst, sym, ◌≡◌
 
 -- An address of the image's page, for which the processor has looked things up before.
 abbrev here : Bits 64
@@ -77,8 +73,7 @@ gives_first : OneImage.Reads here (OneImage.first here)
 unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
 gives_first =
     subst
-      (λ entry.
-        OneImage.Reads here (Walk.next (Walk.root paging) (cfg.cpu boot) paging here entry))
+      (λ entry. OneImage.Reads here (Walk.next (Walk.root paging) (cfg.cpu boot) paging here entry))
       (OneImage.reads_first here here_is_low)
       (WalksTo.through {table = OneImage.table_at 0x20_0000} WalksTo.from_root refl refl)
 
@@ -98,8 +93,8 @@ given : (walk : Walk) (address : Bits 64)
 given walk address gives covers = record {
   look = walk;
   gives =
-      covered_walk (cfg.cpu boot) paging is_long (Config.isRam cfg) contents here address walk
-        gives covers;
+      covered_walk (cfg.cpu boot) paging is_long (Config.isRam cfg) contents here address walk gives
+        covers;
   alike = refl;
 }
 
@@ -158,3 +153,61 @@ copies copy listed byte inside is_own = elim (first_or_later listed) [
     | inr none_left ↦ elim none_left [ ]
   ]
 ]
+
+-- ## It is loaded
+
+pub warm_is_loaded : IsLoaded cfg boot image launch start
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+warm_is_loaded = record {
+  holds_file = is_loaded.holds_file;
+  is_memory = is_loaded.is_memory;
+  is_supervisor = is_loaded.is_supervisor;
+  caches_are_on = is_loaded.caches_are_on;
+  is_quiet = record {
+    interrupts_are_off = refl;
+    none_is_requested = (refl, refl);
+    none_is_forced = (refl, refl);
+    none_was_masked = refl;
+    timer_is_silent = refl;
+  };
+  maps_itself = is_loaded.maps_itself;
+  is_low = is_loaded.is_low;
+  tables_in_memory = is_loaded.tables_in_memory;
+  tables_apart = is_loaded.tables_apart;
+  is_ready = is_loaded.is_ready;
+  is_at_start = is_loaded.is_at_start;
+  has_stack = is_loaded.has_stack;
+  holds_input = is_loaded.holds_input;
+  input_is_memory = is_loaded.input_is_memory;
+  input_is_mapped = is_loaded.input_is_mapped;
+  passes_input = is_loaded.passes_input;
+  is_alone = λ other differs. absurd (differs (Fin.ext other boot omega));
+  others_stay_stopped = λ other differs. absurd (differs (Fin.ext other boot omega));
+  starts_clean = record {
+    look_ups = λ i _.
+        subst (λ it. HeldAlike (cfg.cpu it) paging (Config.isRam cfg) contents warm.tlb)
+          (sym (Fin.ext i boot omega)) look_ups;
+    copies_of_code = copies;
+    early_reads = tt;
+    nothing_buffered = λ _. refl;
+    no_signal = refl;
+    no_shootdown = refl;
+    is_consistent = refl;
+    is_bare = λ _. (refl, refl);
+  };
+}
+
+pub has_code : 1 ≤ image.memory_size
+has_code = omega
+
+-- On every run from there, the first instruction writes `!` to port 0x3f8 as before.
+pub every_warm_run_writes : {now : X86Machine 1} {labels : List (Label 1)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → IsInside (call "port_out8" [ 0x3f8, 0x21 ] 0) labels now
+      ⊎ IsPast cfg boot start
+          (call "port_out8" [ 0x3f8, 0x21 ] 0)
+          (regs_after cfg boot image launch start warm_is_loaded refl has_code)
+          labels now
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+every_warm_run_writes steps =
+    first_port_write cfg boot image launch start warm_is_loaded refl has_code steps

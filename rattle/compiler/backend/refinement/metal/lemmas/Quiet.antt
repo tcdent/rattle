@@ -145,11 +145,31 @@ pulse_is_silent regs apic now TimerKind.preemption quiet =
     },
       refl)
 
--- A timer doesn't start another processor.
-pub pulse_starts_none : (regs : Regs) (apic : Apic) (now : ℕ) (which : TimerKind)
-    → IsUndisturbed regs apic
-    → (Apic-pulse apic regs now which).0.sipiVector ≡ apic.sipiVector
-unfolding Apic-pulse Apic-preemptionStep
-pulse_starts_none regs apic now TimerKind.apic quiet =
-    ap (λ it. it.sipiVector) (step_is (Regs.timerTime regs now) apic quiet.timer_is_silent)
-pulse_starts_none regs apic now TimerKind.preemption quiet = refl
+-- What a timer that won't ask for an interrupt leaves of the controller, whatever else is waiting.
+pub record IsUntimed (apic : Apic) : Type 0 where
+  pub timer_is_silent : Timer-silent apic.timer ≡ true
+  pub guest_timer_is_off : apic.preemptionTimer ≡ PreemptionTimer.stopped
+
+pub pulse_keeps : (regs : Regs) (apic : Apic) (now : ℕ) (which : TimerKind)
+    → IsUntimed apic
+    → IsUntimed (Apic-pulse apic regs now which).0
+      × ((Apic-pulse apic regs now which).1 ≡ none)
+      × ((Apic-pulse apic regs now which).0.nmiPending ≡ apic.nmiPending)
+      × ((Apic-pulse apic regs now which).0.initPending ≡ apic.initPending)
+      × ((Apic-pulse apic regs now which).0.sipiVector ≡ apic.sipiVector)
+unfolding Apic-pulse Apic-preemptionStep PreemptionTimer-step
+pulse_keeps regs apic now TimerKind.apic untimed =
+    let time = Regs.timerTime regs now in
+    let step = step_is time apic untimed.timer_is_silent in
+    (subst IsUntimed (sym step) (record {
+      timer_is_silent = still_silent time apic.timer untimed.timer_is_silent;
+      guest_timer_is_off = untimed.guest_timer_is_off;
+    }),
+      asks_nothing time apic untimed.timer_is_silent, ap (λ it. it.nmiPending) step,
+      ap (λ it. it.initPending) step, ap (λ it. it.sipiVector) step)
+pulse_keeps regs apic now TimerKind.preemption untimed =
+    (record {
+      timer_is_silent = untimed.timer_is_silent;
+      guest_timer_is_off = rw untimed.guest_timer_is_off;
+    },
+      refl, refl, refl, refl)

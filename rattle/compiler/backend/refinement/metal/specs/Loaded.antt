@@ -12,24 +12,20 @@ use X86.Config.Config
 from X86.Config.Config use Config, CpuModel
 from X86.Init use ◌#◌, ◌&&◌
 from X86.Machine.ApicRules use Timer-silent
-from X86.Machine.Fresh use Machine-Fresh
-use X86.Machine.Guest.GuestTlb
 from X86.Machine.Machine use X86Machine
-use X86.Machine.Memory
 from X86.Machine.Memory use Agent, Prefetched, Prefetched-bytes, eqAgent
-use X86.Machine.ReadAhead
+from X86.Machine.Outcome use Outcome, Processor-outcome
+from X86.Machine.Processor use Processor, Status
+from X86.Machine.Prog use Stop
 from X86.Machine.ReadAhead use EarlyRead, ReadAhead
 from X86.Machine.Tlb use Tlb
-from X86.Machine.Outcome use Outcome, Processor-outcome
-from X86.Machine.Processor use EntryPoint, Processor, Status
-from X86.Machine.Prog use Prog
 use X86.Machine.Walk
 from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
 from X86.State.Apic use PreemptionTimer
 from X86.State.Mode use
     Mode, Regs-consistent, Regs-mode, Regs-paging, Regs-runsPlainly, Regs-tracking, Regs-trapPending
 from X86.State.Paging use Paging
-from X86.State.Regs use Gpr, HiddenRegs-initial, InterruptShadow, Regs
+from X86.State.Regs use Gpr, InterruptShadow, Regs
 from X86.State.Segment use ring0
 from X86.State.Translation use Access, Access-isFetch, Access-isShadow, Access-isUser, Access-stores
 use X86.State.Virt
@@ -155,13 +151,16 @@ pub record StartsClean {n : ℕ} (cfg : Config n) (boot : Fin n) (IsOwn : PAddr 
     (machine : X86Machine n) : Type 0 where
   pub look_ups : (i : Fin n)
       → (Table.get machine.processors i).regs.cr0.pg ≡ true
-      → HeldAlike (cfg.cpu i) (Regs-paging (Table.get machine.processors i).regs)
-          (Config.isRam cfg) machine.mem.contents (Table.get machine.processors i).tlb
+      → HeldAlike
+          (cfg.cpu i)
+          (Regs-paging (Table.get machine.processors i).regs)
+          (Config.isRam cfg)
+          machine.mem.contents
+          (Table.get machine.processors i).tlb
   pub copies_of_code : (copy : Prefetched)
       → copy ∈ Table.get machine.mem.prefetched (Agent.processor boot)
       → AgreesOnOwn IsOwn machine.mem.contents (Prefetched-bytes copy)
-  pub early_reads :
-      Trusts IsOwn machine.mem.contents (Table.get machine.processors boot).readAhead
+  pub early_reads : Trusts IsOwn machine.mem.contents (Table.get machine.processors boot).readAhead
   pub nothing_buffered : (agent : Agent (Fin n)) → Table.get machine.mem.buffer agent ≡ []
   pub no_signal : machine.platform.inFlight ≡ []
   pub no_shootdown : machine.platform.shootdowns ≡ []
@@ -201,6 +200,45 @@ pub record IsSupervisorState (regs : Regs) : Type 0 where
   pub no_branch_tracking : Regs-tracking regs ≡ false
   -- No virtual machine is in use.
   pub runs_plainly : Regs-runsPlainly regs ≡ true
+
+-- ## The other processors
+
+-- Another processor, which `IsLoaded.is_alone` says is stopped, stays so. One that was halted has
+-- interrupts off, and none waiting that ignores that. One that waits for a startup signal, as after
+-- an INIT, takes neither. No INIT or startup signal is waiting for it, and its timer will not ask
+-- for an interrupt. It still looks up addresses unasked and marks what it reads. So if its paging
+-- is on, its tables are those of long mode, in ordinary memory, and apart from the image's bytes.
+pub record StaysStopped {n : ℕ} (cfg : Config n) (image : Image) (launch : Launch)
+    (contents : Contents) (which : Fin n) (processor : Processor) : Type 0 where
+  pub is_held :
+      processor.status ≡ Status.stopped Stop.halted
+      → (processor.regs.systemFlags.ie ≡ false) × (processor.apic.nmiPending ≡ false)
+  pub no_init_is_sent : processor.apic.initPending ≡ false
+  pub no_start_is_sent : processor.apic.sipiVector ≡ none
+  pub timer_is_silent : Timer-silent processor.apic.timer ≡ true
+  pub is_in_long_mode : processor.regs.cr0.pg ≡ true → processor.regs.efer.lma ≡ true
+  pub tables_in_memory :
+      processor.regs.cr0.pg ≡ true
+      → (address : Bits 64) (walk : Walk) (table : PhysFrame)
+      → WalksTo
+          (cfg.cpu which)
+          (Regs-paging processor.regs)
+          (Config.isRam cfg)
+          contents address walk
+      → walk.result ≡ WalkResult.table table
+      → (table.writeBack && Config.isRam cfg table.base) ≡ true
+  pub tables_apart :
+      processor.regs.cr0.pg ≡ true
+      → (place : PAddr) → IsOwn image launch place
+      → (address : Bits 64) (walk : Walk) (table : PhysFrame)
+      → WalksTo
+          (cfg.cpu which)
+          (Regs-paging processor.regs)
+          (Config.isRam cfg)
+          contents address walk
+      → walk.result ≡ WalkResult.table table
+      → (place < Walk.entryAddress walk table address)
+        ⊎ (Walk.entryAddress walk table address + 8 ≤ place)
 
 -- ## The loader's contract
 
@@ -280,8 +318,13 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
         ≡ Bits.ofNat 64 launch.input_start)
       × (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rsi
           ≡ Bits.ofNat 64 (length launch.input))
-  -- No other processor runs, or can be woken but by a device.
+  -- No other processor runs, or can be woken but by a device. One that waits in MWAIT counts as
+  -- running.
   pub is_alone : (other : Fin n)
       → other ≢ boot
       → Processor-outcome (Table.get machine.processors other) ≡ Outcome.halted
+  pub others_stay_stopped : (other : Fin n)
+      → other ≢ boot
+      → StaysStopped cfg image launch machine.mem.contents other
+          (Table.get machine.processors other)
   pub starts_clean : StartsClean cfg boot (IsOwn image launch) machine
