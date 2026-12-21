@@ -26,11 +26,12 @@ from X86.State.Mode use Mode, Regs-consistent, Regs-mode, Regs-paging
 from X86.State.Paging use Paging
 from X86.State.Regs use Gpr, HiddenRegs-initial, InterruptShadow, Regs
 from X86.State.Segment use ring0
-from X86.State.Translation use Access, Access-isShadow, Access-isUser
+from X86.State.Translation use
+    Access, Access-isFetch, Access-isShadow, Access-isUser, Access-stores
 use X86.State.Virt
 from X86.Std.Fin use Fin
 from X86.Std.List use ◌∈◌
-from native.List use get_elem?
+from native.List use get_elem?, length
 from std.Bool use Bool, false, true
 from std.List use List, []
 from std.Logic use ◌⊎◌
@@ -49,6 +50,8 @@ pub record Image : Type 0 where
 pub record Launch : Type 0 where
   pub base : PAddr  -- where the file was copied
   pub stack_top : Bits 64
+  pub input : List ℕ  -- the bytes that the loader passes to the program
+  pub input_start : PAddr  -- where they are
 
 -- The bytes that the program takes as its own: the image's memory, and the stack below the
 -- loader's pointer.
@@ -57,6 +60,10 @@ IsOwn image launch address =
     ((launch.base ≤ address) × (address < launch.base + image.memory_size))
     ⊎ ((Bits.toNat launch.stack_top - image.stack_size ≤ address)
       × (address < Bits.toNat launch.stack_top))
+
+abbrev pub IsInput : Launch → PAddr → Type 0
+IsInput launch address =
+    (launch.input_start ≤ address) × (address < launch.input_start + length launch.input)
 
 -- ## What the page tables say
 
@@ -171,6 +178,31 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
       (Table.get machine.processors boot).regs.rip ≡ Bits.ofNat 64 launch.base
   pub has_stack :
       Table.get (Table.get machine.processors boot).regs.gpr Gpr.rsp ≡ launch.stack_top
+  -- The input is in memory that isn't the program's own, mapped where it is, to read. Its address
+  -- and its length are where a C function finds its first two arguments. The start code doesn't
+  -- read them yet, so these two registers are a placeholder.
+  pub holds_input : (offset n : ℕ)
+      → get_elem? launch.input offset ≡ some n
+      → Bits.toNat (Table.get machine.mem.contents (launch.input_start + offset)) ≡ n
+  pub input_is_memory : (address : PAddr)
+      → IsInput launch address
+      → (Config.isRam cfg address ≡ true) × ¬ (IsOwn image launch address)
+  pub input_is_mapped : (address : Bits 64) (access : Access)
+      → IsInput launch (Bits.toNat address)
+      → Access-isUser access ≡ false
+      → Access-stores access ≡ false
+      → Access-isFetch access ≡ false
+      → Access-isShadow access ≡ false
+      → MapsItself
+          (cfg.cpu boot)
+          (Regs-paging (Table.get machine.processors boot).regs)
+          (Config.isRam cfg)
+          machine.mem.contents address access
+  pub passes_input :
+      (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rdi
+        ≡ Bits.ofNat 64 launch.input_start)
+      × (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rsi
+        ≡ Bits.ofNat 64 (length launch.input))
   -- No other processor runs, or can be woken but by a device.
   pub is_alone : (other : Fin n)
       → other ≢ boot

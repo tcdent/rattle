@@ -14,13 +14,16 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 - **One processor runs.** The others are stopped when the image starts, and nothing here keeps them so.
 - **No device sends an interrupt, and none is not maskable.** A program that takes interrupts needs more than these statements have.
 - **How a run ended is read from two registers** that the start code doesn't set yet.
-- **Which calls a program may make** is for the platform's table to say, and `IsCompiledFrom` waits for it.
+- **A panic's `report` isn't accounted for yet.** MIR's trace has one call with the text, and the processor's has the bytes that the runtime sends to a port, or nothing. So `IsCompiledFrom` is false of a program that can panic, and of one that can run out of stack if its image reports that.
+- **The loader's input is passed in two registers** that the start code doesn't read yet.
+- **A program can't claim memory by its address yet.** `IsLoaded` says nothing of memory besides the image, its stack and the input.
 
 ## What is assumed
 
 - **The model of x86-64 is right.** That takes the conditions of its `CLAIM.md`: it is tested and not proved, and it covers Intel's processors from Haswell and AMD's from Zen, bare or in a virtual machine. It doesn't cover an emulator.
 - **The processor is x86-64-v3 with an x2APIC**, which is the only interrupt controller. A machine without one isn't covered.
 - **No device writes memory or sends an interrupt,** which is what the model calls a closed machine. A port may give any value.
+- **Every device answers a port access,** as [the table of calls](../../../../logic/metal/README.md) says. In the model, a system with one that never answers has no fair run.
 - **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0; and nothing can interrupt it before its first instruction.
 - **What the processor has cached** when the image starts is `StartsClean`, one definition. Today it is that nothing is cached, which no real loader leaves. `HoldsOnlyTheTables` is the weaker form that a proof needs in any case.
 
@@ -33,4 +36,6 @@ These definitions are trusted, with [the model's](../model/README.md) that they 
 | [`Loaded.antt`](specs/Loaded.antt) | `IsLoaded`, what a loader leaves |
 | [`Observe.antt`](specs/Observe.antt) | What shows of a run, in MIR's terms |
 | [`Subset.antt`](specs/Subset.antt) | The instructions that an image may run in ring 0 |
-| [`Executable.antt`](specs/Executable.antt) | `RunsAs` and `IsExecutableOf` |
+| [`Executable.antt`](specs/Executable.antt) | `RunsAs` and `IsCompiledFrom` |
+| [`Calls.antt`](../../../../logic/metal/calls/src/Calls.antt) | The calls that a program may make |
+| [`Inputs.antt`](../../../../logic/metal/inputs/src/Inputs.antt) | How a program sees what the loader passes |

@@ -7,7 +7,16 @@ from Rattle.metal.specs.Loaded use Image, IsLoaded, Launch
 from Rattle.metal.specs.Observe use observe
 from Rattle.metal.specs.Subset use KeepsToSubset
 from RattleBehavior.Behavior use Allows, Explains, HangingCalls, IsSafe, Snapshot, Source, StartsIn
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program
+from RattleGuarantees.Verified use loaded
+from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Types use scalar
 use RattleMachine.Fairness as Mir
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattleMetalInputs.Inputs use metal_loader
 use X86.Base.Lts
 from X86.Base.Lts use Lts
 from X86.Chip.Claim use Config-Valid, Evidence
@@ -24,6 +33,7 @@ from X86.Std.Fin use Fin
 from X86.Std.List use all
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
 from std.Path use ◌≡◌
 
 -- ## What is assumed
@@ -80,10 +90,31 @@ pub record RunsAs {n : ℕ} (source : Source) (cfg : Config n) (boot : Fin n)
       → Allows source may_hang
           λ time. observe boot (labels_until run.label time) (run.state time)
 
-pub record IsExecutableOf (source : Source) (image : Image) : Type 0 where
+pub record IsExecutableOf (source : Source) (image : Image) (input : List ℕ) : Type 0 where
   pub runs : {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch) (may_hang : HangingCalls)
       (start : X86Machine n)
+      → launch.input ≡ input
       → IsSafe source
       → IsHost cfg
       → IsLoaded cfg boot image launch start
       → RunsAs source cfg boot sends_none may_hang start
+
+-- What the compiler proves. One image does for every input that a loader may pass.
+pub record IsCompiledFrom (defaults : RuntimeConfig) (program : Program) (main : FunctionId)
+    (image : Image) : Type 0 where
+  -- Otherwise `IsSafe` could fail with no fault, and then any image would do.
+  pub is_for_metal :
+      (program.declarations.target ≡ x86_64_metal) × (program.system_calls ≡ metal_calls)
+  pub has_signature : (f : Function)
+      → program.functions main ≡ some f
+      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  -- `inputs` are those of a Linux launch. Here the logic's own loader adds what was passed.
+  pub is_executable : (input : List ℕ)
+      → metal_loader.may_give input ≡ true
+      → IsExecutableOf
+          (record {
+            program = loaded metal_loader program main input;
+            main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8));
+            config = record defaults { inputs = none };
+          })
+          image input
