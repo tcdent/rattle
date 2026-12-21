@@ -1,0 +1,210 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A processor's stores wait in its buffer, and reach memory later, in order. The processor sees
+-- each of them at once. `RattleX86Process.Proofs.Memory` has the same for a process, whose agents
+-- are numbers, and for stores of any kind.
+
+from RattleX86Words.Proofs.Lists use mem_of_contains
+from X86.Base.Address use Bytes, Bytes-loc, Contents, Contents-write, PAddr
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use DecidableEq, List, [], eqNat, false, true, ◌++◌, ◌==◌, ◌∷◌
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, Agent-isProcessor, BufferEntry, BufferEntry-bytes, BufferEntry-isWrite,
+    BufferEntry-passes, BufferEntry-unordered, MemEvent, Memory, StoreKind, eqAgent
+from X86.Proofs.Basics use by_cases, get_set_other, get_set_same, mem_split
+from X86.Proofs.Bytes use Contents-get_write, seenBy_eq, written_outside
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mem_left : {A : Type 0} {item : A} {first rest : List A} → item ∈ first → item ∈ first ++ rest
+mem_left ◌∈◌.head = ◌∈◌.head
+mem_left (◌∈◌.tail later) = ◌∈◌.tail (mem_left later)
+
+-- A store changes only the bytes that it writes.
+pub unwritten : (contents : Contents) (bytes : Bytes) (place : PAddr)
+    → (place ∈ Bytes-loc bytes → ⊥)
+    → Table.get (Contents-write contents bytes) place ≡ Table.get contents place
+unwritten contents bytes place missed =
+    Contents-get_write contents bytes place
+    ∙ written_outside bytes place _ (not_listed (Bytes-loc bytes) missed)
+  where
+    not_listed : (places : List PAddr) → (place ∈ places → ⊥) → List.contains places place ≡ false
+    not_listed places absent =
+        by_cases (List.contains places place)
+          (λ held. absurd (absent (mem_of_contains places place held))) λ is_absent. is_absent
+
+-- ## Plain stores
+
+-- An ordinary store, whose bytes all meet `Fact`.
+pub data IsPlain (Fact : PAddr → Type 0) (entry : BufferEntry) : Type 0 where
+  plain : (bytes : Bytes)
+      → entry ≡ BufferEntry.write StoreKind.plain bytes
+      → ((place : PAddr) → place ∈ Bytes-loc bytes → Fact place)
+      → IsPlain Fact entry
+
+abbrev pub ArePlain : (PAddr → Type 0) → List BufferEntry → Type 0
+ArePlain Fact entries = (entry : BufferEntry) → entry ∈ entries → IsPlain Fact entry
+
+pub nothing_waits :
+    {Fact : PAddr → Type 0} {entries : List BufferEntry} → entries ≡ [] → ArePlain Fact entries
+nothing_waits empty entry listed = elim (subst (λ all. entry ∈ all) empty listed) [ ]
+
+-- One doesn't pass another. So only the oldest can leave.
+oldest_leaves :
+    {Fact : PAddr → Type 0} (profile : Profile) (older : List BufferEntry) (entry : BufferEntry)
+    → ArePlain Fact older
+    → IsPlain Fact entry
+    → List.all older (BufferEntry-passes profile entry) ≡ true
+    → List.isEmpty older ≡ true
+unfolding BufferEntry-passes BufferEntry-unordered
+oldest_leaves profile [] entry _ _ _ = refl
+oldest_leaves {Fact} profile (first ∷ rest) entry are_plain (IsPlain.plain _ is_entry _) passes =
+    stays (are_plain first ◌∈◌.head)
+  where
+    stays : IsPlain Fact first → false ≡ true
+    stays (IsPlain.plain _ is_first _) = rw (is_entry, is_first) at passes
+
+mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {Fact : PAddr → Type 0} {profile : Profile}
+    {before : Memory π} {agent : Agent π}
+    (are_plain : ArePlain Fact (Table.get before.buffer agent)) where
+  -- A store reaches memory. Its processor sees no change, and memory changes only where it wrote.
+  pub record Lands (now : Memory π) : Type 0 where
+    pub same_view : Memory.view now agent ≡ Memory.view before agent
+    pub still_plain : ArePlain Fact (Table.get now.buffer agent)
+    pub elsewhere : (place : PAddr)
+        → (Fact place → ⊥)
+        → Table.get now.contents place ≡ Table.get before.contents place
+    pub others : (other : Agent π)
+        → (other == agent) ≡ false
+        → Table.get now.buffer other ≡ Table.get before.buffer other
+
+  first_lands : (entry : BufferEntry) (newer : List BufferEntry)
+      → Table.get before.buffer agent ≡ entry ∷ newer
+      → Lands (
+          Memory.setBuffer
+            (Memory.land before (Agent-isProcessor agent) (BufferEntry-bytes entry))
+            agent newer)
+  unfolding Memory.setBuffer Memory.land Memory.overwrite Memory.pending BufferEntry-bytes
+  first_lands entry newer held = record {
+    same_view =
+        rw (seenBy_eq _ agent, seenBy_eq before agent, get_set_same before.buffer agent, held) refl;
+    still_plain =
+        subst (ArePlain Fact) (sym (get_set_same before.buffer agent newer))
+          λ it among. all it (◌∈◌.tail among);
+    elsewhere = λ place apart. missed place apart (all entry ◌∈◌.head);
+    others = λ other differs. get_set_other before.buffer agent other newer differs;
+  }
+    where
+      all : ArePlain Fact (entry ∷ newer)
+      all = subst (ArePlain Fact) held are_plain
+
+      missed : (place : PAddr)
+          → (Fact place → ⊥)
+          → IsPlain Fact entry
+          → Table.get (Contents-write before.contents (BufferEntry-bytes entry)) place
+            ≡ Table.get before.contents place
+      missed place apart (IsPlain.plain bytes is_entry where_to) =
+          rw is_entry (unwritten before.contents bytes place λ among. apart (where_to place among))
+
+  pub lands : {now : Memory π} → Memory.Internal profile before agent now → Lands now
+  unfolding BufferEntry-isWrite
+  lands (Memory.Internal.propagate older entry newer held ready) = go older held (
+      oldest_leaves profile older entry (λ it among. all it (mem_left among))
+        (all entry (mem_split older newer)) ready)
+    where
+      all : ArePlain Fact (older ++ entry ∷ newer)
+      all = subst (ArePlain Fact) held are_plain
+
+      go : (older : List BufferEntry)
+          → Table.get before.buffer agent ≡ older ++ entry ∷ newer
+          → List.isEmpty older ≡ true
+          → Lands (
+              Memory.setBuffer
+                (Memory.land before (Agent-isProcessor agent) (BufferEntry-bytes entry))
+                agent
+                (older ++ newer))
+      go [] held _ = first_lands entry newer held
+      go (_ ∷ _) _ is_empty = absurd cc
+  lands (Memory.Internal.repeatStore older entry newer held ready allowed is_string) =
+      absurd (not_string (subst (ArePlain Fact) held are_plain entry (mem_split older newer)))
+    where
+      not_string : IsPlain Fact entry → ⊥
+      not_string (IsPlain.plain _ is_entry _) =
+          let is_true : false ≡ true = rw is_entry at is_string in cc
+
+-- The processor sees what memory holds wherever it hasn't stored.
+pub view_elsewhere : {π : Type 0} {Fact : PAddr → Type 0} (memory : Memory π) (agent : Agent π)
+    → ArePlain Fact (Table.get memory.buffer agent)
+    → (place : PAddr) → (Fact place → ⊥)
+    → Table.get (Memory.view memory agent) place ≡ Table.get memory.contents place
+unfolding Memory.pending BufferEntry-bytes
+view_elsewhere {Fact} memory agent are_plain place apart =
+    ap (λ seen. Table.get seen place) (seenBy_eq memory agent)
+    ∙ through (Table.get memory.buffer agent) are_plain memory.contents
+  where
+    past : (entry : BufferEntry) (start : Contents)
+        → IsPlain Fact entry
+        → Table.get (Contents-write start (BufferEntry-bytes entry)) place ≡ Table.get start place
+    past entry start (IsPlain.plain bytes is_entry where_to) =
+        rw is_entry (unwritten start bytes place λ among. apart (where_to place among))
+
+    through : (entries : List BufferEntry)
+        → ArePlain Fact entries
+        → (start : Contents)
+        → Table.get (List.foldl Contents-write start (List.map BufferEntry-bytes entries)) place
+          ≡ Table.get start place
+    through [] _ _ = refl
+    through (first ∷ rest) all start =
+        through rest (λ it among. all it (◌∈◌.tail among)) _ ∙ past first start (all first ◌∈◌.head)
+
+-- ## Storing
+
+pub record Stores {π : Type 0} ⦃eqπ : DecidableEq π⦄ (Fact : PAddr → Type 0) (before : Memory π)
+    (agent : Agent π) (bytes : Bytes) (now : Memory π) : Type 0 where
+  pub view : Memory.view now agent ≡ Contents-write (Memory.view before agent) bytes
+  pub still_plain : ArePlain Fact (Table.get now.buffer agent)
+  pub contents : now.contents ≡ before.contents
+  pub others : (other : Agent π)
+      → (other == agent) ≡ false
+      → Table.get now.buffer other ≡ Table.get before.buffer other
+
+pub stores :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {Fact : PAddr → Type 0} {profile : Profile}
+    {before : Memory π} {agent : Agent π} {bytes : Bytes} {now : Memory π}
+    → ArePlain Fact (Table.get before.buffer agent)
+    → ((place : PAddr) → place ∈ Bytes-loc bytes → Fact place)
+    → Memory.Serve profile before agent (MemEvent.store StoreKind.plain bytes) now
+    → Stores Fact before agent bytes now
+unfolding Memory.setBuffer Memory.enqueue Memory.pending Memory.noteWrites Memory.setPrefetched
+    BufferEntry-bytes
+stores {Fact} {before} {agent} are_plain where_to (Memory.Serve.store _ bytes) = record {
+  view =
+      rw (seenBy_eq _ agent, seenBy_eq before agent, get_set_same before.buffer agent)
+        (last (Table.get before.buffer agent) before.contents);
+  still_plain =
+      subst (ArePlain Fact) (sym (get_set_same before.buffer agent _))
+        (added (Table.get before.buffer agent) are_plain);
+  contents = refl;
+  others = λ other differs. get_set_other before.buffer agent other _ differs;
+}
+  where
+    last : (entries : List BufferEntry) (start : Contents)
+        → List.foldl Contents-write start
+            (List.map BufferEntry-bytes (entries ++ [ BufferEntry.write StoreKind.plain bytes ]))
+          ≡ Contents-write
+              (List.foldl Contents-write start (List.map BufferEntry-bytes entries))
+              bytes
+    last [] _ = refl
+    last (_ ∷ rest) _ = last rest _
+
+    added : (entries : List BufferEntry)
+        → ArePlain Fact entries
+        → ArePlain Fact (entries ++ [ BufferEntry.write StoreKind.plain bytes ])
+    added [] _ _ ◌∈◌.head = IsPlain.plain bytes refl where_to
+    added [] _ _ (◌∈◌.tail later) = elim later [ ]
+    added (_ ∷ _) all it ◌∈◌.head = all it ◌∈◌.head
+    added (_ ∷ rest) all it (◌∈◌.tail later) =
+        added rest (λ it among. all it (◌∈◌.tail among)) it later
