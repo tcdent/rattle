@@ -1,0 +1,126 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Metal's calls, as MIR sees them. Each is one instruction, or a few, of the processor. These rows
+-- are written by hand: no model of the machine gives them, and nothing proves that the machine
+-- does no more.
+
+from Prim.Native.Nat use Ordering, ℕ
+from Prim.Native.String use String, compare
+from RattleDenotation.Platform use Buffer, Exchange, Footprint, SystemCall
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Syntax use u32, u8
+from RattleLanguage.Value use Value, int, no_provenance, ptr
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+abbrev pub no_load : Buffer
+no_load = record { start = record { address = 0; provenance = no_provenance }; size = 0 }
+
+-- A port's number has 16 bits.
+abbrev pub is_port : ℕ → Bool
+is_port port = ltb port 65536
+
+abbrev pub read_operands : List Value → Option Footprint
+read_operands [ int u32 (pos port) ] =
+    cond (is_port port) (some (record { arguments = [ port ]; sent = []; filled = [] })) none
+read_operands _ = none
+
+abbrev pub write_operands : List Value → Option Footprint
+write_operands [ int u32 (pos port), int u8 (pos value) ] =
+    cond (is_port port) (some (record { arguments = [ port, value ]; sent = []; filled = [] })) none
+write_operands _ = none
+
+abbrev pub is_below : (limit : ℕ) → ℤ → Bool
+is_below limit (pos n) = ltb n limit
+is_below _ (negsuc _) = false
+
+-- `in`, of a byte. A device may answer anything, and the trace so far doesn't bind it.
+abbrev pub port_in8 : SystemCall
+port_in8 = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. read_operands;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ call. is_below 256 call.result;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+-- `out`, of a byte. It answers 0. What the device does with the byte isn't MIR's to say.
+abbrev pub port_out8 : SystemCall
+port_out8 = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. write_operands;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ call. is_below 1 call.result;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub halt_operands : List Value → Option Footprint
+halt_operands [ int u8 (pos code) ] = some (record { arguments = [ code ]; sent = []; filled = [] })
+halt_operands _ = none
+
+-- It turns interrupts off and stops the processor for good. Nothing reads its status, which is
+-- there because a call that ends a program has one.
+abbrev pub halt : SystemCall
+halt = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. halt_operands;
+  accepts = λ _. true;
+  exits = true;
+  allows = λ _ _. true;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub its_text : (operands : List Value) → Option Footprint
+its_text [ ptr start, int _ (pos size) ] =
+    some (record {
+      arguments = [ size ];
+      sent = [ record { start = start; size = size } ];
+      filled = [];
+    })
+its_text _ = none
+
+-- It has shown no more bytes than it was sent.
+abbrev pub shows_some : Exchange → Bool
+shows_some call = elim call.result [
+  | pos count ↦ cond (eqb count 0) true (leb count (length (get_or call.request.sent 0 [])))
+  | negsuc _ ↦ false
+]
+
+-- It sends a panic's message to wherever the link says, which may be nowhere.
+abbrev pub report : SystemCall
+report = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. its_text;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ call. shows_some call;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub same_name : String → String → Bool
+same_name a b = elim (compare a b) [ Ordering.eq ↦ true | _ ↦ false ]
+
+abbrev pub rows : List (String × SystemCall)
+rows = [ ("port_in8", port_in8), ("port_out8", port_out8), ("halt", halt), ("report", report) ]
+
+abbrev pub row_named : List (String × SystemCall) → (name : String) → Option SystemCall
+row_named [] _ = none
+row_named (first ∷ rest) name = cond (same_name first.0 name) (some first.1) (row_named rest name)
+
+abbrev pub metal_calls : (name : String) → Option SystemCall
+metal_calls = row_named rows
+
+-- The calls that a total claim may take to return. A port access is one instruction, and nothing
+-- under the program can park it. That a device answers it is assumed of the platform.
+abbrev pub returns : (name : String) (arguments : List ℕ) → Bool
+returns name _ = same_name "port_in8" name || same_name "port_out8" name

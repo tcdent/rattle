@@ -5,6 +5,7 @@
 
 mod Executable {κ μ (𝓁 ≥ κ ⊔ μ)} where
 from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.String use String
 from RattleContracts.Ambient {𝓁} use only_statics
 from RattleContracts.Crate {𝓁} use crate, item_in, no_exports
 from RattleContracts.Main {𝓁} use Executable, guarantee_for, main_call, no_protocol, program_for
@@ -48,7 +49,7 @@ from RattleStatements.Mode {𝓁} use all_but_panics, deepened
 from RattleTriples.Fold use Fold
 from RattleTriples.Measure use Measure
 from RattleTriples.Memory {𝓁} use Protocol
-from RattleTriples.Outside use FreesReports, Outside, is_of, only_events
+from RattleTriples.Outside use FreesReports, KeepsReturns, Outside, is_of, only_events
 from RattleTriples.Permissions use Permissions, usual_permissions
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -96,8 +97,13 @@ permissions_of may_panic clauses =
     cond (main_is_confined clauses) (record no_permissions { calls = may_report may_panic })
       usual_permissions
 
-abbrev pub outside_of : (may_panic : Bool) → Outside
-outside_of may_panic = record usual_outside { may_hang = λ it. not (may_report may_panic it) }
+-- A call that the platform says returns can't hang, nor can a report that the claim doesn't see.
+abbrev pub outside_of :
+    (may_panic : Bool) (returns : (name : String) (arguments : List ℕ) → Bool) → Outside
+outside_of may_panic returns = record usual_outside {
+  may_hang = λ it. cond (returns it.name it.arguments) false (not (may_report may_panic it));
+  returns = returns;
+}
 
 abbrev pub executable_of : (host : Host)
     → IsValidTarget host.target
@@ -124,7 +130,7 @@ executable_of host valid code main launch measure = record {
   permissions = record (permissions_of main.wanted.may_panic main.clauses) {
     detaches = not main.wanted.is_total;
   };
-  outside = outside_of main.wanted.may_panic;
+  outside = outside_of main.wanted.may_panic main.wanted.returns;
   protocol = protocol_of launch.started main.clauses;
   rules = none;
   shares_log = has_io main.clauses;
@@ -163,13 +169,26 @@ abbrev pub is_free_in :
 is_free_in may_panic started clauses it =
     not ((protocol_of started clauses).covers it) && (permissions_of may_panic clauses).calls it
 
-pub frees_reports : (may_panic : Bool) (started : Model) (clauses : MainClauses {κ, μ})
+never_if : (returns hangs : Bool) → hangs ≡ false → cond returns false hangs ≡ false
+never_if true _ _ = refl
+never_if false _ e = e
+
+pub frees_reports :
+    (may_panic : Bool) (returns : (name : String) (arguments : List ℕ) → Bool) (started : Model)
+    (clauses : MainClauses {κ, μ})
     → may_panic ≡ true
-    → FreesReports (outside_of may_panic) (is_free_in may_panic started clauses)
-frees_reports false _ _ clash _ _ = absurd (cc only clash)
-frees_reports true _ unconfined _ _ e = (refl, ap not e)
-frees_reports true _ (without_io _) _ _ e = (e, ap not e)
-frees_reports true _ _ _ _ e = (ap (λ b. not (not b) && b) e, ap not e)
+    → FreesReports (outside_of may_panic returns) (is_free_in may_panic started clauses)
+frees_reports false _ _ _ clash _ _ = absurd (cc only clash)
+frees_reports true returns _ unconfined _ it e =
+    (refl, never_if (returns it.name it.arguments) _ (ap not e))
+frees_reports true returns _ (without_io _) _ it e =
+    (e, never_if (returns it.name it.arguments) _ (ap not e))
+frees_reports true returns _ _ _ it e =
+    (ap (λ b. not (not b) && b) e, never_if (returns it.name it.arguments) _ (ap not e))
+
+pub keeps_returns : (may_panic : Bool) (returns : (name : String) (arguments : List ℕ) → Bool)
+    → KeepsReturns (outside_of may_panic returns)
+keeps_returns may_panic _ it e = λ i. cond (e i) false (not (may_report may_panic it))
 
 -- ---- What a claim sees of a trace
 
@@ -259,20 +278,31 @@ mod _ (host : Host) (valid : IsValidTarget host.target) (crates : List CrateCode
         statics = code.statics ++ append-nil launch.statics i;
       }
 
-  when_total : (is_total may_panic : Bool) (it : Assumptions)
+  still_hangs : (returns reports : Bool)
+      → not (returns || reports) ≡ true
+      → cond returns false (not reports) ≡ true
+  still_hangs true _ never = never
+  still_hangs false _ hangs = hangs
+
+  when_total :
+      (is_total may_panic : Bool) (returns : (name : String) (arguments : List ℕ) → Bool)
+      (it : Assumptions)
       → let wanted : MainMarks = record {
         is_total = is_total;
+        returns = returns;
         may_panic = may_panic;
         limit = none;
       } in
         let main : MainContract {κ, μ} = record { id = 0; wanted = wanted; clauses = unconfined } in
         (claim_of main started).total ≡ some it
         → (RattleTriples.Fold.may_deadlock (guarantee_for (built main)).fold ≡ false)
-          × Covers (outside_of may_panic) it
-  when_total false _ it claimed = absurd (none-ne-some it claimed)
-  when_total true may_panic it claimed = (refl,
-      subst (Covers (outside_of may_panic)) (some-injective _ it claimed)
-        (record { returns = λ _ hangs. hangs; setbacks = λ _ never. never }))
+          × Covers (outside_of may_panic returns) it
+  when_total false _ _ it claimed = absurd (none-ne-some it claimed)
+  when_total true may_panic returns it claimed = (refl,
+      subst (Covers (outside_of may_panic returns)) (some-injective _ it claimed) (record {
+        returns = λ call. still_hangs (returns call.name call.arguments) _;
+        setbacks = λ _ never. never;
+      }))
 
   implies_claim : (id : ℕ) (wanted : MainMarks) (clauses : MainClauses {κ, μ})
       → let main : MainContract {κ, μ} = record { id = id; wanted = wanted; clauses = clauses } in
@@ -282,7 +312,7 @@ mod _ (host : Host) (valid : IsValidTarget host.target) (crates : List CrateCode
     returns = λ _ _ _ final. (final.0, final.1, final.2, final.3.lower);
     exits = λ _ _ _ _. tt;
     panics = λ may. may;
-    terminates = when_total wanted.is_total wanted.may_panic;
+    terminates = when_total wanted.is_total wanted.may_panic wanted.returns;
     joins = ap not;
   }
   implies_claim _ wanted (without_io _) = record {
@@ -292,7 +322,7 @@ mod _ (host : Host) (valid : IsValidTarget host.target) (crates : List CrateCode
     returns = λ _ _ _ final. (final.0, final.1, final.2, final.3.lower);
     exits = λ _ _ _. elim [ inl may ↦ absurd (cc only may) | inr never ↦ absurd never.lower ];
     panics = λ may. may;
-    terminates = when_total wanted.is_total wanted.may_panic;
+    terminates = when_total wanted.is_total wanted.may_panic wanted.returns;
     joins = ap not;
   }
   implies_claim _ wanted (about_io always ensures) = record {
@@ -304,7 +334,7 @@ mod _ (host : Host) (valid : IsValidTarget host.target) (crates : List CrateCode
           (covers_the_seen wanted.may_panic events allowed.0) final.3.lower);
     exits = λ _ _ _. elim [ inl may ↦ absurd (cc only may) | inr never ↦ absurd never.lower ];
     panics = λ may. may;
-    terminates = when_total wanted.is_total wanted.may_panic;
+    terminates = when_total wanted.is_total wanted.may_panic wanted.returns;
     joins = ap not;
   }
 

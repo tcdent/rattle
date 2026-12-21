@@ -1,0 +1,49 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program's launch input: the bytes that whatever started the image passed to it. The start code
+-- copies them into the image, and the program sees them as two read-only statics.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleGuarantees.Verified use Loader
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, next_constant, no_constants,
+    scalar_constant, static_constant, u8
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+
+-- This fits a slice.
+abbrev pub are_possible : (bytes : List ℕ) → Bool
+are_possible bytes = all (λ byte. ltb byte 256) bytes && ltb (length bytes) (2 ^ 31)
+
+abbrev pub launch_bytes_id : StaticId
+launch_bytes_id = 2010
+
+-- A pointer to the bytes' start, and one to their end.
+abbrev pub launch_bounds_id : StaticId
+launch_bounds_id = 2011
+
+abbrev pub constants_of : List Constant → Constants
+constants_of [] = no_constants
+constants_of (first ∷ rest) = next_constant first (constants_of rest)
+
+abbrev pub read_only_array : StaticId → (element : Ty) → List Constant → Static
+read_only_array id element constants =
+    let type = Ty.array element (length constants) in
+    let initial = aggregate_constant type 0 (constants_of constants) in
+    record { id = id; terms = []; type = type; initial = initial; writable = false }
+
+abbrev pub launch_statics : (bytes : List ℕ) → List Static
+launch_statics bytes =
+    [ read_only_array launch_bytes_id (Ty.int u8) (map (scalar_constant (Ty.int u8)) bytes),
+      read_only_array launch_bounds_id Ty.non_null
+        (map (static_constant launch_bytes_id) [ 0, length bytes ]) ]
+
+abbrev pub metal_loader : Loader (List ℕ)
+metal_loader = record {
+  may_give = are_possible;
+  statics = launch_statics;
+  exports = [ launch_bounds_id ];
+}
