@@ -31,6 +31,7 @@ from Rattle.x64_refinement.specs.Internal.Codegen use
     CheckStack, JumpWhen, LowerStack, StoreWord, info_in, size_in, small
 from Rattle.x64_refinement.specs.Internal.Frame use above, below, deeper, minus
 from Rattle.x64_refinement.specs.Internal.Generic use CallRoutine, UnlessFilled, starting
+from Rattle.x64_refinement.specs.Internal.Prologue use SaveBase
 from Rattle.x64_refinement.specs.Linking use signature_in
 from RattleDenotation.Context use Context, has_type, type_layout
 from RattleDenotation.Denotation use can_start
@@ -67,6 +68,7 @@ pub record Wrapper : Type 0 where
   -- Where the function's table has their types' tables.
   pub buffer_homes : List Home
   pub chain_homes : List (List Home)
+  pub keeps_above : Bool  -- nothing may lie below `rsp`, since an interrupt may arrive on the stack
 
 -- A type that is required is laid out already, so its own table will do.
 abbrev pub AsksLayout : Executable → FunctionId → Home → TermIndex → Type 0
@@ -146,8 +148,11 @@ abbrev pub EachWord : (ℕ → Place → Fragment) → (depth : ℕ) → List Pl
 EachWord _ _ [] = Nothing
 EachWord each depth (first ∷ rest) = each depth first ▹ EachWord each (depth + 8) rest
 
-abbrev pub CloseFrame : Fragment
-CloseFrame = Is (Lea Rsp (above Rbp 8)) ▹ Is (Mov Rbp (Mem (above Rbp 0)))
+-- It reads the saved `rbp` before it raises `rsp` past it, if nothing may lie below `rsp`.
+abbrev pub CloseFrame : (keeps_above : Bool) → Fragment
+CloseFrame false = Is (Lea Rsp (above Rbp 8)) ▹ Is (Mov Rbp (Mem (above Rbp 0)))
+CloseFrame true =
+    Is (Lea Rsp (above Rbp 0)) ▹ Is (Mov Rbp (Mem (above Rsp 0))) ▹ Is (Lea Rsp (above Rsp 8))
 
 abbrev pub MakeRoom : (words : ℕ) → Fragment
 MakeRoom words = When (ltb 0 words) (Is (Alu Sub Rsp (small (8 * words))))
@@ -155,10 +160,7 @@ MakeRoom words = When (ltb 0 words) (Is (Alu Sub Rsp (small (8 * words))))
 mod _ (it : Wrapper) where
   abbrev pub OpenList : Fragment
   OpenList = Given (list_size it ≤ 2 ^ 31) (
-      StoreWord (below Rsp 8) Rbp
-      ▹ Is (Lea Rbp (below Rsp 8))
-      ▹ Is (Lea Rax (below Rbp (list_size it)))
-      ▹ LowerStack Rax)
+      SaveBase it.keeps_above ▹ Is (Lea Rax (below Rbp (list_size it))) ▹ LowerStack Rax)
 
   abbrev pub FillSlots : Fragment
   FillSlots = UnlessFilled Rax (below R10 16) (
@@ -255,7 +257,7 @@ mod _ (it : Wrapper) where
       ▹ ForwardAll
       ▹ Is (Mov R10 (Reg Rbp))
       ▹ RefersToLabel Call body
-      ▹ CloseFrame
+      ▹ CloseFrame it.keeps_above
       ▹ Is Ret
       ▹ Padding
       ▹ Binds body

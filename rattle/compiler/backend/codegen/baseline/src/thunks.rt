@@ -26,6 +26,7 @@ ghost {
 };
 ghost { use Rattle.x64_refinement.specs.Convention as convention };
 ghost { from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord };
+ghost { from Rattle.x64_refinement.specs.Internal.Prologue use SaveBase };
 ghost { from Rattle.x64_refinement.specs.Internal.Frame use Plan, above };
 ghost { from Rattle.x64_refinement.specs.Internal.Generic use SuitsNeeds };
 ghost { use Rattle.x64_refinement.specs.Internal.Thunk as spec };
@@ -92,9 +93,12 @@ pub fn thunk(
     function: &Function<'_>,
     layouts: &Layouts<'_>,
     table: &recipes::Slots,
+    keeps_above: bool,
     scratch: &mut Scratch,
 ) -> Result<Option<(Code, bool)>, Refusal>
-    ensures fits { IfOk result λ it. IsThunk it id function.now layouts.now table.now }
+    ensures fits {
+        IfOk result λ it. IsThunk it id function.now layouts.now table.now keeps_above
+    }
     ensures has_bytes { IfOk result λ thunk. IfSome thunk λ it. 0 < length it.0.bytes }
 {
     if ways_agree(function, layouts) {
@@ -103,7 +107,7 @@ pub fn thunk(
     if !has_few_parameters(function) {
         return Err(Refusal::LargeFrame);
     }
-    if let Some(code) = short::thunk(id, function, layouts, scratch) {
+    if let Some(code) = short::thunk(id, function, layouts, keeps_above, scratch) {
         return Ok(Some((code, false)));
     }
 
@@ -111,7 +115,7 @@ pub fn thunk(
     let instantiates = must_instantiate(function, layouts);
     check_slots(function, layouts, table, instantiates)?;
 
-    let code = assemble(id, function, layouts, table, scratch, instantiates)?;
+    let code = assemble(id, function, layouts, table, scratch, instantiates, keeps_above)?;
     Ok(Some((code, instantiates)))
 }
 
@@ -150,11 +154,13 @@ fn assemble(
     table: &recipes::Slots,
     scratch: &mut Scratch,
     instantiates: bool,
+    keeps_above: bool,
 ) -> Result<Code, Refusal>
     requires { HasFewParameters function.now × (instantiates ≡ true → HasTerms function.now) }
     ensures has_bytes { IfOk result λ it. 0 < length it.bytes }
     ensures meets {
         IfOk result λ it. (plan : Plan)
+          → plan.keeps_above ≡ keeps_above
           → StartsAs plan table.now
           → MayBuild (plan_of plan function.now layouts.now) instantiates
           → (instantiates ≡ true → SuitsNeeds (plan_of plan function.now layouts.now))
@@ -169,11 +175,11 @@ fn assemble(
         scopes,
     } = scratch.take();
 
-    open_frame(&mut body, function);
+    open_frame(&mut body, function, keeps_above);
     save_words(&mut body, function);
     find_own_table(&mut body, id, function, table, instantiates)?;
     save_table(&mut body, function);
-    call_directly(&mut body, id, function, layouts, table)?;
+    call_directly(&mut body, id, function, layouts, table, keeps_above)?;
 
     let Ok(code) = body.finish() else {
         return Err(Refusal::LargeCode);
@@ -223,30 +229,42 @@ fn argument_home(index: usize) -> Address
     }
 }
 
-fn open_frame(asm: &mut Assembler, function: &Function<'_>)
+/// Saves the caller's `rbp` in the word below the return address, and points `rbp` at it.
+pub(crate) fn save_base(asm: &mut Assembler, keeps_above: bool)
+    ensures appends { Appends asm.old asm.new (SaveBase keeps_above) }
+    ensures settles { Settles asm.old asm.new }
+{
+    if keeps_above {
+        asm.emit(Lea(Rsp, FIRST_WORD_BELOW));
+        asm.emit(Store(Bits64, AT_RSP, Rbp));
+        asm.emit(Mov(Rbp, Reg(Rsp)));
+    } else {
+        asm.emit(Store(Bits64, FIRST_WORD_BELOW, Rbp));
+        asm.emit(Lea(Rbp, FIRST_WORD_BELOW));
+    }
+}
+
+const FIRST_WORD_BELOW: Address = Address {
+    base: Rsp,
+    offset: -8,
+};
+
+const AT_RSP: Address = Address {
+    base: Rsp,
+    offset: 0,
+};
+
+fn open_frame(asm: &mut Assembler, function: &Function<'_>, keeps_above: bool)
     requires { HasFewParameters function.now }
     ensures appends {
-        Appends asm.old asm.new (OpensFrame (80 + 32 * length (map ty_of function.now.parameters)))
+        Appends asm.old asm.new
+          (OpensFrame keeps_above (80 + 32 * length (map ty_of function.now.parameters)))
     }
     ensures settles { Settles asm.old asm.new }
 {
     let bottom = frame_word(10 + 4 * count_parameters(function));
 
-    asm.emit(Store(
-        Bits64,
-        Address {
-            base: Rsp,
-            offset: -8,
-        },
-        Rbp,
-    ));
-    asm.emit(Lea(
-        Rbp,
-        Address {
-            base: Rsp,
-            offset: -8,
-        },
-    ));
+    save_base(asm, keeps_above);
     asm.emit(Lea(Rsp, bottom));
     asm.emit(Alu(AluOp::Cmp, Rsp, Reg(R15)));
     asm.refer(JumpIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
@@ -326,12 +344,14 @@ fn call_directly(
     function: &Function<'_>,
     layouts: &Layouts<'_>,
     table: &recipes::Slots,
+    keeps_above: bool,
 ) -> Result<(), Refusal>
     requires { HasFewParameters function.now }
     ensures returns { OnOk result ((before : Draft) × Appends before asm.new (Is Instruction.Ret)) }
     ensures code {
         OnOk result (
           (plan : Plan)
+          → plan.keeps_above ≡ keeps_above
           → StartsAs plan table.now
           → AreCovered (plan_of plan function.now layouts.now)
           → Appends asm.old asm.new (spec.CallDirectly (plan_of plan function.now layouts.now) id))
@@ -346,36 +366,41 @@ fn call_directly(
     asm.emit(Mov(R10, Mem(DESCRIPTOR)));
     asm.refer(Call, Symbol::Function(id));
 
-    leave(asm, function, way);
+    leave(asm, function, way, keeps_above);
     Ok(())
 }
 
-fn leave(asm: &mut Assembler, function: &Function<'_>, way: Returning)
+fn leave(asm: &mut Assembler, function: &Function<'_>, way: Returning, keeps_above: bool)
     requires { HasFewParameters function.now }
     ensures returns { (before : Draft) × Appends before asm.new (Is Instruction.Ret) }
     ensures appends {
         (plan : Plan)
+        → plan.keeps_above ≡ keeps_above
         → Appends asm.old asm.new (Leaves (typed plan function.now) (returning_from way))
     }
     ensures settles { Settles asm.old asm.new }
 {
     give_result(asm, function, way);
-    asm.emit(Lea(
-        Rsp,
-        Address {
-            base: Rbp,
-            offset: 8,
-        },
-    ));
-    asm.emit(Mov(
-        Rbp,
-        Mem(Address {
-            base: Rbp,
-            offset: 0,
-        }),
-    ));
+    if keeps_above {
+        asm.emit(Mov(R11, Mem(SAVED_BASE)));
+        asm.emit(Lea(Rsp, RETURN_ADDRESS));
+        asm.emit(Mov(Rbp, Reg(R11)));
+    } else {
+        asm.emit(Lea(Rsp, RETURN_ADDRESS));
+        asm.emit(Mov(Rbp, Mem(SAVED_BASE)));
+    }
     asm.emit(Ret);
 }
+
+const RETURN_ADDRESS: Address = Address {
+    base: Rbp,
+    offset: 8,
+};
+
+const SAVED_BASE: Address = Address {
+    base: Rbp,
+    offset: 0,
+};
 
 fn forward_all(
     asm: &mut Assembler,

@@ -17,7 +17,7 @@ from Rattle.x64_refinement.specs.Lemmas.Activation use
     Activation, Advances, Aim, At, CanRead, DescribedIn, EndsOwnCall, Heap, HoldsIn, Shared,
     assuming, at_fault, entry_core, frame_base, go, passed, past_reserves, runner_of, still_holds,
     the_context, world_at
-from Rattle.x64_refinement.specs.Lemmas.Calls.Returning use result_past_frame
+from Rattle.x64_refinement.specs.Lemmas.Calls.Returning use result_past_frame, result_past_scratch
 from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable
 from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, bounds, kept, the_start
 from Rattle.x64_refinement.specs.Lemmas.Prologue.Entered use after_body
@@ -61,7 +61,7 @@ IsToReturn at this locals value _ from to _ (some source) =
 IsToReturn at this _ value shared from to s none =
     ((own_signature this.plan).result ≡ by_address)
     × HoldsIn this shared value (bytes_from ((entry_core this).register R11) s.bytes)
-    × Leave at from to
+    × Leave this.plan.keeps_above at from to
 
 pub still_to_return :
     (at : Placement) (this : Activation at.image) (locals : Locals) (value : Value)
@@ -135,13 +135,13 @@ mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} 
         };
       })
 
-      leave :
-          has_type (the_context this) value this.plan.f.result ≡ true
-          → {start : ℕ} → Leave at start to
+      leaves : (keeps_above : Bool)
+          → has_type (the_context this) value this.plan.f.result ≡ true
+          → {start : ℕ} → Leave keeps_above at start to
           → (t : Core) → IsLeaving this h.shared (kept t)
           → HasResult this (own_signature this.plan).result h.shared value t
           → At aim (pure value) h start t
-      leave is_typed code t leaving has_result = assuming λ well_formed _.
+      leaves false is_typed code t leaving has_result = assuming λ well_formed _.
           let limits = bounds this & leaving.has_rbp in
           let top = effective (above Rbp 8) t in
           let base = effective (above Rbp 0) t in
@@ -174,6 +174,52 @@ mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} 
                       keeps_registers = cc only (leaving.keeps_others,
                           ap (λ a. load 8 a t.bytes) is_base ∙ leaving.saves_rbp);
                     })))
+      leaves true is_typed code t leaving has_result = assuming λ well_formed _.
+          let limits = bounds this & leaving.has_rbp in
+          let top = effective (above Rbp 8) t in
+          let base = effective (above Rbp 0) t in
+          let is_top : top ≡ frame_base this + 8 = omega only limits in
+          let is_base : base ≡ frame_base this = omega only limits in
+          let can_read : (address : ℕ)
+              → (frame_base this ≤ address) × (address ≤ frame_base this + 8)
+              → CanRead this h address 8 =
+            λ address is_in. read_private this h address 8 λ a inside.
+              is_unreachable ready.frame well_formed a
+                (inl (inl (omega only (limits, is_in, inside)))) in
+          go code.first tt (can_read base (omega only is_base)) refl (
+            go code.rest.first tt tt refl (
+              go code.rest.rest.first tt tt refl
+                let is_back =
+                    ap (λ a. load 8 a t.bytes) is_top
+                    ∙ leaving.has_return_address
+                    ∙ ap (λ a. load 8 a this.start.cpu.bytes) (bounds this).1 in
+                  go code.rest.rest.rest
+                    (subst⁻¹ IsUserAddress is_back this.is_entry.is_call.passes.can_return)
+                    (can_read top (omega only is_top)) refl
+                    (is_out is_typed (load 8 top t.bytes)
+                      (set_register Rsp (top + 8)
+                        (set_register Rbp (load 8 base t.bytes)
+                          (set_register Rsp top (set_register R11 (load 8 base t.bytes) t))))
+                      leaving.in_frame
+                      (record {
+                        has_result = holds_moves _ has_result λ i _.
+                            result_past_frame this.host.setting (own_signature this.plan)
+                                (entry_core this) (set_register R11 (load 8 base t.bytes) t) _ _ _ i
+                              ∙ result_past_scratch this.host.setting (own_signature this.plan)
+                                  (entry_core this) t _ i;
+                        is_back = (is_back, omega only (is_top, limits));
+                        keeps_registers = cc only (leaving.keeps_others,
+                            ap (λ a. load 8 a t.bytes) is_base ∙ leaving.saves_rbp);
+                      }))))
+
+      leave :
+          has_type (the_context this) value this.plan.f.result ≡ true
+          → {start : ℕ} → Leave this.plan.keeps_above at start to
+          → (t : Core) → IsLeaving this h.shared (kept t)
+          → HasResult this (own_signature this.plan).result h.shared value t
+          → At aim (pure value) h start t
+      leave is_typed {start} code t leaving has_result =
+          leaves this.plan.keeps_above is_typed code t leaving has_result
 
       by_type : (b : Bool)
           → has_type (the_context this) value this.plan.f.result ≡ b

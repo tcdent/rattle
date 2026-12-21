@@ -23,9 +23,11 @@ from Rattle.x64_backend.types use
     thunks-short-Move as OwnMove
 from Rattle.x64_refinement.specs.Convention use none_taken, result_register
 from Rattle.x64_refinement.specs.Instructions use Address, Mem
+from Rattle.x64_refinement.specs.Internal.Call use Leave
 from Rattle.x64_refinement.specs.Internal.Codegen use CheckStack, StoreWord
 from Rattle.x64_refinement.specs.Internal.Frame use Plan, above, below
 from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Internal.Prologue use SaveBase
 from Rattle.x64_refinement.specs.Internal.Thunk use
     Conversion, DescriptorServes, Every, FindTerm, GiveResult, HaveReprs, IsFixed, IsSafe, Move,
     NeedsNoTable, Returning, Way, WaysAgree, WrittenThunk, all_moves, as_it_is, frame_word,
@@ -60,10 +62,12 @@ abbrev pub IsThunkFor : Maybe (Code × Bool) → (id : ℕ) → Plan → Type 0
 IsThunkFor None _ plan = WaysAgree plan
 IsThunkFor (Some (code, instantiates)) id plan = Meets code (WrittenThunk plan id instantiates)
 
+-- `keeps_above` says whether its code may keep nothing below `rsp`.
 pub record IsThunk (code : Maybe (Code × Bool)) (id : ℕ) (function : Function) (layouts : Layouts)
-    (slots : Slots) : Type 0 where
+    (slots : Slots) (keeps_above : Bool) : Type 0 where
   pub fits : (plan : Plan)
       → plan.f ≡ function_of function
+      → plan.keeps_above ≡ keeps_above
       → plan.shapes ≡ shapes_of layouts
       → plan.needs ≡ needs_for (generics_of function.generics) slots
       → plan.is_plain ≡ is_plain slots
@@ -112,10 +116,9 @@ names_type generics term =
     leb generics.parameter_count term
     && is_named_in generics.terms (term - generics.parameter_count)
 
-abbrev pub OpensFrame : (size : ℕ) → Fragment
-OpensFrame size = Given (size ≤ 2 ^ 31) (
-    StoreWord (below Register.Rsp 8) Register.Rbp
-    ▹ Is (Instruction.Lea Register.Rbp (below Register.Rsp 8))
+abbrev pub OpensFrame : (keeps_above : Bool) (size : ℕ) → Fragment
+OpensFrame keeps_above size = Given (size ≤ 2 ^ 31) (
+    SaveBase keeps_above
     ▹ Is (Instruction.Lea Register.Rsp (below Register.Rbp size))
     ▹ CheckStack)
 
@@ -125,11 +128,7 @@ LoadsBack lowest index =
 
 -- `LeaveThunk`, with the result's way as an argument.
 abbrev pub Leaves : Plan → Returning → Fragment
-Leaves plan way =
-    GiveResult plan way
-    ▹ Is (Instruction.Lea Register.Rsp (above Register.Rbp 8))
-    ▹ Is (Instruction.Mov Register.Rbp (Mem (above Register.Rbp 0)))
-    ▹ Is Instruction.Ret
+Leaves plan way = GiveResult plan way ▹ Leave plan.keeps_above
 
 abbrev pub move_from : OwnMove → Move
 move_from it = move it.source (conversion_from it.conversion) (slot_from it.slot)
