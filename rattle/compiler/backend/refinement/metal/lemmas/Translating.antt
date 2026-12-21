@@ -12,6 +12,7 @@ from X86.Config.Profile use Profile
 from X86.Init use
     Bool, List, Option, [], false, none, refl, some, true, if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
 from X86.Machine.Memory use MemEvent
+use X86.Machine.PageEntry
 from X86.Machine.PageEntry use PageEntry
 use X86.Machine.Tlb
 from X86.Machine.Tlb use Tlb
@@ -22,7 +23,7 @@ from X86.State.Paging use Paging
 from X86.State.Translation use Access, Access-needsDirty, PageFaultCause, Translation
 use X86.Std.List
 from X86.Std.List use ◌∈◌
-from std.Logic use inl, inr, ◌⊎◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Path use subst, sym
 
 -- What is kept of a list passes the test.
@@ -176,3 +177,75 @@ mod _ (cpu : CpuModel) (registers : Paging) (is_long : registers.efer.lma ≡ tr
         absurd (refuses_nothing walk cause (looked_up cached address walk held found) refused)
     own_answer (Tlb.Translate.staleFailure walk cause found invalid usable_for refused) _ =
         absurd (refuses_nothing walk cause (looked_up cached address walk held found) refused)
+
+  -- ## Look-ups that the processor makes unasked
+
+  mod _ (profile : Profile)
+      (tables_in_memory : (other : Bits 64) (walk : Walk) (table : PhysFrame)
+        → WalksTo cpu registers is_ram contents other walk
+        → walk.result ≡ WalkResult.table table
+        → (table.writeBack && is_ram table.base) ≡ true)
+      -- For now: every entry that the tables lead to is marked as used already, so the processor
+      -- has no flag to set.
+      (all_accessed : (other : Bits 64) (walk : Walk)
+        → WalksTo cpu registers is_ram contents other walk
+        → walk.permissions.accessed ≡ true)
+      (cached : Tlb) (held : Held cached) where
+    step_given : (address : Bits 64) (walk : Walk) (table : PhysFrame)
+        → walk ∈ Tlb.lookup cached registers address
+        → walk.result ≡ WalkResult.table table
+        → WalksTo cpu registers is_ram contents address (
+            Walk.next walk cpu registers address
+              (Contents-read contents 64 (Walk.entry walk table address)))
+    step_given address walk table found reached =
+        let gives = looked_up cached address walk held found in
+        WalksTo.through gives reached (tables_in_memory address walk table gives reached)
+
+    added : (address : Bits 64) (new : Walk)
+        → WalksTo cpu registers is_ram contents address new
+        → Held (new ∷ cached)
+    added address new gives walk listed = elim (first_or_later listed) [
+      | inl same ↦ (address, subst (WalksTo cpu registers is_ram contents address) (sym same) gives)
+      | inr later ↦ held walk later
+    ]
+
+    -- Whatever the processor reads unasked, what it then holds is still what the tables give,
+    -- and it writes nothing.
+    pub fill_keeps : {event : MemEvent} {after : Tlb}
+        → Tlb.Fill profile cpu registers cached event after
+        → ((walk : Walk) (table : PhysFrame) (address : Bits 64) (entry : PageEntry)
+            → (event ≡ Tlb.read false (Walk.entry walk table address) entry)
+              ⊎ (event ≡ Tlb.markEvent (Walk.entry walk table address) entry PageEntry.setAccessed)
+            → entry ≡ Contents-read contents 64 (Walk.entry walk table address))
+        → Held after
+          × ((walk : Walk) (table : PhysFrame) (address : Bits 64) (entry : PageEntry)
+              → event ≢ Tlb.markEvent (Walk.entry walk table address) entry PageEntry.setAccessed)
+    unfolding Tlb.read Tlb.markEvent
+    fill_keeps (Tlb.Fill.extend walk table address entry found reached valid) reads =
+        (added address _ (
+            subst
+              (λ it.
+                WalksTo cpu registers is_ram contents address
+                  (Walk.next walk cpu registers address it))
+              (sym (reads walk table address entry (inl refl)))
+              (step_given address walk table found reached)),
+          λ _ _ _ _ same. absurd (cc same))
+    fill_keeps (Tlb.Fill.setAccessed walk table address entry found reached valid above clear)
+          reads =
+        let read = reads walk table address entry (inr refl) in
+        let next =
+          subst
+            (λ it.
+              WalksTo cpu registers is_ram contents address
+                (Walk.next walk cpu registers address it))
+            (sym read) (step_given address walk table found reached) in
+        absurd (cc (clear, all_accessed address _ next))
+    fill_keeps (Tlb.Fill.failEarly walk table address entry allowed found reached invalid) reads =
+        (added address _ (
+            subst
+              (λ it.
+                WalksTo cpu registers is_ram contents address
+                  (Walk.next walk cpu registers address it))
+              (sym (reads walk table address entry (inl refl)))
+              (step_given address walk table found reached)),
+          λ _ _ _ _ same. absurd (cc same))
