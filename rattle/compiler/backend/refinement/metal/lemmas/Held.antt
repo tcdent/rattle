@@ -1,0 +1,430 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a processor has cached while processors mark their tables: each look-up is one that the
+-- loader's tables give, but for the flags. Its own look-ups keep this, also those that set a flag.
+
+from Rattle.metal.specs.Lemmas.Flags use SameButFlags, accessed_is_same, dirty_is_same, next_same
+from Rattle.metal.specs.Lemmas.Lists use first_or_later, passes_filter
+from Rattle.metal.specs.Lemmas.Marks use MarkedFrom, entry_at, same_chain
+from Rattle.metal.specs.Lemmas.Settled use IsWalkRead, Shows, bytes_shown, entry_bytes
+from Rattle.metal.specs.Lemmas.Translating use lookup_is, table_allows
+from Rattle.metal.specs.Lemmas.Walks use before_the_page, covered_walk, long_level, stands_of
+from Rattle.metal.specs.Loaded use GivenFor, HeldAlike, MapsItself, WalksTo, plain, without_dirty
+from X86.Base.Address use Contents, Contents-holds, Contents-read, Loc-change, Loc-place, PAddr
+from X86.Base.Bits use Bits, toNat
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use Bool, Option, eqNat, false, none, some, true, if◌then◌else◌, ◌&&◌, ◌==◌, ◌∷◌
+from X86.Machine.Memory use MemEvent
+use X86.Machine.PageEntry
+from X86.Machine.PageEntry use PageEntry, eqPageLevel
+use X86.Machine.Tlb
+from X86.Machine.Tlb use Tlb
+use X86.Machine.Walk
+from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
+from X86.Proofs.Basics use mem_of_filter
+from X86.Proofs.Bytes use Loc-oldBytes_change, Loc-place_loc
+from X86.State.Paging use Paging
+from X86.State.Translation use Access, Access-isShadow, PageFaultCause, Translation
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What doesn't depend on the flags
+
+global_plain : (walk : Walk) (found : WalkResult)
+    → walk.result ≡ found
+    → Walk.global (plain walk) ≡ Walk.global walk
+unfolding Walk.global
+global_plain walk (WalkResult.page _) same = rw same
+global_plain walk (WalkResult.table _) same = rw same
+global_plain walk (WalkResult.failed _) same = rw same
+
+shift_plain : (walk : Walk) (found : WalkResult)
+    → walk.result ≡ found
+    → Walk.shift (plain walk) ≡ Walk.shift walk
+unfolding Walk.shift
+shift_plain walk (WalkResult.page _) same = rw same
+shift_plain walk (WalkResult.table _) same = rw same
+shift_plain walk (WalkResult.failed _) same = rw same
+
+covers_plain : (walk : Walk) (registers : Paging) (address : Bits 64)
+    → Walk.covers (plain walk) registers address ≡ Walk.covers walk registers address
+unfolding Walk.covers Walk.current
+covers_plain walk registers address =
+    rw (global_plain walk walk.result refl, shift_plain walk walk.result refl)
+
+fault_by : (walk : Walk) (registers : Paging) (access : Access) (found : WalkResult)
+    → walk.result ≡ found
+    → Access-isShadow access ≡ false
+    → Walk.faultCause (plain walk) registers access ≡ Walk.faultCause walk registers access
+unfolding Walk.faultCause Walk.Permissions-deny Walk.Permissions-keyDenies
+fault_by walk registers access (WalkResult.page _) same is_plain = rw (same, is_plain)
+fault_by walk registers access (WalkResult.table _) same _ = rw same
+fault_by walk registers access (WalkResult.failed _) same _ = rw same
+
+pub fault_plain : (walk : Walk) (registers : Paging) (access : Access)
+    → Access-isShadow access ≡ false
+    → Walk.faultCause (plain walk) registers access ≡ Walk.faultCause walk registers access
+fault_plain walk registers access = fault_by walk registers access walk.result refl
+
+only_table : (found : WalkResult) (table : PhysFrame)
+    → without_dirty found ≡ WalkResult.table table
+    → found ≡ WalkResult.table table
+only_table (WalkResult.table _) table same = same
+only_table (WalkResult.page _) table same = absurd (cc same)
+only_table (WalkResult.failed _) table same = absurd (cc same)
+
+pub table_plain : (one other : Walk) (table : PhysFrame)
+    → plain one ≡ plain other
+    → one.result ≡ WalkResult.table table
+    → other.result ≡ WalkResult.table table
+table_plain one other table alike reached =
+    only_table other.result table (ap (λ it. it.result) (sym alike) ∙ ap without_dirty reached)
+
+-- ## What is cached
+
+mod _ (cpu : CpuModel) (registers : Paging) (is_long : registers.efer.lma ≡ true)
+    (is_paging : registers.cr0.pg ≡ true) (is_ram : PAddr → Bool) (loaded : Contents) where
+  abbrev pub Given : Bits 64 → Walk → Type 0
+  Given = GivenFor cpu registers is_ram loaded
+
+  abbrev pub Holds : Tlb → Type 0
+  Holds = HeldAlike cpu registers is_ram loaded
+
+  -- One that covers another address is given for that address too.
+  covered : (address other : Bits 64) (walk : Walk)
+      → Given address walk
+      → Walk.covers walk registers other ≡ true
+      → Given other walk
+  covered address other walk given covers = record {
+    look = given.look;
+    gives = covered_walk cpu registers is_long is_ram loaded address other given.look given.gives (
+        sym (covers_plain given.look registers other)
+        ∙ ap (λ it. Walk.covers it registers other) (sym given.alike)
+        ∙ covers_plain walk registers other
+        ∙ covers);
+    alike = given.alike;
+  }
+
+  pub looked_up_alike : (cached : Tlb) (address : Bits 64) (walk : Walk)
+      → Holds cached
+      → walk ∈ Tlb.lookup cached registers address
+      → Given address walk
+  looked_up_alike cached address walk held found =
+      let kept =
+        subst (λ usable. walk ∈ usable)
+          (lookup_is cpu registers is_long is_paging is_ram loaded cached address) found in
+      let test : Walk → Bool = λ it. Walk.covers it registers address in
+      let usable = Walk.root registers ∷ cached in
+      elim (first_or_later (mem_of_filter test usable kept)) [
+        | inl is_root ↦ record {
+          look = Walk.root registers;
+          gives = WalksTo.from_root;
+          alike = ap plain is_root;
+        }
+        | inr later ↦ held walk later address (passes_filter test usable kept)
+      ]
+
+  -- ## Marks
+
+  mod _ (IsEntry : PAddr → Type 0) (now : Contents) (marked : MarkedFrom IsEntry loaded now)
+      (tables_in_memory : (address : Bits 64) (walk : Walk) (table : PhysFrame)
+        → WalksTo cpu registers is_ram loaded address walk
+        → walk.result ≡ WalkResult.table table
+        → (table.writeBack && is_ram table.base) ≡ true)
+      -- The entries that this processor's look-ups can read are among those.
+      (reads_entries : (address : Bits 64) (walk : Walk) (table : PhysFrame)
+        → WalksTo cpu registers is_ram loaded address walk
+        → walk.result ≡ WalkResult.table table
+        → IsEntry (Walk.entryAddress walk table address)) where
+    is_long_level : {address : Bits 64} {walk : Walk}
+        → Given address walk
+        → long_level registers.cr4.la57 walk.level ≡ true
+    is_long_level {address} given =
+        subst (λ level. long_level registers.cr4.la57 level ≡ true)
+          (ap (λ it. it.level) (sym given.alike))
+          (stands_of cpu registers is_long is_ram loaded address given.look given.gives).level
+
+    -- The place that a held look-up reads next is an entry of the tables.
+    pub reads_entry : {address : Bits 64} {walk : Walk} {table : PhysFrame}
+        → Given address walk
+        → walk.result ≡ WalkResult.table table
+        → IsEntry (Walk.entryAddress walk table address)
+    unfolding Walk.entryAddress
+    reads_entry {address} {walk} {table} given reached =
+        subst (λ level. IsEntry (Walk.entryAddress (record walk { level = level }) table address))
+          (ap (λ it. it.level) (sym given.alike))
+          (reads_entries address given.look table given.gives
+            (table_plain walk given.look table given.alike reached))
+
+    -- The look-up that it stands for reads the same place.
+    same_place : {address : Bits 64} {walk : Walk} {table : PhysFrame} (given : Given address walk)
+        → Contents-read loaded 64 (Walk.entry given.look table address)
+          ≡ entry_at loaded (Walk.entryAddress walk table address)
+    unfolding Walk.entry Walk.entryAddress
+    same_place {address} {walk} {table} given =
+        let level_is = ap (λ it. it.level) (sym given.alike) in
+        ap
+          (λ level.
+            Contents-read loaded 64 (Walk.entry (record walk { level = level }) table address))
+          level_is
+        ∙ ap
+            (λ count.
+              Contents-read loaded 64 (List.range' (Walk.entryAddress walk table address) count))
+            (entry_bytes registers.cr4.la57 walk.level (is_long_level given))
+
+    -- An entry that a read shows is the one in memory.
+    seen : {address : Bits 64} {walk : Walk} {table : PhysFrame} {entry : PageEntry}
+        → Given address walk
+        → Contents-holds now (Loc-place (Walk.entry walk table address) entry) ≡ true
+        → SameButFlags entry (entry_at now (Walk.entryAddress walk table address))
+    unfolding Walk.entry
+    seen {address} {walk} {table} {entry} given holds =
+        subst (SameButFlags entry)
+          (bytes_shown registers.cr4.la57 now walk.level _ entry (is_long_level given) holds)
+          (record { out = λ _ _ _. refl })
+
+    -- So what a look-up was shown of the entry that it read is what memory holds.
+    shown : {address : Bits 64} {walk : Walk} {table : PhysFrame} {entry : PageEntry}
+        → Given address walk
+        → walk.result ≡ WalkResult.table table
+        → Shows IsEntry now
+            (MemEvent.walkRead false (Loc-place (Walk.entry walk table address) entry))
+        → Contents-holds now (Loc-place (Walk.entry walk table address) entry) ≡ true
+    unfolding Walk.entry
+    shown {address} {walk} {table} {entry} given reached shows =
+        let start = Walk.entryAddress walk table address in
+        shows start (reads_entry given reached) (
+          Loc-place_loc (Walk.entry walk table address) entry
+          ∙ ap (List.range' start)
+              (entry_bytes registers.cr4.la57 walk.level (is_long_level given)))
+
+    added : {address : Bits 64} {new : Walk} {cached : Tlb}
+        → Holds cached
+        → Given address new
+        → Holds (new ∷ cached)
+    added {address} {new} held given walk listed other covers = elim (first_or_later listed) [
+      | inl same ↦ subst (Given other) (sym same) (
+          covered address other new given
+            (subst (λ it. Walk.covers it registers other ≡ true) same covers))
+      | inr later ↦ held walk later other covers
+    ]
+
+    -- The next step from a held look-up, by an entry that is the one in memory but for the flags.
+    pub next_given : {address : Bits 64} {walk : Walk} {table : PhysFrame} {entry : PageEntry}
+        → Given address walk
+        → walk.result ≡ WalkResult.table table
+        → SameButFlags entry (entry_at now (Walk.entryAddress walk table address))
+        → Given address (Walk.next walk cpu registers address entry)
+    next_given {address} {walk} {table} {entry} given reached same =
+        let look_reached = table_plain walk given.look table given.alike reached in
+        let start = Walk.entryAddress walk table address in
+        let in_tables : SameButFlags entry (entry_at loaded start) =
+          same_chain same (marked.entries start (reads_entry given reached)) in
+        record {
+          look =
+              Walk.next given.look cpu registers address
+                (Contents-read loaded 64 (Walk.entry given.look table address));
+          gives =
+              WalksTo.through given.gives look_reached
+                (tables_in_memory address given.look table given.gives look_reached);
+          alike =
+              next_same cpu registers address registers.cr4.la57 walk given.look
+                (is_long_level given) given.alike
+                (subst (SameButFlags entry) (sym (same_place given)) in_tables);
+        }
+
+    -- What a processor's own look-up did to memory: it read an entry, or marked one.
+    pub data Fills : MemEvent → Type 0 where
+      reads : {event : MemEvent} → IsWalkRead event → Fills event
+      marks : (start : PAddr) (old new : PageEntry)
+          → IsEntry start
+          → old ≡ entry_at now start
+          → SameButFlags new old
+          → Fills (MemEvent.walkUpdate (Loc-change (List.range' start 8) old new))
+
+    one_mark :
+        {address : Bits 64} {walk : Walk} {table : PhysFrame} {entry : PageEntry} (new : PageEntry)
+        → Given address walk
+        → walk.result ≡ WalkResult.table table
+        → Contents-holds now (Loc-place (Walk.entry walk table address) entry) ≡ true
+        → SameButFlags new entry
+        → Fills (MemEvent.walkUpdate (Loc-change (Walk.entry walk table address) entry new))
+    unfolding Walk.entry
+    one_mark {address} {walk} {table} {entry} new given reached holds same =
+        let start = Walk.entryAddress walk table address in
+        let long = is_long_level given in
+        subst
+          (λ count. Fills (MemEvent.walkUpdate (Loc-change (List.range' start count) entry new)))
+          (sym (entry_bytes registers.cr4.la57 walk.level long))
+          (Fills.marks start entry new (reads_entry given reached)
+            (bytes_shown registers.cr4.la57 now walk.level start entry long holds) same)
+
+    -- Whatever a processor looks up unasked, and whether or not it marks the entry, what it then
+    -- holds is still what the loader's tables give but for the flags.
+    pub fill_alike : {profile : Profile} {cached after : Tlb} {event : MemEvent}
+        → Holds cached
+        → Tlb.Fill profile cpu registers cached event after
+        → Shows IsEntry now event
+        → Holds after × Fills event
+    unfolding Tlb.read Tlb.markEvent Walk.entry
+    fill_alike held (Tlb.Fill.extend walk table address entry found reached _) shows =
+        let given = looked_up_alike _ address walk held found in
+        (added held (next_given given reached (seen given (shown given reached shows))),
+          Fills.reads tt)
+    fill_alike held (Tlb.Fill.failEarly walk table address entry _ found reached _) shows =
+        let given = looked_up_alike _ address walk held found in
+        (added held (next_given given reached (seen given (shown given reached shows))),
+          Fills.reads tt)
+    fill_alike held (Tlb.Fill.setAccessed walk table address entry found reached _ _ _) shows =
+        let given = looked_up_alike _ address walk held found in
+        let holds =
+          subst (λ bytes. Contents-holds now bytes ≡ true)
+            (Loc-oldBytes_change (Walk.entry walk table address) entry _) shows in
+        (added held
+            (next_given given reached (same_chain (accessed_is_same entry) (seen given holds))),
+          one_mark (PageEntry.setAccessed entry) given reached holds (accessed_is_same entry))
+
+    written_plain : (walk : Walk) (page : Page)
+        → walk.result ≡ WalkResult.page page
+        → plain (record walk { result = WalkResult.page (record page { dirty = true }) })
+          ≡ plain walk
+    written_plain walk page reached = rw reached
+
+    -- A processor may mark the entry before the store that needs it.
+    pub dirty_alike :
+        {profile : Profile} {address : Bits 64} {access : Access} {cached after : Tlb}
+        {event : MemEvent}
+        → Holds cached
+        → Tlb.SetDirty profile cpu registers address access cached event after
+        → Shows IsEntry now event
+        → Holds after × Fills event
+    unfolding Tlb.markEvent Tlb.afterSetDirty Walk.entry
+    dirty_alike {address} {cached} held
+          (Tlb.SetDirty.dirty old walk table page marked_page entry _ old_held old_reached _ _ _ _
+            found reached _ _ _)
+          shows =
+        let given = looked_up_alike cached address walk held found in
+        let old_given = looked_up_alike cached address old held old_held in
+        let holds =
+          subst (λ bytes. Contents-holds now bytes ≡ true)
+            (Loc-oldBytes_change (Walk.entry walk table address) entry _) shows in
+        (kept (old.level == walk.level && page.base == marked_page.base && marked_page.writable)
+            (record {
+              look = old_given.look;
+              gives = old_given.gives;
+              alike = written_plain old page old_reached ∙ old_given.alike;
+            }),
+          one_mark (PageEntry.setDirty entry) given reached holds (dirty_is_same entry))
+      where
+        kept : {new : Walk} (same_page : Bool)
+            → Given address new
+            → Holds (if same_page then new ∷ cached else cached)
+        kept true new_given = added held new_given
+        kept false _ = held
+
+    -- What an answer did to memory: nothing, or one mark.
+    abbrev pub MayMark : Option MemEvent → Type 0
+    MayMark none = Unit
+    MayMark (some event) = Fills event
+
+    -- ## An address that the loader's tables map where it is
+
+    mod _ (address : Bits 64) (access : Access)
+        (maps : MapsItself cpu registers is_ram loaded address access)
+        (is_plain : Access-isShadow access ≡ false) where
+      -- A look-up of the address that has found a page finds the address itself.
+      finds_own : (walk : Walk) (page : Page)
+          → Given address walk
+          → walk.result ≡ WalkResult.page page
+          → Walk.address walk page is_ram address ≡ Translation.ok (toNat address)
+      unfolding Walk.address Walk.target
+      finds_own walk page given reached =
+          elim (before_the_page cpu registers is_ram loaded address given.look maps.walk maps.page
+            given.gives maps.is_read maps.is_found) [
+              | inl same ↦
+                  let alike : plain walk ≡ plain maps.walk = given.alike ∙ ap plain same in
+                  let pages : without_dirty (WalkResult.page page)
+                      ≡ without_dirty (WalkResult.page maps.page) =
+                    ap without_dirty (sym reached)
+                    ∙ ap (λ it. it.result) alike
+                    ∙ ap without_dirty maps.is_found in
+                  let frame : page.toPhysFrame ≡ maps.page.toPhysFrame = cc pages in
+                  let level : walk.level ≡ maps.walk.level = ap (λ it. it.level) alike in
+                  rw (frame, level) (own_place maps)
+              | inr reaches ↦
+                  absurd (
+                    cc (reached, table_plain given.look walk reaches.0 (sym given.alike) reaches.1))
+            ]
+        where
+          own_place : (maps : MapsItself cpu registers is_ram loaded address access)
+              → Walk.address maps.walk maps.page is_ram address ≡ Translation.ok (toNat address)
+          own_place maps = simp (maps.is_same, maps.is_ordinary)
+
+      -- And none refuses the access.
+      refuses_none : (walk : Walk) (cause : PageFaultCause)
+          → Given address walk
+          → Walk.faultCause walk registers access ≡ some cause
+          → ⊥
+      refuses_none walk cause given refused =
+          let look_refuses : Walk.faultCause given.look registers access ≡ some cause =
+            sym (fault_plain given.look registers access is_plain)
+            ∙ ap (λ it. Walk.faultCause it registers access) (sym given.alike)
+            ∙ fault_plain walk registers access is_plain
+            ∙ refused in
+          elim (before_the_page cpu registers is_ram loaded address given.look maps.walk maps.page
+            given.gives maps.is_read maps.is_found) [
+              | inl same ↦ absurd (
+                  cc
+                    (subst (λ it. Walk.faultCause it registers access ≡ some cause) same
+                        look_refuses,
+                      maps.is_allowed))
+              | inr reaches ↦ absurd (
+                  cc (look_refuses,
+                    table_allows cpu registers is_long is_paging is_ram loaded access given.look
+                      reaches.0 reaches.1))
+            ]
+
+      -- A processor can only answer that the address is where it is, for any access that isn't to
+      -- a shadow stack: a store may mark the entry as it does.
+      pub own_answer_alike :
+          {profile : Profile} {cached after : Tlb} {event : Option MemEvent} {answer : Translation}
+          → Holds cached
+          → Tlb.Translate profile cpu is_ram registers address access cached event answer after
+          → ((seen : MemEvent) → event ≡ some seen → Shows IsEntry now seen)
+          → (answer ≡ Translation.ok (toNat address)) × Holds after × MayMark event
+      unfolding Tlb.read Tlb.markEvent
+      own_answer_alike held (Tlb.Translate.unpaged off) _ = absurd (cc (off, is_paging))
+      own_answer_alike held (Tlb.Translate.tableOutsideRam walk table other found reached outside)
+            _ =
+          let given = looked_up_alike _ other walk held found in
+          absurd (
+            cc (outside,
+              tables_in_memory other given.look table given.gives
+                (table_plain walk given.look table given.alike reached)))
+      own_answer_alike held (Tlb.Translate.hit walk page found reached _ _ _) _ =
+          (finds_own walk page (looked_up_alike _ address walk held found) reached, held, tt)
+      own_answer_alike held
+            (Tlb.Translate.setDirty walk last table page entry found reached _ _ step leaf _)
+            shows =
+          let given = looked_up_alike _ address walk held found in
+          let holds =
+            subst (λ bytes. Contents-holds now bytes ≡ true)
+              (Loc-oldBytes_change (Walk.entry walk table address) entry _) (shows _ refl) in
+          let marked_step =
+            next_given given reached (same_chain (dirty_is_same entry) (seen given holds)) in
+          let last_given = subst (Given address) (sym step) marked_step in
+          (finds_own last page last_given leaf, added held last_given,
+            one_mark (PageEntry.setDirty entry) given reached holds (dirty_is_same entry))
+      own_answer_alike held (Tlb.Translate.fault walk table entry cause found reached refused)
+            shows =
+          let given = looked_up_alike _ address walk held found in
+          absurd (
+            refuses_none _ cause
+              (next_given given reached (seen given (shown given reached (shows _ refl)))) refused)
+      own_answer_alike held (Tlb.Translate.stalePermissions walk cause _ found _ _ refused) _ =
+          absurd (refuses_none walk cause (looked_up_alike _ address walk held found) refused)
+      own_answer_alike held (Tlb.Translate.staleFailure walk cause found _ _ refused) _ =
+          absurd (refuses_none walk cause (looked_up_alike _ address walk held found) refused)

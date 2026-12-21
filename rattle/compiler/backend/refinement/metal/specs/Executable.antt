@@ -1,0 +1,173 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The theorem about an image: on the x86-64 processor itself, it does only what its MIR allows.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.metal.specs.Loaded use Image, IsCode, IsLoaded, Launch
+from Rattle.metal.specs.Observe use observe
+from Rattle.metal.specs.Subset use KeepsToSubset
+from RattleBehavior.Behavior use
+    Behavior, Explains, Explanation, HangingCalls, IsSafe, Snapshot, Source, StartsIn
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use is_of_report
+from RattleGuarantees.Verified use loaded
+from RattleLanguage.Options use without
+from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Types use scalar
+use RattleMachine.Fairness as Mir
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattleMetalInputs.Inputs use metal_loader
+from X86.Base.Address use Bytes-loc, PAddr
+from X86.Base.Bits use Byte
+use X86.Base.Lts
+from X86.Base.Lts use Lts
+from X86.Chip.Claim use Config-Valid, Evidence
+from X86.Config.Config use Config, CpuModel-has
+from X86.Config.Feature use
+    avx, avx2, bmi1, bmi2, fma, lzcnt, popcnt, sse3, sse41, sse42, ssse3, x2apic, xsave
+from X86.Machine.Fair use Fair
+from X86.Machine.Label use Label, Lts-closed, access
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Memory use Agent, MemEvent
+from X86.Machine.Outcome use Lts-Defined
+from X86.Machine.Processor use ProcessorEvent
+from X86.Model use x86
+from X86.State.Apic use ApicMessage
+from X86.Std.Fin use Fin
+use X86.Std.List
+from X86.Std.List use all, ◌∈◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## What is assumed
+
+-- A machine that the model's own claim about real systems covers. Its interrupt controller is
+-- the x2APIC, whose registers the model follows.
+pub record IsHost {n : ℕ} (cfg : Config n) : Type 0 where
+  pub evidence : Evidence
+  pub is_modeled : Config-Valid cfg evidence
+  pub has_features : (i : Fin n)
+      → all
+          [ sse3, ssse3, sse41, sse42, popcnt, lzcnt, bmi1, bmi2, avx, avx2, fma, xsave, x2apic ]
+          (CpuModel-has (cfg.cpu i))
+        ≡ true
+
+-- No device sends an interrupt. A program that takes none runs with them off.
+abbrev pub sends_none : ApicMessage → Bool
+sends_none _ = false
+
+-- The machine whose devices touch no memory and send only these interrupts. A port may still give
+-- any value, and a write to one changes nothing that the machine keeps.
+abbrev pub metal :
+    {n : ℕ} → Config n → (interrupts : ApicMessage → Bool) → Lts (Label n) (X86Machine n)
+metal cfg interrupts = Lts-closed (x86 cfg) interrupts
+
+-- ## What is proved
+
+-- The labels of a run's first steps.
+abbrev pub labels_until : {n : ℕ} (label : ℕ → Label n) (time : ℕ) → List (Label n)
+labels_until _ zero = []
+labels_until label (suc time) = labels_until label time ++ [ label time ]
+
+-- A panic's text is a call in MIR's trace. An image shows none, and ends all the same.
+abbrev pub apart_from_reports : Snapshot → Snapshot
+apart_from_reports seen = record seen { trace = without is_of_report seen.trace }
+
+-- Some run of MIR looks like this at some time, apart from reports.
+abbrev pub MayShow : Source → Snapshot → Type 0
+MayShow source seen = ∥ (
+    (run : Mir.Run source.program) × (time : ℕ) × (whole : Snapshot) × StartsIn source (run.state 0)
+    × Explains source run time whole
+    × (apart_from_reports whole ≡ seen)) ∥₁
+
+-- One fair run of MIR looks like the whole of this, apart from reports.
+abbrev pub AllowsApart : Source → HangingCalls → Behavior → Type 0
+AllowsApart source may_hang seen = ∥ (
+    (whole : Behavior) × Explanation source may_hang whole
+    × ((time : ℕ) → apart_from_reports (whole time) ≡ seen time)) ∥₁
+
+-- The bytes that an access writes.
+abbrev pub written_by : MemEvent → List PAddr
+written_by (MemEvent.store _ bytes) = Bytes-loc bytes
+written_by (MemEvent.rmw _ changes) = List.map (λ change. change.addr) changes
+written_by (MemEvent.walkUpdate changes) = List.map (λ change. change.addr) changes
+written_by (MemEvent.load _) = []
+written_by (MemEvent.fence _) = []
+written_by (MemEvent.fetch _ _) = []
+written_by (MemEvent.prefetch _) = []
+written_by (MemEvent.walkRead _ _) = []
+
+-- A step runs only code, and writes none of it. Linux's theorem has this from the file, whose
+-- segments say what can be written. A flat image has none, and all of it is mapped to be written.
+pub record KeepsCode (IsCode : PAddr → Type 0) {n : ℕ} (label : Label n) : Type 0 where
+  -- What a processor reads early, of code that may never run, is not a fetch of this kind.
+  pub runs_only_code : (i : Fin n) (places : List PAddr) (bytes : Option (List Byte))
+      → label ≡ Label.processor i (ProcessorEvent.memory (MemEvent.fetch places bytes))
+      → (place : PAddr) → place ∈ places
+      → IsCode place
+  -- Seen when the store is made, which is before it reaches memory.
+  pub writes_none : (agent : Agent (Fin n)) (event : MemEvent)
+      → access label ≡ some (agent, event)
+      → (place : PAddr) → place ∈ written_by event
+      → IsCode place
+      → ⊥
+
+pub record RunsAs {n : ℕ} (source : Source) (cfg : Config n) (boot : Fin n)
+    (IsCode : PAddr → Type 0) (interrupts : ApicMessage → Bool) (may_hang : HangingCalls)
+    (start : X86Machine n) : Type 0 where
+  -- No run does anything that the model doesn't describe.
+  pub is_defined : Lts-Defined (metal cfg interrupts) start
+  pub keeps_to_subset :
+      (now : X86Machine n) → Lts.Reachable (metal cfg interrupts) start now → KeepsToSubset cfg now
+  pub keeps_code : (labels : List (Label n)) (now : X86Machine n)
+      → Lts.Steps (metal cfg interrupts) start labels now
+      → (label : Label n) → label ∈ labels
+      → KeepsCode IsCode label
+  -- On any run, whatever the order of its steps.
+  pub is_explained : (labels : List (Label n)) (now : X86Machine n)
+      → Lts.Steps (metal cfg interrupts) start labels now
+      → MayShow source (observe boot labels now)
+  pub is_allowed : (run : Lts.Run (metal cfg interrupts))
+      → run.state 0 ≡ start
+      → Fair run.state run.label
+      → AllowsApart source may_hang
+          λ time. observe boot (labels_until run.label time) (run.state time)
+
+pub record IsExecutableOf (source : Source) (image : Image) (input : List ℕ) : Type 0 where
+  -- The code is a part of the file, and the file of the image's memory. So `IsCode` is within
+  -- `IsOwn`, and the loader has put its bytes there.
+  pub code_is_in_file : image.code_end ≤ List.length image.file
+  pub file_is_in_memory : List.length image.file ≤ image.memory_size
+  pub runs :
+      {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch) (may_hang : HangingCalls)
+      (start : X86Machine n)
+      → launch.input ≡ input
+      → IsSafe source
+      → IsHost cfg
+      → IsLoaded cfg boot image launch start
+      → RunsAs source cfg boot (IsCode image launch) sends_none may_hang start
+
+-- What the compiler proves. One image does for every input that a loader may pass.
+pub record IsCompiledFrom (defaults : RuntimeConfig) (program : Program) (main : FunctionId)
+    (image : Image) : Type 0 where
+  -- Otherwise `IsSafe` could fail with no fault, and then any image would do.
+  pub is_for_metal :
+      (program.declarations.target ≡ x86_64_metal) × (program.system_calls ≡ metal_calls)
+  pub has_signature : (f : Function)
+      → program.functions main ≡ some f
+      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  -- `inputs` are those of a Linux launch. Here the logic's own loader adds what was passed.
+  pub is_executable : (input : List ℕ)
+      → metal_loader.may_give input ≡ true
+      → IsExecutableOf
+          (record {
+            program = loaded metal_loader program main input;
+            main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8));
+            config = record defaults { inputs = none };
+          })
+          image input

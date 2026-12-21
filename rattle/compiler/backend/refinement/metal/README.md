@@ -1,0 +1,45 @@
+# An image on the processor itself
+
+What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. **No image is proved to meet them yet.** What is proved is the first instruction of an image, for two kinds: whatever the order of a run's steps, an image that starts with `out dx, al` writes that byte to that port, and nothing else shows until its next instruction begins ([`FirstPortWrite.antt`](lemmas/FirstPortWrite.antt)). One that starts with `mov [address], register`, for an aligned word of its own data, shows nothing, and then finds the word there, whether or not the store has reached memory ([`FirstStore.antt`](lemmas/FirstStore.antt)). That holds with any number of processors, if the loader leaves the others stopped. [`tests`](tests) has machines that meet all of it: one processor with nothing cached, one that still remembers what ran before, and two processors. No entry of their page tables is marked as used yet.
+
+## The theorem
+
+Every fair run of the image corresponds to a fair run of its MIR. A read or a write of a port shows as a call, in the same order, and both runs end the same way. A panic's text is left out.
+
+The image also runs nothing but its own code, and never writes any of it (`KeepsCode`). On Linux the file shows that, since its segments say what can't be written. A flat image has no segments, and a loader maps all of it to be written, so here it is a part of what is proved of each run. `Image.code_end` says where the code ends. The first page, whose jump is the first instruction to run, and the constants lie before that.
+
+It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says.
+
+## Limits
+
+- **An application for UEFI isn't covered.** It calls firmware, which is foreign code that the model doesn't follow, and firmware starts it with interrupts on. Its verdict stops at MIR, as for any program with foreign code, with each call to firmware as an axiom. An image is covered only if it has no foreign code, such as a kernel that such an application loads.
+- **One processor runs the image.** The loader has to leave each other one halted, with interrupts off and no NMI waiting, or waiting for a startup signal, as after an INIT that it has taken. No INIT or startup signal may be waiting for it, its timer has to be silent, and its stores have to have landed. One that waits in MWAIT isn't covered, since the model lets such a wait end at any time. So a loader that finds processors waiting that way has to stop them first, as with an INIT. A stopped processor whose paging is on may still mark the entries of its own page tables.
+- **No device sends an interrupt, and none is not maskable.** A program that takes interrupts needs more than these statements have.
+- **How a run ended is read from two registers** that the start code doesn't set yet.
+- **An image that reports isn't covered.** A panic makes the call `report` in MIR's trace. The theorem compares the traces apart from it, so a panic shows as an end, and its text doesn't. An image that is linked with a report port also writes the text to that port, and `stack overflow` when it runs out of stack. Those writes would show as the program's own, so no such image meets the statement.
+- **The loader's input is passed in two registers** that the start code doesn't read yet.
+- **A program can't claim memory by its address yet.** `IsLoaded` says what holds of the memory that a loader calls usable, and nothing ties that to the program's own list so far.
+
+## What is assumed
+
+- **The model of x86-64 is right.** That takes the conditions of its `CLAIM.md`: it is tested and not proved, and it covers Intel's processors from Haswell and AMD's from Zen, bare or in a virtual machine. It doesn't cover an emulator.
+- **The processor is x86-64-v3 with an x2APIC**, which is the only interrupt controller. A machine without one isn't covered.
+- **No device writes memory or sends an interrupt,** which is what the model calls a closed machine. A port may give any value.
+- **Every device answers a port access,** as [the table of calls](../../../../logic/metal/README.md) says. In the model, a system with one that never answers has no fair run.
+- **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0, with no breakpoint, single step or other setting that makes an instruction trap or fault; the image lies below 2^47; every table that the loader's tables lead to is in ordinary memory; and nothing can interrupt the processor before its first instruction.
+- **Usable memory is mapped, and holds no page table that is in use.** The image runs on the tables that its loader left. Firmware keeps its tables in memory that its map calls free once its services have ended, so a loader that passes that map on as it is breaks this. A program that claimed such a table would keep to its MIR, and change what its own addresses mean.
+- **An INIT that a loader sent has been taken.** A loader can stop the other processors with one. Nothing tells it when they have taken it: the x2APIC has no sign of that, neither vendor's manual bounds the time, and a processor that is in system management mode puts it off. So a loader waits, and that this was enough is assumed: when the image starts, no message is on its way and the others' stores have landed.
+- **What processors remember** when the image starts is `StartsClean`, one definition, since no program can read it. A look-up that a processor holds and could use has to be one that its page tables give, but for the flags for used and written to. What it copied or read early of the image has to be the image as it is in memory. Every store has to have landed. So a loader drops what it has cached after it last changes its page tables, and runs a serializing instruction after it has written the image.
+
+## Reading order
+
+These definitions are trusted, with [the model's](../model/README.md) that they cite.
+
+| File | Contents |
+|---|---|
+| [`Loaded.antt`](specs/Loaded.antt) | `IsLoaded`, what a loader leaves |
+| [`Observe.antt`](specs/Observe.antt) | What shows of a run, in MIR's terms |
+| [`Subset.antt`](specs/Subset.antt) | The instructions that an image may run in ring 0 |
+| [`Executable.antt`](specs/Executable.antt) | `RunsAs` and `IsCompiledFrom` |
+| [`Calls.antt`](../../../../logic/metal/calls/src/Calls.antt) | The calls that a program may make |
+| [`Inputs.antt`](../../../../logic/metal/inputs/src/Inputs.antt) | How a program sees what the loader passes |

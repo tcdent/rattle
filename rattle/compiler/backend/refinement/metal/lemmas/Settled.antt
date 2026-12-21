@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory as a processor sees it while it has stored nothing: its buffer is empty, and each byte of
+-- code that it copied early is the byte that memory holds. Then a look-up and a fetch read memory.
+
+from Rattle.metal.specs.Lemmas.Walks use long_level
+from X86.Base.Address use
+    Bytes-loc, Contents, Contents-holds, Contents-read, Loc-place, PAddr, oldBytes
+from X86.Base.Bits use Bits
+from X86.Init use Bool, mulNat, refl, subNat, true, ◌≡◌
+from X86.Machine.Memory use Fence, MemEvent, eqAgent
+use X86.Machine.PageEntry
+from X86.Machine.PageEntry use PageEntry, PageLevel, PageLevel-entryBytes, PageLevel-is32
+use X86.Machine.Walk
+from X86.Machine.Walk use PhysFrame, Walk
+from X86.Proofs.Bytes use Contents-holds_place
+use X86.Std.List
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ## What an event shows
+
+-- Where the page walker read an entry of the tables, the bytes are those of memory. It reads
+-- through its processor's waiting stores, and those are to no entry. The bytes that it found where
+-- it set a flag are those of memory anywhere.
+abbrev pub Shows : (PAddr → Type 0) → Contents → MemEvent → Type 0
+Shows IsEntry contents (MemEvent.walkRead _ bytes) =
+    (start : PAddr)
+    → IsEntry start
+    → Bytes-loc bytes ≡ List.range' start 8
+    → Contents-holds contents bytes ≡ true
+Shows _ contents (MemEvent.walkUpdate changes) = Contents-holds contents (oldBytes changes) ≡ true
+Shows _ _ _ = Unit
+
+pub entry_bytes : (is_wide : Bool) (level : PageLevel)
+    → long_level is_wide level ≡ true
+    → PageLevel-entryBytes level ≡ 8
+unfolding PageLevel-entryBytes PageLevel-is32
+entry_bytes _ PageLevel.pml5 _ = refl
+entry_bytes _ PageLevel.pml4 _ = refl
+entry_bytes _ PageLevel.pdpt _ = refl
+entry_bytes _ PageLevel.pd _ = refl
+entry_bytes _ PageLevel.pt _ = refl
+entry_bytes _ PageLevel.paePdpt is_long = absurd (cc is_long)
+entry_bytes _ PageLevel.pt32 is_long = absurd (cc is_long)
+entry_bytes _ PageLevel.pd32 is_long = absurd (cc is_long)
+
+-- In long mode an entry has eight bytes, so its bytes determine it.
+pub bytes_shown :
+    (is_wide : Bool) (contents : Contents) (level : PageLevel) (start : PAddr) (entry : PageEntry)
+    → long_level is_wide level ≡ true
+    → Contents-holds contents (Loc-place (List.range' start (PageLevel-entryBytes level)) entry)
+      ≡ true
+    → entry ≡ Contents-read contents 64 (List.range' start 8)
+bytes_shown is_wide contents level start entry is_long holds =
+    (Contents-holds_place contents (List.range' start 8) refl entry).0 (
+      subst (λ count. Contents-holds contents (Loc-place (List.range' start count) entry) ≡ true)
+        (entry_bytes is_wide level is_long) holds)
+
+pub entry_shown :
+    (is_wide : Bool) (contents : Contents) (walk : Walk) (table : PhysFrame) (address : Bits 64)
+    (entry : PageEntry)
+    → long_level is_wide walk.level ≡ true
+    → Contents-holds contents (Loc-place (Walk.entry walk table address) entry) ≡ true
+    → entry ≡ Contents-read contents 64 (Walk.entry walk table address)
+unfolding Walk.entry
+entry_shown is_wide contents walk table address entry is_long holds =
+    let start = Walk.entryAddress walk table address in
+    bytes_shown is_wide contents walk.level start entry is_long holds
+    ∙ ap (λ count. Contents-read contents 64 (List.range' start count))
+        (sym (entry_bytes is_wide walk.level is_long))
+
+pub whole_entry : (is_wide : Bool) (level : PageLevel) (entry : PageEntry)
+    → long_level is_wide level ≡ true
+    → PageEntry.trim entry level ≡ entry
+unfolding PageEntry.trim PageLevel-is32
+whole_entry _ PageLevel.pml5 _ _ = refl
+whole_entry _ PageLevel.pml4 _ _ = refl
+whole_entry _ PageLevel.pdpt _ _ = refl
+whole_entry _ PageLevel.pd _ _ = refl
+whole_entry _ PageLevel.pt _ _ = refl
+whole_entry _ PageLevel.paePdpt _ is_long = absurd (cc is_long)
+whole_entry _ PageLevel.pt32 _ is_long = absurd (cc is_long)
+whole_entry _ PageLevel.pd32 _ is_long = absurd (cc is_long)
+
+-- ## What an event leaves alone
+
+-- The page walker read an entry, and set no flag.
+abbrev pub IsWalkRead : MemEvent → Type 0
+IsWalkRead (MemEvent.walkRead _ _) = Unit
+IsWalkRead _ = ⊥
+
+-- The event changes nothing that memory holds.
+abbrev pub IsHarmless : MemEvent → Type 0
+IsHarmless (MemEvent.walkRead _ _) = Unit
+IsHarmless (MemEvent.load _) = Unit
+IsHarmless (MemEvent.fetch _ _) = Unit
+IsHarmless (MemEvent.prefetch _) = Unit
+IsHarmless (MemEvent.fence Fence.drain) = Unit
+IsHarmless _ = ⊥

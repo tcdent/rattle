@@ -1,0 +1,205 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The image of `OneImage` on a machine with two processors. The second is halted with its paging
+-- on, and has the same tables, whose entries nobody has marked. So it may look up addresses and
+-- mark entries at any time while the first runs.
+
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.metal.specs.Executable use metal, sends_none
+from Rattle.metal.specs.Lemmas.Clean use fresh_is_clean
+from Rattle.metal.specs.Lemmas.FirstPortWrite use IsInside, IsPast, first_port_write, regs_after
+from Rattle.metal.specs.Loaded use IsInput, IsLoaded, IsOwn, IsUsable, StaysStopped, WalksTo
+from Rattle.metal.specs.Observe use call
+use Rattle.metal_example.specs.Lemmas.OneImage
+from Rattle.metal_example.specs.Lemmas.OneImage use image, launch, processor
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Chip.Claim use Config-Valid, Evidence
+use X86.Config.Config
+from X86.Config.Config use Config
+from X86.Init use List, [], true, ◌∷◌
+from X86.Machine.Fresh use Processor-Fresh
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+from X86.Machine.Outcome use Outcome, Processor-outcome
+from X86.Machine.PageEntry use PageEntry
+from X86.Machine.Processor use Processor, Status
+from X86.Machine.Prog use Stop
+use X86.Machine.Walk
+from X86.Machine.Walk use PhysFrame, Walk, WalkResult
+use X86.Proofs.Unfold
+from X86.State.Mode use Regs-paging
+from X86.State.Paging use Paging
+use X86.Std.Fin
+from X86.Std.Fin use Fin
+from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves, plainVendor
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from X86User.Proofs.ValidHost use valid
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- The model's own plain machine with two cores. They differ in the ID of their controller.
+abbrev pub cfg : Config 2
+unfolding plainHost
+cfg = (plainHost 1 Evidence.manual).config.cfg
+
+-- It is a machine that the model's claim about real systems covers.
+pub is_valid : Config-Valid cfg Evidence.manual
+unfolding plainHost
+is_valid = (valid 1 Evidence.manual omega).config.config
+
+abbrev pub boot : Fin 2
+boot = Fin.first 1
+
+abbrev pub halted : Processor
+halted = record processor { status = Status.stopped Stop.halted }
+
+abbrev on_two : Fin 2 → Processor
+on_two (record { val = zero; isLt = _ }) = processor
+on_two (record { val = suc _; isLt = _ }) = halted
+
+abbrev pub start : X86Machine 2
+start = record {
+  processors = Table.ofFn on_two;
+  mem = Memory.initial OneImage.contents;
+  platform = record {
+    msr = Table.const (Table.const (Bits.ofNat 64 0));
+    time = Table.const 0;
+    inFlight = [];
+    shootdowns = [];
+  };
+}
+
+-- ## The second processor
+
+-- A look-up doesn't depend on which of the two makes it.
+same_step :
+    (other : Fin 2) (walk : Walk) (registers : Paging) (address : Bits 64) (entry : PageEntry)
+    → Walk.next walk (cfg.cpu other) registers address entry
+      ≡ Walk.next walk (OneImage.cfg.cpu OneImage.boot) registers address entry
+unfolding X86.Proofs.Unfold.all plainHost plainCpu plainLeaves plainVendor
+same_step other walk registers address entry = refl
+
+same_walks : (other : Fin 2) (address : Bits 64) (walk : Walk)
+    → WalksTo (cfg.cpu other) OneImage.paging (Config.isRam cfg) OneImage.contents address walk
+    → OneImage.Reads address walk
+unfolding plainHost Config.isRam
+same_walks other address _ WalksTo.from_root = WalksTo.from_root
+same_walks other address _ (WalksTo.through {before} {table} prior reached in_memory) =
+    subst (OneImage.Reads address) (sym (same_step other before OneImage.paging address _))
+      (WalksTo.through (same_walks other address before prior) reached in_memory)
+
+clean : (i : Fin 2) → Processor-Fresh (on_two i)
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+clean (record { val = zero; isLt = _ }) = OneImage.is_fresh.processors OneImage.boot
+clean (record { val = suc _; isLt = _ }) = record {
+  notRunning = λ entry rest same. absurd (cc same);
+  consistent = refl;
+  hidden = refl;
+  tlb = refl;
+  readAhead = refl;
+  guestTlb = refl;
+  virt = (refl, refl);
+  timer = refl;
+}
+
+alone : (other : Fin 2) → other ≢ boot → Processor-outcome (on_two other) ≡ Outcome.halted
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+alone (record { val = zero; isLt = below }) differs = absurd (differs (Fin.ext _ boot refl))
+alone (record { val = suc _; isLt = _ }) _ = refl
+
+stay : (other : Fin 2)
+    → other ≢ boot
+    → StaysStopped cfg image launch OneImage.contents other (on_two other)
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+stay (record { val = zero; isLt = below }) differs = absurd (differs (Fin.ext _ boot refl))
+stay (record { val = suc id; isLt = below }) _ = record {
+  is_held = λ _. (refl, refl);
+  no_init_is_sent = refl;
+  no_start_is_sent = refl;
+  timer_is_silent = refl;
+  is_in_long_mode = λ _. refl;
+  tables_in_memory = λ _ address walk table reads.
+      OneImage.is_loaded.tables_in_memory address walk table
+        (same_walks (record { val = suc id; isLt = below }) address walk reads);
+  tables_apart = λ _ place is_own address walk table reads.
+      OneImage.is_loaded.tables_apart place is_own address walk table
+        (same_walks (record { val = suc id; isLt = below }) address walk reads);
+}
+
+-- The second has the same tables.
+given_is_apart : (i : Fin 2)
+    → (on_two i).regs.cr0.pg ≡ true
+    → (place : PAddr) → IsInput launch place ⊎ IsUsable launch place
+    → (address : Bits 64) (walk : Walk) (table : PhysFrame)
+    → WalksTo
+        (cfg.cpu i)
+        (Regs-paging (on_two i).regs)
+        (Config.isRam cfg)
+        OneImage.contents address walk
+    → walk.result ≡ WalkResult.table table
+    → (place < Walk.entryAddress walk table address)
+      ⊎ (Walk.entryAddress walk table address + 8 ≤ place)
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+given_is_apart (record { val = zero; isLt = below }) _ place given address walk table reads =
+    OneImage.given_is_apart place given address walk table
+      (same_walks (record { val = zero; isLt = below }) address walk reads)
+given_is_apart (record { val = suc id; isLt = below }) _ place given address walk table reads =
+    OneImage.given_is_apart place given address walk table
+      (same_walks (record { val = suc id; isLt = below }) address walk reads)
+
+-- ## It is loaded
+
+pub is_loaded : IsLoaded cfg boot image launch start
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+is_loaded =
+    let one = OneImage.is_loaded in
+    record {
+      holds_file = one.holds_file;
+      is_memory = one.is_memory;
+      is_supervisor = one.is_supervisor;
+      caches_are_on = one.caches_are_on;
+      is_quiet = one.is_quiet;
+      maps_itself = one.maps_itself;
+      is_low = one.is_low;
+      tables_in_memory = one.tables_in_memory;
+      tables_apart = one.tables_apart;
+      is_ready = one.is_ready;
+      is_at_start = one.is_at_start;
+      has_stack = one.has_stack;
+      holds_input = one.holds_input;
+      input_is_memory = one.input_is_memory;
+      input_is_mapped = one.input_is_mapped;
+      passes_input = one.passes_input;
+      usable_is_memory = one.usable_is_memory;
+      usable_is_mapped = one.usable_is_mapped;
+      given_is_apart = given_is_apart;
+      is_alone = alone;
+      others_stay_stopped = stay;
+      starts_clean =
+          fresh_is_clean cfg boot (IsOwn image launch) start
+            (record { processors = clean; mem = refl; inFlight = refl; shootdowns = refl });
+    }
+
+pub has_code : 1 ≤ image.code_end
+has_code = omega
+
+pub code_fits : image.code_end ≤ image.memory_size
+code_fits = omega
+
+-- On every run of the two processors, whatever the order of their steps: the first instruction
+-- writes `!` to port 0x3f8 and nothing else shows until the next one begins.
+pub every_run_writes : {now : X86Machine 2} {labels : List (Label 2)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → IsInside (call "port_out8" [ 0x3f8, 0x21 ] 0) labels now
+      ⊎ IsPast cfg boot start
+          (call "port_out8" [ 0x3f8, 0x21 ] 0)
+          (regs_after cfg boot image launch start is_loaded code_fits refl has_code)
+          labels now
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+every_run_writes steps =
+    first_port_write cfg boot image launch start is_loaded code_fits refl has_code steps

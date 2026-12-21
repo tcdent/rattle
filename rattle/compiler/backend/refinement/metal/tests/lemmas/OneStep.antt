@@ -1,0 +1,136 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first instruction of `OneImage` on the model's machine: some run from the loaded state
+-- writes the byte to the port, and shows as one call.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.metal.specs.Executable use metal, sends_none
+from Rattle.metal.specs.Observe use call, trace_of
+from Rattle.metal_example.specs.Lemmas.OneImage use cfg, start
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Init use ◌#◌
+from X86.Config.Config use Config
+use X86.Exec.Interp
+from X86.Exec.Interp use Action
+from X86.Exec.Run use Interp-scheduleBy, Schedule
+from X86.Isa use x86Isa
+from X86.Machine.Label use Label, closed
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-outcome, Outcome
+from X86.Model use x86
+from X86.Proofs.Interp use interpreterExact
+use X86.Proofs.Unfold
+from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves, plainVendor
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+-- ## Running the interpreter, and keeping the labels
+
+mod _ {n : ℕ} (cfg : Config n) where
+  abbrev guard : Bool → Label n × X86Machine n → Option (Label n × X86Machine n)
+  guard true step = some step
+  guard false _ = none
+
+  abbrev pick : (taken rest : Option (Label n × X86Machine n)) → Option (Label n × X86Machine n)
+  pick (some step) _ = guard (closed sends_none step.0) step
+  pick none rest = rest
+
+  -- The first of these actions that the machine can take, if no device has a part in it.
+  abbrev first_step : List (Action n) → X86Machine n → Option (Label n × X86Machine n)
+  first_step [] _ = none
+  first_step (action ∷ rest) machine =
+      pick (Interp.next x86Isa cfg machine action) (first_step rest machine)
+
+  abbrev extend :
+      Option (Label n × X86Machine n)
+      → (continue : X86Machine n → List (Label n) × X86Machine n) → X86Machine n
+      → List (Label n) × X86Machine n
+  extend (some next) continue _ = (next.0 ∷ (continue next.1).0, (continue next.1).1)
+  extend none _ machine = ([], machine)
+
+  abbrev follow : Schedule n → (step fuel : ℕ) → X86Machine n → List (Label n) × X86Machine n
+  follow _ _ zero machine = ([], machine)
+  follow schedule step (suc fuel) machine =
+      extend (first_step (schedule step machine) machine) (follow schedule (step + 1) fuel) machine
+
+  abbrev Takes : X86Machine n → Label n × X86Machine n → Type 0
+  Takes machine next = metal cfg sends_none machine next.0 next.1
+
+  guard_sound : (allowed : Bool) (machine : X86Machine n) (step next : Label n × X86Machine n)
+      → closed sends_none step.0 ≡ allowed
+      → x86 cfg machine step.0 step.1
+      → guard allowed step ≡ some next
+      → Takes machine next
+  guard_sound true machine step next is_closed steps same =
+      subst (Takes machine) (some-injective step next same) (steps, is_closed)
+  guard_sound false machine step next is_closed steps same = absurd (cc same)
+
+  pick_sound :
+      (machine : X86Machine n) (taken rest : Option (Label n × X86Machine n))
+      (next : Label n × X86Machine n)
+      → ((step : Label n × X86Machine n) → taken ≡ some step → x86 cfg machine step.0 step.1)
+      → (rest ≡ some next → Takes machine next)
+      → pick taken rest ≡ some next
+      → Takes machine next
+  pick_sound machine (some step) rest next sound _ same =
+      guard_sound (closed sends_none step.0) machine step next refl (sound step refl) same
+  pick_sound machine none rest next _ later same = later same
+
+  first_sound : (actions : List (Action n)) (machine : X86Machine n) (next : Label n × X86Machine n)
+      → first_step actions machine ≡ some next
+      → Takes machine next
+  first_sound [] machine next same = absurd (cc same)
+  first_sound (action ∷ rest) machine next same =
+      pick_sound machine (Interp.next x86Isa cfg machine action) (first_step rest machine) next
+        (λ step taken. (interpreterExact n x86Isa cfg machine step.1 step.0).1 (action, taken))
+        (first_sound rest machine next) same
+
+  abbrev Runs : X86Machine n → List (Label n) × X86Machine n → Type 0
+  Runs machine end = Lts.Steps (metal cfg sends_none) machine end.0 end.1
+
+  extend_sound :
+      (taken : Option (Label n × X86Machine n))
+      (continue : X86Machine n → List (Label n) × X86Machine n) (machine : X86Machine n)
+      → ((next : Label n × X86Machine n) → taken ≡ some next → Takes machine next)
+      → ((later : X86Machine n) → Runs later (continue later))
+      → Runs machine (extend taken continue machine)
+  extend_sound (some next) continue machine sound rest =
+      Lts.Steps.cons (sound next refl) (rest next.1)
+  extend_sound none continue machine _ _ = Lts.Steps.nil
+
+  -- What the interpreter did is a run of the machine with no device.
+  follow_sound : (schedule : Schedule n) (step fuel : ℕ) (machine : X86Machine n)
+      → Runs machine (follow schedule step fuel machine)
+  follow_sound schedule step zero machine = Lts.Steps.nil
+  follow_sound schedule step (suc fuel) machine =
+      extend_sound (first_step (schedule step machine) machine) (follow schedule (step + 1) fuel)
+        machine (first_sound (schedule step machine) machine)
+        (follow_sound schedule (step + 1) fuel)
+
+-- The one processor runs, and answers nothing in an unusual way.
+abbrev schedule : Schedule 1
+schedule = Interp-scheduleBy cfg λ _. record { processor = 0; background = none; value = 0 }
+
+-- Thirty steps run both instructions.
+abbrev end : List (Label 1) × X86Machine 1
+end = follow cfg schedule 0 30 start
+
+-- The image writes `!` to port 0x3f8 and halts, on some run from the state that a loader left.
+pub writes_and_halts :
+    Lts.Steps (metal cfg sends_none) start end.0 end.1
+    × (trace_of end.0 ≡ call "port_out8" [ 0x3f8, 0x21 ] 0)
+    × (Machine-outcome end.1 ≡ Outcome.halted)
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves plainVendor
+writes_and_halts = (follow_sound cfg schedule 0 30 start, refl, refl)
+
+-- On that run the processor marked its tables: the low byte of the top entry was 0x03, and is 0x23
+-- at the end, with the flag for used set.
+pub marks_its_tables :
+    (Table.get start.mem.contents 0x20_0000 ≡ 0x03 # 8)
+    × (Table.get end.1.mem.contents 0x20_0000 ≡ 0x23 # 8)
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves plainVendor
+marks_its_tables = (refl, refl)

@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What can be seen of a program that runs on the processor itself, in MIR's terms.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Snapshot, Status, crashed, exited, overflowed, panicked, running
+from RattleDenotation.Platform use Event, SystemRequest, replied, requested
+from RattleIntegers.Integer use pos
+use X86.Base.Bits
+from X86.Base.Size use Size32Down
+use X86.Base.Table
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-outcome, Outcome
+from X86.Machine.Processor use ProcessorEvent
+from X86.Machine.Request use PlatformReq
+from X86.State.Regs use Gpr
+from X86.Std.Fin use Fin
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ## Ports
+
+abbrev pub out_name : Size32Down → String
+out_name Size32Down.b8 = "port_out8"
+out_name Size32Down.b16 = "port_out16"
+out_name Size32Down.b32 = "port_out32"
+
+abbrev pub in_name : Size32Down → String
+in_name Size32Down.b8 = "port_in8"
+in_name Size32Down.b16 = "port_in16"
+in_name Size32Down.b32 = "port_in32"
+
+abbrev pub call : (name : String) (arguments : List ℕ) (result : ℕ) → List Event
+call name arguments result =
+    let request : SystemRequest = record { name = name; arguments = arguments; sent = [] } in
+    [ requested 0 request,
+      replied 0 (record { request = request; received = []; result = pos result }) ]
+
+-- The machine answers a port in the step that asks, so a call shows with its reply. There is one
+-- thread. No other step shows.
+abbrev pub events_of : {n : ℕ} → Label n → List Event
+events_of (Label.processor _ (ProcessorEvent.platform (PlatformReq.portOut port value) _)) =
+    call (out_name port.width) [ Bits.toNat port.number, Bits.toNat value ] 0
+events_of (Label.processor _ (ProcessorEvent.platform (PlatformReq.portIn port) value)) =
+    call (in_name port.width) [ Bits.toNat port.number ] (Bits.toNat value)
+events_of _ = []
+
+-- Oldest first.
+abbrev pub trace_of : {n : ℕ} → List (Label n) → List Event
+trace_of [] = []
+trace_of (first ∷ rest) = events_of first ++ trace_of rest
+
+-- ## A snapshot
+
+-- Every end reaches the same halt, and two registers say which it was: `rax` is 0 after `main`
+-- returns or the program halts, with the status in `rdx`, 1 after a panic, and 2 when it ran out
+-- of stack. The start code doesn't set these yet, so the numbers are a placeholder. Any other
+-- value, a shutdown, or leaving what the model covers is a crash.
+abbrev pub status_of : Outcome → (rax rdx : ℕ) → Status
+status_of Outcome.running _ _ = running
+status_of Outcome.halted kind status =
+    cond (eqb kind 0) (exited status)
+      (cond (eqb kind 1) panicked (cond (eqb kind 2) overflowed crashed))
+status_of Outcome.shutdown _ _ = crashed
+status_of (Outcome.stuck _) _ _ = crashed
+
+-- The program asks for no pages or threads, so nothing is refused.
+abbrev pub observe : {n : ℕ} (boot : Fin n) → List (Label n) → X86Machine n → Snapshot
+observe boot labels machine = record {
+  status =
+      status_of (Machine-outcome machine)
+        (Bits.toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rax))
+        (Bits.toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rdx));
+  trace = trace_of labels;
+  ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+}

@@ -1,0 +1,160 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An image that starts with `mov [address], register`, for an aligned word of its own data: on
+-- every run from the state that its loader left, nothing shows until the next instruction begins,
+-- and the processor then sees the word where it was stored and all else as it was. The store may
+-- have reached memory by then or not.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal.specs.Executable use metal, sends_none
+from Rattle.metal.specs.Lemmas.Fetching use TreeLeadsTo
+from Rattle.metal.specs.Lemmas.Running use shown
+from Rattle.metal.specs.Lemmas.Starting use
+    Code, Data, Own, Past, code_is_own, data_is_own, first_instruction, is_at_code, low_code
+from Rattle.metal.specs.Lemmas.Stepping use Asks, Written, asks_of_tree
+from Rattle.metal.specs.Lemmas.WordStore use
+    mov_to_memory, not_empty, store_cycle, store_tree, word_of
+from Rattle.metal.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal.specs.Observe use trace_of
+from RattleDenotation.Platform use Event
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.User use IsFlat
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Instructions.Operands use offset_of
+from X86.Base.Address use Contents, Contents-write, PAddr
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Lts
+from X86.Base.Size use Size, bytes
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use List, [], eqFin, refl, some, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Isa use x86Isa
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-NotStuck
+from X86.Machine.Processor use EntryPoint, Processor
+from X86.Machine.Prog use Prog
+from X86.Proofs.Bytes use Loc-place_loc
+from X86.State.Regs use Gpr
+from X86.Std.Fin use Fin
+use X86.Std.List
+from X86.Std.List use length, range', ◌∈◌
+from X86.Syntax.Operand use Address
+from native.List use get_elem?
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use subst
+
+nothing_left : (trace : List Event) (left : List Written) → trace ++ shown left ≡ [] → trace ≡ []
+nothing_left [] _ _ = refl
+nothing_left (_ ∷ _) _ same = absurd (cc same)
+
+listed_first : (first count : ℕ) → 0 < count → first ∈ range' first count
+listed_first first zero nothing = elim nothing [ ]
+listed_first first (suc _) _ = ◌∈◌.head
+
+listed_last : (first count : ℕ) → 0 < count → first + (count - 1) ∈ range' first count
+listed_last first zero nothing = elim nothing [ ]
+listed_last first (suc zero) _ = subst (λ it. it ∈ range' first 1) omega ◌∈◌.head
+listed_last first (suc (suc count)) _ = ◌∈◌.tail (
+    subst (λ it. it ∈ range' (suc first) (suc count)) omega
+      (listed_last (suc first) (suc count) omega))
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (code : List Byte) (size : Size)
+    (address : Address) (register : Gpr)
+    (decodes : Decodes (cfg.cpu boot) code (mov_to_memory size address register))
+    (some_code : 1 ≤ image.code_end) (fits : length code ≤ image.code_end)
+    (starts_with : (index : ℕ) (byte : Byte)
+      → List.get? code index ≡ some byte
+      → get_elem? image.file index ≡ some byte)
+    (is_flat : IsFlat address.seg) where
+  abbrev first : Processor
+  first = Table.get start.processors boot
+
+  abbrev place_of : Bits 64 → ℕ
+  place_of next = toNat (offset_of address (after_fetch first.regs next))
+
+  mod _
+      (is_data : (next : Bits 64)
+        → toNat next ≡ toNat first.regs.rip + length code
+        → (place_of next % bytes size ≡ 0)
+          × ((place : PAddr)
+              → place ∈ range' (place_of next) (bytes size)
+              → Data cfg boot image launch start loaded code_fits place)) where
+    is_word : (next : Bits 64)
+        → toNat next ≡ toNat first.regs.rip + length code
+        → (place_of next % bytes size ≡ 0)
+          × (place_of next + bytes size ≤ 2 ^ 47)
+          × Own cfg boot image launch start loaded code_fits (place_of next)
+    is_word next ends =
+        let (is_aligned, all_data) = is_data next ends in
+        let own : (place : PAddr)
+            → place ∈ range' (place_of next) (bytes size)
+            → Own cfg boot image launch start loaded code_fits place =
+          λ place listed.
+            data_is_own cfg boot image launch start loaded code_fits place
+              (all_data place listed) in
+        let some_bytes = not_empty size in
+        let last_is_low = loaded.is_low _ (own _ (listed_last (place_of next) _ some_bytes)) in
+        (is_aligned, omega (some_bytes, last_is_low),
+          own _ (listed_first (place_of next) _ some_bytes))
+
+    cycle :
+        (next : Bits 64) × (toNat next ≡ toNat first.regs.rip + length code)
+        × TreeLeadsTo
+            (Code cfg boot image launch start loaded code_fits)
+            (Own cfg boot image launch start loaded code_fits)
+            start.mem.contents
+            (store_tree
+              (word_of size address register (after_fetch first.regs next))
+              (Prog.ret (after_fetch first.regs next)))
+            (x86Isa (cfg.cpu boot) first.regs EntryPoint.instruction)
+    cycle =
+        store_cycle (low_code cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
+          loaded.is_supervisor code size address register decodes
+          (is_at_code cfg boot image launch start loaded code_fits code some_code fits starts_with)
+          is_flat is_word
+
+    pub next_rip : Bits 64
+    next_rip = cycle.0
+
+    pub moves_on : toNat next_rip ≡ toNat first.regs.rip + length code
+    unfolding next_rip
+    moves_on = cycle.1
+
+    -- What the processor sees when the instruction is over.
+    unfoldable pub stores_it : Contents
+    stores_it =
+        Contents-write start.mem.contents
+          (word_of size address register (after_fetch first.regs next_rip))
+
+    pub asks :
+        Asks
+          (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (after_fetch first.regs next_rip)
+          stores_it start.mem.contents []
+          (x86Isa (cfg.cpu boot) first.regs EntryPoint.instruction)
+    unfolding next_rip stores_it
+    asks =
+        asks_of_tree
+          (Asks.stores
+            (λ place listed. (is_data cycle.0 cycle.1).1 place (
+              subst (λ all. place ∈ all) (Loc-place_loc (range' (place_of cycle.0) (bytes size)) _)
+                listed))
+            (Asks.returns refl))
+          cycle.2
+
+    pub first_store : {now : X86Machine n} {labels : List (Label n)}
+        → Lts.Steps (metal cfg sends_none) start labels now
+        → ((trace_of labels ≡ []) × Machine-NotStuck now)
+          ⊎ Past cfg boot image launch start loaded code_fits next_rip stores_it [] asks labels now
+    first_store steps =
+        elim (first_instruction cfg boot image launch start loaded code_fits next_rip stores_it []
+          asks steps) [
+            | inl stays ↦ inl (nothing_left _ stays.left stays.showed, stays.not_stuck)
+            | inr passes ↦ inr passes
+          ]

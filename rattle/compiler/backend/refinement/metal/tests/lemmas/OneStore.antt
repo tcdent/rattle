@@ -1,0 +1,76 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The memory of `WarmStart`, once the image has stored a byte on its stack. The stack is the
+-- image's own, but none of it is code. So what is fetched stays right, while the store waits and
+-- when it has reached memory.
+
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+from Rattle.metal.specs.Lemmas.Buffered use nothing_waits
+from Rattle.metal.specs.Lemmas.OwnCode use HasOwnCode, landing_keeps_code, store_keeps_code
+from Rattle.metal.specs.Loaded use IsOwn
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg, image, launch
+from Rattle.metal_example.specs.Lemmas.WarmStart use start, warm_is_loaded
+from X86.Base.Address use Bytes, Bytes-loc, PAddr
+from X86.Init use Fin, [], eqFin, true, ◌#◌, ◌∷◌
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, BufferEntry, MemEvent, Memory, StoreKind, eqAgent
+use X86.Proofs.Unfold
+from X86.Std.List use ◌∈◌
+from std.Logic use inl
+from std.Path use refl
+
+abbrev IsCode : PAddr → Type 0
+IsCode place = (0x1000 ≤ place) × (place < 0x1002)
+
+abbrev IsStack : PAddr → Type 0
+IsStack place = (0x2000 ≤ place) × (place < 0x3000)
+
+abbrev agent : Agent (Fin 1)
+agent = Agent.processor boot
+
+abbrev pushed : Bytes
+pushed = [ (0x2FFF, 7 # 8) ]
+
+abbrev waiting : Memory (Fin 1)
+waiting =
+    Memory.noteWrites (Memory.enqueue start.mem agent (BufferEntry.write StoreKind.plain pushed))
+      agent StoreKind.plain (Bytes-loc pushed)
+
+apart : (place : PAddr) → IsCode place → IsStack place → ⊥
+apart place code stack = absurd (omega (code.1, stack.0))
+
+code_is_own : (place : PAddr) → IsCode place → IsOwn image launch place
+unfolding X86.Proofs.Unfold.all
+code_is_own place code = inl (code.0, omega code.1)
+
+to_stack : (place : PAddr) → place ∈ Bytes-loc pushed → IsStack place
+unfolding Bytes-loc
+to_stack place ◌∈◌.head = (omega, omega)
+to_stack place (◌∈◌.tail later) = elim later [ ]
+
+at_first : HasOwnCode IsCode IsStack start.mem agent
+at_first = record {
+  buffered = nothing_waits (warm_is_loaded.starts_clean.nothing_buffered agent);
+  copies = λ copy listed byte inside is_code.
+      warm_is_loaded.starts_clean.copies_of_code copy listed byte inside
+        (code_is_own byte.0 is_code);
+}
+
+serves : Memory.Serve cfg.profile start.mem agent (MemEvent.store StoreKind.plain pushed) waiting
+serves = Memory.Serve.store StoreKind.plain pushed
+
+pub while_it_waits : HasOwnCode IsCode IsStack waiting agent
+while_it_waits = store_keeps_code IsCode IsStack at_first to_stack serves
+
+pub once_it_lands : {after : Memory (Fin 1)}
+    → Memory.Internal cfg.profile waiting agent after
+    → HasOwnCode IsCode IsStack after agent
+once_it_lands = landing_keeps_code IsCode IsStack apart while_it_waits
+
+-- It can land, so that isn't said of nothing.
+pub landed : Memory (Fin 1)
+landed = Memory.setBuffer (Memory.land waiting true pushed) agent []
+
+pub it_lands : Memory.Internal cfg.profile waiting agent landed
+unfolding X86.Proofs.Unfold.all landed
+it_lands = Memory.Internal.propagate [] (BufferEntry.write StoreKind.plain pushed) [] refl refl
