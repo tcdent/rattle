@@ -11,9 +11,11 @@ from Rattle.metal.specs.Lemmas.Fetching use IsCode, TreeLeadsTo
 from Rattle.metal.specs.Lemmas.Held use HeldAlike
 from Rattle.metal.specs.Lemmas.LongMode use is_long, is_paging
 from Rattle.metal.specs.Lemmas.Marks use marked_not_yet
+from Rattle.metal.specs.Lemmas.Parked use IsStopped, Walker
 from Rattle.metal.specs.Lemmas.PortWrite use out_cycle, out_tree
 from Rattle.metal.specs.Lemmas.Quiet use IsUndisturbed
-from Rattle.metal.specs.Lemmas.Running use IsStill, IsUnderWay, Stage, UnderWay, follows, shown
+from Rattle.metal.specs.Lemmas.Running use
+    IsStill, IsUnderWay, Others, Stage, UnderWay, follows, shown
 from Rattle.metal.specs.Lemmas.Stepping use
     Asks, IsCalm, Setting, Written, asks_of_tree, asks_out, out_write
 from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
@@ -21,6 +23,7 @@ from Rattle.metal.specs.Loaded use Image, IsLoaded, IsOwn, Launch, WalksTo
 from Rattle.metal.specs.Observe use call, trace_of
 from RattleDenotation.Platform use Event
 from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Words.Proofs.Equality use beq_of_eq
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte, toNat
@@ -28,8 +31,11 @@ use X86.Base.Lts
 use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config
-from X86.Init use List, [], refl, some, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Init use
+    Bool, List, [], eqFin, false, none, refl, some, true, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌, ◌==◌, ◌∷◌,
+    ◌≡◌
 from X86.Isa use x86Isa
+from X86.Machine.ApicRules use Timer-silent
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 use X86.Machine.Memory
@@ -37,9 +43,10 @@ from X86.Machine.Memory use Agent
 from X86.Machine.Outcome use Machine-NotStuck, Outcome, Processor-outcome
 from X86.Machine.Platform use Platform
 from X86.Machine.Processor use EntryPoint, Processor, Status
-from X86.Machine.Prog use Prog, Unmodelled
+from X86.Machine.Prog use Exit, Prog, Stop, Unmodelled
 use X86.Machine.Walk
 from X86.Machine.Walk use PhysFrame, Walk, WalkResult
+from X86.Proofs.Basics use by_cases, eq_of_beq
 from X86.State.Mode use Regs-paging
 from X86.State.Regs use Gpr, Regs
 use X86.Std.BitVec
@@ -55,13 +62,47 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 -- ## What the proof needs beside the loader's contract
 
+-- Another processor, which `IsLoaded.is_alone` says is stopped, stays so: interrupts are off, no
+-- interrupt that ignores that is waiting, nor a signal to start, and its timer will not ask for
+-- one. It still looks up addresses unasked and marks what it reads. So if its paging is on, its
+-- tables are those of long mode, in ordinary memory, and apart from the image's own bytes.
+pub record StaysStopped {n : ℕ} (cfg : Config n) (image : Image) (launch : Launch)
+    (contents : Contents) (which : Fin n) (processor : Processor) : Type 0 where
+  pub interrupts_are_off : processor.regs.systemFlags.ie ≡ false
+  pub none_is_forced : (processor.apic.nmiPending ≡ false) × (processor.apic.initPending ≡ false)
+  pub no_start_is_sent : processor.apic.sipiVector ≡ none
+  pub timer_is_silent : Timer-silent processor.apic.timer ≡ true
+  pub is_in_long_mode : processor.regs.cr0.pg ≡ true → processor.regs.efer.lma ≡ true
+  pub tables_in_memory :
+      processor.regs.cr0.pg ≡ true
+      → (address : Bits 64) (walk : Walk) (table : PhysFrame)
+      → WalksTo
+          (cfg.cpu which)
+          (Regs-paging processor.regs)
+          (Config.isRam cfg)
+          contents address walk
+      → walk.result ≡ WalkResult.table table
+      → (table.writeBack && Config.isRam cfg table.base) ≡ true
+  pub tables_apart :
+      processor.regs.cr0.pg ≡ true
+      → (place : PAddr) → IsOwn image launch place
+      → (address : Bits 64) (walk : Walk) (table : PhysFrame)
+      → WalksTo
+          (cfg.cpu which)
+          (Regs-paging processor.regs)
+          (Config.isRam cfg)
+          contents address walk
+      → walk.result ≡ WalkResult.table table
+      → (place < Walk.entryAddress walk table address)
+        ⊎ (Walk.entryAddress walk table address + 8 ≤ place)
+
+-- This is for `IsLoaded`.
 pub record AlsoLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (machine : X86Machine n) : Type 0 where
-  -- For now: the machine has one processor, so a theorem that has this is about no real server.
-  -- `IsLoaded.is_alone` replaces it, once that says that the others stay stopped, and their walkers
-  -- mark only their own tables, which `marks_still` in `Running.antt` allows already.
-  -- `machine_steps` there is where it is used.
-  pub only_boot : (i : Fin n) → i ≡ boot
+  pub others_stay_stopped : (other : Fin n)
+      → other ≢ boot
+      → StaysStopped cfg image launch machine.mem.contents other
+          (Table.get machine.processors other)
 
 -- ## What the theorem says of a run
 
@@ -123,6 +164,52 @@ waits_ready : (processor : Processor)
 unfolding Processor-outcome
 waits_ready processor ready = rw ready
 
+-- A processor that waits isn't stuck, and one that has stopped for good waits.
+no_reason : (test : Bool) (reason : Unmodelled)
+    → (if test then Outcome.running else Outcome.halted) ≢ Outcome.stuck reason
+no_reason true _ same = absurd (cc same)
+no_reason false _ same = absurd (cc same)
+
+not_halted : (test : Bool) → (if test then Outcome.running else Outcome.shutdown) ≢ Outcome.halted
+not_halted true same = absurd (cc same)
+not_halted false same = absurd (cc same)
+
+parked_not_stuck : (processor : Processor)
+    → IsStopped processor.status
+    → (reason : Unmodelled) → Processor-outcome processor ≢ Outcome.stuck reason
+unfolding Processor-outcome
+parked_not_stuck processor (IsStopped.halted same) reason stuck =
+    no_reason _ reason (rw same at stuck)
+parked_not_stuck processor (IsStopped.unstarted same) reason stuck =
+    no_reason _ reason (rw same at stuck)
+
+stopped_by : (processor : Processor) (status : Status)
+    → processor.status ≡ status
+    → Processor-outcome processor ≡ Outcome.halted
+    → IsStopped processor.status
+unfolding Processor-outcome
+stopped_by processor (Status.stopped Stop.halted) same _ = IsStopped.halted same
+stopped_by processor (Status.stopped Stop.waitForSipi) same _ = IsStopped.unstarted same
+stopped_by processor (Status.stopped Stop.shutdown) same halted =
+    absurd (not_halted _ (rw same at halted))
+stopped_by processor (Status.stopped (Stop.waiting _)) same halted = absurd (cc (rw same at halted))
+stopped_by processor Status.ready same halted = absurd (cc (rw same at halted))
+stopped_by processor (Status.running _ (Prog.ret _)) same halted = absurd (cc (rw same at halted))
+stopped_by processor (Status.running _ (Prog.ask _ _)) same halted = absurd (cc (rw same at halted))
+stopped_by processor (Status.running _ (Prog.exit (Exit.stuck _))) same halted =
+    absurd (cc (rw same at halted))
+stopped_by processor (Status.running _ (Prog.exit (Exit.raise _))) same halted =
+    absurd (cc (rw same at halted))
+stopped_by processor (Status.running _ (Prog.exit (Exit.stop _))) same halted =
+    absurd (cc (rw same at halted))
+stopped_by processor (Status.running _ (Prog.exit Exit.resume)) same halted =
+    absurd (cc (rw same at halted))
+
+stopped_of : (processor : Processor)
+    → Processor-outcome processor ≡ Outcome.halted
+    → IsStopped processor.status
+stopped_of processor = stopped_by processor processor.status refl
+
 never_stuck :
     {n : ℕ} {cfg : Config n} {boot : Fin n} {contents : Contents} {Own Entry : PAddr → Type 0}
     {apart : (place : PAddr)
@@ -130,9 +217,10 @@ never_stuck :
       → (start : PAddr) → Entry start
       → (place < start) ⊎ (start + 8 ≤ place)}
     {aligned : (start : PAddr) → Entry start → start % 8 ≡ 0} {one last : Regs}
-    {left : List Written} {processor : Processor} {memory : Memory.Memory (Fin n)}
-    {platform : Platform n}
-    → IsUnderWay cfg boot contents Own Entry apart aligned one last left processor memory platform
+    {left : List Written} {processor : Processor} {processors : Table.Table (Fin n) Processor}
+    {memory : Memory.Memory (Fin n)} {platform : Platform n}
+    → IsUnderWay cfg boot contents Own Entry apart aligned one last left processor processors memory
+        platform
     → (reason : Unmodelled) → Processor-outcome processor ≢ Outcome.stuck reason
 never_stuck {processor} way reason stuck = elim way.stage [
   | Stage.begins ready _ ↦ absurd (cc (waits_ready processor ready, stuck))
@@ -145,12 +233,23 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   abbrev first : Processor
   first = Table.get start.processors boot
 
-  -- An entry that a look-up in the loader's tables can read.
+  -- An entry that a look-up of some processor can read, in the tables that the loader left it.
   data IsEntry (place : PAddr) : Type 0 where
     read_by : {address : Bits 64} {walk : Walk} {table : PhysFrame}
         → WalksTo
             (cfg.cpu boot)
             (Regs-paging first.regs)
+            (Config.isRam cfg)
+            start.mem.contents address walk
+        → walk.result ≡ WalkResult.table table
+        → place ≡ Walk.entryAddress walk table address
+        → IsEntry place
+    read_by_other : (other : Fin n) {address : Bits 64} {walk : Walk} {table : PhysFrame}
+        → other ≢ boot
+        → (Table.get start.processors other).regs.cr0.pg ≡ true
+        → WalksTo
+            (cfg.cpu other)
+            (Regs-paging (Table.get start.processors other).regs)
             (Config.isRam cfg)
             start.mem.contents address walk
         → walk.result ≡ WalkResult.table table
@@ -164,6 +263,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   apart place is_own entry (IsEntry.read_by gives reached at) =
       subst (λ it. (place < it) ⊎ (it + 8 ≤ place)) (sym at)
         (loaded.tables_apart place is_own _ _ _ gives reached)
+  apart place is_own entry (IsEntry.read_by_other other differs is_on gives reached at) =
+      subst (λ it. (place < it) ⊎ (it + 8 ≤ place)) (sym at)
+        ((also.others_stay_stopped other differs).tables_apart is_on place is_own _ _ _ gives
+          reached)
 
   aligned : (entry : PAddr) → IsEntry entry → entry % 8 ≡ 0
   aligned entry (IsEntry.read_by {address} {walk} {table} gives reached at) =
@@ -171,6 +274,38 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       ∙ entry_aligned (cfg.cpu boot) (Regs-paging first.regs)
           (is_long first.regs loaded.is_supervisor.is_long_mode) (Config.isRam cfg)
           start.mem.contents address walk table gives reached
+  aligned entry
+        (IsEntry.read_by_other other {address} {walk} {table} differs is_on gives reached at) =
+      ap (λ it. it % 8) at
+      ∙ entry_aligned (cfg.cpu other) (Regs-paging (Table.get start.processors other).regs)
+          ((also.others_stay_stopped other differs).is_in_long_mode is_on) (Config.isRam cfg)
+          start.mem.contents address walk table gives reached
+
+  others :
+      Others cfg boot start.mem.contents (IsOwn image launch) IsEntry apart aligned start.processors
+  others other differs =
+      let stays = also.others_stay_stopped other differs in
+      let clean = loaded.starts_clean.processors other in
+      record {
+        stopped = stopped_of (Table.get start.processors other) (loaded.is_alone other differs);
+        undisturbed = record {
+          interrupts_are_off = stays.interrupts_are_off;
+          no_nmi = stays.none_is_forced.0;
+          no_init = stays.none_is_forced.1;
+          timer_is_silent = stays.timer_is_silent;
+          guest_timer_is_off = clean.virt.1;
+        };
+        not_started = stays.no_start_is_sent;
+        is_bare = clean.virt.0;
+        walker =
+            by_cases (Table.get start.processors other).regs.cr0.pg
+              (λ is_on.
+                Walker.long (stays.is_in_long_mode is_on) is_on (stays.tables_in_memory is_on)
+                  λ address walk table gives reached.
+                    IsEntry.read_by_other other differs is_on gives reached refl)
+              λ off. Walker.unpaged off;
+        holds_tables = λ walk listed. elim (subst (λ all. walk ∈ all) clean.tlb listed) [ ];
+      }
 
   setting :
       Setting
@@ -349,6 +484,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       still = still;
       regs = refl;
       stage = Stage.begins loaded.is_ready (asks_of_tree (asks_out regs_after) cycle.2);
+      others = others;
     }
 
     pub first_port_write : {now : X86Machine n} {labels : List (Label n)}
@@ -358,13 +494,21 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     unfolding regs_after
     first_port_write {now} steps =
         elim (follows cfg boot start.mem.contents (IsOwn image launch) IsEntry apart aligned
-          first.regs regs_after also.only_boot (leaves cycle.0) way steps) [
+          first.regs regs_after (leaves cycle.0) way steps) [
             | inl stays ↦ inl (record {
               showed = nothing_or_all _ stays.left stays.showed;
               not_stuck = λ i reason.
-                  subst
-                    (λ at. Processor-outcome (Table.get now.processors at) ≢ Outcome.stuck reason)
-                    (sym (also.only_boot i)) (never_stuck stays.under_way reason);
+                  by_cases (i == boot)
+                    (λ here.
+                      subst
+                        (λ at.
+                          Processor-outcome (Table.get now.processors at) ≢ Outcome.stuck reason)
+                        (sym (eq_of_beq i boot here)) (never_stuck stays.under_way reason))
+                    λ elsewhere.
+                      parked_not_stuck _
+                        (stays.under_way.others i
+                          λ same. absurd (cc (elsewhere, beq_of_eq i boot same))).stopped
+                        reason;
             })
             | inr passes ↦ inr (record {
               before = passes.before;

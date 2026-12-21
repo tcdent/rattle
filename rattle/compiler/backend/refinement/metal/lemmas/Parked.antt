@@ -1,0 +1,270 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A processor that is stopped and that nothing wakes. It still looks up addresses unasked, and may
+-- mark the entries that it reads, but it does nothing else that anyone can see.
+
+from Rattle.metal.specs.Lemmas.Held use Fills, HeldAlike, fill_alike
+from Rattle.metal.specs.Lemmas.Lists use mem_of_parts
+from Rattle.metal.specs.Lemmas.Marks use MarkedFrom
+from Rattle.metal.specs.Lemmas.Quiet use IsUndisturbed
+from Rattle.metal.specs.Lemmas.Settled use Shows
+from Rattle.metal.specs.Lemmas.Stepping use IsUnseen, Leaves, harmless_read
+from Rattle.metal.specs.Loaded use WalksTo
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use Bool, [], false, none, true, if◌then◌else◌, ◌&&◌
+from X86.Machine.Accept use Accept, Accepted, Regs-takesInterrupts
+from X86.Machine.Guest.Route use Regs-interruptFlag
+from X86.Machine.Memory use MemEvent
+use X86.Machine.Mmu
+from X86.Machine.Mmu use Mmu
+use X86.Machine.Processor
+from X86.Machine.Processor use
+    EntryPoint, Isa, Processor, ProcessorEvent, Status, Status-accepts, Stop-accepts
+from X86.Machine.Prog use Prog, Stop
+from X86.Machine.Step use Processor-Step
+use X86.Machine.Tlb
+from X86.Machine.Tlb use Tlb
+use X86.Machine.Walk
+from X86.Machine.Walk use PhysFrame, Walk, WalkResult
+from X86.Proofs.Bare use diverts_bare, interruptFlag_off, useLease_none
+from X86.State.Apic use Apic
+from X86.State.Mode use Regs-paging
+from X86.State.Paging use Paging
+from X86.State.Regs use Regs
+use X86.State.Virt
+from X86.Std.List use ◌∈◌
+from std.Bool use and-false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What keeps it stopped
+
+-- It waits for an interrupt, or for another processor to start it.
+pub data IsStopped : Status → Type 0 where
+  halted : {status : Status} → status ≡ Status.stopped Stop.halted → IsStopped status
+  unstarted : {status : Status} → status ≡ Status.stopped Stop.waitForSipi → IsStopped status
+
+-- What its own look-ups can read: nothing with paging off, and otherwise tables of long mode in
+-- ordinary memory, whose entries are among those that marks are made on.
+pub data Walker (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
+    (IsEntry : PAddr → Type 0) (registers : Paging) : Type 0 where
+  unpaged : registers.cr0.pg ≡ false → Walker cpu is_ram contents IsEntry registers
+  long :
+      registers.efer.lma ≡ true
+      → registers.cr0.pg ≡ true
+      → ((address : Bits 64) (walk : Walk) (table : PhysFrame)
+          → WalksTo cpu registers is_ram contents address walk
+          → walk.result ≡ WalkResult.table table
+          → (table.writeBack && is_ram table.base) ≡ true)
+      → ((address : Bits 64) (walk : Walk) (table : PhysFrame)
+          → WalksTo cpu registers is_ram contents address walk
+          → walk.result ≡ WalkResult.table table
+          → IsEntry (Walk.entryAddress walk table address))
+      → Walker cpu is_ram contents IsEntry registers
+
+pub record IsParked (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
+    (IsEntry : PAddr → Type 0) (processor : Processor) : Type 0 where
+  pub stopped : IsStopped processor.status
+  pub undisturbed : IsUndisturbed processor.regs processor.apic
+  pub not_started : processor.apic.sipiVector ≡ none
+  pub is_bare : processor.regs.virt ≡ Virt.initial
+  pub walker : Walker cpu is_ram contents IsEntry (Regs-paging processor.regs)
+  pub holds_tables : HeldAlike cpu (Regs-paging processor.regs) is_ram contents processor.tlb
+
+if_off : {A : Type 0} (test : Bool) (yes no : A) → test ≡ false → (if test then yes else no) ≡ no
+if_off false _ _ _ = refl
+if_off true _ _ on = absurd (cc on)
+
+-- ## Nothing wakes it
+
+mod _ {profile : Profile} {regs : Regs} {apic : Apic} (is_bare : regs.virt ≡ Virt.initial)
+    (quiet : IsUndisturbed regs apic) (not_started : apic.sipiVector ≡ none) where
+  flag_is_off : Regs-interruptFlag regs ≡ false
+  flag_is_off = interruptFlag_off regs is_bare ∙ quiet.interrupts_are_off
+
+  takes_no_interrupt : Regs-takesInterrupts regs apic ≡ true → ⊥
+  unfolding Regs-takesInterrupts
+  takes_no_interrupt taken = absurd (cc (rw flag_is_off at taken))
+
+  wakes_for_nothing : (stop : Stop) {event : Accepted} {after : Apic}
+      → (stop ≡ Stop.halted) ⊎ (stop ≡ Stop.waitForSipi)
+      → Accept profile regs apic event after
+      → Stop-accepts stop event ≡ true
+      → ⊥
+  unfolding Stop-accepts Virt.isBare Virt.initial
+  wakes_for_nothing _ _ (Accept.external _ taken _ _) _ = takes_no_interrupt taken
+  wakes_for_nothing _ _ (Accept.earlier _ _ _ taken _ _ _ _) _ = takes_no_interrupt taken
+  wakes_for_nothing _ _ (Accept.spurious taken _ _) _ = takes_no_interrupt taken
+  wakes_for_nothing _ _ (Accept.extInt _ taken _) _ = takes_no_interrupt taken
+  wakes_for_nothing _ _ (Accept.nmi _ pending) _ = absurd (cc (pending, quiet.no_nmi))
+  wakes_for_nothing _ which (Accept.user _ _) admitted = elim which [
+    | inl same ↦
+        let never : false ≡ true =
+          subst (λ it. Stop-accepts it Accepted.user ≡ true) same admitted in
+        absurd (cc never)
+    | inr same ↦
+        let never : false ≡ true =
+          subst (λ it. Stop-accepts it Accepted.user ≡ true) same admitted in
+        absurd (cc never)
+  ]
+  wakes_for_nothing _ _ (Accept.init _ pending) _ = absurd (cc (pending, quiet.no_init))
+  wakes_for_nothing _ _ (Accept.ignoredInit _ _ _ pending) _ = absurd (cc (pending, quiet.no_init))
+  wakes_for_nothing _ _ (Accept.sipi _ _ received _) _ = absurd (cc (received, not_started))
+  wakes_for_nothing _ _ (Accept.diverted which diverts) _ =
+      absurd (cc (diverts, diverts_bare regs (rw is_bare) apic which))
+
+-- ## Its steps
+
+-- What memory shows it, and that no signal arrives.
+abbrev pub IsServedAway : Contents → ProcessorEvent → Type 0
+IsServedAway now (ProcessorEvent.memory event) = Shows now event
+IsServedAway now (ProcessorEvent.speculative event) = Shows now event
+IsServedAway _ (ProcessorEvent.receive _) = ⊥
+IsServedAway _ _ = Unit
+
+mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
+    (contents now : Contents) (IsEntry : PAddr → Type 0)
+    (marked : MarkedFrom IsEntry contents now) where
+  abbrev Parked : Processor → Type 0
+  Parked = IsParked cpu is_ram contents IsEntry
+
+  leaves_of :
+      {registers : Paging} (is_long : registers.efer.lma ≡ true)
+      (is_paging : registers.cr0.pg ≡ true)
+      (in_memory : (address : Bits 64) (walk : Walk) (table : PhysFrame)
+        → WalksTo cpu registers is_ram contents address walk
+        → walk.result ≡ WalkResult.table table
+        → (table.writeBack && is_ram table.base) ≡ true)
+      (reads_entries : (address : Bits 64) (walk : Walk) (table : PhysFrame)
+        → WalksTo cpu registers is_ram contents address walk
+        → walk.result ≡ WalkResult.table table
+        → IsEntry (Walk.entryAddress walk table address))
+      {event : MemEvent}
+      → Fills cpu registers is_long is_paging is_ram contents IsEntry now marked in_memory
+          reads_entries event
+      → Leaves IsEntry now event
+  leaves_of _ _ _ _ {event} (Fills.reads is_read) = Leaves.all (harmless_read event is_read)
+  leaves_of _ _ _ _ (Fills.marks start old new is_entry read same) =
+      Leaves.marks start old new is_entry read same
+
+  mod _ {processor : Processor} (parked : Parked processor) where
+    with_cache : (mmu : Mmu)
+        → HeldAlike cpu (Regs-paging processor.regs) is_ram contents mmu.tlb
+        → Parked (record processor { mmu = mmu })
+    with_cache mmu held = record {
+      stopped = parked.stopped;
+      undisturbed = parked.undisturbed;
+      not_started = parked.not_started;
+      is_bare = parked.is_bare;
+      walker = parked.walker;
+      holds_tables = held;
+    }
+
+    outside_guest : (Regs-paging processor.regs).inGuest ≡ false
+    unfolding Virt.inGuest Virt.initial
+    outside_guest = rw parked.is_bare
+
+    no_leases : Processor.leases processor ≡ []
+    unfolding Processor.leases Virt.inGuest Virt.isBare Virt.initial
+    no_leases = elim parked.stopped [
+      | IsStopped.halted same ↦ rw (same, parked.is_bare, and-false)
+      | IsStopped.unstarted same ↦ rw (same, parked.is_bare, and-false)
+    ]
+
+    not_ready : processor.status ≡ Status.ready → ⊥
+    not_ready ready = elim parked.stopped [
+      | IsStopped.halted same ↦ absurd (cc (same, ready))
+      | IsStopped.unstarted same ↦ absurd (cc (same, ready))
+    ]
+
+    reads_nothing : {cached : Tlb} {address : Bits 64} {walk : Walk}
+        → (Regs-paging processor.regs).cr0.pg ≡ false
+        → walk ∈ Tlb.lookup cached (Regs-paging processor.regs) address
+        → ⊥
+    unfolding Tlb.lookup
+    reads_nothing {walk} off found =
+        let in_none : walk ∈ [] = subst (λ all. walk ∈ all) (if_off _ _ _ off) found in
+        elim in_none [ ]
+
+    unpaged_fill : {event : MemEvent} {cached after : Tlb}
+        → (Regs-paging processor.regs).cr0.pg ≡ false
+        → Tlb.Fill profile cpu (Regs-paging processor.regs) cached event after
+        → ⊥
+    unpaged_fill off (Tlb.Fill.extend _ _ _ _ found _ _) = reads_nothing off found
+    unpaged_fill off (Tlb.Fill.setAccessed _ _ _ _ found _ _ _ _) = reads_nothing off found
+    unpaged_fill off (Tlb.Fill.failEarly _ _ _ _ _ found _ _) = reads_nothing off found
+
+    walks_on : {event : MemEvent} {after : Mmu}
+        → Mmu.Fill profile cpu (Regs-paging processor.regs) processor.mmu event after
+        → Shows now event
+        → HeldAlike cpu (Regs-paging processor.regs) is_ram contents after.tlb
+          × Leaves IsEntry now event
+    walks_on (Mmu.Fill.guest _ inside) _ = absurd (cc (inside, outside_guest))
+    walks_on (Mmu.Fill.host {t = after} fill _) shows = elim parked.walker [
+      | Walker.unpaged off ↦ absurd (unpaged_fill off fill)
+      | Walker.long is_long is_paging in_memory reads_entries ↦
+          let (held, fills) =
+            fill_alike cpu (Regs-paging processor.regs) is_long is_paging is_ram contents IsEntry
+              now marked in_memory reads_entries parked.holds_tables fill shows in
+          (held, leaves_of is_long is_paging in_memory reads_entries fills)
+    ]
+
+    not_running :
+        {entry : EntryPoint} {rest : Prog Regs} → processor.status ≡ Status.running entry rest → ⊥
+    not_running running = elim parked.stopped [
+      | IsStopped.halted same ↦ absurd (cc (same, running))
+      | IsStopped.unstarted same ↦ absurd (cc (same, running))
+    ]
+
+    not_waiting : {masked : Bool} → processor.status ≡ Status.stopped (Stop.waiting masked) → ⊥
+    not_waiting waiting = elim parked.stopped [
+      | IsStopped.halted same ↦ absurd (cc (same, waiting))
+      | IsStopped.unstarted same ↦ absurd (cc (same, waiting))
+    ]
+
+    forgets : {after : Mmu}
+        → Mmu.Evict processor.mmu after
+        → HeldAlike cpu (Regs-paging processor.regs) is_ram contents after.tlb
+    forgets (Mmu.Evict.host first rest walk split) other listed =
+        parked.holds_tables other
+          (subst (λ all. other ∈ all) (sym split) (mem_of_parts first listed))
+    forgets (Mmu.Evict.linear _ _) other listed = parked.holds_tables other listed
+    forgets (Mmu.Evict.nested _ _) other listed = parked.holds_tables other listed
+
+    -- Whatever step it takes, it stays as it is, and at most marks an entry.
+    pub parked_steps : {event : ProcessorEvent} {after : Processor}
+        → Processor-Step isa profile cpu is_ram processor event after
+        → IsServedAway now event
+        → Parked after × IsUnseen IsEntry now event
+    unfolding Status-accepts
+    parked_steps (Processor-Step.start ready) _ = absurd (not_ready ready)
+    parked_steps (Processor-Step.answer asking _) _ = absurd (not_running asking)
+    parked_steps (Processor-Step.answerEarly asking _ _) _ = absurd (not_running asking)
+    parked_steps (Processor-Step.commit finished) _ = absurd (not_running finished)
+    parked_steps (Processor-Step.stop stopping) _ = absurd (not_running stopping)
+    parked_steps (Processor-Step.resume resuming) _ = absurd (not_running resuming)
+    parked_steps (Processor-Step.wake waiting) _ = absurd (not_waiting waiting)
+    parked_steps (Processor-Step.raise raised) _ = absurd (not_running raised)
+    parked_steps (Processor-Step.interrupt {e = event} admitted accepted) _ = elim parked.stopped [
+      | IsStopped.halted same ↦ absurd (
+          wakes_for_nothing parked.is_bare parked.undisturbed parked.not_started Stop.halted
+            (inl refl) accepted
+            (subst (λ status. Status-accepts status event ≡ true) same admitted))
+      | IsStopped.unstarted same ↦ absurd (
+          wakes_for_nothing parked.is_bare parked.undisturbed parked.not_started Stop.waitForSipi
+            (inr refl) accepted
+            (subst (λ status. Status-accepts status event ≡ true) same admitted))
+    ]
+    parked_steps Processor-Step.receive served = absurd served
+    parked_steps (Processor-Step.lose _ _) served = absurd served
+    parked_steps (Processor-Step.walk fill) served =
+        let (held, leaves) = walks_on fill served in (with_cache _ held, leaves)
+    parked_steps (Processor-Step.setDirty asking _ _) _ = absurd (not_running asking)
+    parked_steps (Processor-Step.readAhead _ asking _) _ = absurd (not_running asking)
+    parked_steps (Processor-Step.evict evicted) _ = (with_cache _ (forgets evicted), tt)
+    parked_steps (Processor-Step.prefetch _ _) _ = (parked, Leaves.all tt)
+    parked_steps (Processor-Step.lease {e = event} used) _ =
+        absurd (cc (used, useLease_none processor no_leases event))
