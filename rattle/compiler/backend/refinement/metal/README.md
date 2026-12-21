@@ -8,7 +8,7 @@ Every fair run of the image corresponds to a fair run of its MIR. A read or a wr
 
 The image also runs nothing but its own code, and never writes any of it (`KeepsCode`). On Linux the file shows that, since its segments say what can't be written. A flat image has no segments, and a loader maps all of it to be written, so here it is a part of what is proved of each run. `Image.code_end` says where the code ends. The first page, whose jump is the first instruction to run, and the constants lie before that.
 
-It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says.
+It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says. No static of it may be aligned to more than 4,096, since a loader promises no more of the image's address.
 
 ## Limits
 
@@ -16,7 +16,7 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 - **One processor runs the image.** The loader has to leave each other one halted, with interrupts off and no NMI waiting, or waiting for a startup signal, as after an INIT that it has taken. No INIT or startup signal may be waiting for it, its timer has to be silent, and its stores have to have landed. One that waits in MWAIT isn't covered, since the model lets such a wait end at any time. So a loader that finds processors waiting that way has to stop them first, as with an INIT. A stopped processor whose paging is on may still mark the entries of its own page tables.
 - **No device sends an interrupt, and none is not maskable.** A program that takes interrupts needs more than these statements have.
 - **How a run ended is read from two registers** that the start code doesn't set yet.
-- **The loader's input is passed in two registers** that the start code doesn't read yet.
+- **The loader's input is passed in two registers** that the start code doesn't read yet. It will copy the input into the image, so that a program doesn't depend on its loader's memory.
 - **Memory is given once, at launch.** What the loader calls usable is what the program's verdict says that it may claim. Memory that the loader keeps for a while, such as what firmware's page tables take, can't be added later: MIR has no operation for that which a program could name.
 
 ## What is assumed
