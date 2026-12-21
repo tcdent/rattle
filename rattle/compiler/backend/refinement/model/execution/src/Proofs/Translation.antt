@@ -14,8 +14,8 @@ from RattleX86Execution.Proofs.Sharing use
     Becomes_refl, Finds-parAll_pair, Finds-ret, Finds-shows, SharedWp-Finds, SharedWp-if,
     SharedWp_either_way
 from RattleX86Execution.Sharing use Finds, FromNowOn, Rely, asks, pages
-from RattleX86Execution.Trees use Allows
-from RattleX86Execution.User use user_access
+from RattleX86Execution.Trees use Allows, is_user
+from RattleX86Execution.User use program_access
 from RattleX86Words.Proofs.Addresses use canonical_of_low
 from RattleX86Words.Proofs.Words use toNat-add-ofNat_of_lt
 from X86.Base.Address use Contents, Loc
@@ -25,17 +25,24 @@ use X86.Machine.Prog
 from X86.Machine.Prog use Prog
 from X86.Machine.Request use Req
 from X86.Sem.Physical use locate, locateInPage, locateLines, retried, translate
-from X86.State.Translation use Access-isShadow, Access-isUser, AccessKind, Translation
+from X86.State.Translation use Access-isShadow, Access-isUser, AccessKind, Privilege, Translation
 from X86.Std.BitVec use add
 from std.List use append-nil
 
+pub is_user_program_access : (privilege : Privilege) (kind : AccessKind)
+    → Access-isUser (program_access privilege kind) ≡ is_user privilege
+unfolding Access-isUser
+is_user_program_access Privilege.user _ = refl
+is_user_program_access (Privilege.supervisor _) _ = refl
+is_user_program_access Privilege.implicit _ = refl
+
 pub Allows-translate : (env : Environment) (kind : AccessKind) (linear : Bits 64)
     → permits kind (env.permissions (toNat linear)) ≡ true
-    → Allows env.space (Req.translate linear (user_access kind))
+    → Allows env.space (Req.translate linear (program_access env.space.privilege kind))
 unfolding Access-isUser Access-isShadow
 Allows-translate env kind linear permitted =
     let in_user_space = env.in_user_space _ (can_read_of_permits kind _ permitted) in
-    (refl, grind_qf only permitted,
+    (is_user_program_access env.space.privilege kind, grind_qf only permitted,
       env.translatable linear kind (canonical_of_low linear (omega in_user_space.1) env.start)
         permitted)
 
@@ -53,7 +60,9 @@ mod _ {env : Environment} {rely : Rely} {now : Contents}
     (can_page : FromNowOn rely now (CanPage env)) {kind : AccessKind} where
   pub Finds-translate : (linear : Bits 64)
       → permits kind (env.permissions (toNat linear)) ≡ true
-      → Finds env rely now (translate linear (user_access kind)) (◌≡ place_of env (toNat linear))
+      → Finds env rely now
+          (translate linear (program_access env.space.privilege kind))
+          (◌≡ place_of env (toNat linear))
   unfolding translate Prog.request
   Finds-translate linear permitted = rw wrap-b64 (
       SharedWp-Finds {Fact = IsRightTranslation (place_of env (toNat linear)) _ env.MayPage}
@@ -72,7 +81,7 @@ mod _ {env : Environment} {rely : Rely} {now : Contents}
       → Permits env kind address size
       → 0 < size × address % 4096 + size ≤ 4096
       → Finds env rely now
-          (locateInPage linear size (user_access kind))
+          (locateInPage linear size (program_access env.space.privilege kind))
           (◌≡ places_of env address size)
   unfolding locateInPage
   Finds-locateInPage {address} {size} linear is_at permitted (not_empty, in_page) =
@@ -93,7 +102,7 @@ mod _ {env : Environment} {rely : Rely} {now : Contents}
       finds_before :
           0 < cut × address % 4096 + cut ≤ 4096
           → Finds env rely now
-              (locateInPage linear cut (user_access kind))
+              (locateInPage linear cut (program_access env.space.privilege kind))
               (◌≡ places_of env address cut)
       finds_before =
           Finds-locateInPage linear is_at (Permits_part permitted address cut omega omega)
@@ -101,7 +110,10 @@ mod _ {env : Environment} {rely : Rely} {now : Contents}
       finds_after :
           (address + cut) % 4096 + (size - cut) ≤ 4096
           → Finds env rely now
-              (locateInPage (add linear (ofNat 64 cut)) (size - cut) (user_access kind))
+              (locateInPage
+                (add linear (ofNat 64 cut))
+                (size - cut)
+                (program_access env.space.privilege kind))
               (◌≡ places_of env (address + cut) (size - cut))
       finds_after in_page =
           Finds-locateInPage _ (toNat-add_of_Permits linear is_at permitted cut inside)
@@ -110,7 +122,7 @@ mod _ {env : Environment} {rely : Rely} {now : Contents}
     Finds-locateLines :
         address % 4096 + size ≤ 4096
         → Finds env rely now
-            (locateLines linear size (user_access kind))
+            (locateLines linear size (program_access env.space.privilege kind))
             (◌≡ places_of env address size)
     unfolding locateLines
     Finds-locateLines in_page =
@@ -127,7 +139,9 @@ mod _ {env : Environment} {rely : Rely} {now : Contents}
 
     pub Finds-locate :
         size ≤ 4096
-        → Finds env rely now (locate linear size (user_access kind)) (◌≡ places_of env address size)
+        → Finds env rely now
+            (locate linear size (program_access env.space.privilege kind))
+            (◌≡ places_of env address size)
     unfolding locate
     Finds-locate fits_page =
         let cut = min size (4096 - toNat linear % 4096) in
