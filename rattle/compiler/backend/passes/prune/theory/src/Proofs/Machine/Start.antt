@@ -4,10 +4,11 @@
 -- Both programs start alike, unless the old one is at fault.
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
-from RattleBehavior.Behavior use all_statics, as_loaded
+from RattleBehavior.Behavior use all_statics, all_usable, as_loaded
 from RattleBehavior.Budget use RuntimeConfig
 from RattleDenotation.Context use Context
 from RattleDenotation.Operations use Invocation, call
+from RattleLanguage.Target use Target
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use bind
@@ -20,9 +21,9 @@ from RattleLists.Elements use front_or_back, is_below, or_is, still_at
 from RattleMachine.History use empty_history
 from RattleMachine.Machine use Starts, State, faulted, halted, start
 from RattleMachine.Statics use
-    Placement, add_statics, initial_memory, position_of, value_of_constant
+    Placement, add_statics, initial_memory, initial_statics, position_of, value_of_constant
 from RattleMachine.Thread use new_thread
-from RattleMemory.Memory use Block, Memory
+from RattleMemory.Memory use Block, Memory, is_usable, set_aside
 from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌
 from RattleMirOptimizer.Inlined use plain_callee
 from RattleMirOptimizer.Proofs.Lists use found_below, in_either
@@ -350,8 +351,8 @@ mod _ (scene : Scene) where
 
     pub begins :
         Begins Done
-          (initial_memory (holding news (target scene)) placement)
-          (initial_memory (holding olds scene.source) elsewhere)
+          (initial_statics (holding news (target scene)) placement)
+          (initial_statics (holding olds scene.source) elsewhere)
     begins =
         let live = new_are_live vacates shown_are_live in
         rw (new_adds nothing nothing news [] (λ _ _ _ _ _. refl) live,
@@ -405,6 +406,13 @@ mod _ (scene : Scene) where
                   let (hole, _, is_hole, found, takes) =
                     is_taken scene placement it id _ address is below then has in
                   (hole, is_hole, rw (is_now hole, or_is new hole nowhere found) takes);
+              apart = λ other block _ found is_usable_one _.
+                  absurd (
+                    false≢true (
+                      sym
+                          (found_holds (λ (b : Block). is_usable b.kind ≡ false) found
+                            (every_at new other it.plain))
+                      ∙ is_usable_one));
             };
       }
 
@@ -447,6 +455,14 @@ mod _ (base : Scene) (result : Concrete) (config : RuntimeConfig) where
     abbrev scene : Scene
     scene = with_attic base attic
 
+    -- A launch on Linux names no usable memory, so a first memory is its statics.
+    without_usable : (inputs : Option Inputs) (target : Target) (statics : Result Memory)
+        → (statics >>= set_aside target (all_usable inputs)) ≡ statics
+    without_usable (some _) _ (done _) = refl
+    without_usable none _ (done _) = refl
+    without_usable _ _ undefined = refl
+    without_usable _ _ impossible = refl
+
     by_memory : (new was : Result Memory)
         → first ≡ new
         → other ≡ was
@@ -478,5 +494,9 @@ mod _ (base : Scene) (result : Concrete) (config : RuntimeConfig) where
       → Starts (as_loaded config (target base)) main state
       → Started state ⊎ Starts (as_loaded config base.source) main (halted faulted [])
   starts_too state (placement, starts) =
-      by_memory state placement _ _ refl refl
-        (begins (scene state placement) config.inputs placement) starts
+      let new = (as_loaded config (target base)).declarations.target in
+      let was = (as_loaded config base.source).declarations.target in
+      by_memory state placement _ _ (without_usable state placement config.inputs new _)
+        (without_usable state placement config.inputs was _)
+        (begins (scene state placement) config.inputs placement)
+        (ap (start main) (sym (without_usable state placement config.inputs new _)) ∙ starts)
