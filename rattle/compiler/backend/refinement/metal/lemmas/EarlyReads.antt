@@ -5,32 +5,32 @@
 -- it read of the image are those of memory.
 
 from Prim.Native.Nat use suc, zero, ℕ
-from Rattle.metal.specs.Lemmas.Lists use first_or_later
+from Rattle.metal.specs.Lemmas.Lists use first_or_later, mem_of_mapped
 from Rattle.metal.specs.Lemmas.OwnCode use AgreesOnOwn, values_of
 from X86.Base.Address use ByteUpdate, Bytes, Bytes-loc, Contents, Loc, PAddr
 from X86.Base.Bits use Bits, Byte
 use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
 from X86.Init use
-    Bool, List, Option, [], eqBits, eqBool, eqList, eqNat, false, none, some, true, ◌&&◌, ◌++◌,
-    ◌==◌, ◌∷◌, if◌then◌else◌
+    Bool, List, Option, [], eqBits, eqBool, eqList, eqNat, false, none, some, true, if◌then◌else◌,
+    ◌&&◌, ◌++◌, ◌==◌, ◌∷◌
 from X86.Machine.Memory use MemEvent
+from X86.Machine.Mmu use Mmu
 from X86.Machine.PageEntry use PageEntry
 use X86.Machine.ReadAhead
 from X86.Machine.ReadAhead use EarlyRead, ReadAhead
-from X86.Machine.Request use Req, Req-Ans
+from X86.Machine.Request use Req
 from X86.Proofs.Basics use
     and_right, by_cases, eq_of_beq, filter_nil, map_congr_left, map_mem, mem_of_filter, mem_of_take
-from X86.Config.Config use CpuModel
-from X86.Config.Profile use Profile
-from X86.Machine.Mmu use Mmu
 from X86.State.Paging use Paging
 from X86.State.Translation use Access
 use X86.Std.List
 from X86.Std.List use ◌∈◌
 use X86.Std.Option
 from std.List use map-map, reverse-reverse, reverse_aux
-from std.Option use some-injective
 from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Lists
@@ -45,16 +45,6 @@ mem_of_joined (_ ∷ first) rest (◌∈◌.tail later) = elim (mem_of_joined fi
   | inr after ↦ inr after
 ]
 
-mem_of_mapped : {A B : Type 0} (change : A → B) (items : List A) {found : B}
-    → found ∈ List.map change items
-    → (item : A) × (item ∈ items) × (found ≡ change item)
-mem_of_mapped change [] listed = elim listed [ ]
-mem_of_mapped change (first ∷ rest) listed = elim (first_or_later listed) [
-  | inl same ↦ (first, ◌∈◌.head, same)
-  | inr later ↦
-      let (item, among, same) = mem_of_mapped change rest later in (item, ◌∈◌.tail among, same)
-]
-
 mem_of_drop : {A : Type 0} {item : A} (count : ℕ) (items : List A)
     → item ∈ List.drop count items
     → item ∈ items
@@ -62,9 +52,8 @@ mem_of_drop zero items listed = listed
 mem_of_drop (suc count) [] listed = listed
 mem_of_drop (suc count) (_ ∷ items) listed = ◌∈◌.tail (mem_of_drop count items listed)
 
-mem_of_first : {A : Type 0} {item : A} (items : List A)
-    → List.get? items 0 ≡ some item
-    → item ∈ items
+mem_of_first :
+    {A : Type 0} {item : A} (items : List A) → List.get? items 0 ≡ some item → item ∈ items
 mem_of_first [] same = absurd (cc same)
 mem_of_first {item} (first ∷ rest) same =
     subst (λ it. item ∈ it ∷ rest) (sym (some-injective first item same)) ◌∈◌.head
@@ -79,14 +68,13 @@ mem_of_reversed : {A : Type 0} {item : A} (items rest : List A)
     → item ∈ reverse_aux items rest
     → (item ∈ items) ⊎ (item ∈ rest)
 mem_of_reversed [] rest listed = inr listed
-mem_of_reversed (first ∷ items) rest listed =
-    elim (mem_of_reversed items (first ∷ rest) listed) [
-      | inl among ↦ inl (◌∈◌.tail among)
-      | inr after ↦ elim (first_or_later after) [
-        | inl same ↦ inl (subst (λ it. it ∈ first ∷ items) (sym same) ◌∈◌.head)
-        | inr later ↦ inr later
-      ]
-    ]
+mem_of_reversed (first ∷ items) rest listed = elim (mem_of_reversed items (first ∷ rest) listed) [
+  | inl among ↦ inl (◌∈◌.tail among)
+  | inr after ↦ elim (first_or_later after) [
+    | inl same ↦ inl (subst (λ it. it ∈ first ∷ items) (sym same) ◌∈◌.head)
+    | inr later ↦ inr later
+  ]
+]
 
 reversed_listed : {A : Type 0} (items rest : List A) (item : A)
     → (item ∈ items) ⊎ (item ∈ rest)
@@ -107,9 +95,7 @@ reversed_listed (first ∷ items) rest item (inr listed) =
 mod _ (IsOwn : PAddr → Type 0) where
   pub record IsTrusty (contents : Contents) (ahead : ReadAhead) : Type 0 where
     -- What was read of the image is what memory holds.
-    pub reads : (early : EarlyRead)
-        → early ∈ ahead.reads
-        → AgreesOnOwn IsOwn contents early.bytes
+    pub reads : (early : EarlyRead) → early ∈ ahead.reads → AgreesOnOwn IsOwn contents early.bytes
     -- No mark was set in a byte of the image.
     pub marked : (update : ByteUpdate) → update ∈ ahead.marked → IsOwn update.addr → ⊥
 
@@ -136,8 +122,11 @@ mod _ (IsOwn : PAddr → Type 0) where
     }
 
     pub trusty_note : (event : MemEvent)
-        → ((changes : List ByteUpdate) → event ≡ MemEvent.walkUpdate changes
-          → (update : ByteUpdate) → update ∈ changes → IsOwn update.addr → ⊥)
+        → ((changes : List ByteUpdate)
+            → event ≡ MemEvent.walkUpdate changes
+            → (update : ByteUpdate) → update ∈ changes
+            → IsOwn update.addr
+            → ⊥)
         → IsTrusty contents (ReadAhead.note ahead event)
     unfolding ReadAhead.note
     trusty_note (MemEvent.walkUpdate changes) apart = record {
@@ -152,8 +141,7 @@ mod _ (IsOwn : PAddr → Type 0) where
     -- Bytes of the image go in as they were read: no mark is taken back out of them.
     unmarked : (bytes : Bytes) (missed : ℕ)
         → AgreesOnOwn IsOwn contents bytes
-        → AgreesOnOwn IsOwn contents
-            (ReadAhead.Bytes-unmark bytes (List.take missed ahead.marked))
+        → AgreesOnOwn IsOwn contents (ReadAhead.Bytes-unmark bytes (List.take missed ahead.marked))
     unfolding ReadAhead.Bytes-unmark
     unmarked bytes missed agrees byte inside is_own =
         let marks = List.take missed ahead.marked in
@@ -161,15 +149,16 @@ mod _ (IsOwn : PAddr → Type 0) where
         let same_place : byte.0 ≡ was.0 = ap (λ it. it.0) same in
         let own_was = subst IsOwn same_place is_own in
         let none_here : List.filter (λ mark. mark.addr == was.0) marks ≡ [] =
-          filter_nil (λ mark. mark.addr == was.0) marks λ mark listed.
-            by_cases (mark.addr == was.0)
-              (λ here.
-                absurd (trusty.marked mark (mem_of_take missed ahead.marked listed)
-                  (subst IsOwn (sym (eq_of_beq mark.addr was.0 here)) own_was)))
-              λ other. other in
+          filter_nil (λ mark. mark.addr == was.0) marks
+            λ mark listed.
+              by_cases (mark.addr == was.0)
+                (λ here. absurd (
+                  trusty.marked mark (mem_of_take missed ahead.marked listed)
+                    (subst IsOwn (sym (eq_of_beq mark.addr was.0 here)) own_was)))
+                λ other. other in
         ap (λ it. it.1) same
         ∙ ap (λ left. List.foldl (λ b mark. if b == mark.new then mark.old else b) was.1 left)
-          none_here
+            none_here
         ∙ agrees was among own_was
         ∙ ap (Table.get contents) (sym same_place)
 
@@ -198,14 +187,13 @@ mod _ (IsOwn : PAddr → Type 0) where
         → List.reverse (List.map (λ byte. byte.1) bytes) ≡ List.map (Table.get contents) places
     unfolding Bytes-loc
     reversed_values bytes places agrees are_own at_places =
-        let own : (byte : PAddr × Byte) → byte ∈ bytes → IsOwn byte.0 =
-          λ byte listed.
-            let among : byte.0 ∈ List.reverse places =
-              subst (λ all. byte.0 ∈ all) at_places (map_mem (λ it. it.0) listed) in
-            elim (mem_of_reversed places [] among) [
-              | inl inside ↦ are_own byte.0 inside
-              | inr none_left ↦ elim none_left [ ]
-            ] in
+        let own : (byte : PAddr × Byte) → byte ∈ bytes → IsOwn byte.0 = λ byte listed.
+          let among : byte.0 ∈ List.reverse places =
+            subst (λ all. byte.0 ∈ all) at_places (map_mem (λ it. it.0) listed) in
+          elim (mem_of_reversed places [] among) [
+            | inl inside ↦ are_own byte.0 inside
+            | inr none_left ↦ elim none_left [ ]
+          ] in
         let values : List.map (λ byte. byte.1) bytes
             ≡ List.map (Table.get contents) (List.reverse places) =
           map_congr_left _ (λ byte. Table.get contents byte.0) bytes
@@ -222,19 +210,21 @@ mod _ (IsOwn : PAddr → Type 0) where
         → ReadAhead.answer ahead (Req.fetch places) ≡ some (bytes, event)
         → bytes ≡ some (List.map (Table.get contents) places)
     unfolding ReadAhead.answer ReadAhead.oldest
-    answers_right places {bytes} {event} are_own answered = go (List.get? ahead.reads 0) refl answered
+    answers_right places {bytes} {event} are_own answered =
+        go (List.get? ahead.reads 0) refl answered
       where
         serves : EarlyRead → Bool
         serves early =
-            ReadAhead.changed ahead && early.claimed && early.code == true
+            ReadAhead.changed ahead
+            && early.claimed
+            && early.code == true
             && Bytes-loc early.bytes == List.reverse places
 
         values : EarlyRead → List Byte
         values early = List.map (λ byte. byte.1) early.bytes
 
         given : List Byte → Option (List Byte) × MemEvent
-        given found =
-            (some (List.reverse found), MemEvent.fetch places (some (List.reverse found)))
+        given found = (some (List.reverse found), MemEvent.fetch places (some (List.reverse found)))
 
         go : (found : Option EarlyRead)
             → List.get? ahead.reads 0 ≡ found
@@ -250,33 +240,35 @@ mod _ (IsOwn : PAddr → Type 0) where
                 let at_places : Bytes-loc early.bytes ≡ List.reverse places =
                   eq_of_beq _ _ (and_right _ _ served) in
                 sym (ap (λ it. it.0) answer)
-                ∙ ap some (reversed_values early.bytes places
-                  (trusty.reads early (mem_of_first ahead.reads is_first)) are_own at_places))
+                ∙ ap some (
+                    reversed_values early.bytes places
+                      (trusty.reads early (mem_of_first ahead.reads is_first)) are_own at_places))
               λ refused. absurd (cc (rw refused at same))
 
   -- ## Steps that read ahead
 
-  trusty_see : (contents : Contents) (place : PAddr) (value : PageEntry)
-      (found : Option ReadAhead)
+  trusty_see : (contents : Contents) (place : PAddr) (value : PageEntry) (found : Option ReadAhead)
       → Trusts contents found
       → IsTrusty contents (ReadAhead.see place value found)
   unfolding ReadAhead.see
-  trusty_see contents place value none _ =
-      record { reads = λ _ listed. elim listed [ ]; marked = λ _ listed. elim listed [ ] }
+  trusty_see contents place value none _ = record {
+    reads = λ _ listed. elim listed [ ];
+    marked = λ _ listed. elim listed [ ];
+  }
   trusty_see contents place value (some ahead) trusty =
       by_cases (ahead.entry == place)
         (λ here. rw here (record { reads = trusty.reads; marked = trusty.marked }))
-        λ other. rw other (record {
-          reads = λ _ listed. elim listed [ ];
-          marked = λ _ listed. elim listed [ ];
-        })
+        λ other.
+          rw other
+            (record { reads = λ _ listed. elim listed [ ]; marked = λ _ listed. elim listed [ ] })
 
-  pub trusty_translate : (contents : Contents) (found : Option ReadAhead) (registers : Paging)
-      (marks : Bool) (address : Bits 64) (access : Access)
+  pub trusty_translate :
+      (contents : Contents) (found : Option ReadAhead) (registers : Paging) (marks : Bool)
+      (address : Bits 64) (access : Access)
       → Trusts contents found
-      → Trusts contents
-          (Option.bind found λ ahead.
-            ReadAhead.after ahead registers marks (Req.translate address access))
+      → Trusts contents (
+          Option.bind found
+            λ ahead. ReadAhead.after ahead registers marks (Req.translate address access))
   unfolding ReadAhead.after ReadAhead.EarlyRead-claim
   trusty_translate _ none _ _ _ _ _ = tt
   trusty_translate _ (some ahead) _ true _ _ _ = tt
@@ -290,9 +282,7 @@ mod _ (IsOwn : PAddr → Type 0) where
   -- What memory shows of the bytes that a step reads ahead: those of the image are right. A mark
   -- is on none of them.
   pub record ShowsAhead (contents : Contents) (event : MemEvent) : Type 0 where
-    pub loads : (bytes : Bytes)
-        → event ≡ MemEvent.load bytes
-        → AgreesOnOwn IsOwn contents bytes
+    pub loads : (bytes : Bytes) → event ≡ MemEvent.load bytes → AgreesOnOwn IsOwn contents bytes
     pub fetches : (bytes : Bytes)
         → event ≡ MemEvent.fetch (Bytes-loc bytes) (some (values_of bytes))
         → AgreesOnOwn IsOwn contents bytes
@@ -311,12 +301,11 @@ mod _ (IsOwn : PAddr → Type 0) where
       shows.fetches (List.reverse bytes) refl byte (reversed_listed bytes [] byte (inl listed))
 
   mod _ (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool) (registers : Paging)
-      (is_bare : registers.inGuest ≡ false) (address : Bits 64) (access : Access)
-      (cached : Mmu) (contents : Contents) where
-    pub trusty_step : {found : Option ReadAhead} {event : MemEvent} {after : Mmu}
-        {ahead : ReadAhead}
-        → ReadAhead.Step profile cpu is_ram registers address access cached found event after
-            ahead
+      (is_bare : registers.inGuest ≡ false) (address : Bits 64) (access : Access) (cached : Mmu)
+      (contents : Contents) where
+    pub trusty_step :
+        {found : Option ReadAhead} {event : MemEvent} {after : Mmu} {ahead : ReadAhead}
+        → ReadAhead.Step profile cpu is_ram registers address access cached found event after ahead
         → Trusts contents found
         → ShowsAhead contents event
         → IsTrusty contents ahead
@@ -326,7 +315,6 @@ mod _ (IsOwn : PAddr → Type 0) where
         trusty_note (subst (Trusts contents) watching trusts) event shows.marks
     trusty_step (ReadAhead.Step.dirty ahead event _ watching _) trusts shows =
         trusty_note (subst (Trusts contents) watching trusts) event shows.marks
-    trusty_step (ReadAhead.Step.read ahead _ _ place values missed code watching _ _) trusts
-          shows =
+    trusty_step (ReadAhead.Step.read ahead _ _ place values missed code watching _ _) trusts shows =
         trusty_push (subst (Trusts contents) watching trusts) _ missed
           (shown_ahead (ReadAhead.Bytes-from place values) code shows)

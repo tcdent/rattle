@@ -3,39 +3,25 @@
 -- Memory as a processor sees it while it has stored nothing: its buffer is empty, and each byte of
 -- code that it copied early is the byte that memory holds. Then a look-up and a fetch read memory.
 
-from Prim.Native.Nat use ℕ
-from Rattle.metal.specs.Lemmas.Lists use first_or_later
 from Rattle.metal.specs.Lemmas.Walks use long_level
-from X86.Base.Address use
-    ByteUpdate, Bytes, Contents, Contents-holds, Contents-read, Loc, Loc-place, PAddr, oldBytes
-from X86.Base.Bits use Bits, Byte
-use X86.Base.Table
-from X86.Config.Profile use Profile
-from X86.Init use
-    Bool, DecidableEq, List, Option, [], mulNat, refl, some, subNat, true, ◌-◌, ◌∷◌, ◌≡◌
-use X86.Machine.Memory
-from X86.Machine.Memory use Agent, Fence, MemEvent, Memory, Prefetched, Prefetched-bytes, eqAgent
+from X86.Base.Address use Contents, Contents-holds, Contents-read, Loc-place, PAddr, oldBytes
+from X86.Base.Bits use Bits
+from X86.Init use Bool, mulNat, refl, subNat, true, ◌≡◌
+from X86.Machine.Memory use Fence, MemEvent, eqAgent
 use X86.Machine.PageEntry
 from X86.Machine.PageEntry use PageEntry, PageLevel, PageLevel-entryBytes, PageLevel-is32
 use X86.Machine.Walk
 from X86.Machine.Walk use PhysFrame, Walk
-from X86.Proofs.Basics use get_set_same
-from X86.Proofs.Bytes use
-    Contents-holds_place, Current, Kept, Unqueued, codeView_free, empty_drained, fetch_fresh,
-    seenBy_drained
+from X86.Proofs.Bytes use Contents-holds_place
 use X86.Std.List
-from X86.Std.List use ◌∈◌
-from std.Logic use inl, inr
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- ## What an event shows
 
--- The bytes that the page walker read, or found where it set a flag, are those of memory. So are
--- those of a fetch.
+-- The bytes that the page walker read, or found where it set a flag, are those of memory.
 abbrev pub Shows : Contents → MemEvent → Type 0
 Shows contents (MemEvent.walkRead _ bytes) = Contents-holds contents bytes ≡ true
 Shows contents (MemEvent.walkUpdate changes) = Contents-holds contents (oldBytes changes) ≡ true
-Shows contents (MemEvent.fetch places bytes) = bytes ≡ some (List.map (Table.get contents) places)
 Shows _ _ = Unit
 
 pub entry_bytes : (is_wide : Bool) (level : PageLevel)
@@ -89,28 +75,7 @@ whole_entry _ PageLevel.paePdpt _ is_long = absurd (cc is_long)
 whole_entry _ PageLevel.pt32 _ is_long = absurd (cc is_long)
 whole_entry _ PageLevel.pd32 _ is_long = absurd (cc is_long)
 
--- ## A settled memory
-
--- Each of these bytes is the one that memory holds there.
-abbrev pub Agrees : Contents → Bytes → Type 0
-Agrees contents bytes = (byte : PAddr × Byte) → byte ∈ bytes → byte.1 ≡ Table.get contents byte.0
-
-agrees_first : (contents : Contents) (first : PAddr × Byte) (rest : Bytes)
-    → first.1 ≡ Table.get contents first.0
-    → Agrees contents rest
-    → Agrees contents (first ∷ rest)
-agrees_first contents first rest here later byte listed = elim (first_or_later listed) [
-  | inl same ↦ subst (λ it. it.1 ≡ Table.get contents it.0) (sym same) here
-  | inr after ↦ later byte after
-]
-
-agrees_mapped : (contents seen : Contents) (place : ℕ → PAddr) (steps : List ℕ)
-    → seen ≡ contents
-    → Agrees contents (List.map (λ step. (place step, Table.get seen (place step))) steps)
-agrees_mapped contents seen place [] same byte listed = elim listed [ ]
-agrees_mapped contents seen place (step ∷ steps) same byte listed =
-    agrees_first contents _ _ (ap (λ it. Table.get it (place step)) same)
-      (agrees_mapped contents seen place steps same) byte listed
+-- ## What an event leaves alone
 
 -- The page walker read an entry, and set no flag.
 abbrev pub IsWalkRead : MemEvent → Type 0
@@ -125,141 +90,3 @@ IsHarmless (MemEvent.fetch _ _) = Unit
 IsHarmless (MemEvent.prefetch _) = Unit
 IsHarmless (MemEvent.fence Fence.drain) = Unit
 IsHarmless _ = ⊥
-
-mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ where
-  pub record IsSettled (memory : Memory π) (agent : Agent π) : Type 0 where
-    pub nothing_buffered : Table.get memory.buffer agent ≡ []
-    pub copies : (copy : Prefetched)
-        → copy ∈ Table.get memory.prefetched agent
-        → Agrees memory.contents (Prefetched-bytes copy)
-
-  mod _ {memory : Memory π} {agent : Agent π} (settled : IsSettled memory agent) where
-    pub sees_memory : Memory.view memory agent ≡ memory.contents
-    sees_memory = seenBy_drained memory agent (empty_drained memory agent settled.nothing_buffered)
-
-    pub walk_read_keeps : {profile : Profile} {event : MemEvent} {after : Memory π}
-        → Memory.Serve profile memory agent event after
-        → IsWalkRead event
-        → after ≡ memory
-    walk_read_keeps (Memory.Serve.walkRead _ _) _ = refl
-    walk_read_keeps (Memory.Serve.walkReadPastBuffer _ _ _) _ = refl
-    walk_read_keeps _ is_read = absurd is_read
-
-    with_copies : (kept : List Prefetched)
-        → ((copy : Prefetched) → copy ∈ kept → Agrees memory.contents (Prefetched-bytes copy))
-        → IsSettled (Memory.setPrefetched memory agent kept) agent
-    unfolding Memory.setPrefetched
-    with_copies kept current = record {
-      nothing_buffered = settled.nothing_buffered;
-      copies = λ copy listed.
-          current copy
-            (subst (λ all. copy ∈ all) (get_set_same memory.prefetched agent kept) listed);
-    }
-
-    unqueued : (place : PAddr) → Unqueued memory agent place
-    unqueued _ entry listed _ =
-        elim (subst (λ all. entry ∈ all) settled.nothing_buffered listed) [ ]
-
-    -- Dropping copies changes nothing else.
-    kept_settled : {after : Memory π}
-        → Kept memory agent after
-        → IsSettled after agent
-          × (after.contents ≡ memory.contents)
-          × (after.buffer ≡ memory.buffer)
-    unfolding Memory.setPrefetched
-    kept_settled (kept, among, same) =
-        subst
-          (λ it. IsSettled it agent × (it.contents ≡ memory.contents) × (it.buffer ≡ memory.buffer))
-          (sym same)
-          (with_copies kept λ copy listed. settled.copies copy (among copy listed), refl, refl)
-
-    pub fetch_reads :
-        {profile : Profile} {places : Loc} {bytes : Option (List Byte)} {after : Memory π}
-        → Memory.Serve profile memory agent (MemEvent.fetch places bytes) after
-        → (bytes ≡ some (List.map (Table.get memory.contents) places))
-          × IsSettled after agent
-          × (after.contents ≡ memory.contents)
-          × (after.buffer ≡ memory.buffer)
-    fetch_reads {places} served =
-        let current : Current memory agent places = λ copy listed byte inside _.
-          settled.copies copy listed byte inside
-          ∙ sym (ap (λ seen. Table.get seen byte.0) sees_memory) in
-        let (reads, kept) = fetch_fresh memory agent served current λ place _. unqueued place in
-        (reads ∙ ap (λ seen. some (List.map (Table.get seen) places)) sees_memory,
-          (kept_settled kept).0, (kept_settled kept).1, (kept_settled kept).2)
-
-    pub prefetch_settled :
-        (place : PAddr) → IsSettled (Memory.addPrefetched memory agent place) agent
-    unfolding Memory.addPrefetched Prefetched-bytes
-    prefetch_settled place =
-        let unread = codeView_free memory agent place (unqueued place) in
-        let first = unread ∙ ap (λ seen. Table.get seen place) sees_memory in
-        with_copies _ λ copy listed. elim (first_or_later listed) [
-          | inl same ↦
-              subst (λ it. Agrees memory.contents (Prefetched-bytes it)) (sym same)
-                (agrees_first memory.contents _ _ first
-                  (agrees_mapped memory.contents _ (λ step. place - 1 - step) _ sees_memory))
-          | inr later ↦ settled.copies copy later
-        ]
-
-    walk_shows : {profile : Profile} {event : MemEvent} {after : Memory π}
-        → Memory.Serve profile memory agent event after
-        → IsWalkRead event
-        → Shows memory.contents event
-    walk_shows (Memory.Serve.walkRead bytes current) _ = rw sees_memory at current
-    walk_shows (Memory.Serve.walkReadPastBuffer bytes _ current) _ = current
-    walk_shows _ is_read = absurd is_read
-
-    mark_shows : {profile : Profile} {changes : List ByteUpdate} {after : Memory π}
-        → Memory.Serve profile memory agent (MemEvent.walkUpdate changes) after
-        → Shows memory.contents (MemEvent.walkUpdate changes)
-    mark_shows (Memory.Serve.walkUpdate _ _ current) = current
-
-    pub shows : {profile : Profile} (event : MemEvent) {after : Memory π}
-        → Memory.Serve profile memory agent event after
-        → Shows memory.contents event
-    shows (MemEvent.walkRead _ _) served = walk_shows served tt
-    shows (MemEvent.walkUpdate _) served = mark_shows served
-    shows (MemEvent.fetch _ _) served = (fetch_reads served).0
-    shows (MemEvent.load _) _ = tt
-    shows (MemEvent.store _ _) _ = tt
-    shows (MemEvent.rmw _ _) _ = tt
-    shows (MemEvent.fence _) _ = tt
-    shows (MemEvent.prefetch _) _ = tt
-
-    abbrev Stays : Memory π → Type 0
-    Stays after =
-        IsSettled after agent × (after.contents ≡ memory.contents) × (after.buffer ≡ memory.buffer)
-
-    stays_same : {after : Memory π} → after ≡ memory → Stays after
-    stays_same same = subst Stays (sym same) (settled, refl, refl)
-
-    load_same : {profile : Profile} {bytes : Bytes} {after : Memory π}
-        → Memory.Serve profile memory agent (MemEvent.load bytes) after
-        → after ≡ memory
-    load_same (Memory.Serve.load _ _ _) = refl
-
-    drain_same : {profile : Profile} {after : Memory π}
-        → Memory.Serve profile memory agent (MemEvent.fence Fence.drain) after
-        → after ≡ memory
-    drain_same (Memory.Serve.drain _) = refl
-
-    prefetch_stays : {profile : Profile} {place : PAddr} {after : Memory π}
-        → Memory.Serve profile memory agent (MemEvent.prefetch place) after
-        → Stays after
-    unfolding Memory.addPrefetched Memory.setPrefetched
-    prefetch_stays (Memory.Serve.prefetch place) = (prefetch_settled place, refl, refl)
-
-    pub stays_settled : {profile : Profile} (event : MemEvent) {after : Memory π}
-        → Memory.Serve profile memory agent event after
-        → IsHarmless event
-        → IsSettled after agent
-          × (after.contents ≡ memory.contents)
-          × (after.buffer ≡ memory.buffer)
-    stays_settled (MemEvent.walkRead _ _) served _ = stays_same (walk_read_keeps served tt)
-    stays_settled (MemEvent.load _) served _ = stays_same (load_same served)
-    stays_settled (MemEvent.fence Fence.drain) served _ = stays_same (drain_same served)
-    stays_settled (MemEvent.prefetch _) served _ = prefetch_stays served
-    stays_settled (MemEvent.fetch _ _) served _ =
-        ((fetch_reads served).1, (fetch_reads served).2, (fetch_reads served).3)
-    stays_settled _ _ harmless = absurd harmless

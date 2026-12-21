@@ -3,26 +3,32 @@
 -- A machine with one processor and no device runs one instruction: whatever the order of its
 -- steps, only the instruction's port writes show, in their order.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.metal.specs.Executable use metal, sends_none
+from Rattle.metal.specs.Lemmas.Flags use SameButFlags
+from Rattle.metal.specs.Lemmas.Marks use MarkedFrom, entry_at, mark_keeps
+from Rattle.metal.specs.Lemmas.OwnCode use
+    AgreesOnOwn, HasOwnCode, fetches_own, fetches_some, harmless_keeps_code, loads_right,
+    mark_keeps_code, walker_sees
 from Rattle.metal.specs.Lemmas.Quiet use pulse_is_silent
-from Rattle.metal.specs.Lemmas.Settled use IsHarmless, IsSettled, Shows, shows, stays_settled
 from Rattle.metal.specs.Lemmas.Stepping use
-    Asks, IsCalm, IsServed, IsUnseen, Proceeds, Written, from_ready, from_running
+    Asks, IsCalm, IsServed, IsUnseen, Leaves, Proceeds, Shown, Written, from_ready, from_running
 from Rattle.metal.specs.Observe use call, events_of, out_name, trace_of
 from RattleDenotation.Platform use Event
-from X86.Base.Address use Contents, PAddr
+from X86.Base.Address use ByteUpdate, Bytes, Contents, Loc-change, PAddr, newBytes
 use X86.Base.Bits
 use X86.Base.Lts
 use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config
-from X86.Init use List, [], eqFin, refl, some, true, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Config.Profile use Profile
+from X86.Init use List, [], eqFin, false, refl, some, true, ◌++◌, ◌∷◌, ◌≡◌
 from X86.Isa use x86Isa
 from X86.Machine.Label use Label, closed
 from X86.Machine.Machine use X86Machine
 use X86.Machine.Memory
 from X86.Machine.Memory use Agent, MemEvent, Memory, eqAgent, x86Memory
+from X86.Machine.PageEntry use PageEntry
 use X86.Machine.Platform
 use X86.Machine.Processor
 from X86.Machine.Processor use
@@ -31,7 +37,8 @@ from X86.Machine.Prog use Prog
 from X86.Machine.Request use PlatformReq, Port, Port-Value
 from X86.Machine.Step use Machine-Serve, Machine-Step, Platform-Serve, Processor-Step
 from X86.Machine.Timers use Machine-timerStep
-from X86.Proofs.Basics use get_set_same
+from X86.Proofs.Basics use get_set_same, map_congr_left
+from X86.Proofs.Bytes use land_buffer, land_contents
 from X86.State.Apic use TimerKind
 from X86.State.Regs use Regs
 from X86.Std.Fin use Fin
@@ -49,8 +56,9 @@ shown (written ∷ rest) =
     call (out_name written.0.width) [ Bits.toNat written.0.number, Bits.toNat written.1 ] 0
     ++ shown rest
 
-unseen_shows_nothing : {n : ℕ} (i : Fin n) (event : ProcessorEvent)
-    → IsUnseen event
+unseen_shows_nothing :
+    {n : ℕ} {IsEntry : PAddr → Type 0} {now : Contents} (i : Fin n) (event : ProcessorEvent)
+    → IsUnseen IsEntry now event
     → events_of (Label.processor i event) ≡ []
 unseen_shows_nothing i (ProcessorEvent.platform _ _) unseen = absurd unseen
 unseen_shows_nothing i ProcessorEvent.tau _ = refl
@@ -65,11 +73,18 @@ unseen_shows_nothing i ProcessorEvent.evict _ = refl
 
 -- ## The machine around the processor
 
-mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
-  -- Nothing is buffered, no early copy of code is out of date, and nothing is on its way.
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) (IsOwn IsEntry : PAddr → Type 0)
+    (apart : (place : PAddr)
+      → IsOwn place
+      → (start : PAddr) → IsEntry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → IsEntry start → start % 8 ≡ 0) where
+  -- Memory is as the loader left it but for the flags of table entries, the processor's copies of
+  -- the image's code are right, and nothing is buffered or on its way. It doesn't matter who set
+  -- a flag.
   pub record IsStill (memory : Memory (Fin n)) (platform : Platform.Platform n) : Type 0 where
-    pub settled : IsSettled memory (Agent.processor boot)
-    pub holds : memory.contents ≡ contents
+    pub code : HasOwnCode IsOwn memory (Agent.processor boot)
+    pub marked : MarkedFrom IsEntry contents memory.contents
     pub drained : (agent : Agent (Fin n)) → Table.get memory.buffer agent ≡ []
     pub no_signal : platform.inFlight ≡ []
     pub no_shootdown : platform.shootdowns ≡ []
@@ -82,15 +97,56 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
     no_signals {first = []} split none_left = absurd (cc (split, none_left))
     no_signals {first = _ ∷ _} split none_left = absurd (cc (split, none_left))
 
+    abbrev Served : ProcessorEvent → Type 0
+    Served = IsServed IsOwn contents machine.mem.contents
+
+    abbrev Unseen : ProcessorEvent → Type 0
+    Unseen = IsUnseen IsEntry machine.mem.contents
+
+    -- The image's bytes are as the loader left them.
+    own_same : (place : PAddr)
+        → IsOwn place
+        → Table.get machine.mem.contents place ≡ Table.get contents place
+    own_same place is_own = still.marked.rest place (apart place is_own)
+
+    as_loaded : {bytes : Bytes}
+        → AgreesOnOwn IsOwn machine.mem.contents bytes
+        → AgreesOnOwn IsOwn contents bytes
+    as_loaded agrees byte listed is_own = agrees byte listed is_own ∙ own_same byte.0 is_own
+
+    memory_shows : {seen : MemEvent} {after : Memory (Fin n)}
+        → Memory.Serve cfg.profile machine.mem (Agent.processor boot) seen after
+        → Shown IsOwn contents machine.mem.contents seen
+    memory_shows {seen} {after} serve =
+        let by : (other : MemEvent)
+            → seen ≡ other
+            → Memory.Serve cfg.profile machine.mem (Agent.processor boot) other after =
+          λ other same.
+            subst (λ it. Memory.Serve cfg.profile machine.mem (Agent.processor boot) it after) same
+              serve in
+        record {
+          walks = walker_sees IsOwn still.code seen serve;
+          loads = λ bytes same. as_loaded (loads_right IsOwn still.code bytes (by _ same));
+          fetches =
+              λ bytes same. as_loaded (fetches_some IsOwn still.code (by _ same) bytes refl refl);
+          fetches_own = λ places found same are_own.
+              fetches_own IsOwn still.code (by _ same) are_own
+              ∙ ap some (
+                  map_congr_left (Table.get machine.mem.contents) (Table.get contents) places
+                    λ place listed. own_same place (are_own place listed));
+        }
+
     of_access : (event : ProcessorEvent) (seen : MemEvent)
         → ProcessorEvent-access event ≡ some seen
-        → Shows contents seen
-        → IsServed contents event
+        → Shown IsOwn contents machine.mem.contents seen
+        → Served event
     unfolding ProcessorEvent-access
     of_access (ProcessorEvent.memory event) seen same shows_it =
-        subst (Shows contents) (sym (some-injective event seen same)) shows_it
+        subst (Shown IsOwn contents machine.mem.contents) (sym (some-injective event seen same))
+          shows_it
     of_access (ProcessorEvent.speculative event) seen same shows_it =
-        subst (Shows contents) (sym (some-injective event seen same)) shows_it
+        subst (Shown IsOwn contents machine.mem.contents) (sym (some-injective event seen same))
+          shows_it
     of_access (ProcessorEvent.receive _) _ same _ = absurd (cc same)
     of_access ProcessorEvent.tau _ _ _ = tt
     of_access (ProcessorEvent.platform _ _) _ _ _ = tt
@@ -100,8 +156,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
     of_access (ProcessorEvent.early _) _ _ _ = tt
     of_access ProcessorEvent.evict _ _ _ = tt
 
-    of_local :
-        (event : ProcessorEvent) → ProcessorEvent-isLocal event ≡ true → IsServed contents event
+    of_local : (event : ProcessorEvent) → ProcessorEvent-isLocal event ≡ true → Served event
     unfolding ProcessorEvent-isLocal
     of_local (ProcessorEvent.memory _) is_local = absurd (cc is_local)
     of_local (ProcessorEvent.speculative _) is_local = absurd (cc is_local)
@@ -116,47 +171,87 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
 
     pub served : {event : ProcessorEvent} {after : X86Machine n}
         → Machine-Serve cfg (x86Memory cfg.profile) machine boot event after
-        → IsServed contents event
+        → Served event
     served (Machine-Serve.alone {e = event} is_local) = of_local event is_local
     served (Machine-Serve.memory {e = event} {x = seen} access serve) =
-        of_access event seen access
-          (subst (λ held. Shows held seen) still.holds (shows still.settled seen serve))
+        of_access event seen access (memory_shows serve)
     served (Machine-Serve.platform _) = tt
     served (Machine-Serve.receive _ _ sent _) = absurd (no_signals sent still.no_signal)
 
-    harmless_access : (event : ProcessorEvent) (seen : MemEvent)
+    leaves_access : (event : ProcessorEvent) (seen : MemEvent)
         → ProcessorEvent-access event ≡ some seen
-        → IsUnseen event
-        → IsHarmless seen
+        → Unseen event
+        → Leaves IsEntry machine.mem.contents seen
     unfolding ProcessorEvent-access
-    harmless_access (ProcessorEvent.memory event) seen same unseen =
-        subst IsHarmless (some-injective event seen same) unseen
-    harmless_access (ProcessorEvent.speculative event) seen same unseen =
-        subst IsHarmless (some-injective event seen same) unseen
-    harmless_access (ProcessorEvent.receive _) _ same _ = absurd (cc same)
-    harmless_access ProcessorEvent.tau _ same _ = absurd (cc same)
-    harmless_access (ProcessorEvent.platform _ _) _ same _ = absurd (cc same)
-    harmless_access (ProcessorEvent.commit _ _) _ same _ = absurd (cc same)
-    harmless_access (ProcessorEvent.raise _) _ same _ = absurd (cc same)
-    harmless_access (ProcessorEvent.interrupt _) _ same _ = absurd (cc same)
-    harmless_access (ProcessorEvent.early _) _ same _ = absurd (cc same)
-    harmless_access ProcessorEvent.evict _ same _ = absurd (cc same)
+    leaves_access (ProcessorEvent.memory event) seen same unseen =
+        subst (Leaves IsEntry machine.mem.contents) (some-injective event seen same) unseen
+    leaves_access (ProcessorEvent.speculative event) seen same unseen =
+        subst (Leaves IsEntry machine.mem.contents) (some-injective event seen same) unseen
+    leaves_access (ProcessorEvent.receive _) _ same _ = absurd (cc same)
+    leaves_access ProcessorEvent.tau _ same _ = absurd (cc same)
+    leaves_access (ProcessorEvent.platform _ _) _ same _ = absurd (cc same)
+    leaves_access (ProcessorEvent.commit _ _) _ same _ = absurd (cc same)
+    leaves_access (ProcessorEvent.raise _) _ same _ = absurd (cc same)
+    leaves_access (ProcessorEvent.interrupt _) _ same _ = absurd (cc same)
+    leaves_access (ProcessorEvent.early _) _ same _ = absurd (cc same)
+    leaves_access ProcessorEvent.evict _ same _ = absurd (cc same)
 
-    pub unseen_is_still : {event : ProcessorEvent} {after : X86Machine n}
-        → Machine-Serve cfg (x86Memory cfg.profile) machine boot event after
-        → IsUnseen event
-        → IsStill after.mem after.platform
-    unseen_is_still (Machine-Serve.alone _) _ = still
-    unseen_is_still (Machine-Serve.memory {e = event} {x = seen} access serve) unseen =
-        let (settled, holds, buffer) =
-          stays_settled still.settled seen serve (harmless_access event seen access unseen) in
+    lands :
+        {profile : Profile} {agent : Agent (Fin n)} {changes : List ByteUpdate}
+        {after : Memory (Fin n)}
+        → Memory.Serve profile machine.mem agent (MemEvent.walkUpdate changes) after
+        → after ≡ Memory.land machine.mem false (newBytes changes)
+    lands (Memory.Serve.walkUpdate _ _ _) = refl
+
+    -- A mark on an entry, by any processor.
+    pub marks_still : (start : PAddr) (old new : PageEntry)
+        → IsEntry start
+        → old ≡ entry_at machine.mem.contents start
+        → SameButFlags new old
+        → IsStill
+            (Memory.land machine.mem false (newBytes (Loc-change (List.range' start 8) old new)))
+            machine.platform
+    marks_still start old new is_entry read same =
+        let bytes = newBytes (Loc-change (List.range' start 8) old new) in
         record {
-          settled = settled;
-          holds = holds ∙ still.holds;
+          code =
+              mark_keeps_code IsOwn start old new still.code
+                λ place is_own. apart place is_own start is_entry;
+          marked =
+              subst (MarkedFrom IsEntry contents) (sym (land_contents machine.mem false bytes))
+                (mark_keeps aligned start old new still.marked is_entry read same);
+          drained = λ agent.
+              ap (λ it. Table.get it agent) (land_buffer machine.mem false bytes)
+              ∙ still.drained agent;
+          no_signal = still.no_signal;
+          no_shootdown = still.no_shootdown;
+        }
+
+    -- Memory once the boot processor has read, or marked an entry of a table.
+    leaves_still : {profile : Profile} {seen : MemEvent} {after : Memory (Fin n)}
+        → Memory.Serve profile machine.mem (Agent.processor boot) seen after
+        → Leaves IsEntry machine.mem.contents seen
+        → IsStill after machine.platform
+    leaves_still {seen} serve (Leaves.all harmless) =
+        let (code, same, buffer) = harmless_keeps_code IsOwn still.code seen serve harmless in
+        record {
+          code = code;
+          marked = subst (MarkedFrom IsEntry contents) (sym same) still.marked;
           drained = λ agent. ap (λ it. Table.get it agent) buffer ∙ still.drained agent;
           no_signal = still.no_signal;
           no_shootdown = still.no_shootdown;
         }
+    leaves_still serve (Leaves.marks start old new is_entry read same) =
+        subst (λ it. IsStill it machine.platform) (sym (lands serve))
+          (marks_still start old new is_entry read same)
+
+    pub unseen_is_still : {event : ProcessorEvent} {after : X86Machine n}
+        → Machine-Serve cfg (x86Memory cfg.profile) machine boot event after
+        → Unseen event
+        → IsStill after.mem after.platform
+    unseen_is_still (Machine-Serve.alone _) _ = still
+    unseen_is_still (Machine-Serve.memory {e = event} {x = seen} access serve) unseen =
+        leaves_still serve (leaves_access event seen access unseen)
     unseen_is_still (Machine-Serve.platform _) unseen = absurd unseen
     unseen_is_still (Machine-Serve.receive _ _ _ _) unseen = absurd unseen
 
@@ -187,8 +282,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
         → platform.shootdowns ≡ []
         → IsStill machine.mem platform
     still_with platform no_signal no_shootdown = record {
-      settled = still.settled;
-      holds = still.holds;
+      code = still.code;
+      marked = still.marked;
       drained = still.drained;
       no_signal = no_signal;
       no_shootdown = no_shootdown;
@@ -196,9 +291,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
 
   -- ## Where the instruction has got to
 
-  mod _ (IsOwn : PAddr → Type 0) (first last : Regs) where
+  mod _ (first last : Regs) where
     abbrev Calm : Processor → Type 0
-    Calm = IsCalm (cfg.cpu boot) (Config.isRam cfg) contents IsOwn
+    Calm = IsCalm (cfg.cpu boot) (Config.isRam cfg) contents IsOwn IsEntry
 
     pub data Stage (writes : List Written) : Status → Type 0 where
       begins : {status : Status}
@@ -247,7 +342,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
     with_status calm _ = record {
       setting = calm.setting;
       holds_tables = calm.holds_tables;
-      watches = calm.watches;
+      trusts = calm.trusts;
       undisturbed = calm.undisturbed;
     }
 
@@ -274,8 +369,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
       unfolding Processor.enter
       boot_steps {writes} {machine} {served_by} {event} {after} way step serve = elim way.stage [
         | begins ready asks ↦
-            elim (from_ready x86Isa cfg.profile (cfg.cpu boot) (Config.isRam cfg) contents IsOwn
-              way.calm step ready (served way.still serve)) [
+            elim (from_ready x86Isa cfg.profile (cfg.cpu boot) (Config.isRam cfg) contents
+              machine.mem.contents IsOwn IsEntry apart way.still.marked way.calm step ready
+              (served way.still serve)) [
                 | inl idle ↦ quietly writes idle.unseen (record {
                   calm = idle.calm;
                   still = unseen_is_still way.still serve idle.unseen;
@@ -283,7 +379,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
                   stage = Stage.begins (idle.status ∙ ready) asks;
                 })
                 | inr entered ↦
-                    let unseen = subst IsUnseen (sym entered.0) tt in
+                    let unseen = subst (IsUnseen IsEntry machine.mem.contents) (sym entered.0) tt in
                     quietly writes unseen (
                       subst (λ it. IsUnderWay writes it served_by.mem served_by.platform)
                         (sym entered.1)
@@ -300,8 +396,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
                         }))
               ]
         | runs rest running asks ↦ proceeds (
-            from_running x86Isa cfg.profile (cfg.cpu boot) (Config.isRam cfg) contents IsOwn
-              way.calm step running asks (served way.still serve))
+            from_running x86Isa cfg.profile (cfg.cpu boot) (Config.isRam cfg) contents
+              machine.mem.contents IsOwn IsEntry apart way.still.marked way.calm step running asks
+              (served way.still serve))
       ]
         where
           settle : (left : List Written)
@@ -313,7 +410,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
                 (sym (get_set_same machine.processors boot after)) moved
 
           quietly : (left : List Written)
-              → IsUnseen event
+              → IsUnseen IsEntry machine.mem.contents event
               → IsUnderWay left after served_by.mem served_by.platform
               → Advances
                   (Label.processor boot event)
@@ -327,7 +424,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
               → Proceeds x86Isa cfg.profile
                   (cfg.cpu boot)
                   (Config.isRam cfg)
-                  contents IsOwn last
+                  contents machine.mem.contents IsOwn IsEntry apart way.still.marked last
                   (Table.get machine.processors boot)
                   event after all
               → Advances
@@ -356,7 +453,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
                 }))
                 (ap (λ it. events_of (Label.processor boot it) ++ shown left) sends)
           proceeds (Proceeds.ends commits finished) =
-              let unseen = subst IsUnseen (sym commits) tt in
+              let unseen = subst (IsUnseen IsEntry machine.mem.contents) (sym commits) tt in
               Advances.done
                 (subst (λ it. IsOver it served_by.mem served_by.platform)
                   (sym (get_set_same machine.processors boot after ∙ finished))
@@ -392,7 +489,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents) where
                 calm = record {
                   setting = way.calm.setting;
                   holds_tables = way.calm.holds_tables;
-                  watches = way.calm.watches;
+                  trusts = way.calm.trusts;
                   undisturbed = quiet;
                 };
                 still =

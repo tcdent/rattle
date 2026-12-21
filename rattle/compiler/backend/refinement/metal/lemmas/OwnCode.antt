@@ -4,25 +4,29 @@
 -- of the image's bytes stay right whoever makes a mark, if no entry is one of those bytes.
 
 from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
-from Rattle.metal.specs.Lemmas.Lists use first_or_later
+from Rattle.metal.specs.Lemmas.Lists use first_or_later, mem_of_mapped
 from Rattle.metal.specs.Lemmas.Marks use outside_entry
-from X86.Base.Address use Bytes, Bytes-loc, Contents, Loc, Loc-change, PAddr, newBytes
+from Rattle.metal.specs.Lemmas.Settled use IsHarmless, IsWalkRead, Shows
+from X86.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-holds, Loc, Loc-change, PAddr, newBytes
 from X86.Base.Bits use Byte
 use X86.Base.Table
 from X86.Config.Profile use Profile
-from X86.Init use Bool, none, true, if◌then◌else◌, DecidableEq, List, Option, [], false, some, ◌∷◌
+from X86.Init use
+    Bool, DecidableEq, List, Option, [], eqBits, false, modNat, none, some, subNat, true,
+    if◌then◌else◌, ◌%◌, ◌-◌, ◌∷◌
 use X86.Machine.Memory
 from X86.Machine.Memory use
-    Agent, MemEvent, Memory, Prefetched, Prefetched-bytes, Prefetched-miss, eqAgent
+    Agent, Fence, MemEvent, Memory, Prefetched, Prefetched-bytes, Prefetched-miss, eqAgent
 from X86.Machine.PageEntry use PageEntry
-from X86.Proofs.Basics use get_set_same, mem_of_take, mem_split
+from X86.Proofs.Basics use and_left, and_right, eq_of_beq, get_set_same, mem_of_take, mem_split
 from X86.Proofs.Bytes use
-    Current, Kept, Unqueued, empty_drained, fetch_fresh, fetch_kept, land_buffer,
+    Current, Kept, Unqueued, codeView_free, empty_drained, fetch_fresh, fetch_kept, land_buffer,
     land_contents, land_prefetched, seenBy_drained
 use X86.Std.List
 from X86.Std.List use ◌∈◌
-from std.Option use some-injective
 from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Bytes by place
@@ -41,6 +45,19 @@ not_failed : (fails : Bool) (one other : List Byte)
 not_failed false one other same = some-injective one other same
 not_failed true _ _ same = absurd (cc same)
 
+held_byte : (contents : Contents) (bytes : Bytes)
+    → Contents-holds contents bytes ≡ true
+    → (byte : PAddr × Byte) → byte ∈ bytes
+    → byte.1 ≡ Table.get contents byte.0
+unfolding Contents-holds
+held_byte contents [] _ byte listed = elim listed [ ]
+held_byte contents (first ∷ rest) holds byte listed = elim (first_or_later listed) [
+  | inl here ↦
+      subst (λ it. it.1 ≡ Table.get contents it.0) (sym here)
+        (sym (eq_of_beq _ _ (and_left _ _ holds)))
+  | inr later ↦ held_byte contents rest (and_right _ _ holds) byte later
+]
+
 as_read : (seen : PAddr → Byte) (bytes : Bytes)
     → values_of bytes ≡ List.map seen (Bytes-loc bytes)
     → (byte : PAddr × Byte) → byte ∈ bytes
@@ -48,8 +65,7 @@ as_read : (seen : PAddr → Byte) (bytes : Bytes)
 unfolding Bytes-loc
 as_read seen [] _ byte listed = elim listed [ ]
 as_read seen (first ∷ rest) same byte listed = elim (first_or_later listed) [
-  | inl here ↦
-      subst (λ it. it.1 ≡ seen it.0) (sym here) (heads same).0
+  | inl here ↦ subst (λ it. it.1 ≡ seen it.0) (sym here) (heads same).0
   | inr later ↦ as_read seen rest (heads same).1 byte later
 ]
 
@@ -116,17 +132,15 @@ mod _ (IsOwn : PAddr → Type 0) where
           → some (values_of bytes) ≡ Memory.fetched memory agent places
           → AgreesOnOwn memory.contents bytes
       unfolding Memory.fetched
-      fetched_right places bytes same_places same_values =
-          from_view bytes
-            (not_failed _ _ _ same_values
-              ∙ ap (List.map (Table.get (Memory.view memory agent))) (sym same_places))
+      fetched_right places bytes same_places same_values = from_view bytes (
+          not_failed _ _ _ same_values
+          ∙ ap (List.map (Table.get (Memory.view memory agent))) (sym same_places))
 
       -- Any fetch that succeeds is right on the image's own bytes.
-      pub fetches_some : {profile : Profile} {places : Loc} {found : Option (List Byte)}
-          {after : Memory π}
+      pub fetches_some :
+          {profile : Profile} {places : Loc} {found : Option (List Byte)} {after : Memory π}
           → Memory.Serve profile memory agent (MemEvent.fetch places found) after
-          → (bytes : Bytes)
-          → Bytes-loc bytes ≡ places
+          → (bytes : Bytes) → Bytes-loc bytes ≡ places
           → some (values_of bytes) ≡ found
           → AgreesOnOwn memory.contents bytes
       fetches_some (Memory.Serve.fetch _) bytes same_places same_values =
@@ -138,8 +152,7 @@ mod _ (IsOwn : PAddr → Type 0) where
           λ byte listed.
             let same : bytes ≡ held_bytes =
               same_pairs bytes held_bytes same_places (some-injective _ _ same_values) in
-            has_code.copies copy
-              (subst (λ all. copy ∈ all) (sym held) (mem_split newer older)) byte
+            has_code.copies copy (subst (λ all. copy ∈ all) (sym held) (mem_split newer older)) byte
               (mem_of_take _ (Prefetched-bytes copy)
                 (subst (λ all. byte ∈ all) (same ∙ first) listed))
       fetches_some (Memory.Serve.fetchPatched _ _ _) _ _ same = absurd (cc same)
@@ -168,6 +181,107 @@ mod _ (IsOwn : PAddr → Type 0) where
           let (kept, among, same) : Kept memory agent _ = fetch_kept memory agent served in
           subst (λ it. HasOwnCode it agent) (sym same)
             (with_own_copies kept λ copy listed. has_code.copies copy (among copy listed))
+
+      abbrev pub KeepsCode : Memory π → Type 0
+      KeepsCode after =
+          HasOwnCode after agent
+          × (after.contents ≡ memory.contents)
+          × (after.buffer ≡ memory.buffer)
+
+      nothing_new : {after : Memory π} → after ≡ memory → KeepsCode after
+      nothing_new same = subst KeepsCode (sym same) (has_code, refl, refl)
+
+      only_read : {profile : Profile} {event : MemEvent} {after : Memory π}
+          → Memory.Serve profile memory agent event after
+          → IsWalkRead event
+          → after ≡ memory
+      only_read (Memory.Serve.walkRead _ _) _ = refl
+      only_read (Memory.Serve.walkReadPastBuffer _ _ _) _ = refl
+      only_read _ is_read = absurd is_read
+
+      only_loaded : {profile : Profile} {bytes : Bytes} {after : Memory π}
+          → Memory.Serve profile memory agent (MemEvent.load bytes) after
+          → (after ≡ memory) × (Contents-holds memory.contents bytes ≡ true)
+      only_loaded (Memory.Serve.load _ _ current) = (refl, rw own_view at current)
+
+      only_waited : {profile : Profile} {after : Memory π}
+          → Memory.Serve profile memory agent (MemEvent.fence Fence.drain) after
+          → after ≡ memory
+      only_waited (Memory.Serve.drain _) = refl
+
+      copies_more : {profile : Profile} {place : PAddr} {after : Memory π}
+          → Memory.Serve profile memory agent (MemEvent.prefetch place) after
+          → KeepsCode after
+      unfolding Memory.addPrefetched Memory.setPrefetched Prefetched-bytes
+      copies_more (Memory.Serve.prefetch place) =
+          (with_own_copies _ λ copy listed. elim (first_or_later listed) [
+            | inl same ↦
+                subst (λ it. AgreesOnOwn memory.contents (Prefetched-bytes it)) (sym same)
+                  λ byte inside _. new_copy place byte inside
+            | inr later ↦ has_code.copies copy later
+          ],
+            refl, refl)
+        where
+          new_copy : (place : PAddr) (byte : PAddr × Byte)
+              → byte ∈ (place, Table.get (Memory.codeView memory agent) place)
+                  ∷ List.map
+                      (λ step.
+                        (place - 1 - step, Table.get (Memory.view memory agent) (place - 1 - step)))
+                      (List.range (place % 8))
+              → byte.1 ≡ Table.get memory.contents byte.0
+          new_copy place byte inside = elim (first_or_later inside) [
+            | inl same ↦
+                subst (λ it. it.1 ≡ Table.get memory.contents it.0) (sym same)
+                  (codeView_free memory agent place (own_unqueued place)
+                    ∙ ap (λ seen. Table.get seen place) own_view)
+            | inr later ↦
+                let (step, _, same) = mem_of_mapped _ _ later in
+                subst (λ it. it.1 ≡ Table.get memory.contents it.0) (sym same)
+                  (ap (λ seen. Table.get seen (place - 1 - step)) own_view)
+          ]
+
+      fetch_same :
+          {profile : Profile} {places : Loc} {bytes : Option (List Byte)} {after : Memory π}
+          → Memory.Serve profile memory agent (MemEvent.fetch places bytes) after
+          → (after.contents ≡ memory.contents) × (after.buffer ≡ memory.buffer)
+      unfolding Memory.setPrefetched
+      fetch_same served =
+          let (_, _, same) : Kept memory agent _ = fetch_kept memory agent served in
+          (ap (λ it. it.contents) same, ap (λ it. it.buffer) same)
+
+      -- An event that changes nothing leaves the image's code right.
+      pub harmless_keeps_code : {profile : Profile} (event : MemEvent) {after : Memory π}
+          → Memory.Serve profile memory agent event after
+          → IsHarmless event
+          → KeepsCode after
+      harmless_keeps_code (MemEvent.walkRead _ _) served _ = nothing_new (only_read served tt)
+      harmless_keeps_code (MemEvent.load _) served _ = nothing_new (only_loaded served).0
+      harmless_keeps_code (MemEvent.fence Fence.drain) served _ = nothing_new (only_waited served)
+      harmless_keeps_code (MemEvent.prefetch _) served _ = copies_more served
+      harmless_keeps_code (MemEvent.fetch _ _) served _ =
+          (fetch_keeps_own served, (fetch_same served).0, (fetch_same served).1)
+      harmless_keeps_code _ _ harmless = absurd harmless
+
+      -- The walker sees what memory holds.
+      pub walker_sees : {profile : Profile} (event : MemEvent) {after : Memory π}
+          → Memory.Serve profile memory agent event after
+          → Shows memory.contents event
+      walker_sees (MemEvent.walkRead _ _) (Memory.Serve.walkRead _ current) = rw own_view at current
+      walker_sees (MemEvent.walkRead _ _) (Memory.Serve.walkReadPastBuffer _ _ current) = current
+      walker_sees (MemEvent.walkUpdate _) (Memory.Serve.walkUpdate _ _ current) = current
+      walker_sees (MemEvent.fetch _ _) _ = tt
+      walker_sees (MemEvent.load _) _ = tt
+      walker_sees (MemEvent.store _ _) _ = tt
+      walker_sees (MemEvent.rmw _ _) _ = tt
+      walker_sees (MemEvent.fence _) _ = tt
+      walker_sees (MemEvent.prefetch _) _ = tt
+
+      -- A load is right on every byte.
+      pub loads_right : {profile : Profile} (bytes : Bytes) {after : Memory π}
+          → Memory.Serve profile memory agent (MemEvent.load bytes) after
+          → AgreesOnOwn memory.contents bytes
+      loads_right bytes served byte listed _ =
+          held_byte memory.contents bytes (only_loaded served).1 byte listed
 
     -- ## A mark, whoever makes it
 
