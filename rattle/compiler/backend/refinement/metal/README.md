@@ -16,7 +16,7 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 - **How a run ended is read from two registers** that the start code doesn't set yet.
 - **An image that reports isn't covered.** A panic makes the call `report` in MIR's trace. The theorem compares the traces apart from it, so a panic shows as an end, and its text doesn't. An image that is linked with a report port also writes the text to that port, and `stack overflow` when it runs out of stack. Those writes would show as the program's own, so no such image meets the statement.
 - **The loader's input is passed in two registers** that the start code doesn't read yet.
-- **A program can't claim memory by its address yet.** `IsLoaded` says nothing of memory besides the image, its stack and the input.
+- **A program can't claim memory by its address yet.** `IsLoaded` says what holds of the memory that a loader calls usable, and nothing ties that to the program's own list so far.
 
 ## What is assumed
 
@@ -25,6 +25,7 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 - **No device writes memory or sends an interrupt,** which is what the model calls a closed machine. A port may give any value.
 - **Every device answers a port access,** as [the table of calls](../../../../logic/metal/README.md) says. In the model, a system with one that never answers has no fair run.
 - **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0, with no breakpoint, single step or other setting that makes an instruction trap or fault; the image lies below 2^47; every table that the loader's tables lead to is in ordinary memory; and nothing can interrupt the processor before its first instruction.
+- **Usable memory is mapped, and holds no page table that is in use.** The image runs on the tables that its loader left. Firmware keeps its tables in memory that its map calls free once its services have ended, so a loader that passes that map on as it is breaks this. A program that claimed such a table would keep to its MIR, and change what its own addresses mean.
 - **An INIT that a loader sent has been taken.** A loader can stop the other processors with one. Nothing tells it when they have taken it: the x2APIC has no sign of that, neither vendor's manual bounds the time, and a processor that is in system management mode puts it off. So a loader waits, and that this was enough is assumed: when the image starts, no message is on its way and the others' stores have landed.
 - **What processors remember** when the image starts is `StartsClean`, one definition, since no program can read it. A look-up that a processor holds and could use has to be one that its page tables give, but for the flags for used and written to. What it copied or read early of the image has to be the image as it is in memory. Every store has to have landed. So a loader drops what it has cached after it last changes its page tables, and runs a serializing instruction after it has written the image.
 
