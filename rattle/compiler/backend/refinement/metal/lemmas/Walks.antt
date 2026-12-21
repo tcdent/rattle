@@ -4,16 +4,23 @@
 -- of every address that it covers.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.metal.specs.Loaded use WalksTo
+from RattleX86Words.Proofs.Words use field_value
+from X86.Base.Address use Contents, Contents-read, PAddr
 use X86.Base.Bits
-from X86.Base.Bits use Bits
+from X86.Base.Bits use Bits, toNat
 from X86.Config.Config use CpuModel
-from X86.Init use Bool, false, true
-from X86.Machine.PageEntry use PageEntry, PageLevel, PageLevel-indexBits, PageLevel-shift
+from X86.Init use Bool, false, refl, true, if◌then◌else◌
+use X86.Machine.PageEntry
+from X86.Machine.PageEntry use
+    PageEntry, PageLevel, PageLevel-below, PageLevel-indexBits, PageLevel-shift
 use X86.Machine.Walk
-from X86.Machine.Walk use PhysFrame, Walk
+from X86.Machine.Walk use PhysFrame, Walk, WalkResult
+from X86.State.Control use Cr4-linearBits
+use X86.State.Paging
 from X86.State.Paging use Paging
 from std.Bool use cond
-from std.Path use ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Levels
 
@@ -71,3 +78,198 @@ mod _ (cpu : CpuModel) (registers : Paging) (first second : Bits 64) (before : W
       → Walk.entry before table first ≡ Walk.entry before table second
   unfolding Walk.entry Walk.entryAddress
   entry_of_same_index _ same = rw same
+
+-- ## The shape of a look-up
+
+-- What a look-up covers, from its level and what it has found. This is `Walk.shift`.
+abbrev pub shift_of : PageLevel → WalkResult → ℕ
+shift_of level (WalkResult.table _) = PageLevel-shift level + PageLevel-indexBits level
+shift_of level _ = PageLevel-shift level
+
+-- A level of long mode, as a test.
+abbrev pub long_level : Bool → PageLevel → Bool
+long_level is_wide PageLevel.pml5 = is_wide
+long_level _ PageLevel.pml4 = true
+long_level _ PageLevel.pdpt = true
+long_level _ PageLevel.pd = true
+long_level _ PageLevel.pt = true
+long_level _ _ = false
+
+pub IsLongLevel_of_test : (is_wide : Bool) (level : PageLevel)
+    → long_level is_wide level ≡ true
+    → IsLongLevel is_wide level
+IsLongLevel_of_test _ PageLevel.pml5 is_long = IsLongLevel.pml5 is_long
+IsLongLevel_of_test _ PageLevel.pml4 _ = IsLongLevel.pml4
+IsLongLevel_of_test _ PageLevel.pdpt _ = IsLongLevel.pdpt
+IsLongLevel_of_test _ PageLevel.pd _ = IsLongLevel.pd
+IsLongLevel_of_test _ PageLevel.pt _ = IsLongLevel.pt
+IsLongLevel_of_test _ PageLevel.paePdpt is_long = absurd (cc is_long)
+IsLongLevel_of_test _ PageLevel.pt32 is_long = absurd (cc is_long)
+IsLongLevel_of_test _ PageLevel.pd32 is_long = absurd (cc is_long)
+
+mod _ (cpu : CpuModel) (registers : Paging) (is_wide : Bool) (entry : PageEntry) where
+  -- Whatever an entry holds, what it leads to covers what one entry of its level decides, and is
+  -- at a level of long mode.
+  pub follow_shape : (level : PageLevel)
+      → long_level is_wide level ≡ true
+      → (long_level is_wide (Walk.PageEntry-follow entry cpu registers level).0 ≡ true)
+        × (shift_of
+              (Walk.PageEntry-follow entry cpu registers level).0
+              (Walk.PageEntry-follow entry cpu registers level).1
+            ≡ PageLevel-shift level)
+  unfolding Walk.PageEntry-follow PageLevel-below PageLevel-shift PageLevel-indexBits
+  follow_shape PageLevel.pml5 is_long = (grind_qf, grind_qf)
+  follow_shape PageLevel.pml4 is_long = (grind_qf, grind_qf)
+  follow_shape PageLevel.pdpt is_long = (grind_qf, grind_qf)
+  follow_shape PageLevel.pd is_long = (grind_qf, grind_qf)
+  follow_shape PageLevel.pt is_long = (grind_qf, grind_qf)
+  follow_shape PageLevel.paePdpt is_long = absurd (cc is_long)
+  follow_shape PageLevel.pt32 is_long = absurd (cc is_long)
+  follow_shape PageLevel.pd32 is_long = absurd (cc is_long)
+
+shift_is : (walk : Walk) → Walk.shift walk ≡ shift_of walk.level walk.result
+unfolding Walk.shift
+shift_is walk = grind_qf
+
+either_width : (is_wide : Bool) → (if is_wide then 57 else 48) ≡ width_of is_wide
+either_width true = refl
+either_width false = refl
+
+-- The top table of long mode: a look-up that has read nothing is for every address.
+abbrev top_of : Bool → PageLevel
+top_of is_wide = if is_wide then PageLevel.pml5 else PageLevel.pml4
+
+top_facts : (is_wide : Bool) (address : ℕ)
+    → (long_level is_wide (top_of is_wide) ≡ true)
+      × (0 ≡ bits_from address
+            (PageLevel-shift (top_of is_wide) + PageLevel-indexBits (top_of is_wide))
+            (width_of is_wide))
+unfolding PageLevel-shift PageLevel-indexBits
+top_facts true address = (refl, omega)
+top_facts false address = (refl, omega)
+
+mod _ (cpu : CpuModel) (registers : Paging) (is_long : registers.efer.lma ≡ true) where
+  -- The upper bits of an address that a look-up has used, as arithmetic.
+  pub tag_value : (address : Bits 64) (low : ℕ)
+      → Walk.tagOf registers address low
+        ≡ bits_from (toNat address) low (width_of registers.cr4.la57)
+  unfolding Walk.tagOf Cr4-linearBits
+  tag_value address low = rw (is_long, either_width registers.cr4.la57) (field_value address low _)
+
+  -- A look-up is at a level of long mode, in the current context, and is for the addresses that
+  -- share the bits it has used.
+  pub record Stands (address : Bits 64) (walk : Walk) : Type 0 where
+    pub level : long_level registers.cr4.la57 walk.level ≡ true
+    pub tag : walk.tag ≡ Walk.tagOf registers address (shift_of walk.level walk.result)
+    pub context : walk.pcid ≡ Paging.pcid registers
+
+  top_level : Walk.topLevel registers ≡ top_of registers.cr4.la57
+  unfolding Walk.topLevel
+  top_level = rw is_long
+
+  pub stands_root : (address : Bits 64) → Stands address (Walk.root registers)
+  unfolding Walk.root
+  stands_root address =
+      let top = top_of registers.cr4.la57 in
+      let facts = top_facts registers.cr4.la57 (toNat address) in
+      record {
+        level = rw top_level facts.0;
+        tag =
+            rw (top_level, tag_value address (PageLevel-shift top + PageLevel-indexBits top))
+              facts.1;
+        context = refl;
+      }
+
+  pub stands_next : (address : Bits 64) (before : Walk) (entry : PageEntry)
+      → Stands address before
+      → Stands address (Walk.next before cpu registers address entry)
+  unfolding Walk.next
+  stands_next address before entry stands =
+      let shape =
+        follow_shape cpu registers registers.cr4.la57 (PageEntry.trim entry before.level)
+          before.level stands.level in
+      record {
+        level = shape.0;
+        tag = ap (λ low. Walk.tagOf registers address low) (sym shape.1);
+        context = stands.context;
+      }
+
+  mod _ (is_ram : PAddr → Bool) (contents : Contents) where
+    pub stands_of : (address : Bits 64) (walk : Walk)
+        → WalksTo cpu registers is_ram contents address walk
+        → Stands address walk
+    stands_of address _ WalksTo.from_root = stands_root address
+    stands_of address _ (WalksTo.through {before} prior _ _) =
+        stands_next address before _ (stands_of address before prior)
+
+  -- ## A look-up stands for every address that it covers
+
+  covers_gives : (walk : Walk) (address : Bits 64)
+      → Walk.covers walk registers address ≡ true
+      → walk.tag ≡ Walk.tagOf registers address (shift_of walk.level walk.result)
+  unfolding Walk.covers
+  covers_gives walk address covered = grind (shift_is walk)
+
+  covers_of : (walk : Walk) (address : Bits 64)
+      → walk.pcid ≡ Paging.pcid registers
+      → walk.tag ≡ Walk.tagOf registers address (shift_of walk.level walk.result)
+      → Walk.covers walk registers address ≡ true
+  unfolding Walk.covers Walk.current
+  covers_of walk address same_context same_tag = grind (shift_is walk)
+
+  -- If a step covers another address, the two addresses agree from the entry that it read up.
+  next_tag : (address other : Bits 64) (before : Walk) (entry : PageEntry)
+      → long_level registers.cr4.la57 before.level ≡ true
+      → Walk.covers (Walk.next before cpu registers address entry) registers other ≡ true
+      → Walk.tagOf registers address (PageLevel-shift before.level)
+        ≡ Walk.tagOf registers other (PageLevel-shift before.level)
+  unfolding Walk.next
+  next_tag address other before entry is_long_level covered =
+      let shape =
+        follow_shape cpu registers registers.cr4.la57 (PageEntry.trim entry before.level)
+          before.level is_long_level in
+      covers_gives (Walk.next before cpu registers address entry) other covered
+      ∙ ap (λ low. Walk.tagOf registers other low) shape.1
+
+  mod _ (is_ram : PAddr → Bool) (contents : Contents) (first second : Bits 64) where
+    -- A look-up that the tables give for one address is one that they give for every address
+    -- that it covers: the two addresses pick the same entry at each level that it has read.
+    pub covered_walk : (walk : Walk)
+        → WalksTo cpu registers is_ram contents first walk
+        → Walk.covers walk registers second ≡ true
+        → WalksTo cpu registers is_ram contents second walk
+    covered_walk _ WalksTo.from_root _ = WalksTo.from_root
+    covered_walk _ (WalksTo.through {before} {table} prior reached in_memory) covered =
+        let low = PageLevel-shift before.level in
+        let stands = stands_of is_ram contents first before prior in
+        let entry = Contents-read contents 64 (Walk.entry before table first) in
+        -- The step's tag is the first address's bits from `low` up, and the second's too.
+        let same_tag : Walk.tagOf registers first low ≡ Walk.tagOf registers second low =
+          next_tag first second before entry stands.level covered in
+        let same_bits =
+          same_entry registers.cr4.la57 before.level
+            (IsLongLevel_of_test registers.cr4.la57 before.level stands.level) (toNat first)
+            (toNat second) (sym (tag_value first low) ∙ same_tag ∙ tag_value second low) in
+        let same_index : Bits.field first low (PageLevel-indexBits before.level)
+            ≡ Bits.field second low (PageLevel-indexBits before.level) =
+          field_value first low _ ∙ same_bits.0 ∙ sym (field_value second low _) in
+        let above = low + PageLevel-indexBits before.level in
+        let same_above : Walk.tagOf registers first above ≡ Walk.tagOf registers second above =
+          tag_value first above ∙ same_bits.1 ∙ sym (tag_value second above) in
+        let covers_before : Walk.covers before registers second ≡ true =
+          covers_of before second stands.context (
+            stands.tag
+            ∙ subst
+                (λ found.
+                  Walk.tagOf registers first (shift_of before.level found)
+                  ≡ Walk.tagOf registers second (shift_of before.level found))
+                (sym reached) same_above) in
+        let earlier = covered_walk before prior covers_before in
+        let same_step : Walk.next before cpu registers first entry
+            ≡ Walk.next before cpu registers second
+                (Contents-read contents 64 (Walk.entry before table second)) =
+          next_of_same_tag cpu registers first second before entry same_tag
+          ∙ ap (λ place. Walk.next before cpu registers second (Contents-read contents 64 place))
+              (entry_of_same_index cpu registers first second before table same_index) in
+        subst (WalksTo cpu registers is_ram contents second) (sym same_step)
+          (WalksTo.through earlier reached in_memory)
