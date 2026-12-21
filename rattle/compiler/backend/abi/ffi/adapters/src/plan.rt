@@ -10,6 +10,17 @@
 //! | More | Its address, in the next word | A copy on the stack |
 //! | A result of up to 56 bytes | `rax`, `rdx`, `rcx`, `rsi`, `rdi`, `r8` and `r9` | As a larger one, past 16 bytes |
 //! | A larger result | Its address, in `r11` | Its address, as a first argument and in `rax` |
+//!
+//! Firmware follows Microsoft's convention instead, which has four places for arguments. The first
+//! is `rcx` or `xmm0`, the second `rdx` or `xmm1`, and so on, and then the stack, above 32 bytes that
+//! the callee may write.
+//!
+//! | Value | Firmware |
+//! | --- | --- |
+//! | A float, or 1, 2, 4 or 8 bytes | The next place |
+//! | Any other | The address of a copy, in the next place |
+//! | Such a result | `xmm0` or `rax` |
+//! | Any other result | Its address, as a first argument and in `rax` |
 
 use crate::classes::{Class, Value};
 use foreign::{Crossing, Role};
@@ -20,6 +31,38 @@ pub const WORD_REGISTERS: u8 = 6;
 
 pub const FLOAT_REGISTERS: u8 = 8;
 
+/// How many arguments Microsoft's convention passes in registers, of either kind.
+const PLACES: u8 = 4;
+
+/// What its callee may write above its return address, whatever it takes.
+const SHADOW_BYTES: u64 = 32;
+
+/// The convention of the foreign side.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Convention {
+    /// System V's, which C follows on Linux.
+    C,
+    /// Microsoft's, which UEFI's firmware follows.
+    Microsoft,
+}
+
+impl Convention {
+    fn of(role: Role) -> Convention {
+        match role {
+            Role::FirmwareCall => Convention::Microsoft,
+            _ => Convention::C,
+        }
+    }
+
+    /// Whether the foreign side passes or returns it as it is, in one place.
+    fn has_place(self, value: Value) -> bool {
+        match self {
+            Convention::C => !value.is_large(),
+            Convention::Microsoft => value.is_float || matches!(value.size, 0 | 1 | 2 | 4 | 8),
+        }
+    }
+}
+
 /// Registers are numbered in the order that they are handed out.
 #[derive(Clone, Copy)]
 pub enum Slot {
@@ -27,6 +70,9 @@ pub enum Slot {
     Float(u8),
     /// This many bytes into the arguments on the stack.
     Stack(u64),
+    /// Only on our side: the address of what the adapter has put this many bytes into the
+    /// callee's arguments.
+    Address(u64),
 }
 
 /// One word of a value, or the whole of a large one.
@@ -43,22 +89,40 @@ pub struct Plan {
     /// It is empty for a large result.
     pub(crate) results: Pieces,
     pub(crate) returned: Value,
+    pub(crate) convention: Convention,
+    /// Whether the foreign side takes an address for the result.
+    pub(crate) returns_in_memory: bool,
 }
 
 impl Plan {
     #[partial]
     pub fn new(types: &mut Types<'_>, crossing: &Crossing) -> Option<Plan> {
         let (parameters, returned) = values(types, crossing)?;
+        let convention = Convention::of(crossing.role());
+        let calls_first = matches!(crossing.role(), Role::CallOfPointer | Role::FirmwareCall);
+        let returns_in_memory = !convention.has_place(returned);
 
-        let (mut arguments, mut results) = (Pieces::new(), Pieces::new());
-        if returned.is_large() {
+        // The callee itself takes no place.
+        let (mut places, mut is_callee) = (returns_in_memory as u64, calls_first);
+        'places: for value in &parameters {
+            let taken = match value {
+                _ if is_callee || value.size == 0 => 0,
+                _ if value.starts_slice => 2,
+                _ => 1,
+            };
+            places = places.saturating_add(taken);
+            is_callee = false;
+        }
+        let (mut arguments, mut results) =
+            (Pieces::new(convention, places), Pieces::new(convention, 0));
+        if returns_in_memory {
             arguments.theirs.next_word();
         } else {
             results.add(returned);
         }
 
         for index in 0..parameters.len() {
-            if index == 0 && matches!(crossing.role(), Role::CallOfPointer) {
+            if index == 0 && calls_first {
                 arguments.ours.next_word();
                 continue;
             }
@@ -71,6 +135,8 @@ impl Plan {
             arguments,
             results,
             returned,
+            convention,
+            returns_in_memory,
         })
     }
 }
@@ -119,14 +185,24 @@ pub struct Pieces {
     all: Vec<Piece>,
     ours: Slots,
     theirs: Slots,
+    convention: Convention,
+    /// Where the next copy goes, among the callee's arguments on the stack. Only firmware takes
+    /// the address of one.
+    copies: u64,
 }
 
 impl Pieces {
-    fn new() -> Pieces {
+    /// `places` is how many arguments the foreign side will count, which says where the copies
+    /// can start.
+    fn new(convention: Convention, places: u64) -> Pieces {
+        let theirs = Slots::of(convention);
+        let on_stack = places.saturating_sub(PLACES as u64).saturating_mul(8);
         Pieces {
             all: Vec::new(),
             ours: Slots::new(),
-            theirs: Slots::new(),
+            theirs,
+            convention,
+            copies: aligned(theirs.stack.saturating_add(on_stack)),
         }
     }
 
@@ -136,12 +212,18 @@ impl Pieces {
 
     /// In our convention, and in C's. They saturate.
     pub fn stack_bytes(&self) -> (u64, u64) {
-        (self.ours.stack, self.theirs.stack)
+        match self.convention {
+            Convention::C => (self.ours.stack, self.theirs.stack),
+            Convention::Microsoft => (self.ours.stack, self.theirs.stack.max(self.copies)),
+        }
     }
 
     fn add(&mut self, value: Value) {
         if value.size == 0 {
             return;
+        }
+        if self.convention == Convention::Microsoft {
+            return self.add_for_firmware(value);
         }
 
         let on_stack = value.is_large() || !self.theirs.has_registers(value.classes);
@@ -162,6 +244,46 @@ impl Pieces {
         if value.size > 8 {
             self.add_word(value, value.classes.1, on_stack);
         }
+    }
+
+    /// One place for the value, or for the address of a copy that this puts above the arguments.
+    fn add_for_firmware(&mut self, value: Value) {
+        if self.convention.has_place(value) {
+            let (ours, theirs) = if value.is_float {
+                (self.ours.next_float(), self.theirs.next_float())
+            } else {
+                (self.ours.next_word(), self.theirs.next_word())
+            };
+            return self.all.push(Piece {
+                value,
+                ours,
+                theirs,
+            });
+        }
+
+        // We pass a large value by its address, and a smaller one in one or two words.
+        let at = self.copies;
+        self.copies = aligned(at.saturating_add(value.size));
+        let ours = self.ours.next_word();
+        self.all.push(Piece {
+            value,
+            ours,
+            theirs: Slot::Stack(at),
+        });
+        if !value.is_large() && value.size > 8 {
+            let ours = self.ours.next_word();
+            self.all.push(Piece {
+                value,
+                ours,
+                theirs: Slot::Stack(at.saturating_add(8)),
+            });
+        }
+        let theirs = self.theirs.next_word();
+        self.all.push(Piece {
+            value: Value::word(),
+            ours: Slot::Address(at),
+            theirs,
+        });
     }
 
     fn add_word(&mut self, value: Value, class: Class, on_stack: bool) {
@@ -190,6 +312,9 @@ struct Slots {
     words: u8,
     floats: u8,
     stack: u64,
+    /// Whether a float takes the place of a word, as in Microsoft's convention. Then `words` counts
+    /// both.
+    is_shared: bool,
 }
 
 impl Slots {
@@ -198,7 +323,25 @@ impl Slots {
             words: 0,
             floats: 0,
             stack: 0,
+            is_shared: false,
         }
+    }
+
+    /// Those of the foreign side.
+    fn of(convention: Convention) -> Slots {
+        match convention {
+            Convention::C => Slots::new(),
+            Convention::Microsoft => Slots {
+                words: 0,
+                floats: 0,
+                stack: SHADOW_BYTES,
+                is_shared: true,
+            },
+        }
+    }
+
+    fn word_registers(self) -> u8 {
+        if self.is_shared { PLACES } else { WORD_REGISTERS }
     }
 
     fn has_registers(mut self, classes: (Class, Class)) -> bool {
@@ -213,6 +356,12 @@ impl Slots {
     }
 
     fn next_float(&mut self) -> Slot {
+        if self.is_shared {
+            return match self.next_word() {
+                Slot::Word(index) => Slot::Float(index),
+                other => other,
+            };
+        }
         let index = self.floats;
         if index >= FLOAT_REGISTERS {
             return self.next_word();
@@ -223,7 +372,7 @@ impl Slots {
 
     fn next_word(&mut self) -> Slot {
         let index = self.words;
-        if index >= WORD_REGISTERS {
+        if index >= self.word_registers() {
             return self.next_stack(8);
         }
         self.words = index + 1;

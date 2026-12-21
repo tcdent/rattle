@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls machine code of its own as firmware would be called, to show what an `extern "efiapi"`
+//! import does with each kind of value: a struct that is passed as the address of a copy, a float in
+//! the place of a word, an argument on the stack, and a result that the callee writes to memory. It is
+//! an application for UEFI, whose one section can be run.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Twelve {
+    pub a: u64,
+    pub b: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Forty {
+    pub words: [u64; 5],
+}
+
+/// By Microsoft's convention: the result's address is in `rcx`, those of `small` and `large` in `rdx`
+/// and `r8`, `x` in `xmm3`, and `tail` on the stack. `a` is `small.a + large.words[4] + tail`, and `b`
+/// is `small.b + x`.
+static BY_COPY: [u8; 40] = [
+    0x48, 0x8b, 0x02, 0x49, 0x03, 0x40, 0x20, 0x44, 0x0f, 0xb6, 0x54, 0x24, 0x28, 0x4c, 0x01, 0xd0,
+    0x48, 0x89, 0x01, 0x8b, 0x42, 0x08, 0xf2, 0x44, 0x0f, 0x2c, 0xd3, 0x44, 0x01, 0xd0, 0x89, 0x41,
+    0x08, 0x48, 0x89, 0xc8, 0xc3, 0x90, 0x90, 0x90,
+];
+
+/// Writes 9 to the first word and 5 to the last.
+static WIDE: [u8; 19] = [
+    0x48, 0xc7, 0x01, 0x09, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x41, 0x20, 0x05, 0x00, 0x00, 0x00, 0x48,
+    0x89, 0xc8, 0xc3,
+];
+
+/// Twice its argument.
+static FLOAT: [u8; 9] = [0xf3, 0x0f, 0x5a, 0xc0, 0xf2, 0x0f, 0x58, 0xc0, 0xc3];
+
+unsafe extern "efiapi" {
+    safe fn by_copy(function: usize, small: Twelve, large: Forty, x: f64, tail: u8) -> Twelve;
+    safe fn wide(function: usize) -> Forty;
+    safe fn float(function: usize, x: f32) -> f64;
+}
+
+fn put(byte: u8) {
+    while bare::port_in8(0x3f8 + 5) & 0x20 == 0 {}
+    bare::port_out8(0x3f8, byte);
+}
+
+fn say(ok: bool) {
+    for &byte in (if ok { "hello: ok\n" } else { "hello: FAILED\n" }).as_bytes() {
+        put(byte);
+    }
+}
+
+fn main() -> u8 {
+    let large = Forty { words: [3; 5] };
+    let twelve = by_copy(&raw const BY_COPY as usize, Twelve { a: 1, b: 2 }, large, 1.5, 7);
+    say(twelve.a == 11 && twelve.b == 3);
+    let forty = wide(&raw const WIDE as usize);
+    say(forty.words[0] == 9 && forty.words[4] == 5);
+    say(float(&raw const FLOAT as usize, 2.5) == 5.0);
+    // The callee had a copy.
+    say(large.words[4] == 3);
+    bare::halt()
+}
