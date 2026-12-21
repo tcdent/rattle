@@ -5,7 +5,10 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.metal.specs.Lemmas.Clean use fresh_is_clean
-from Rattle.metal.specs.Loaded use Image, IsLoaded, IsOwn, Launch, MapsItself, WalksTo
+from Rattle.metal.specs.Lemmas.Lists use first_or_later
+from Rattle.metal.specs.Loaded use
+    Image, IsInput, IsLoaded, IsOwn, IsUsable, Launch, MapsItself, WalksTo
+from RattleLanguage.Bytes use in_range, range
 from RattleX86Words.Proofs.Words use field_value, toNat-shr, toNat-zext
 from X86.Base.Address use Contents, Contents-read, PAddr
 use X86.Base.Bits
@@ -14,7 +17,7 @@ from X86.Base.Size use Size32Up
 use X86.Base.Table
 from X86.Chip.Claim use Evidence
 use X86.Config.Config
-from X86.Config.Config use Config
+from X86.Config.Config use Config, CpuModel
 from X86.Init use [], ◌#◌, ◌&&◌, ◌>>>◌, ◌∷◌
 from X86.Machine.Fresh use Machine-Fresh
 from X86.Machine.Machine use X86Machine
@@ -76,7 +79,13 @@ abbrev pub image : Image
 image = record { file = [ 0xee # 8, 0xf4 # 8 ]; memory_size = 4096; stack_size = 4096 }
 
 abbrev pub launch : Launch
-launch = record { base = 0x1000; stack_top = 0x3000 # 64; input = []; input_start = 0 }
+launch = record {
+  base = 0x1000;
+  stack_top = 0x3000 # 64;
+  input = [];
+  input_start = 0;
+  usable = [ range 0x8000 0x1000 ];
+}
 
 -- Ring 0 in 64-bit mode, with the top table at frame 0x200. `al` holds a `!` for port 0x3f8.
 abbrev pub registers : Regs
@@ -304,23 +313,32 @@ is_allowed : (address : Bits 64) (access : Access)
 is_allowed address access kernel plain =
     allows address access.kind access.privilege access.width kernel plain
 
+low_is_memory : (address : PAddr) → address < 0x20_0000 → Config.isRam cfg address ≡ true
+unfolding X86.Proofs.Unfold.all plainHost
+low_is_memory address small = grind
+
+maps_low : (address : Bits 64) (access : Access)
+    → Bits.toNat address < 0x20_0000
+    → Access-isUser access ≡ false
+    → Access-isShadow access ≡ false
+    → MapsItself (cfg.cpu boot) paging (Config.isRam cfg) contents address access
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+maps_low address access small kernel plain = record {
+  walk = third address;
+  page = low_page;
+  is_read = is_read address small;
+  is_found = refl;
+  is_allowed = is_allowed address access kernel plain;
+  is_same = is_same address small;
+  is_ordinary = low_is_memory (Bits.toNat address) small;
+}
+
 maps_itself : (address : Bits 64) (access : Access)
     → IsOwn image launch (Bits.toNat address)
     → Access-isUser access ≡ false
     → Access-isShadow access ≡ false
     → MapsItself (cfg.cpu boot) paging (Config.isRam cfg) contents address access
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
-maps_itself address access own kernel plain =
-    let small = is_small (Bits.toNat address) own in
-    record {
-      walk = third address;
-      page = low_page;
-      is_read = is_read address small;
-      is_found = refl;
-      is_allowed = is_allowed address access kernel plain;
-      is_same = is_same address small;
-      is_ordinary = is_memory (Bits.toNat address) own;
-    }
+maps_itself address access own = maps_low address access (is_small (Bits.toNat address) own)
 
 -- ## Entries that are not there
 
@@ -552,16 +570,62 @@ tables_are_high address walk table reads reached =
       | Known.missing fails ↦ absurd (cc (fails, reached))
     ]
 
-apart : (place : PAddr)
-    → IsOwn image launch place
+low_is_apart : (place : PAddr)
+    → place < 0x20_0000
     → (address : Bits 64) (walk : Walk) (table : PhysFrame) → Reads address walk
     → walk.result ≡ WalkResult.table table
     → (place < Walk.entryAddress walk table address)
       ⊎ (Walk.entryAddress walk table address + 8 ≤ place)
 unfolding Walk.entryAddress
-apart place is_own address walk table reads reached =
-    let small = is_small place is_own in
+low_is_apart place small address walk table reads reached =
     let high = tables_are_high address walk table reads reached in inl omega
+
+-- ## The memory that the program may claim
+
+usable_bounds :
+    (address : PAddr) → IsUsable launch address → (0x8000 ≤ address) × (address < 0x9000)
+usable_bounds address (part, listed, inside) = elim (first_or_later listed) [
+  | inl is_it ↦
+      let within : in_range (range 0x8000 0x1000) address ≡ true =
+        subst (λ it. in_range it address ≡ true) is_it inside in
+      (grind_qf only within, grind_qf only within)
+  | inr none_left ↦ elim none_left [ ]
+]
+
+own_is_below : (address : PAddr) → IsOwn image launch address → address < 0x3000
+unfolding X86.Proofs.Unfold.all
+own_is_below address (inl within) = omega (within.0, within.1)
+own_is_below address (inr within) = omega (within.0, within.1)
+
+usable_is_memory : (address : PAddr)
+    → IsUsable launch address
+    → (Config.isRam cfg address ≡ true)
+      × (address + 1 < 2 ^ 47)
+      × ¬ (IsOwn image launch address)
+      × ¬ (IsInput launch address)
+usable_is_memory address is_usable =
+    let bounds = usable_bounds address is_usable in
+    (low_is_memory address (omega bounds.1), omega bounds.1,
+      λ own. absurd (omega (bounds.0, own_is_below address own)),
+      λ within. absurd (omega (within.0, within.1)))
+
+pub given_is_low :
+    (place : PAddr) → IsInput launch place ⊎ IsUsable launch place → place < 0x20_0000
+given_is_low place (inl within) = absurd (omega (within.0, within.1))
+given_is_low place (inr is_usable) = omega (usable_bounds place is_usable).1
+
+abbrev pub GivenIsApart : CpuModel → Type 0
+GivenIsApart cpu =
+    (place : PAddr)
+    → IsInput launch place ⊎ IsUsable launch place
+    → (address : Bits 64) (walk : Walk) (table : PhysFrame)
+    → WalksTo cpu paging (Config.isRam cfg) contents address walk
+    → walk.result ≡ WalkResult.table table
+    → (place < Walk.entryAddress walk table address)
+      ⊎ (Walk.entryAddress walk table address + 8 ≤ place)
+
+pub given_is_apart : GivenIsApart (cfg.cpu boot)
+given_is_apart place given = low_is_apart place (given_is_low place given)
 
 pub is_loaded : IsLoaded cfg boot image launch start
 unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
@@ -591,7 +655,7 @@ is_loaded = record {
   maps_itself = maps_itself;
   is_low = λ address own. omega (is_small address own);
   tables_in_memory = tables;
-  tables_apart = apart;
+  tables_apart = λ place own. low_is_apart place (is_small place own);
   is_ready = refl;
   is_at_start = refl;
   has_stack = refl;
@@ -599,6 +663,11 @@ is_loaded = record {
   input_is_memory = λ address within. absurd (omega (within.0, within.1));
   input_is_mapped = λ address _ within. absurd (omega (within.0, within.1));
   passes_input = (refl, refl);
+  usable_is_memory = usable_is_memory;
+  usable_is_mapped = λ address access is_usable kernel _ plain.
+      maps_low address access (omega (usable_bounds (Bits.toNat address) is_usable).1) kernel plain;
+  given_is_apart =
+      λ i _. subst (λ it. GivenIsApart (cfg.cpu it)) (sym (Fin.ext i boot omega)) given_is_apart;
   is_alone = is_alone;
   others_stay_stopped = λ other differs. absurd (differs (Fin.ext other boot omega));
   starts_clean = fresh_is_clean cfg boot (IsOwn image launch) start is_fresh;
