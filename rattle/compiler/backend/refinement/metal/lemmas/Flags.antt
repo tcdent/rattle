@@ -1,0 +1,319 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A processor marks the entries of its tables as used and as written to. Where an entry leads
+-- doesn't depend on those two flags.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal.specs.Lemmas.Settled use whole_entry
+from Rattle.metal.specs.Lemmas.Walks use long_level
+from RattleX86Words.Proofs.Bits use bit-ofNat, bit-or, bit-slice, same_bits
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Config.Config use CpuModel, CpuModel-physBits
+from X86.Init use
+    Bool, Option, [], eqBits, false, none, refl, some, true, !◌, ◌#◌, ◌&&◌, ◌==◌, ◌≡◌, ◌≢◌
+use X86.Machine.PageEntry
+from X86.Machine.PageEntry use PageEntry, PageLevel, PageLevel-below, PageLevel-shift, eqPageLevel
+use X86.Machine.Walk
+from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
+from X86.State.Paging use Paging
+from native.Bits use test_bit, test_bit_of_lt-two-pow
+from std.Bool use and-false, or-false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Bit 5 says that an entry was used, and bit 6 that its page was written to.
+pub record SameButFlags (one other : PageEntry) : Type 0 where
+  pub out : (i : ℕ) → i ≢ 5 → i ≢ 6 → Bits.bit one i ≡ Bits.bit other i
+
+mark_bit : (value : ℕ)
+    → value < 128
+    → (i : ℕ) → (i < 7 → test_bit value i ≡ false)
+    → Bits.bit (Bits.ofNat 64 value) i ≡ false
+mark_bit value small i low =
+    let cases : (i < 7) ⊎ (7 ≤ i) = omega in
+    let clear : test_bit value i ≡ false = elim cases [
+      | inl below ↦ low below
+      | inr above ↦ test_bit_of_lt-two-pow 7 value i small above
+    ] in
+    rw (bit-ofNat 64 value i, clear) (and-false _)
+
+used_low : (i : ℕ) → i < 7 → i ≢ 5 → test_bit 0x20 i ≡ false
+unfolding test_bit
+used_low zero _ _ = refl
+used_low (suc zero) _ _ = refl
+used_low (suc (suc zero)) _ _ = refl
+used_low (suc (suc (suc zero))) _ _ = refl
+used_low (suc (suc (suc (suc zero)))) _ _ = refl
+used_low (suc (suc (suc (suc (suc zero))))) _ differs = absurd (differs refl)
+used_low (suc (suc (suc (suc (suc (suc zero)))))) _ _ = refl
+used_low (suc (suc (suc (suc (suc (suc (suc i))))))) below _ = absurd omega
+
+both_low : (i : ℕ) → i < 7 → i ≢ 5 → i ≢ 6 → test_bit 0x60 i ≡ false
+unfolding test_bit
+both_low zero _ _ _ = refl
+both_low (suc zero) _ _ _ = refl
+both_low (suc (suc zero)) _ _ _ = refl
+both_low (suc (suc (suc zero))) _ _ _ = refl
+both_low (suc (suc (suc (suc zero)))) _ _ _ = refl
+both_low (suc (suc (suc (suc (suc zero))))) _ differs _ = absurd (differs refl)
+both_low (suc (suc (suc (suc (suc (suc zero)))))) _ _ differs = absurd (differs refl)
+both_low (suc (suc (suc (suc (suc (suc (suc i))))))) below _ _ = absurd omega
+
+-- The marks themselves have no other bit.
+used_mark : (i : ℕ) → i ≢ 5 → Bits.bit (0x20 # 64) i ≡ false
+used_mark i not_used = mark_bit 0x20 omega i λ below. used_low i below not_used
+
+both_marks : (i : ℕ) → i ≢ 5 → i ≢ 6 → Bits.bit (0x60 # 64) i ≡ false
+both_marks i not_used not_written =
+    mark_bit 0x60 omega i λ below. both_low i below not_used not_written
+
+pub accessed_is_same : (entry : PageEntry) → SameButFlags (PageEntry.setAccessed entry) entry
+unfolding PageEntry.setAccessed
+accessed_is_same entry = record {
+  out =
+      λ i not_used not_written. rw (bit-or entry (0x20 # 64) i, used_mark i not_used) (or-false _);
+}
+
+pub dirty_is_same : (entry : PageEntry) → SameButFlags (PageEntry.setDirty entry) entry
+unfolding PageEntry.setDirty
+dirty_is_same entry = record {
+  out = λ i not_used not_written.
+      rw (bit-or entry (0x60 # 64) i, both_marks i not_used not_written) (or-false _);
+}
+
+mod _ {one other : PageEntry} (same : SameButFlags one other) where
+  -- Fields that leave the two flags out.
+  pub slice_same : (low count : ℕ)
+      → (low + count ≤ 5) ⊎ (7 ≤ low)
+      → Bits.slice one low count ≡ Bits.slice other low count
+  slice_same low count apart = same_bits _ _ λ i inside. rw (bit-slice one low count i,
+      bit-slice other low count i,
+      same.out (low + i) (λ is_5. omega (is_5, apart, inside)) λ is_6. omega (is_6, apart, inside))
+
+  pub field_same : (low count : ℕ)
+      → (low + count ≤ 5) ⊎ (7 ≤ low)
+      → Bits.field one low count ≡ Bits.field other low count
+  unfolding Bits.field
+  field_same low count apart = ap toNat (slice_same low count apart)
+
+  pub bit_same : (i : ℕ) → (i < 5) ⊎ (7 ≤ i) → Bits.bit one i ≡ Bits.bit other i
+  bit_same i apart = same.out i (λ is_5. omega (is_5, apart)) λ is_6. omega (is_6, apart)
+
+-- ## Where an entry leads
+
+abbrev pub without_dirty : WalkResult → WalkResult
+without_dirty (WalkResult.page page) = WalkResult.page (record page { dirty = false })
+without_dirty (WalkResult.table table) = WalkResult.table table
+without_dirty (WalkResult.failed reserved) = WalkResult.failed reserved
+
+-- `PageEntry-follow`, from the parts of the entry that it reads.
+abbrev pub leads : (present reserved large : Bool)
+    → Option PageLevel
+    → PageLevel
+    → PhysFrame
+    → Page
+    → PageLevel × WalkResult
+leads false _ _ _ level _ _ = (level, WalkResult.failed false)
+leads true true _ _ level _ _ = (level, WalkResult.failed true)
+leads true false false (some lower) _ table _ = (lower, WalkResult.table table)
+leads true false false none level _ page = (level, WalkResult.page page)
+leads true false true _ level _ page = (level, WalkResult.page page)
+
+abbrev LeadAlike : (one other : PageLevel × WalkResult) → Type 0
+LeadAlike one other = (one.0 ≡ other.0) × (without_dirty one.1 ≡ without_dirty other.1)
+
+leads_alike :
+    (present reserved large : Bool) (below : Option PageLevel) (level : PageLevel)
+    (table : PhysFrame) (one other : Page)
+    → without_dirty (WalkResult.page one) ≡ without_dirty (WalkResult.page other)
+    → LeadAlike
+        (leads present reserved large below level table one)
+        (leads present reserved large below level table other)
+leads_alike false _ _ _ _ _ _ _ _ = (refl, refl)
+leads_alike true true _ _ _ _ _ _ _ = (refl, refl)
+leads_alike true false false (some _) _ _ _ _ _ = (refl, refl)
+leads_alike true false false none _ _ _ _ alike = (refl, alike)
+leads_alike true false true _ _ _ _ _ alike = (refl, alike)
+
+mod _ (cpu : CpuModel) (registers : Paging) where
+  abbrev pub next_table : PageEntry → PhysFrame
+  next_table entry =
+      Walk.PhysFrame-typed registers (PageEntry.frame entry 12) (PageEntry.tableType entry)
+
+  pub follow_is : (entry : PageEntry) (level : PageLevel)
+      → Walk.PageEntry-follow entry cpu registers level
+        ≡ leads
+            (PageEntry.present entry)
+            (Walk.PageEntry-hasReservedBit entry cpu registers level)
+            (Walk.PageEntry-isLarge entry registers level)
+            (PageLevel-below level)
+            level
+            (next_table entry)
+            (Walk.PageEntry-page entry registers level)
+  unfolding Walk.PageEntry-follow
+  follow_is entry level = grind_qf
+
+wide_enough : (cpu : CpuModel) → 32 ≤ CpuModel-physBits cpu
+unfolding CpuModel-physBits
+wide_enough cpu = grind
+
+-- The levels whose entries the lemma covers.
+starts_high : (is_wide : Bool) (level : PageLevel)
+    → long_level is_wide level ≡ true
+    → 12 ≤ PageLevel-shift level
+unfolding PageLevel-shift
+starts_high _ PageLevel.pml5 _ = omega
+starts_high _ PageLevel.pml4 _ = omega
+starts_high _ PageLevel.pdpt _ = omega
+starts_high _ PageLevel.pd _ = omega
+starts_high _ PageLevel.pt _ = omega
+starts_high _ PageLevel.paePdpt is_long = absurd (cc is_long)
+starts_high _ PageLevel.pt32 is_long = absurd (cc is_long)
+starts_high _ PageLevel.pd32 is_long = absurd (cc is_long)
+
+mod _ (cpu : CpuModel) (registers : Paging) {one other : PageEntry}
+    (same : SameButFlags one other) where
+  frame_same : (low : ℕ) → 7 ≤ low → PageEntry.frame one low ≡ PageEntry.frame other low
+  unfolding PageEntry.frame
+  frame_same low high = ap (λ it. it * 2 ^ low) (field_same same low (52 - low) (inr high))
+
+  type_same : PageEntry.tableType one ≡ PageEntry.tableType other
+  unfolding PageEntry.tableType
+  type_same = field_same same 3 2 (inl omega)
+
+  table_same : next_table cpu registers one ≡ next_table cpu registers other
+  table_same = rw (frame_same 12 omega, type_same)
+
+  bit_high : (i : ℕ) → 7 ≤ i → Bits.bit one i ≡ Bits.bit other i
+  bit_high i high = bit_same same i (inr high)
+
+  wide_frame :
+      PageEntry.frame one (CpuModel-physBits cpu) ≡ PageEntry.frame other (CpuModel-physBits cpu)
+  wide_frame = frame_same _ (omega (wide_enough cpu))
+
+  high_field : Bits.field one 52 11 ≡ Bits.field other 52 11
+  high_field = field_same same 52 11 (inr omega)
+
+  large_same : (level : PageLevel)
+      → Walk.PageEntry-isLarge one registers level ≡ Walk.PageEntry-isLarge other registers level
+  unfolding Walk.PageEntry-isLarge
+  large_same level = rw (bit_high 7 omega)
+
+  reserved_same : (is_wide : Bool) (level : PageLevel)
+      → long_level is_wide level ≡ true
+      → Walk.PageEntry-hasReservedBit one cpu registers level
+        ≡ Walk.PageEntry-hasReservedBit other cpu registers level
+  unfolding Walk.PageEntry-hasReservedBit PageEntry.PageLevel-is32 PageLevel-shift
+  reserved_same _ PageLevel.pml5 _ = simp (wide_frame, high_field, bit_high 63 omega,
+      bit_high 7 omega, frame_same 13 omega, frame_same 48 omega, bit_high 8 omega)
+  reserved_same _ PageLevel.pml4 _ = simp (wide_frame, high_field, bit_high 63 omega,
+      bit_high 7 omega, frame_same 13 omega, frame_same 39 omega, bit_high 8 omega)
+  reserved_same _ PageLevel.pdpt _ = simp (wide_frame, high_field, bit_high 63 omega,
+      bit_high 7 omega, frame_same 13 omega, frame_same 30 omega)
+  reserved_same _ PageLevel.pd _ = simp (wide_frame, high_field, bit_high 63 omega,
+      bit_high 7 omega, frame_same 13 omega, frame_same 21 omega)
+  reserved_same _ PageLevel.pt _ = simp (wide_frame, high_field, bit_high 63 omega)
+  reserved_same _ PageLevel.paePdpt is_long = absurd (cc is_long)
+  reserved_same _ PageLevel.pt32 is_long = absurd (cc is_long)
+  reserved_same _ PageLevel.pd32 is_long = absurd (cc is_long)
+
+  page_same : (is_wide : Bool) (level : PageLevel)
+      → long_level is_wide level ≡ true
+      → without_dirty (WalkResult.page (Walk.PageEntry-page one registers level))
+        ≡ without_dirty (WalkResult.page (Walk.PageEntry-page other registers level))
+  unfolding Walk.PageEntry-page PageEntry.pageBase PageEntry.pageType PageLevel-shift
+  page_same _ PageLevel.pml5 _ = simp (frame_same 48 omega, type_same,
+      field_same same 12 1 (inr omega), bit_high 8 omega, bit_same same 1 (inl omega),
+      slice_same same 59 4 (inr omega))
+  page_same _ PageLevel.pml4 _ = simp (frame_same 39 omega, type_same,
+      field_same same 12 1 (inr omega), bit_high 8 omega, bit_same same 1 (inl omega),
+      slice_same same 59 4 (inr omega))
+  page_same _ PageLevel.pdpt _ = simp (frame_same 30 omega, type_same,
+      field_same same 12 1 (inr omega), bit_high 8 omega, bit_same same 1 (inl omega),
+      slice_same same 59 4 (inr omega))
+  page_same _ PageLevel.pd _ = simp (frame_same 21 omega, type_same,
+      field_same same 12 1 (inr omega), bit_high 8 omega, bit_same same 1 (inl omega),
+      slice_same same 59 4 (inr omega))
+  page_same _ PageLevel.pt _ = simp (frame_same 12 omega, type_same,
+      field_same same 7 1 (inr omega), bit_high 8 omega, bit_same same 1 (inl omega),
+      slice_same same 59 4 (inr omega))
+  page_same _ PageLevel.paePdpt is_long = absurd (cc is_long)
+  page_same _ PageLevel.pt32 is_long = absurd (cc is_long)
+  page_same _ PageLevel.pd32 is_long = absurd (cc is_long)
+
+  -- Two entries that differ in the two flags only lead to the same place.
+  pub follow_same : (is_wide : Bool) (level : PageLevel)
+      → long_level is_wide level ≡ true
+      → ((Walk.PageEntry-follow one cpu registers level).0
+          ≡ (Walk.PageEntry-follow other cpu registers level).0)
+        × (without_dirty (Walk.PageEntry-follow one cpu registers level).1
+            ≡ without_dirty (Walk.PageEntry-follow other cpu registers level).1)
+  follow_same is_wide level is_long =
+      rw (follow_is cpu registers one level, follow_is cpu registers other level,
+          bit_same same 0 (inl omega), reserved_same is_wide level is_long, large_same level,
+          table_same)
+        (leads_alike _ _ _ _ _ _ _ _ (page_same is_wide level is_long))
+
+-- ## Look-ups
+
+-- A look-up without the two things that depend on the flags.
+abbrev pub plain : Walk → Walk
+plain walk = record walk { permissions.accessed = true; result = without_dirty walk.result }
+
+mod _ (cpu : CpuModel) (registers : Paging) (address : Bits 64) where
+  -- The next step of a plain look-up, without what depends on the flags.
+  abbrev plain_next : Walk → PageEntry → Walk
+  plain_next before entry = record {
+    pcid = before.pcid;
+    tag = Walk.tagOf registers address (PageLevel-shift before.level);
+    permissions = record {
+      writable = before.permissions.writable && PageEntry.writable entry;
+      user = before.permissions.user && PageEntry.user entry;
+      executable = before.permissions.executable && ! PageEntry.noExecute entry;
+      accessed = true;
+      writableAbove = before.permissions.writable;
+    };
+    level = (Walk.PageEntry-follow entry cpu registers before.level).0;
+    result = without_dirty (Walk.PageEntry-follow entry cpu registers before.level).1;
+    dropped = [];
+    stale = false;
+    failures = before.failures;
+  }
+
+  has_rights : (is_wide : Bool) (level : PageLevel)
+      → long_level is_wide level ≡ true
+      → (level == PageLevel.paePdpt) ≡ false
+  has_rights _ PageLevel.pml5 _ = refl
+  has_rights _ PageLevel.pml4 _ = refl
+  has_rights _ PageLevel.pdpt _ = refl
+  has_rights _ PageLevel.pd _ = refl
+  has_rights _ PageLevel.pt _ = refl
+  has_rights _ PageLevel.paePdpt is_long = absurd (cc is_long)
+  has_rights _ PageLevel.pt32 is_long = absurd (cc is_long)
+  has_rights _ PageLevel.pd32 is_long = absurd (cc is_long)
+
+  next_is_plain : (is_wide : Bool) (before : Walk) (entry : PageEntry)
+      → long_level is_wide before.level ≡ true
+      → plain (Walk.next before cpu registers address entry) ≡ plain_next (plain before) entry
+  unfolding Walk.next Walk.Permissions-meet
+  next_is_plain is_wide before entry is_long =
+      rw (whole_entry is_wide before.level entry is_long, has_rights is_wide before.level is_long)
+
+  -- If two look-ups are the same but for the flags, so is the next step of each, whatever flags
+  -- the entries that they read have.
+  pub next_same : (is_wide : Bool) (first second : Walk) {one other : PageEntry}
+      → long_level is_wide first.level ≡ true
+      → plain first ≡ plain second
+      → SameButFlags one other
+      → plain (Walk.next first cpu registers address one)
+        ≡ plain (Walk.next second cpu registers address other)
+  next_same is_wide first second {one} {other} is_long alike same =
+      let same_level : first.level ≡ second.level = ap (λ it. it.level) alike in
+      let still_long = subst (λ level. long_level is_wide level ≡ true) same_level is_long in
+      let (levels, results) = follow_same cpu registers same is_wide second.level still_long in
+      next_is_plain is_wide first one is_long
+      ∙ ap (λ before. plain_next before one) alike
+      ∙ rw (levels, results, bit_same same 1 (inl omega), bit_same same 2 (inl omega),
+          bit_same same 63 (inr omega))
+      ∙ sym (next_is_plain is_wide second other still_long)

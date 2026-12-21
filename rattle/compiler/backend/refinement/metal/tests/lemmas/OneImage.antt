@@ -3,7 +3,7 @@
 -- An image of two instructions, and a machine that a loader could leave it in. So `IsLoaded` asks
 -- for nothing impossible.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.metal.specs.Loaded use Image, IsLoaded, IsOwn, Launch, MapsItself, WalksTo
 from RattleX86Words.Proofs.Words use field_value, toNat-shr, toNat-zext
 from X86.Base.Address use Contents, Contents-read, PAddr
@@ -61,12 +61,12 @@ abbrev pub code : ℕ
 code = 0xf4ee
 
 -- Each aligned word of memory. The top table is at 2 MiB, and each table's first entry leads to
--- the next: present, writable and accessed. The last is one page of 2 MiB at address 0, which is
--- dirty too.
+-- the next: present and writable. The last is one page of 2 MiB at address 0. None is marked as
+-- used or written yet, as a loader may well leave them, so the processor marks them on its way.
 abbrev pub word_at : PAddr → ℕ
 word_at address = cond (eqb address 0x1000) code (
-    cond (eqb address 0x20_0000) 0x20_1023
-      (cond (eqb address 0x20_1000) 0x20_2023 (cond (eqb address 0x20_2000) 0xe3 0)))
+    cond (eqb address 0x20_0000) 0x20_1003
+      (cond (eqb address 0x20_1000) 0x20_2003 (cond (eqb address 0x20_2000) 0x83 0)))
 
 abbrev pub contents : Contents
 contents = Table.ofFn λ address. Bits.ofNat 8 (word_at (address / 8 * 8) / 2 ^ (8 * (address % 8)))
@@ -186,13 +186,13 @@ paging = Regs-paging registers
 
 -- The look-up of an address, one table at a time.
 abbrev pub first : Bits 64 → Walk
-first address = Walk.next (Walk.root paging) (cfg.cpu boot) paging address (0x20_1023 # 64)
+first address = Walk.next (Walk.root paging) (cfg.cpu boot) paging address (0x20_1003 # 64)
 
 abbrev pub second : Bits 64 → Walk
-second address = Walk.next (first address) (cfg.cpu boot) paging address (0x20_2023 # 64)
+second address = Walk.next (first address) (cfg.cpu boot) paging address (0x20_2003 # 64)
 
 abbrev pub third : Bits 64 → Walk
-third address = Walk.next (second address) (cfg.cpu boot) paging address (0xe3 # 64)
+third address = Walk.next (second address) (cfg.cpu boot) paging address (0x83 # 64)
 
 abbrev pub table_at : PAddr → PhysFrame
 table_at base = record { base = base; type = 0; writeBack = true }
@@ -203,7 +203,7 @@ low_page = record {
   toPhysFrame = table_at 0;
   global = false;
   writable = true;
-  dirty = true;
+  dirty = false;
   key = 0 # 4;
 }
 
@@ -216,7 +216,7 @@ is_small address (inr within) = omega (within.0, within.1)
 reads_first : (address : Bits 64)
     → Bits.toNat address < 0x20_0000
     → Contents-read contents 64 (Walk.entry (Walk.root paging) (table_at 0x20_0000) address)
-      ≡ 0x20_1023 # 64
+      ≡ 0x20_1003 # 64
 unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
 reads_first address small =
     let place : Walk.entry (Walk.root paging) (table_at 0x20_0000) address
@@ -228,7 +228,7 @@ reads_first address small =
 reads_second : (address : Bits 64)
     → Bits.toNat address < 0x20_0000
     → Contents-read contents 64 (Walk.entry (first address) (table_at 0x20_1000) address)
-      ≡ 0x20_2023 # 64
+      ≡ 0x20_2003 # 64
 unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
 reads_second address small =
     let place : Walk.entry (first address) (table_at 0x20_1000) address
@@ -240,7 +240,7 @@ reads_second address small =
 reads_third : (address : Bits 64)
     → Bits.toNat address < 0x20_0000
     → Contents-read contents 64 (Walk.entry (second address) (table_at 0x20_2000) address)
-      ≡ 0xe3 # 64
+      ≡ 0x83 # 64
 unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
 reads_third address small =
     let place : Walk.entry (second address) (table_at 0x20_2000) address
@@ -501,7 +501,7 @@ known address _ (WalksTo.through {before} {table} prior reached _) =
       | Known.missing fails ↦ absurd (cc (fails, reached))
     ]
 
-table_of :
+pub table_of :
     (frame other : PhysFrame) → WalkResult.table frame ≡ WalkResult.table other → frame ≡ other
 table_of _ _ same = cc same
 
@@ -527,6 +527,40 @@ tables address walk table reads reached =
           absurd (cc (ap (λ it. it.result) same, ends, reached))
       | Known.missing fails ↦ absurd (cc (fails, reached))
     ]
+
+-- The tables start at 2 MiB, and the image's own bytes end before that.
+tables_are_high : (address : Bits 64) (walk : Walk) (table : PhysFrame)
+    → Reads address walk
+    → walk.result ≡ WalkResult.table table
+    → 0x20_0000 ≤ table.base
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+tables_are_high address walk table reads reached =
+    let high : (base : PAddr)
+        → 0x20_0000 ≤ base
+        → WalkResult.table (table_at base) ≡ walk.result
+        → 0x20_0000 ≤ table.base =
+      λ base above same.
+        subst (λ it. 0x20_0000 ≤ it.base) (table_of (table_at base) table (same ∙ reached)) above in
+    elim (known address walk reads) [
+      | Known.root same ↦ high 0x20_0000 omega (ap (λ it. it.result) (sym same))
+      | Known.one same ↦ high 0x20_1000 omega (ap (λ it. it.result) (sym same))
+      | Known.two same ↦ high 0x20_2000 omega (ap (λ it. it.result) (sym same))
+      | Known.three same ↦
+          let ends : (third address).result ≡ WalkResult.page low_page = refl in
+          absurd (cc (ap (λ it. it.result) same, ends, reached))
+      | Known.missing fails ↦ absurd (cc (fails, reached))
+    ]
+
+apart : (place : PAddr)
+    → IsOwn image launch place
+    → (address : Bits 64) (walk : Walk) (table : PhysFrame) → Reads address walk
+    → walk.result ≡ WalkResult.table table
+    → (place < Walk.entryAddress walk table address)
+      ⊎ (Walk.entryAddress walk table address + 8 ≤ place)
+unfolding Walk.entryAddress
+apart place is_own address walk table reads reached =
+    let small = is_small place is_own in
+    let high = tables_are_high address walk table reads reached in inl omega
 
 pub is_loaded : IsLoaded cfg boot image launch start
 unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
@@ -556,6 +590,7 @@ is_loaded = record {
   maps_itself = maps_itself;
   is_low = λ address own. omega (is_small address own);
   tables_in_memory = tables;
+  tables_apart = apart;
   is_ready = refl;
   is_at_start = refl;
   has_stack = refl;

@@ -1,6 +1,6 @@
 # An image on the processor itself
 
-What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. **No image is proved to meet them yet.** What is proved is one instruction: whatever the order of a run's steps, an image that starts with `out dx, al` writes that byte to that port, and nothing else shows until its next instruction begins ([`FirstPortWrite.antt`](lemmas/FirstPortWrite.antt)). That takes a machine with one processor, whose page tables already have every entry marked as used. [`tests`](tests) has a machine that meets all of it.
+What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. **No image is proved to meet them yet.** What is proved is one instruction: whatever the order of a run's steps, an image that starts with `out dx, al` writes that byte to that port, and nothing else shows until its next instruction begins ([`FirstPortWrite.antt`](lemmas/FirstPortWrite.antt)). That takes a machine with one processor. [`tests`](tests) has one that meets all of it, whose page tables have no entry marked as used yet.
 
 ## The theorem
 

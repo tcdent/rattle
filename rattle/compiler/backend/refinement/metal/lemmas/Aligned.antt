@@ -1,0 +1,80 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Entries of long mode's tables lie on multiples of eight.
+
+from Prim.Native.Nat use ◌%◌, ◌*◌
+from Rattle.metal.specs.Lemmas.Flags use follow_is, leads, next_table
+from Rattle.metal.specs.Lemmas.Settled use entry_bytes
+from Rattle.metal.specs.Lemmas.Walks use stands_of
+from Rattle.metal.specs.Loaded use WalksTo
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, Option, false, none, some, true
+use X86.Machine.PageEntry
+from X86.Machine.PageEntry use PageEntry, PageLevel
+use X86.Machine.Walk
+from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
+from X86.State.Paging use Paging
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+frame_aligned : (entry : PageEntry) → PageEntry.frame entry 12 % 8 ≡ 0
+unfolding PageEntry.frame
+frame_aligned entry = omega
+
+leads_to :
+    (present reserved large : Bool) (below : Option PageLevel) (level : PageLevel)
+    (next : PhysFrame) (page : Page) (table : PhysFrame)
+    → (leads present reserved large below level next page).1 ≡ WalkResult.table table
+    → next ≡ table
+leads_to false _ _ _ _ _ _ _ same = absurd (cc same)
+leads_to true true _ _ _ _ _ _ same = absurd (cc same)
+leads_to true false false (some _) _ _ _ _ same = cc same
+leads_to true false false none _ _ _ _ same = absurd (cc same)
+leads_to true false true _ _ _ _ _ same = absurd (cc same)
+
+leads_aligned :
+    (cpu : CpuModel) (registers : Paging) (entry : PageEntry) (level : PageLevel)
+    (table : PhysFrame)
+    → (Walk.PageEntry-follow entry cpu registers level).1 ≡ WalkResult.table table
+    → table.base % 8 ≡ 0
+unfolding Walk.PhysFrame-typed
+leads_aligned cpu registers entry level table reached =
+    let next = next_table cpu registers entry in
+    let same : next ≡ table =
+      leads_to _ _ _ _ level next _ table
+        (sym (ap (λ it. it.1) (follow_is cpu registers entry level)) ∙ reached) in
+    subst (λ it. it.base % 8 ≡ 0) same (frame_aligned entry)
+
+mod _ (cpu : CpuModel) (registers : Paging) (is_long : registers.efer.lma ≡ true)
+    (is_ram : PAddr → Bool) (contents : Contents) (address : Bits 64) where
+  root_base : Walk.topTable registers ≡ Bits.toNat registers.cr3.frame * 4096
+  unfolding Walk.topTable Walk.topLevel
+  root_base = grind_qf
+
+  root_aligned : (table : PhysFrame)
+      → (Walk.root registers).result ≡ WalkResult.table table
+      → table.base % 8 ≡ 0
+  unfolding Walk.root Walk.PhysFrame-typed
+  root_aligned table reached =
+      let base : Walk.topTable registers ≡ table.base = cc reached in omega (base, root_base)
+
+  table_aligned : (walk : Walk) (table : PhysFrame)
+      → WalksTo cpu registers is_ram contents address walk
+      → walk.result ≡ WalkResult.table table
+      → table.base % 8 ≡ 0
+  unfolding Walk.next
+  table_aligned _ table WalksTo.from_root reached = root_aligned table reached
+  table_aligned _ table (WalksTo.through {before} _ _ _) reached =
+      leads_aligned cpu registers _ before.level table reached
+
+  pub entry_aligned : (walk : Walk) (table : PhysFrame)
+      → WalksTo cpu registers is_ram contents address walk
+      → walk.result ≡ WalkResult.table table
+      → Walk.entryAddress walk table address % 8 ≡ 0
+  unfolding Walk.entryAddress
+  entry_aligned walk table gives reached =
+      let base = table_aligned walk table gives reached in
+      let level = (stands_of cpu registers is_long is_ram contents address walk gives).level in
+      rw (entry_bytes registers.cr4.la57 walk.level level) (omega base)

@@ -1,31 +1,18 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- What a processor may answer when an image asks where one of its own addresses is, if all that it
--- has cached is what the page tables give.
+-- Which look-ups a processor may use for an address.
 
-from Rattle.metal.specs.Lemmas.Lists use first_or_later, mem_of_parts, passes_filter
-from Rattle.metal.specs.Lemmas.Settled use IsWalkRead, Shows, entry_shown
-from Rattle.metal.specs.Lemmas.Walks use before_the_page, covered_walk, stands_of
-from Rattle.metal.specs.Loaded use MapsItself, WalksTo
-from X86.Base.Address use Contents, Contents-holds, Contents-read, Loc-place, PAddr
-from X86.Base.Bits use Bits, toNat
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits
 from X86.Config.Config use CpuModel
-from X86.Config.Profile use Profile
-from X86.Init use Bool, Option, false, none, refl, some, true, if◌then◌else◌, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
-from X86.Machine.Memory use MemEvent
-from X86.Machine.PageEntry use PageEntry
+from X86.Init use Bool, false, none, refl, true, if◌then◌else◌, ◌∷◌, ◌≡◌
 use X86.Machine.Tlb
 from X86.Machine.Tlb use Tlb
 use X86.Machine.Walk
-from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
-from X86.Proofs.Basics use mem_of_filter
-from X86.Proofs.Bytes use Loc-oldBytes_change
+from X86.Machine.Walk use PhysFrame, Walk, WalkResult
 from X86.State.Paging use Paging
-from X86.State.Translation use Access, Access-needsDirty, PageFaultCause, Translation
+from X86.State.Translation use Access
 use X86.Std.List
-from X86.Std.List use ◌∈◌
-from std.Logic use inl, inr, ◌⊎◌
-from std.Path use subst, sym
 
 if_true : {A : Type 0} (test : Bool) (yes no : A) → test ≡ true → (if test then yes else no) ≡ yes
 if_true true _ _ _ = refl
@@ -33,219 +20,14 @@ if_true false _ _ holds = absurd (cc holds)
 
 mod _ (cpu : CpuModel) (registers : Paging) (is_long : registers.efer.lma ≡ true)
     (is_paging : registers.cr0.pg ≡ true) (is_ram : PAddr → Bool) (contents : Contents) where
-  lookup_is : (cached : Tlb) (address : Bits 64)
+  pub lookup_is : (cached : Tlb) (address : Bits 64)
       → Tlb.lookup cached registers address
         ≡ List.filter (λ it. Walk.covers it registers address) (Walk.root registers ∷ cached)
   unfolding Tlb.lookup
   lookup_is cached address = if_true registers.cr0.pg _ _ is_paging
 
-  -- All that is cached is what the tables give, each look-up for some address.
-  abbrev pub Held : Tlb → Type 0
-  Held cached =
-      (walk : Walk)
-      → walk ∈ cached
-      → (address : Bits 64) × WalksTo cpu registers is_ram contents address walk
-
-  -- A look-up that a processor may use for an address is one that the tables give for it.
-  pub looked_up : (cached : Tlb) (address : Bits 64) (walk : Walk)
-      → Held cached
-      → walk ∈ Tlb.lookup cached registers address
-      → WalksTo cpu registers is_ram contents address walk
-  looked_up cached address walk held found =
-      let kept = subst (λ usable. walk ∈ usable) (lookup_is cached address) found in
-      let test : Walk → Bool = λ it. Walk.covers it registers address in
-      let usable = Walk.root registers ∷ cached in
-      let covers = passes_filter test usable kept in
-      elim (first_or_later (mem_of_filter test usable kept)) [
-        | inl is_root ↦
-            subst (WalksTo cpu registers is_ram contents address) (sym is_root) WalksTo.from_root
-        | inr later ↦
-            covered_walk cpu registers is_long is_ram contents (held walk later).0 address walk
-              (held walk later).1 covers
-      ]
-
-  -- An entry that the walker reads is the one that the tables have.
-  shown : (address : Bits 64) (walk : Walk) (table : PhysFrame) (entry : PageEntry)
-      → WalksTo cpu registers is_ram contents address walk
-      → Contents-holds contents (Loc-place (Walk.entry walk table address) entry) ≡ true
-      → entry ≡ Contents-read contents 64 (Walk.entry walk table address)
-  shown address walk table entry gives =
-      entry_shown registers.cr4.la57 contents walk table address entry
-        (stands_of cpu registers is_long is_ram contents address walk gives).level
-
-  table_allows : (access : Access) (walk : Walk) (table : PhysFrame)
+  pub table_allows : (access : Access) (walk : Walk) (table : PhysFrame)
       → walk.result ≡ WalkResult.table table
       → Walk.faultCause walk registers access ≡ none
   unfolding Walk.faultCause
   table_allows access walk table is_table = rw is_table
-
-  -- ## An address that the tables map where it is
-
-  mod _ (profile : Profile) (address : Bits 64) (access : Access)
-      (maps : MapsItself cpu registers is_ram contents address access)
-      (tables_in_memory : (other : Bits 64) (walk : Walk) (table : PhysFrame)
-        → WalksTo cpu registers is_ram contents other walk
-        → walk.result ≡ WalkResult.table table
-        → (table.writeBack && is_ram table.base) ≡ true)
-      (stores_nothing : Access-needsDirty access ≡ false) (cached : Tlb) (held : Held cached) where
-    -- A look-up that the processor may use for the address is the one that maps it, or has only
-    -- reached a table.
-    usable : (walk : Walk)
-        → walk ∈ Tlb.lookup cached registers address
-        → (walk ≡ maps.walk) ⊎ ((table : PhysFrame) × (walk.result ≡ WalkResult.table table))
-    usable walk found =
-        before_the_page cpu registers is_ram contents address walk maps.walk maps.page
-          (looked_up cached address walk held found) maps.is_read maps.is_found
-
-    own_place : Walk.address maps.walk maps.page is_ram address ≡ Translation.ok (toNat address)
-    unfolding Walk.address
-    own_place = simp (maps.is_same, maps.is_ordinary)
-
-    hit_place : (walk : Walk) (page : Page)
-        → walk ≡ maps.walk
-        → walk.result ≡ WalkResult.page page
-        → Walk.address walk page is_ram address ≡ Translation.ok (toNat address)
-    hit_place walk page same reached =
-        let at_own : maps.walk.result ≡ WalkResult.page page =
-          subst (λ it. it.result ≡ WalkResult.page page) same reached in
-        let same_page : page ≡ maps.page = cc (at_own, maps.is_found) in
-        rw (same, same_page) own_place
-
-    -- No look-up of the address that the tables give refuses the access.
-    refuses_nothing : (walk : Walk) (cause : PageFaultCause)
-        → WalksTo cpu registers is_ram contents address walk
-        → Walk.faultCause walk registers access ≡ some cause
-        → ⊥
-    refuses_nothing walk cause gives refused =
-        elim (before_the_page cpu registers is_ram contents address walk maps.walk maps.page gives
-          maps.is_read maps.is_found) [
-            | inl same ↦ absurd (
-                cc (subst (λ it. Walk.faultCause it registers access ≡ some cause) same refused,
-                  maps.is_allowed))
-            | inr reaches ↦ absurd (cc (refused, table_allows access walk reaches.0 reaches.1))
-          ]
-
-    -- The processor can only answer that the address is where it is, caches nothing
-    -- new, and leaves memory alone.
-    pub own_answer : {event : Option MemEvent} {answer : Translation} {after : Tlb}
-        → Tlb.Translate profile cpu is_ram registers address access cached event answer after
-        → ((seen : MemEvent) → event ≡ some seen → Shows contents seen)
-        → (answer ≡ Translation.ok (toNat address)) × (after ≡ cached) × (event ≡ none)
-    unfolding Tlb.read
-    own_answer (Tlb.Translate.unpaged off) _ = absurd (cc (off, is_paging))
-    own_answer (Tlb.Translate.tableOutsideRam walk table other found reached outside) _ = absurd (
-        cc (outside,
-          tables_in_memory other walk table (looked_up cached other walk held found) reached))
-    own_answer (Tlb.Translate.hit walk page found reached kept permits marked) _ =
-        elim (usable walk found) [
-          | inl same ↦ (hit_place walk page same reached, refl, refl)
-          | inr reaches ↦ absurd (cc (reached, reaches.1))
-        ]
-    own_answer
-          (Tlb.Translate.setDirty walk last table page entry found reached write clear step leaf
-            permits)
-          _ =
-        absurd (cc (write, stores_nothing))
-    own_answer (Tlb.Translate.fault walk table entry cause found reached refused) reads =
-        let gives = looked_up cached address walk held found in
-        let read : entry ≡ Contents-read contents 64 (Walk.entry walk table address) =
-          shown address walk table entry gives (reads _ refl) in
-        let next =
-          subst
-            (λ it.
-              WalksTo cpu registers is_ram contents address
-                (Walk.next walk cpu registers address it))
-            (sym read)
-            (WalksTo.through gives reached (tables_in_memory address walk table gives reached)) in
-        absurd (refuses_nothing _ cause next refused)
-    own_answer (Tlb.Translate.stalePermissions walk cause allowed found valid kept refused) _ =
-        absurd (refuses_nothing walk cause (looked_up cached address walk held found) refused)
-    own_answer (Tlb.Translate.staleFailure walk cause found invalid usable_for refused) _ =
-        absurd (refuses_nothing walk cause (looked_up cached address walk held found) refused)
-
-  -- ## Look-ups that the processor makes unasked
-
-  mod _ (profile : Profile)
-      (tables_in_memory : (other : Bits 64) (walk : Walk) (table : PhysFrame)
-        → WalksTo cpu registers is_ram contents other walk
-        → walk.result ≡ WalkResult.table table
-        → (table.writeBack && is_ram table.base) ≡ true)
-      -- For now: every valid entry that the tables lead to is marked as used already, so the
-      -- processor has no flag to set.
-      (all_accessed : (other : Bits 64) (walk : Walk)
-        → WalksTo cpu registers is_ram contents other walk
-        → Walk.Walk-failed walk ≡ false
-        → walk.permissions.accessed ≡ true)
-      (cached : Tlb) (held : Held cached) where
-    step_given : (address : Bits 64) (walk : Walk) (table : PhysFrame)
-        → walk ∈ Tlb.lookup cached registers address
-        → walk.result ≡ WalkResult.table table
-        → WalksTo cpu registers is_ram contents address (
-            Walk.next walk cpu registers address
-              (Contents-read contents 64 (Walk.entry walk table address)))
-    step_given address walk table found reached =
-        let gives = looked_up cached address walk held found in
-        WalksTo.through gives reached (tables_in_memory address walk table gives reached)
-
-    added : (address : Bits 64) (new : Walk)
-        → WalksTo cpu registers is_ram contents address new
-        → Held (new ∷ cached)
-    added address new gives walk listed = elim (first_or_later listed) [
-      | inl same ↦ (address, subst (WalksTo cpu registers is_ram contents address) (sym same) gives)
-      | inr later ↦ held walk later
-    ]
-
-    -- Whatever the processor reads unasked, what it then holds is still what the tables give,
-    -- and it writes nothing.
-    pub fill_keeps : {event : MemEvent} {after : Tlb}
-        → Tlb.Fill profile cpu registers cached event after
-        → Shows contents event
-        → Held after × IsWalkRead event
-    unfolding Tlb.read Tlb.markEvent
-    fill_keeps (Tlb.Fill.extend walk table address entry found reached valid) reads =
-        (added address _ (
-            subst
-              (λ it.
-                WalksTo cpu registers is_ram contents address
-                  (Walk.next walk cpu registers address it))
-              (sym
-                (shown address walk table entry (looked_up cached address walk held found) reads))
-              (step_given address walk table found reached)),
-          tt)
-    fill_keeps (Tlb.Fill.setAccessed walk table address entry found reached valid above clear)
-          reads =
-        let read = shown address walk table entry (looked_up cached address walk held found) (
-          subst (λ bytes. Contents-holds contents bytes ≡ true)
-            (Loc-oldBytes_change (Walk.entry walk table address) entry _) reads) in
-        let next =
-          subst
-            (λ it.
-              WalksTo cpu registers is_ram contents address
-                (Walk.next walk cpu registers address it))
-            (sym read) (step_given address walk table found reached) in
-        absurd (cc (clear, all_accessed address _ next valid))
-    fill_keeps (Tlb.Fill.failEarly walk table address entry allowed found reached invalid) reads =
-        (added address _ (
-            subst
-              (λ it.
-                WalksTo cpu registers is_ram contents address
-                  (Walk.next walk cpu registers address it))
-              (sym
-                (shown address walk table entry (looked_up cached address walk held found) reads))
-              (step_given address walk table found reached)),
-          tt)
-
-  -- ## Forgetting
-
-  -- A processor that forgets a look-up holds only what the tables give, as before.
-  pub evict_keeps : (cached first rest : Tlb) (walk : Walk)
-      → Held cached
-      → cached ≡ first ++ walk ∷ rest
-      → Held (first ++ rest)
-  evict_keeps cached first rest walk held split other listed =
-      held other (subst (λ all. other ∈ all) (sym split) (mem_of_parts first listed))
-
-  -- So does one that drops the look-ups that some test picks, as a flush does.
-  pub filter_keeps :
-      (cached : Tlb) (test : Walk → Bool) → Held cached → Held (List.filter test cached)
-  filter_keeps cached test held other listed = held other (mem_of_filter test cached listed)

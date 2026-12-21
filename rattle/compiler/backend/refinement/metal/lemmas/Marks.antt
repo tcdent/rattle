@@ -1,0 +1,139 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory while processors mark the entries of their page tables: each entry keeps all but its two
+-- flags, and nothing else changes. It doesn't matter which processor made a mark.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.metal.specs.Lemmas.Flags use SameButFlags
+from X86.Base.Address use
+    Bytes-loc, Contents, Contents-read, Contents-write, Loc-change, PAddr, newBytes
+use X86.Base.Table
+from X86.Init use eqNat, false, true, ◌==◌
+from X86.Machine.PageEntry use PageEntry
+from X86.Proofs.Bytes use
+    Contents-get_write, Contents-read_congr, Contents-read_write_place, Loc-newBytes_change,
+    Loc-place_loc, nodup, written_outside
+use X86.Std.List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub same_chain : {one two three : PageEntry}
+    → SameButFlags one two
+    → SameButFlags two three
+    → SameButFlags one three
+same_chain first second = record {
+  out = λ i not_used not_written.
+      first.out i not_used not_written ∙ second.out i not_used not_written;
+}
+
+-- The entry that memory holds at an address.
+abbrev pub entry_at : Contents → PAddr → PageEntry
+entry_at contents start = Contents-read contents 64 (List.range' start 8)
+
+-- `now` is `loaded` but for the flags of the entries at some addresses.
+pub record MarkedFrom (IsEntry : PAddr → Type 0) (loaded now : Contents) : Type 0 where
+  pub entries :
+      (start : PAddr) → IsEntry start → SameButFlags (entry_at now start) (entry_at loaded start)
+  pub rest : (place : PAddr)
+      → ((start : PAddr) → IsEntry start → (place < start) ⊎ (start + 8 ≤ place))
+      → Table.get now place ≡ Table.get loaded place
+
+pub marked_not_yet :
+    {IsEntry : PAddr → Type 0} (contents : Contents) → MarkedFrom IsEntry contents contents
+marked_not_yet contents = record {
+  entries = λ _ _. record { out = λ _ _ _. refl };
+  rest = λ _ _. refl;
+}
+
+-- The bytes of an entry.
+before_range :
+    (count start place : ℕ) → place < start → List.contains (List.range' start count) place ≡ false
+before_range zero _ _ _ = refl
+before_range (suc count) start place below =
+    let differs : (place == start) ≡ false = grind in
+    rw differs (before_range count (suc start) place omega)
+
+distinct : (count start : ℕ) → nodup (List.range' start count) ≡ true
+distinct zero _ = refl
+distinct (suc count) start =
+    rw (before_range count (suc start) start omega) (distinct count (suc start))
+
+not_listed : (start place : PAddr)
+    → (place < start) ⊎ (start + 8 ≤ place)
+    → List.contains (List.range' start 8) place ≡ false
+not_listed start place apart = grind
+
+pub is_listed : (start place : PAddr)
+    → List.contains (List.range' start 8) place ≡ true
+    → (start ≤ place) × (place < start + 8)
+is_listed start place listed = grind
+
+-- Memory once a processor has put `new` in place of the entry at `start`.
+abbrev pub with_entry : Contents → (start : PAddr) (old new : PageEntry) → Contents
+with_entry contents start old new =
+    Contents-write contents (newBytes (Loc-change (List.range' start 8) old new))
+
+pub outside_entry : (contents : Contents) (start : PAddr) (old new : PageEntry) (place : PAddr)
+    → (place < start) ⊎ (start + 8 ≤ place)
+    → Table.get (with_entry contents start old new) place ≡ Table.get contents place
+outside_entry contents start old new place apart =
+    let places = List.range' start 8 in
+    let bytes = newBytes (Loc-change places old new) in
+    let same_places : Bytes-loc bytes ≡ places =
+      ap Bytes-loc (Loc-newBytes_change places old new) ∙ Loc-place_loc places new in
+    Contents-get_write contents bytes place
+    ∙ written_outside bytes place _
+        (ap (λ it. List.contains it place) same_places ∙ not_listed start place apart)
+
+inside_entry : (contents : Contents) (start : PAddr) (old new : PageEntry)
+    → entry_at (with_entry contents start old new) start ≡ new
+inside_entry contents start old new =
+    let places = List.range' start 8 in
+    ap (λ bytes. entry_at (Contents-write contents bytes) start)
+      (Loc-newBytes_change places old new)
+    ∙ Contents-read_write_place contents places refl (distinct 8 start) new
+
+mod _ {IsEntry : PAddr → Type 0} (aligned : (start : PAddr) → IsEntry start → start % 8 ≡ 0)
+    {loaded now : Contents} where
+  -- A mark on one entry keeps this, whoever makes it.
+  pub mark_keeps : (start : PAddr) (old new : PageEntry)
+      → MarkedFrom IsEntry loaded now
+      → IsEntry start
+      → old ≡ entry_at now start
+      → SameButFlags new old
+      → MarkedFrom IsEntry loaded (with_entry now start old new)
+  mark_keeps start old new marked is_entry read same = record {
+    entries = λ other is_other.
+        elim (apart other start (aligned other is_other) (aligned start is_entry)) [
+          | inl here ↦
+              subst
+                (λ at.
+                  SameButFlags (entry_at (with_entry now start old new) at) (entry_at loaded at))
+                (sym here)
+                (rw (inside_entry now start old new) (
+                  same_chain same (
+                    subst (λ it. SameButFlags it (entry_at loaded start)) (sym read)
+                      (marked.entries start is_entry))))
+          | inr elsewhere ↦
+              subst (λ it. SameButFlags it (entry_at loaded other))
+                (sym (
+                  Contents-read_congr _ now (List.range' other 8) 64 λ place listed.
+                    outside_entry now start old new place (clear other place elsewhere listed)))
+                (marked.entries other is_other)
+        ];
+    rest = λ place free.
+        outside_entry now start old new place (free start is_entry) ∙ marked.rest place free;
+  }
+    where
+      apart : (other start : PAddr)
+          → other % 8 ≡ 0
+          → start % 8 ≡ 0
+          → (other ≡ start) ⊎ ((other + 8 ≤ start) ⊎ (start + 8 ≤ other))
+      apart other start one two = omega
+
+      clear : (other place : PAddr)
+          → (other + 8 ≤ start) ⊎ (start + 8 ≤ other)
+          → List.contains (List.range' other 8) place ≡ true
+          → (place < start) ⊎ (start + 8 ≤ place)
+      clear other place elsewhere listed =
+          let (from, until) = is_listed other place listed in omega (from, until, elsewhere)
