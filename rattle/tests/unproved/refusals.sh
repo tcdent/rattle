@@ -54,7 +54,9 @@ refuses 'needs `--unproved`' build --incremental
 refuses 'takes `--incremental`' verdict --incremental
 
 # The usage is no error, if it is asked for.
-"$rattle" --help 2> errors | grep -q '^usage'
+# With a pipe, `grep -q` may stop reading first, and then the usage can't be printed.
+"$rattle" --help > usage 2> errors
+grep -q '^usage' usage
 [[ ! -s errors ]]
 
 # An option that would do nothing is refused.

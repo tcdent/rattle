@@ -58,9 +58,22 @@ check_assuming() {
     edit $source 'exchange(&mut x, &mut y);' 'exchange(&mut x, &mut y); let mut f: fn() -> u8 = seven; bzero(&mut f, 0);'
     fails assuming 'an import that takes a function pointer' 'a proof would pick'
 
-    edit $source 'fn main' '#[repr(C)] struct Odd { it: u32, ghost is_odd: { it % 2 ≡ 1 } } unsafe extern "C" { #[total] safe fn getpid() -> Odd; } fn main'
-    edit $source 'exchange(&mut x, &mut y);' 'exchange(&mut x, &mut y); let Odd { it: _it } = getpid();'
-    fails assuming 'an import whose result has an invariant' 'has an invariant'
+    # The image has only the program's own symbols, and no variant is run.
+    local odd='#[repr(C)] #[derive(Drop)] pub struct Odd { pub it: u32, pub ghost is_odd: { it % 2 ≡ 1 } }'
+    local import='unsafe extern "C" { #[total] #[link_name = "htons"] safe fn getpid() -> Odd; }'
+    edit $source 'fn main' "$odd $import fn main"
+    edit $source 'exchange(&mut x, &mut y);' 'exchange(&mut x, &mut y); let _odd = getpid();'
+    proves assuming 'an import whose result has an invariant of its own crate'
+    grep -qF '// It says that each `assuming::Odd` keeps `ghost is_odd: { it % 2 ≡ 1 }`.' "$out/assuming.verdict.axioms"
+
+    edit $source 'fn main' "$odd impl core::marker::Model for Odd { ghost Value = { ℕ }; ghost Odd = { λ it. it }; } $import fn main"
+    edit $source 'exchange(&mut x, &mut y);' 'exchange(&mut x, &mut y); let _odd = getpid();'
+    fails assuming 'an import whose result has a `Model`' 'has an invariant, a `Model`'
+
+    edit assuming/numbers/src/lib.rt 'unsafe extern "C" {' "$odd"$'\n\nunsafe extern "C" {'
+    edit $source 'fn main' "use numbers::Odd; $import fn main"
+    edit $source 'exchange(&mut x, &mut y);' 'exchange(&mut x, &mut y); let _odd = getpid();'
+    fails assuming "an import whose result has another crate's invariant" 'has an invariant, a `Model`'
 
     edit $source 'fn main' 'unsafe extern "C" { #[total] safe fn time(to: &core::cell::UnsafeCell<u64>) -> u64; } fn main'
     edit $source 'exchange(&mut x, &mut y);' 'exchange(&mut x, &mut y); let _now = time(&core::cell::UnsafeCell::new(0));'
@@ -78,7 +91,6 @@ check_assuming() {
     edit $source 'exchange(&mut x, &mut y);' 'exchange(&mut x, &mut y); bzero(&mut Some(true), 1);'
     fails assuming 'an import that borrows an option' "whose layout C doesn't know"
 
-    # The image has only the program's own symbols, and no variant is run.
     edit $source 'fn main' '#[repr(u32)] enum Nine { It = 9 } type Id = Nine; #[repr(C)] struct Pid { it: Id } unsafe extern "C" { #[total] #[link_name = "htons"] safe fn getpid() -> Pid; } fn main'
     edit $source 'exchange(&mut x, &mut y);' 'exchange(&mut x, &mut y); let Pid { it: Nine::It } = getpid();'
     proves assuming 'an import whose result has one value'
