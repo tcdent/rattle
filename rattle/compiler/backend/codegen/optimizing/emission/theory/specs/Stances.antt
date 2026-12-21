@@ -73,7 +73,8 @@ pub record Known : Type 0 where
   pub is_checked : Bool  -- the frame ends above the stack's limit
   pub is_based : Bool  -- `rbp` points into the frame, or this item makes it
 
--- A signal's handler leaves this many bytes below the stack pointer alone.
+-- A signal's handler leaves this many bytes below the stack pointer alone. That is what Linux
+-- spares. What follows takes the size as `zone`, which is 0 where an interrupt may arrive.
 abbrev pub red_zone : ℕ
 red_zone = 128
 
@@ -104,7 +105,7 @@ SparesTarget _ = ⊥
 abbrev pub Spares : Op → Type 0
 Spares it = Each SparesSource (meaning it).reads × Each SparesTarget (meaning it).writes
 
--- ## Operations on the frame, from a stack pointer that is `top` higher
+-- ## Operations on the frame, from a stack pointer that is `top` higher, which keep to `zone`
 
 abbrev pub Both : {A : Type 0} (Holds : A → A → Type 0) → List A → List A → Type 0
 Both _ [] [] = Unit
@@ -116,16 +117,20 @@ mod _ (top : ℕ) where
   IsLower old (pos new) = new + top ≡ old
   IsLower old (negsuc new) = suc new + old ≡ top
 
+  abbrev pub Either : {A : Type 0} (Stays : A → Type 0) (Shifts : A → A → Type 0) → A → A → Type 0
+  Either Stays Shifts old new = (Stays old × (new ≡ old)) ⊎ Shifts old new
+
+mod _ (zone top : ℕ) where
   -- An index may reach all of the frame.
   abbrev pub ShiftsAddress : (old new : Mem) → Type 0
   ShiftsAddress (Mem.Base base (pos old)) (Mem.Base same new) =
-      (base.n ≡ rsp) × (same ≡ base) × IsLower old new × (top ≤ old + red_zone)
+      (base.n ≡ rsp) × (same ≡ base) × IsLower top old new × (top ≤ old + zone)
   ShiftsAddress (Mem.Indexed base index scale (pos old)) (Mem.Indexed same at by new) =
       (base.n ≡ rsp)
       × ¬ (index.n ≡ rsp)
       × ((same ≡ base) × (at ≡ index) × (by ≡ scale))
-      × IsLower old new
-      × (top ≤ red_zone)
+      × IsLower top old new
+      × (top ≤ zone)
   ShiftsAddress _ _ = ⊥
 
   abbrev pub ShiftsSource : (old new : Src) → Type 0
@@ -137,18 +142,16 @@ mod _ (top : ℕ) where
   ShiftsTarget (to_mem old size) (to_mem new same) = (same ≡ size) × ShiftsAddress old new
   ShiftsTarget _ _ = ⊥
 
-  abbrev pub Either : {A : Type 0} (Stays : A → Type 0) (Shifts : A → A → Type 0) → A → A → Type 0
-  Either Stays Shifts old new = (Stays old × (new ≡ old)) ⊎ Shifts old new
-
   -- A pointer may reach all of the frame too.
   abbrev pub TakesNoFarAddress : Op → Type 0
-  TakesNoFarAddress (Op.Lea _ _ address) = SparesAddress address ⊎ (top ≤ red_zone)
+  TakesNoFarAddress (Op.Lea _ _ address) = SparesAddress address ⊎ (top ≤ zone)
   TakesNoFarAddress _ = Unit
 
   pub record IsShifted (old new : Op) : Type 0 where
     pub computes : (meaning new).run ≡ (meaning old).run
-    pub reads : Both (Either SparesSource ShiftsSource) (meaning old).reads (meaning new).reads
-    pub writes : Both (Either SparesTarget ShiftsTarget) (meaning old).writes (meaning new).writes
+    pub reads : Both (Either top SparesSource ShiftsSource) (meaning old).reads (meaning new).reads
+    pub writes : Both (Either top SparesTarget ShiftsTarget)
+        (meaning old).writes (meaning new).writes
     pub is_near : TakesNoFarAddress old
 
 -- ## Operations on the frame, from a register that is `base` above the stack pointer

@@ -57,10 +57,10 @@ updates_swap registers first second old new apart = fun_ext λ number.
 abbrev pub with_rsp : (pointer : ℕ) → Core → Core
 with_rsp pointer core = record core { gpr = update core.gpr rsp pointer }
 
-pub record AreShifted (top : ℕ) (old new : Micro) : Type 0 where
+pub record AreShifted (zone top : ℕ) (old new : Micro) : Type 0 where
   pub computes : new.run ≡ old.run
-  pub reads : Both (Either top SparesSource (ShiftsSource top)) old.reads new.reads
-  pub writes : Both (Either top SparesTarget (ShiftsTarget top)) old.writes new.writes
+  pub reads : Both (Either top SparesSource (ShiftsSource zone top)) old.reads new.reads
+  pub writes : Both (Either top SparesTarget (ShiftsTarget zone top)) old.writes new.writes
 
 all_stay : {A : Type 0} (top : ℕ) (Stays : A → Type 0) (Shifts : A → A → Type 0) (list : List A)
     → Each Stays list
@@ -69,15 +69,17 @@ all_stay _ _ _ [] _ = tt
 all_stay top Stays Shifts (_ ∷ rest) (first, more) =
     (inl (first, refl), all_stay top Stays Shifts rest more)
 
-pub spared : (top : ℕ) (it : Op) → Spares it → AreShifted top (meaning it) (meaning it)
+pub spared :
+    {zone : ℕ} (top : ℕ) (it : Op) → Spares it → AreShifted zone top (meaning it) (meaning it)
 spared top _ (reads, writes) = record {
   computes = refl;
-  reads = all_stay top SparesSource (ShiftsSource top) _ reads;
-  writes = all_stay top SparesTarget (ShiftsTarget top) _ writes;
+  reads = all_stay top SparesSource (ShiftsSource _ top) _ reads;
+  writes = all_stay top SparesTarget (ShiftsTarget _ top) _ writes;
 }
 
 pub shifted :
-    {top : ℕ} {old new : Op} → IsShifted top old new → AreShifted top (meaning old) (meaning new)
+    {zone top : ℕ} {old new : Op} → IsShifted zone top old new
+    → AreShifted zone top (meaning old) (meaning new)
 shifted it = record { computes = it.computes; reads = it.reads; writes = it.writes }
 
 pub past_lower : (word top old : ℕ) (new : ℤ)
@@ -102,7 +104,8 @@ mod _ (top pointer : ℕ) (registers : ℕ → ℕ) (is_higher : registers rsp +
       rw (update_other registers rsp pointer index.n apart) refl
 
   address_shifts :
-      (old new : Mem) → ShiftsAddress top old new → address higher new ≡ address registers old
+      {zone : ℕ} (old new : Mem) → ShiftsAddress zone top old new
+      → address higher new ≡ address registers old
   address_shifts (Mem.Base _ (pos old)) (Mem.Base _ new) (is_rsp, same, lower, _) =
       rw (same, is_rsp, update_same registers rsp pointer, ← is_higher)
         (past_lower (registers rsp) top old new small lower)
@@ -118,8 +121,8 @@ mod _ (top pointer : ℕ) (registers : ℕ → ℕ) (is_higher : registers rsp +
   abbrev IsRaised : Core → Core → Type 0
   IsRaised after other = other ≡ with_rsp pointer after
 
-  writes : (core : Core) (old new : Dst) (value : ℕ)
-      → Either top SparesTarget (ShiftsTarget top) old new
+  writes : {zone : ℕ} (core : Core) (old new : Dst) (value : ℕ)
+      → Either top SparesTarget (ShiftsTarget zone top) old new
       → Simulated IsRaised
           (write registers core old value)
           (write higher (with_rsp pointer core) new value)
@@ -136,8 +139,8 @@ mod _ (top pointer : ℕ) (registers : ℕ → ℕ) (is_higher : registers rsp +
         (Simulated-only_if IsRaised _ _ _ _ λ may. (may, refl))
   writes _ _ _ _ (inr never) = absurd never
 
-  writes_all : (old new : List Dst) (values : List ℕ) (core : Core)
-      → Both (Either top SparesTarget (ShiftsTarget top)) old new
+  writes_all : {zone : ℕ} (old new : List Dst) (values : List ℕ) (core : Core)
+      → Both (Either top SparesTarget (ShiftsTarget zone top)) old new
       → Simulated IsRaised
           (write_all registers old values core)
           (write_all higher new values (with_rsp pointer core))
@@ -150,8 +153,8 @@ mod _ (top pointer : ℕ) (registers : ℕ → ℕ) (is_higher : registers rsp +
 
 mod _ (top pointer : ℕ) (core : Core) (is_higher : core.gpr rsp + top ≡ pointer)
     (small : top < 2 ^ 32) where
-  reads : (old new : Src)
-      → Either top SparesSource (ShiftsSource top) old new
+  reads : {zone : ℕ} (old new : Src)
+      → Either top SparesSource (ShiftsSource zone top) old new
       → read (with_rsp pointer core) new ≡ read core old
   reads (gpr number) _ (inl (other, same)) =
       rw same (ap some (update_other core.gpr rsp pointer number other))
@@ -170,16 +173,16 @@ mod _ (top pointer : ℕ) (core : Core) (is_higher : core.gpr rsp + top ≡ poin
       rw (address_shifts top pointer core.gpr is_higher small old new shifts) refl
   reads _ _ (inr never) = absurd never
 
-  reads_all : (old new : List Src)
-      → Both (Either top SparesSource (ShiftsSource top)) old new
+  reads_all : {zone : ℕ} (old new : List Src)
+      → Both (Either top SparesSource (ShiftsSource zone top)) old new
       → read_all (with_rsp pointer core) new ≡ read_all core old
   reads_all [] [] _ = refl
   reads_all (old ∷ rest) (new ∷ more) (first, others) =
       rw (reads old new first, reads_all rest more others) refl
   reads_all _ _ never = absurd never
 
-  performs : (old new : Micro)
-      → AreShifted top old new
+  performs : {zone : ℕ} (old new : Micro)
+      → AreShifted zone top old new
       → Simulated
           (λ after other. other ≡ with_rsp pointer after)
           (perform old core)
@@ -192,8 +195,8 @@ mod _ (top pointer : ℕ) (core : Core) (is_higher : core.gpr rsp + top ≡ poin
             writes_all top pointer core.gpr is_higher small old.writes new.writes result.0
               (set_flags core result.1) alike.writes)
 
-  performs_shifted : (old new : Op) (after : Core)
-      → AreShifted top (meaning old) (meaning new)
+  performs_shifted : {zone : ℕ} (old new : Op) (after : Core)
+      → AreShifted zone top (meaning old) (meaning new)
       → exec_op old core ≡ some after
       → exec_op new (with_rsp pointer core) ≡ some (with_rsp pointer after)
   performs_shifted old new after alike ran =
@@ -201,8 +204,8 @@ mod _ (top pointer : ℕ) (core : Core) (is_higher : core.gpr rsp + top ≡ poin
         Simulated_found _ _ _ after (performs (meaning old) (meaning new) alike) ran in
       found ∙ ap some same
 
-  pub ran_shifted : (coding : Coding) (old new : Op) (after : Core)
-      → AreShifted top (meaning old) (meaning new)
+  pub ran_shifted : {zone : ℕ} (coding : Coding) (old new : Op) (after : Core)
+      → AreShifted zone top (meaning old) (meaning new)
       → ran_op coding old core ≡ some after
       → ran_op coding new (with_rsp pointer core) ≡ some (with_rsp pointer after)
   ran_shifted Coding.Vex old new after alike ran = performs_shifted old new after alike ran
@@ -233,17 +236,17 @@ WritesOffFrame (to_mem place _) = IsOffFrame place
 WritesOffFrame _ = Unit
 
 mod _ (top : ℕ) where
-  is_on_frame : (old new : Mem) → ShiftsAddress top old new → ¬ IsOffFrame old
+  is_on_frame : {zone : ℕ} (old new : Mem) → ShiftsAddress zone top old new → ¬ IsOffFrame old
   is_on_frame (Mem.Base _ (pos _)) (Mem.Base _ _) shifts other = other shifts.0
   is_on_frame (Mem.Indexed _ _ _ (pos _)) (Mem.Indexed _ _ _ _) shifts other = other shifts.0
   is_on_frame _ _ never _ = absurd never
 
-  source_stays : (old new : Src) → ShiftsSource top old new → ¬ ReadsOffFrame old
+  source_stays : {zone : ℕ} (old new : Src) → ShiftsSource zone top old new → ¬ ReadsOffFrame old
   source_stays (mem old _) (mem new _) shifts = is_on_frame old new shifts.1
   source_stays (address_of old) (address_of new) shifts = is_on_frame old new shifts
   source_stays _ _ never = absurd never
 
-  target_stays : (old new : Dst) → ShiftsTarget top old new → ¬ WritesOffFrame old
+  target_stays : {zone : ℕ} (old new : Dst) → ShiftsTarget zone top old new → ¬ WritesOffFrame old
   target_stays (to_mem old _) (to_mem new _) shifts = is_on_frame old new shifts.1
   target_stays _ _ never = absurd never
 
@@ -261,16 +264,16 @@ mod _ (top : ℕ) where
       absurd (apart old new shifts off)
   none_shift _ _ _ _ _ _ _ never = absurd never
 
-  pub means_the_same : (old new : Op)
+  pub means_the_same : {zone : ℕ} (old new : Op)
       → Each ReadsOffFrame (meaning old).reads × Each WritesOffFrame (meaning old).writes
-      → IsShifted top old new
+      → IsShifted zone top old new
       → (meaning new ≡ meaning old) × Spares old
   means_the_same old new (reads_off, writes_off) alike =
       let (reads, spares_reads) =
-        none_shift SparesSource ReadsOffFrame (ShiftsSource top) source_stays _ _ reads_off
+        none_shift SparesSource ReadsOffFrame (ShiftsSource _ top) source_stays _ _ reads_off
           alike.reads in
       let (writes, spares_writes) =
-        none_shift SparesTarget WritesOffFrame (ShiftsTarget top) target_stays _ _ writes_off
+        none_shift SparesTarget WritesOffFrame (ShiftsTarget _ top) target_stays _ _ writes_off
           alike.writes in
       (λ i. record { reads = reads i; writes = writes i; run = alike.computes i }, (spares_reads,
         spares_writes))

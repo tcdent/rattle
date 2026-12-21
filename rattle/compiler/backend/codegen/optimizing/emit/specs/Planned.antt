@@ -8,7 +8,7 @@ from Rattle.machine.types use Reg
 from Rattle.o3_emission.specs.Rewritten use
     Closes, Fits, TakesFrame, comes_back, loading, raises_rsp, storing, unchecked_size
 use Rattle.o3_emission.specs.Stances as Spec
-from Rattle.o3_emission.specs.Stances use IsShifted, Known, Spares, flows, is_bare, red_zone
+from Rattle.o3_emission.specs.Stances use IsShifted, Known, Spares, flows, is_bare
 from Rattle.o3_emit.specs.Based use AreBases, based_at
 from Rattle.o3_emit.specs.Shifted use shift_of
 from Rattle.o3_emit.types use
@@ -94,8 +94,10 @@ mod _ (size : ℕ) where
   StacksWell (Stance.Stacking _ _) _ = ⊥
   StacksWell _ _ = Unit
 
+-- What may arrive on the stack leaves `zone` bytes below the stack pointer alone.
+mod _ (zone size : ℕ) where
   abbrev pub MaySwitch : (from to : Stance) → Type 0
-  MaySwitch Stance.Framed Stance.Bare = size ≤ red_zone + 8
+  MaySwitch Stance.Framed Stance.Bare = size ≤ zone + 8
   MaySwitch Stance.Bare Stance.Framed = Unit
   MaySwitch from to = flows (stance_of from) (stance_of to) ≡ true
 
@@ -110,15 +112,16 @@ mod _ (size : ℕ) where
   abbrev pub MayOperate :
       Op → Stance → (here next : Mark) (exits : Bool) (Unmakes : Type 0) → Type 0
   MayOperate it Stance.Framed here next _ Unmakes =
-      Follows here next ⊎ ((distance : ℕ) × Loads it distance × MayPop distance here next Unmakes)
+      Follows here next
+      ⊎ ((distance : ℕ) × Loads it distance × MayPop size distance here next Unmakes)
   MayOperate it Stance.Either here next _ _ = Spares it × Follows here next
   MayOperate it Stance.Bare here next exits _ =
       (raises_rsp it ≡ true → Closes size it × StaysChecked here next × (exits ≡ true))
       × (raises_rsp it ≡ false
-          → (IsShifted (size - 8) it (shift_of (size - 8) it) × Follows here next)
+          → (IsShifted zone (size - 8) it (shift_of (size - 8) it) × Follows here next)
             ⊎ MayPush it (size - 8) here next)
   MayOperate it (Stance.Stacking true height) here next _ Unmakes =
-      Loads it height × MayPop height here next Unmakes
+      Loads it height × MayPop size height here next Unmakes
   MayOperate it (Stance.Stacking false height) here next _ _ = MayPush it height here next
 
 abbrev pub is_closing : Option Item → Bool
@@ -139,7 +142,7 @@ is_exit (some (Item.Inst Inst.Ret)) = true
 is_exit (some (Item.Tail _)) = true
 is_exit _ = false
 
-mod _ (graph : Graph) (items : List Item) (plan : Plan) (size i : ℕ) where
+mod _ (graph : Graph) (items : List Item) (plan : Plan) (zone size i : ℕ) where
   abbrev here : Mark
   here = mark_at plan i
 
@@ -151,7 +154,7 @@ mod _ (graph : Graph) (items : List Item) (plan : Plan) (size i : ℕ) where
   FitsHere (Item.Here label) =
       ((label_at plan label.id).here ≡ here)
       × ((label_at plan label.id).next ≡ next)
-      × MaySwitch size here.stance next.stance
+      × MaySwitch zone size here.stance next.stance
       × StaysChecked here next
   FitsHere (Item.Jmp to) = Follows here (label_at plan to.id).here
   FitsHere (Item.Jcc _ to) = Follows here (label_at plan to.id).here × Follows here next
@@ -159,11 +162,11 @@ mod _ (graph : Graph) (items : List Item) (plan : Plan) (size i : ℕ) where
   FitsHere (Item.Entry table to) =
       Follows (label_at plan table.id).here (label_at plan table.id).next
       × Follows (label_at plan table.id).here (label_at plan to.id).here
-  FitsHere (Item.Call it) = MayCall size (need_of (callee_of graph it.id).action) here next
-  FitsHere (Item.CallVia it) = MayCall size (need_of (callee_of graph it.id).action) here next
+  FitsHere (Item.Call it) = MayCall zone size (need_of (callee_of graph it.id).action) here next
+  FitsHere (Item.CallVia it) = MayCall zone size (need_of (callee_of graph it.id).action) here next
   FitsHere (Item.Tail _) = Unit
   FitsHere (Item.Inst (Inst.Op _ it)) =
-      MayOperate size it here.stance here next (is_exit (get_elem? items (suc i)))
+      MayOperate zone size it here.stance here next (is_exit (get_elem? items (suc i)))
         (closes_at items (suc i))
   FitsHere (Item.Inst Inst.Ret) = Unit
   FitsHere (Item.Inst (Inst.JmpTo _)) = Unit
@@ -187,7 +190,7 @@ pub record IsPlanned (graph : Graph) (items : List Item) (frame : Frame) (plan :
       → (i : ℕ) (it : Item) → get_elem? items i ≡ some it
       → Fits
           (names_of graph)
-          items frame.size is_late
+          items frame.spared frame.size is_late
           (shift_of (frame.size - 8))
           bases.base
           (known_at plan bases)
