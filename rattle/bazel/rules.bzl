@@ -495,7 +495,8 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     With `bare = True` it is instead a flat image for x86-64 with nothing under it (docs/BARE.md), and with `efi = True`
     too, an application that UEFI firmware loads. Its `stack_size` is what it takes below its loader's stack pointer, and
     `scratch_space` is what the routine `scratch` hands out. With `own_stack = True` the stack is a block of the image's
-    own memory instead, and `report_port` is the I/O port of a 16550 that gets a panic's message. Its imports are routines
+    own memory instead, and `report_port` is the I/O port of a 16550 that gets a panic's message. A program that calls
+    firmware names the `foreign_stack` that firmware can count on, which comes out of `stack_size`. Its imports are routines
     of the runtime, so it has no `cc_deps`, and its verdict is conditional on the `axioms` for those.
     """
     _export_files(name)
@@ -504,15 +505,15 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     bare = {key: attributes.pop(key) for key in _BARE if key in attributes}
     if bare.get("efi", False) and not bare.get("bare", False):
         fail("%s is for `efi`, so it needs `bare = True`" % name)
-    if bare and (cc_deps != None or rust_deps != None or foreign_stack):
-        fail("%s is `bare`, so it has no `cc_deps`, `rust_deps` or `foreign_stack`" % name)
+    if bare and (cc_deps != None or rust_deps != None):
+        fail("%s is `bare`, so it has no `cc_deps` or `rust_deps`" % name)
     if (scratch_space or report_port != None) and not bare:
         fail("%s isn't `bare`, so it has no use for `scratch_space` or `report_port`" % name)
     _add_dev(name, attributes)
     config = _sizes(stack_size, table_space, foreign_stack, scratch_space, report_port)
     is_conditional = bare.get("bare", False) and attributes.get("proved", True)
     if cc_deps == None and rust_deps == None and not is_conditional:
-        if foreign_stack or foreign:
+        if (foreign_stack and not bare) or foreign:
             fail("%s calls no foreign code, so it has no use for `foreign_stack` or foreign `axioms`" % name)
         _binary(name = name, **(_with_tests(name, test_deps, unproved_tests, attributes) | config | bare))
         return

@@ -39,7 +39,7 @@ UEFI's firmware has no symbols. A program reads a function's address from a tabl
 
 The adapter follows Microsoft's convention for x86-64. The first four arguments go in `rcx`, `rdx`, `r8` and `r9`, or in `xmm0` to `xmm3` for a float in that place, and the rest on the stack. A struct of 1, 2, 4 or 8 bytes is passed as a word, and any other as the address of a copy. A result of another size is written where `rcx` says. [This program](../../../../tests/bare/conventions/src/main.rt) calls its own machine code with each.
 
-Only a program with nothing under it links one, since the adapter turns interrupts off again when firmware returns. There is no `extern "efiapi" fn` yet, so firmware can't call the program.
+Only a program with nothing under it links one, since the adapter turns interrupts off again when firmware returns. Firmware runs on the program's stack, so [the link needs a `--foreign-stack`](../../../../docs/BARE.md#under-uefi) for it. There is no `extern "efiapi" fn` yet, so firmware can't call the program.
 
 ## Callbacks and exports
 

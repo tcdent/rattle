@@ -54,7 +54,7 @@ Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that a
 
 `--efi` writes a PE32+ application with the same contents. Firmware loads it anywhere and calls it with its image handle in `rcx` and its system table in `rdx`, which `entry_register` gives. The program runs on firmware's stack, and takes `--stack-size` bytes below where firmware's stack pointer was. UEFI promises 128 KiB there. With `--own-stack`, the program and the firmware that it calls run on the image's block instead.
 
-- **An `extern "efiapi"` block declares firmware's functions.** Firmware has no symbols, so each function takes the address to call as its first parameter, a `usize`, and then the function's own. The link writes [an adapter](../compiler/backend/abi/ffi/README.md#firmware) to Microsoft's convention for each, as it does to C's for an `extern "C"` block. The callee runs on the same stack, below the limit that compiled code checks, so leave it room. Firmware may turn interrupts on while it runs, and they are off again when the call returns.
+- **An `extern "efiapi"` block declares firmware's functions.** Firmware has no symbols, so each function takes the address to call as its first parameter, a `usize`, and then the function's own. The link writes [an adapter](../compiler/backend/abi/ffi/README.md#firmware) to Microsoft's convention for each, as it does to C's for an `extern "C"` block. Firmware may turn interrupts on while it runs, and they are off again when the call returns.
 
   ```rattle
   unsafe extern "efiapi" {
@@ -64,7 +64,8 @@ Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that a
   }
   ```
 
-- **The routine `call_win64` does the same for up to five words,** and is older. It has no place for a float, a struct or a sixth argument.
+- **Firmware can count on `--foreign-stack` bytes,** `foreign_stack` in a rule. It runs on the program's stack and checks no limit, so the link keeps that much room below the limit that compiled code checks. The room comes out of `--stack-size`. There is no default: the link refuses a program that has such an import and names no size. UEFI promises an application 128 KiB, which is a fair measure of what its functions may use.
+- **The routine `call_win64` does the same for up to five words,** and is older. It has no place for a float, a struct or a sixth argument, and nothing asks for a `--foreign-stack` on its account, so leave the callee room.
 - **`main` can't return to firmware.** The processor halts if it does.
 - **The routine `jump` leaves for other code,** such as a kernel that the program has put in memory, with a new stack and one argument.
 - **The file's one section is writable and executable,** and firmware that forbids that won't load it. It has been run only on OVMF, in [`tests/bare/firmware`](../tests/bare/firmware).
