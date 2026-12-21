@@ -10,16 +10,17 @@ from X86.Base.Address use Contents, Contents-read, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, toNat
 from X86.Config.Config use CpuModel
-from X86.Init use Bool, false, refl, true, if◌then◌else◌
+from X86.Init use Bool, false, refl, true, if◌then◌else◌, ◌&&◌
 use X86.Machine.PageEntry
 from X86.Machine.PageEntry use
     PageEntry, PageLevel, PageLevel-below, PageLevel-indexBits, PageLevel-shift
 use X86.Machine.Walk
-from X86.Machine.Walk use PhysFrame, Walk, WalkResult
+from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
 from X86.State.Control use Cr4-linearBits
 use X86.State.Paging
 from X86.State.Paging use Paging
 from std.Bool use cond
+from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Levels
@@ -273,3 +274,94 @@ mod _ (cpu : CpuModel) (registers : Paging) (is_long : registers.efer.lma ≡ tr
               (entry_of_same_index cpu registers first second before table same_index) in
         subst (WalksTo cpu registers is_ram contents second) (sym same_step)
           (WalksTo.through earlier reached in_memory)
+
+-- ## The look-ups of one address lie on one path
+
+mod _ (cpu : CpuModel) (registers : Paging) (is_ram : PAddr → Bool) (contents : Contents)
+    (address : Bits 64) where
+  -- The step that the tables give after a look-up that has reached a table.
+  abbrev pub step_of : Walk → PhysFrame → Walk
+  step_of before table =
+      Walk.next before cpu registers address
+        (Contents-read contents 64 (Walk.entry before table address))
+
+  -- `last` is `first`, or comes after it by steps through tables in ordinary memory.
+  pub data Reaches (last : Walk) : Walk → Type 0 where
+    here : Reaches last last
+    onward : {first : Walk} {table : PhysFrame}
+        → first.result ≡ WalkResult.table table
+        → (table.writeBack && is_ram table.base) ≡ true
+        → Reaches last (step_of first table)
+        → Reaches last first
+
+  reaches_one_more : {before first : Walk} {table : PhysFrame}
+      → Reaches before first
+      → before.result ≡ WalkResult.table table
+      → (table.writeBack && is_ram table.base) ≡ true
+      → Reaches (step_of before table) first
+  reaches_one_more Reaches.here reached in_memory = Reaches.onward reached in_memory Reaches.here
+  reaches_one_more (Reaches.onward found held later) reached in_memory =
+      Reaches.onward found held (reaches_one_more later reached in_memory)
+
+  pub reaches_from_root : (walk : Walk)
+      → WalksTo cpu registers is_ram contents address walk
+      → Reaches walk (Walk.root registers)
+  reaches_from_root _ WalksTo.from_root = Reaches.here
+  reaches_from_root _ (WalksTo.through {before} prior reached in_memory) =
+      reaches_one_more (reaches_from_root before prior) reached in_memory
+
+  same_table : {walk : Walk} {one other : PhysFrame}
+      → walk.result ≡ WalkResult.table one
+      → walk.result ≡ WalkResult.table other
+      → one ≡ other
+  same_table found also = cc
+
+  -- Past a look-up that has reached a table, the path goes through that table's step.
+  reaches_past : {last before : Walk} {table : PhysFrame}
+      → Reaches last before
+      → before.result ≡ WalkResult.table table
+      → (last ≡ before) ⊎ Reaches last (step_of before table)
+  reaches_past Reaches.here _ = inl refl
+  reaches_past {last} {before} (Reaches.onward found _ later) reached = inr (
+      subst (λ frame. Reaches last (step_of before frame))
+        (same_table {walk = before} found reached) later)
+
+  -- Any two look-ups of the address: one comes after the other.
+  pub in_order : (one other : Walk)
+      → WalksTo cpu registers is_ram contents address one
+      → WalksTo cpu registers is_ram contents address other
+      → Reaches other one ⊎ Reaches one other
+  in_order one _ gives WalksTo.from_root = inr (reaches_from_root one gives)
+  in_order one _ gives (WalksTo.through {before} {table} prior reached in_memory) =
+      elim (in_order one before gives prior) [
+        | inl after ↦ inl (reaches_one_more after reached in_memory)
+        | inr earlier ↦ elim (reaches_past earlier reached) [
+          | inl same ↦ inl (
+              subst (λ walk. Reaches (step_of before table) walk) (sym same)
+                (Reaches.onward reached in_memory Reaches.here))
+          | inr past ↦ inr past
+        ]
+      ]
+
+  -- A look-up of the address that has found a page is the last on the path: every other one is
+  -- that look-up, or has only reached a table.
+  pub before_the_page : (walk last : Walk) (page : Page)
+      → WalksTo cpu registers is_ram contents address walk
+      → WalksTo cpu registers is_ram contents address last
+      → last.result ≡ WalkResult.page page
+      → (walk ≡ last) ⊎ ((table : PhysFrame) × (walk.result ≡ WalkResult.table table))
+  before_the_page walk last page gives ends is_page = elim (in_order walk last gives ends) [
+    | inl after ↦ on_the_way after
+    | inr earlier ↦ inl (at_the_end earlier is_page)
+  ]
+    where
+      on_the_way : {first : Walk}
+          → Reaches last first
+          → (first ≡ last) ⊎ ((table : PhysFrame) × (first.result ≡ WalkResult.table table))
+      on_the_way Reaches.here = inl refl
+      on_the_way (Reaches.onward {table} found _ _) = inr (table, found)
+
+      at_the_end :
+          {later : Walk} → Reaches later last → last.result ≡ WalkResult.page page → later ≡ last
+      at_the_end Reaches.here _ = refl
+      at_the_end (Reaches.onward found _ _) is_leaf = absurd (cc (found, is_leaf))
