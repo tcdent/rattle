@@ -15,20 +15,22 @@ from RattleLanguage.Syntax use Static
 from RattleLanguage.Target use Target, address_space, x86_64
 from RattleLanguage.Types use Environment, instantiate
 from RattleLanguage.Value use Pointer, byte, no_provenance, uninit
-from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_memory, initial_statics, value_of_constant
 from RattleMachine.World use World, perform
 from RattleMemory.Memory use
-    Block, Memory, allocate, holds_static, is_clear_of, new_block, pages, pointer_into, static
+    Block, Memory, allocate, holds_static, is_clear_of, is_outside, new_block, pages, pointer_into,
+    set_aside, static
 from RattleMemory.Result use
     Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
 from RattlePruning.Pruned use context_in, static_terms
-from RattlePruningTests.Exploring use AfterRequest, Then
+from RattlePruningTests.Exploring use AfterRequest, Then, then_weaken
 from native.Bool use eqb, ltb
 from native.List use length
 from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use [], ◌++◌, ◌∷◌
 from std.Option use Option, some
-from std.Path use refl, subst⁻¹, ◌≡◌
+from std.Path use refl, subst, subst⁻¹, sym, ◌≡◌
 
 pub then_bind : {A B : Type 0} (first : Result A) (next : A → Result B) (P : B → Type 0)
     → Then first (λ a. Then (next a) P)
@@ -49,13 +51,14 @@ then_required : {A B : Type 0} (found : Option A) (a : A) (next : A → Result B
     → Then (required found >>= next) P
 then_required _ _ next P is it = subst⁻¹ (λ found. Then (required found >>= next) P) is it
 
-assuming : {A : Type 0} (a b c : Bool) (result : A) (P : A → Type 0)
+assuming : {A : Type 0} (a b c d : Bool) (result : A) (P : A → Type 0)
     → (a ≡ true → b ≡ true → c ≡ true → P result)
-    → Then (assume a >> (assume b >> (assume c >> done result))) P
-assuming true true true _ _ it = it refl refl refl
-assuming true true false _ _ _ = tt
-assuming true false _ _ _ _ = tt
-assuming false _ _ _ _ _ = tt
+    → Then (assume a >> (assume b >> (assume c >> (assume d >> done result)))) P
+assuming true true true true _ _ it = it refl refl refl
+assuming true true true false _ _ _ = tt
+assuming true true false _ _ _ _ = tt
+assuming true false _ _ _ _ _ = tt
+assuming false _ _ _ _ _ _ = tt
 
 pub record Fits (target : Target) (new : Block) (align : ℕ) (memory : Memory) : Type 0 where
   pub not_null : 0 < new.addresses.start
@@ -70,8 +73,8 @@ pub then_allocate :
     → Then (allocate target new align memory) P
 then_allocate target new align memory P it =
     assuming (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
-      (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory) _
-      P
+      (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory)
+      (all (is_outside new.addresses) memory) _ P
       λ a b c. it (record {
         not_null = grind_qf only a;
         aligned = grind_qf only a;
@@ -171,14 +174,22 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
                 (then_allocate program.declarations.target (block_for item layout.size bytes)
                   layout.align memory (λ allocated. P allocated.1) it)))))
 
+  -- For a program with no usable memory.
   pub then_initial : (P : Memory → Type 0)
+      → program.usable ≡ []
       → Then (add_statics program placement no_contents program.statics []) (λ _. Unit)
       → Then (add_statics program placement first_contents program.statics []) P
       → Then (initial_memory program placement) P
-  then_initial P first second =
-      then_bind (add_statics program placement no_contents program.statics [])
-        (λ _. add_statics program placement first_contents program.statics []) P
-        (by_first (add_statics program placement no_contents program.statics []) first)
+  then_initial P none_usable first second =
+      then_bind (initial_statics program placement)
+        (set_aside program.declarations.target program.usable) P
+        (then_weaken (initial_statics program placement)
+          (λ memory holds.
+            subst (λ ranges. Then (set_aside program.declarations.target ranges memory) P)
+              (sym none_usable) holds)
+          (then_bind (add_statics program placement no_contents program.statics [])
+            (λ _. add_statics program placement first_contents program.statics []) P
+            (by_first (add_statics program placement no_contents program.statics []) first)))
     where
       by_first : (result : Result Memory)
           → Then result (λ _. Unit)
