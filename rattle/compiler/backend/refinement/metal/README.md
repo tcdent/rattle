@@ -1,6 +1,6 @@
 # An image on the processor itself
 
-What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. **No image is proved to meet them yet.** What is proved is one instruction: whatever the order of a run's steps, an image that starts with `out dx, al` writes that byte to that port, and nothing else shows until its next instruction begins ([`FirstPortWrite.antt`](lemmas/FirstPortWrite.antt)). That takes a machine with one processor. [`tests`](tests) has one that meets all of it, whose page tables have no entry marked as used yet.
+What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. **No image is proved to meet them yet.** What is proved is one instruction: whatever the order of a run's steps, an image that starts with `out dx, al` writes that byte to that port, and nothing else shows until its next instruction begins ([`FirstPortWrite.antt`](lemmas/FirstPortWrite.antt)). That holds on a machine with any number of processors, if the others are stopped as `IsLoaded` says. [`tests`](tests) has two machines that meet it, one of them with a second processor, whose page tables have no entry marked as used yet.
 
 ## The theorem
 
@@ -11,7 +11,7 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 ## Limits
 
 - **An application for UEFI isn't covered.** It calls firmware, which is foreign code that the model doesn't follow, and firmware starts it with interrupts on. Its verdict stops at MIR, as for any program with foreign code, with each call to firmware as an axiom. An image is covered only if it has no foreign code, such as a kernel that such an application loads.
-- **One processor runs.** The others are stopped when the image starts, and nothing here keeps them so.
+- **One processor runs.** The others are stopped when the image starts, in a way that keeps them so. They still look up addresses and mark their page tables, which have to be apart from the image. Starting one isn't covered.
 - **No device sends an interrupt, and none is not maskable.** A program that takes interrupts needs more than these statements have.
 - **How a run ended is read from two registers** that the start code doesn't set yet.
 - **An image that reports isn't covered.** A panic makes the call `report` in MIR's trace. The theorem compares the traces apart from it, so a panic shows as an end, and its text doesn't. An image that is linked with a report port also writes the text to that port, and `stack overflow` when it runs out of stack. Those writes would show as the program's own, so no such image meets the statement.

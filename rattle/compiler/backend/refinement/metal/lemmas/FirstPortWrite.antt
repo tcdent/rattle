@@ -32,10 +32,8 @@ use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config
 from X86.Init use
-    Bool, List, [], eqFin, false, none, refl, some, true, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌, ◌==◌, ◌∷◌,
-    ◌≡◌
+    Bool, List, [], eqFin, false, refl, some, true, if◌then◌else◌, ◌#◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌
 from X86.Isa use x86Isa
-from X86.Machine.ApicRules use Timer-silent
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 use X86.Machine.Memory
@@ -59,50 +57,6 @@ from std.List use append-nil
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use some-injective
 from std.Path use ap, subst, sym, ◌∙◌
-
--- ## What the proof needs beside the loader's contract
-
--- Another processor, which `IsLoaded.is_alone` says is stopped, stays so: interrupts are off, no
--- interrupt that ignores that is waiting, nor a signal to start, and its timer will not ask for
--- one. It still looks up addresses unasked and marks what it reads. So if its paging is on, its
--- tables are those of long mode, in ordinary memory, and apart from the image's own bytes.
-pub record StaysStopped {n : ℕ} (cfg : Config n) (image : Image) (launch : Launch)
-    (contents : Contents) (which : Fin n) (processor : Processor) : Type 0 where
-  pub interrupts_are_off : processor.regs.systemFlags.ie ≡ false
-  pub none_is_forced : (processor.apic.nmiPending ≡ false) × (processor.apic.initPending ≡ false)
-  pub no_start_is_sent : processor.apic.sipiVector ≡ none
-  pub timer_is_silent : Timer-silent processor.apic.timer ≡ true
-  pub is_in_long_mode : processor.regs.cr0.pg ≡ true → processor.regs.efer.lma ≡ true
-  pub tables_in_memory :
-      processor.regs.cr0.pg ≡ true
-      → (address : Bits 64) (walk : Walk) (table : PhysFrame)
-      → WalksTo
-          (cfg.cpu which)
-          (Regs-paging processor.regs)
-          (Config.isRam cfg)
-          contents address walk
-      → walk.result ≡ WalkResult.table table
-      → (table.writeBack && Config.isRam cfg table.base) ≡ true
-  pub tables_apart :
-      processor.regs.cr0.pg ≡ true
-      → (place : PAddr) → IsOwn image launch place
-      → (address : Bits 64) (walk : Walk) (table : PhysFrame)
-      → WalksTo
-          (cfg.cpu which)
-          (Regs-paging processor.regs)
-          (Config.isRam cfg)
-          contents address walk
-      → walk.result ≡ WalkResult.table table
-      → (place < Walk.entryAddress walk table address)
-        ⊎ (Walk.entryAddress walk table address + 8 ≤ place)
-
--- This is for `IsLoaded`.
-pub record AlsoLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
-    (machine : X86Machine n) : Type 0 where
-  pub others_stay_stopped : (other : Fin n)
-      → other ≢ boot
-      → StaysStopped cfg image launch machine.mem.contents other
-          (Table.get machine.processors other)
 
 -- ## What the theorem says of a run
 
@@ -228,8 +182,7 @@ never_stuck {processor} way reason stuck = elim way.stage [
 ]
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
-    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
-    (also : AlsoLoaded cfg boot image launch start) where
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start) where
   abbrev first : Processor
   first = Table.get start.processors boot
 
@@ -265,7 +218,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         (loaded.tables_apart place is_own _ _ _ gives reached)
   apart place is_own entry (IsEntry.read_by_other other differs is_on gives reached at) =
       subst (λ it. (place < it) ⊎ (it + 8 ≤ place)) (sym at)
-        ((also.others_stay_stopped other differs).tables_apart is_on place is_own _ _ _ gives
+        ((loaded.others_stay_stopped other differs).tables_apart is_on place is_own _ _ _ gives
           reached)
 
   aligned : (entry : PAddr) → IsEntry entry → entry % 8 ≡ 0
@@ -278,13 +231,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         (IsEntry.read_by_other other {address} {walk} {table} differs is_on gives reached at) =
       ap (λ it. it % 8) at
       ∙ entry_aligned (cfg.cpu other) (Regs-paging (Table.get start.processors other).regs)
-          ((also.others_stay_stopped other differs).is_in_long_mode is_on) (Config.isRam cfg)
+          ((loaded.others_stay_stopped other differs).is_in_long_mode is_on) (Config.isRam cfg)
           start.mem.contents address walk table gives reached
 
   others :
       Others cfg boot start.mem.contents (IsOwn image launch) IsEntry apart aligned start.processors
   others other differs =
-      let stays = also.others_stay_stopped other differs in
+      let stays = loaded.others_stay_stopped other differs in
       let clean = loaded.starts_clean.processors other in
       record {
         stopped = stopped_of (Table.get start.processors other) (loaded.is_alone other differs);
