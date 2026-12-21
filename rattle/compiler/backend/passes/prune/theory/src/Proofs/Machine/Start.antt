@@ -13,7 +13,6 @@ from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use Constant, Static, StaticId, Ty, scalar_constant, u8
-from RattleLanguage.Target use Target
 from RattleLanguage.Types use Concrete, Declarations, Environment
 from RattleLanguage.Value use uninit
 from RattleLinuxInputs.Inputs use Inputs, constants_of, input_statics, pointers_to, terminated
@@ -21,9 +20,10 @@ from RattleLists.Elements use front_or_back, is_below, or_is, still_at
 from RattleMachine.History use empty_history
 from RattleMachine.Machine use Starts, State, faulted, halted, start
 from RattleMachine.Statics use
-    Placement, add_statics, initial_memory, initial_statics, position_of, value_of_constant
+    Placement, add_statics, initial_statics, position_of, value_of_constant
 from RattleMachine.Thread use new_thread
 from RattleMemory.Memory use Block, Memory, is_usable, set_aside
+from RattleMemory.Proofs.Memory use IfDone
 from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌
 from RattleMirOptimizer.Inlined use plain_callee
 from RattleMirOptimizer.Proofs.Lists use found_below, in_either
@@ -36,6 +36,9 @@ from RattlePruning.Proofs.Live use
     Visible, hidden, is_main, new_context, no_attic, old, old_context, restored, target, with_attic
 from RattlePruning.Proofs.Machine.FirstMemory use
     Begins, Finished, Marks, adds_each, begins_then, hole_start, is_taken, spots
+from RattlePruning.Proofs.Machine.Memory use set_aside_is_live
+from RattlePruning.Proofs.Machine.Restoring use aside_follows
+from RattlePruning.Proofs.Machine.Results use Follows
 from RattlePruning.Proofs.Machine.Statics use
     LiveStatic, Moved, adds_same, first_values_agree, holding, own_is_live, same_after,
     static_layouts_agree
@@ -438,11 +441,15 @@ mod _ (base : Scene) (result : Concrete) (config : RuntimeConfig) where
     abbrev there : Placement (old base).target
     there = elsewhere base config.inputs placement
 
+    -- The memories with their statics, before usable memory is set aside.
     abbrev first : Result Memory
-    first = initial_memory (as_loaded config (target base)) placement
+    first = initial_statics (as_loaded config (target base)) placement
 
     abbrev other : Result Memory
-    other = initial_memory (as_loaded config base.source) there
+    other = initial_statics (as_loaded config base.source) there
+
+    abbrev aside : Memory → Result Memory
+    aside = set_aside (old base).target (all_usable config.inputs base.source.usable)
 
     abbrev attic : Attic
     attic = record {
@@ -453,48 +460,54 @@ mod _ (base : Scene) (result : Concrete) (config : RuntimeConfig) where
     abbrev scene : Scene
     scene = with_attic base attic
 
-    -- A launch on Linux names no usable memory, so a first memory is its statics.
-    without_usable : (inputs : Option Inputs) (target : Target) (statics : Result Memory)
-        → (statics >>= set_aside target (all_usable inputs)) ≡ statics
-    without_usable (some _) _ (done _) = refl
-    without_usable none _ (done _) = refl
-    without_usable _ _ undefined = refl
-    without_usable _ _ impossible = refl
+    abbrev Outcome : Type 1
+    Outcome = Started state ⊎ Starts (as_loaded config base.source) main (halted faulted [])
+
+    by_usable : (new was : Result Memory)
+        → (other >>= aside) ≡ was
+        → IfDone new (LiveMemory scene)
+        → Follows (restored scene 0) new was
+        → start main new ≡ some state
+        → Outcome
+    by_usable impossible _ _ _ _ never = absurd (none-ne-some state never)
+    by_usable undefined _ is _ faults _ = inr (there, ap (start main) (is ∙ faults))
+    by_usable (done new) _ is live follows now = inl (record {
+      attic = attic;
+      state = _;
+      starts = (there, ap (start main) (is ∙ follows));
+      alike =
+          subst (λ own. AlikeStates scene own _) (some-injective _ state now)
+            (both_running _ _
+              (record { memory = new; history = empty_history; sleepers = []; trace = [] })
+              (next_thread (alike_new_threads scene main ((is_main scene, no_element), no_element))
+                no_threads)
+              (live, λ _. no_element));
+    })
 
     by_memory : (new was : Result Memory)
         → first ≡ new
         → other ≡ was
         → Begins (Done scene config.inputs placement) new was
-        → start main new ≡ some state
-        → Started state ⊎ Starts (as_loaded config base.source) main (halted faulted [])
+        → start main (new >>= aside) ≡ some state
+        → Outcome
     by_memory impossible _ _ _ _ never = absurd (none-ne-some state never)
-    by_memory undefined _ _ is faults _ = inr (there, ap (start main) (is ∙ faults))
-    by_memory (done _) _ _ is (inl faults) _ = inr (there, ap (start main) (is ∙ faults))
+    by_memory undefined _ _ is faults _ =
+        inr (there, ap (λ it. start main (it >>= aside)) (is ∙ faults))
+    by_memory (done _) _ _ is (inl faults) _ =
+        inr (there, ap (λ it. start main (it >>= aside)) (is ∙ faults))
     by_memory (done new) _ is_first is (inr (was, found, it)) now =
         let is_now = λ (id : ℕ). ap (λ m. get_or (memory_of m) id (no_attic.now 0)) is_first in
         let is_was = λ (id : ℕ). ap (λ m. get_or (memory_of m) id (no_attic.now 0)) (is ∙ found) in
         let back = is_restored scene config.inputs placement it _ is_now is_was in
-        inl (record {
-          attic = attic;
-          state = _;
-          starts = (there, ap (start main) (is ∙ found ∙ ap done (sym back)));
-          alike =
-              subst (λ own. AlikeStates scene own _) (some-injective _ state now)
-                (both_running _ _
-                  (record { memory = new; history = empty_history; sleepers = []; trace = [] })
-                  (next_thread
-                    (alike_new_threads scene main ((is_main scene, no_element), no_element))
-                    no_threads)
-                  (is_live scene config.inputs placement it _ is_now is_was, λ _. no_element));
-        })
+        let live = is_live scene config.inputs placement it _ is_now is_was in
+        let ranges = all_usable config.inputs base.source.usable in
+        by_usable (aside new) _ (ap (◌>>= aside) (is ∙ found) ∙ ap aside (sym back))
+          (set_aside_is_live scene (old base).target ranges new live)
+          (aside_follows scene (old base).target ranges new live) now
 
   pub starts_too : (state : State)
       → Starts (as_loaded config (target base)) main state
       → Started state ⊎ Starts (as_loaded config base.source) main (halted faulted [])
   starts_too state (placement, starts) =
-      let new = (as_loaded config (target base)).declarations.target in
-      let was = (as_loaded config base.source).declarations.target in
-      by_memory state placement _ _ (without_usable state placement config.inputs new _)
-        (without_usable state placement config.inputs was _)
-        (begins (scene state placement) config.inputs placement)
-        (ap (start main) (sym (without_usable state placement config.inputs new _)) ∙ starts)
+      by_memory state placement _ _ refl refl
+        (begins (scene state placement) config.inputs placement) starts
