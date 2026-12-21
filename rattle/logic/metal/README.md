@@ -15,8 +15,13 @@ An x86-64 processor with nothing under it, as a platform for a program's theorem
 
 - **A port is reached by a system call.** A read or a write of an I/O port is a request and a reply in the trace, like any call. So a claim can say which ports a program wrote, with which bytes and in which order, and nothing here says what a device does with them.
 - **A device may answer anything.** A read's row allows every byte, whatever the trace so far.
+- **A port access returns.** On Linux a call may wait for ever, so the compiler's total claims assume that none returns. Here a call is an instruction, and `calls` says which ones a total claim may take to return. No claim uses that yet.
 - **`halt` is the exit.** It takes a status, since a call that ends a program has one, and nothing reads it.
 - **The target has no mapping, threads or thread locals.** It has system calls, which the ports are.
+
+## What is assumed of the platform
+
+- Every device answers a port access. In the model of x86-64 a system with a device that never answers has no fair run.
 
 ## Limits
 
