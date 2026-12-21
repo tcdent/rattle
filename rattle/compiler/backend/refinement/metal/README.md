@@ -1,0 +1,36 @@
+# An image on the processor itself
+
+What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. **Nothing here is proved yet.** [`tests`](tests) shows that the statements can be met, on one image.
+
+## The theorem
+
+Every fair run of the image corresponds to a fair run of its MIR. A read or a write of a port shows as a call, in the same order, and both runs end the same way.
+
+It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says.
+
+## Limits
+
+- **An application for UEFI isn't covered.** It calls firmware, which is foreign code that the model doesn't follow, and firmware starts it with interrupts on. Its verdict stops at MIR, as for any program with foreign code, with each call to firmware as an axiom. An image is covered only if it has no foreign code, such as a kernel that such an application loads.
+- **One processor runs.** The others are stopped when the image starts, and nothing here keeps them so.
+- **No device sends an interrupt, and none is not maskable.** A program that takes interrupts needs more than these statements have.
+- **How a run ended is read from two registers** that the start code doesn't set yet.
+- **Which calls a program may make** is for the platform's table to say, and `IsCompiledFrom` waits for it.
+
+## What is assumed
+
+- **The model of x86-64 is right.** That takes the conditions of its `CLAIM.md`: it is tested and not proved, and it covers Intel's processors from Haswell and AMD's from Zen, bare or in a virtual machine. It doesn't cover an emulator.
+- **The processor is x86-64-v3 with an x2APIC**, which is the only interrupt controller. A machine without one isn't covered.
+- **No device writes memory or sends an interrupt,** which is what the model calls a closed machine. A port may give any value.
+- **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0; and nothing can interrupt it before its first instruction.
+- **What the processor has cached** when the image starts is `StartsClean`, one definition. Today it is that nothing is cached, which no real loader leaves. `HoldsOnlyTheTables` is the weaker form that a proof needs in any case.
+
+## Reading order
+
+These definitions are trusted, with [the model's](../model/README.md) that they cite.
+
+| File | Contents |
+|---|---|
+| [`Loaded.antt`](specs/Loaded.antt) | `IsLoaded`, what a loader leaves |
+| [`Observe.antt`](specs/Observe.antt) | What shows of a run, in MIR's terms |
+| [`Subset.antt`](specs/Subset.antt) | The instructions that an image may run in ring 0 |
+| [`Executable.antt`](specs/Executable.antt) | `RunsAs` and `IsExecutableOf` |

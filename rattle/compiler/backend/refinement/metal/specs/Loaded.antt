@@ -10,7 +10,8 @@ from X86.Base.Bits use Bits, Byte
 use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config, CpuModel
-from X86.Init use ◌&&◌
+from X86.Init use ◌#◌, ◌&&◌
+from X86.Machine.ApicRules use Timer-silent
 from X86.Machine.Fresh use Machine-Fresh
 use X86.Machine.Guest.GuestTlb
 from X86.Machine.Machine use X86Machine
@@ -122,6 +123,19 @@ pub record HoldsOnlyTheTables {n : ℕ} (cfg : Config n) (machine : X86Machine n
 abbrev pub StartsClean : {n : ℕ} → Config n → X86Machine n → Type 0
 StartsClean = HoldsNothing
 
+-- ## What can interrupt
+
+-- Nothing interrupts the processor before the program lets it: interrupts are off, none is
+-- requested or was masked while it was signalled, none that ignores the flag is waiting, and the
+-- processor's own timer will not ask for one.
+pub record IsQuiet (processor : Processor) : Type 0 where
+  pub interrupts_are_off : processor.regs.systemFlags.ie ≡ false
+  pub none_is_requested :
+      (processor.apic.irr ≡ 0 # 256) × (processor.apic.extIntPending ≡ none)
+  pub none_is_forced : (processor.apic.nmiPending ≡ false) × (processor.apic.initPending ≡ false)
+  pub none_was_masked : processor.apic.priorityRaced ≡ false
+  pub timer_is_silent : Timer-silent processor.apic.timer ≡ true
+
 -- ## The loader's contract
 
 pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
@@ -133,13 +147,14 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
   pub is_memory : (address : PAddr)
       → IsOwn image launch address
       → Config.isRam cfg address ≡ true
-  -- Long mode and ring 0, with caches on and no virtual machine. The interrupt flag may be
-  -- either, but the delay after `sti` or a load of `ss` is over.
+  -- Long mode and ring 0, with caches on and no virtual machine. The delay after a load of `ss`
+  -- is over.
   pub is_in_long_mode : Regs-mode (Table.get machine.processors boot).regs ≡ Mode.long64
   pub is_in_ring_0 : (Table.get machine.processors boot).regs.cpl ≡ ring0
   pub caches_are_on : (Table.get machine.processors boot).regs.cr0.cd ≡ false
   pub is_not_delayed :
       (Table.get machine.processors boot).regs.interruptShadow ≡ InterruptShadow.none
+  pub is_quiet : IsQuiet (Table.get machine.processors boot)
   -- Its own bytes are mapped where they are, to read, write and run.
   pub maps_itself : (address : Bits 64) (access : Access)
       → IsOwn image launch (Bits.toNat address)
