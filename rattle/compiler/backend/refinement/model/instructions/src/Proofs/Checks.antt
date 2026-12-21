@@ -5,9 +5,9 @@
 -- state, none of those does anything.
 
 from RattleX86Decoding.Decoding use user_dialect
-from RattleX86Execution.Proofs.User use IsUserState-in64BitMode, IsUserState-watching
+from RattleX86Execution.Proofs.User use IsProgramState-in64BitMode, IsProgramState-watching
 from RattleX86Execution.Proofs.Yields use Yields-regs, Yields-when, bind_of_Yields
-from RattleX86Execution.User use IsUserState, Yields
+from RattleX86Execution.User use IsProgramState, Yields
 from RattleX86Words.Proofs.Bits use bit-and, bit-zero, same_bits
 from X86.Base.Bits use Bits, ofFlags
 from X86.Config.Choice use Choice
@@ -44,28 +44,30 @@ mod _ {context : Sem.Env} {regs : Regs} where
   unfolding ◌>>=◌ Sem.pure Sem.regs Sem.startRegs Sem.cpu Sem.when Sem.raiseIf Sem.showsIf
       Sem.quirkIf Prog.bind BitVec.toNat BitVec.ofNat
 
-  mod _ {privilege : Privilege} (is_user : IsUserState privilege regs) where
+  mod _ {privilege : Privilege} (is_program : IsProgramState privilege regs) where
     no_breakpoints : (kind : BreakpointKind)
         → kind ≢ BreakpointKind.off
         → Yields context regs (breakpoints kind) []
     unfolding breakpoints comparedSlots
     no_breakpoints kind is_on = record {
-      out = simp (is_user.no_breakpoints, IsUserState-watching is_user kind is_on, and-false);
+      out =
+          simp
+            (is_program.no_breakpoints, IsProgramState-watching is_program kind is_on, and-false);
     }
 
     no_hits : Yields context regs codeHits (0 # 4)
     unfolding codeHits hitsAt dropUndefined ofFlags
     no_hits = record {
       out = simp ((no_breakpoints BreakpointKind.code cc).out,
-          IsUserState-watching is_user BreakpointKind.code cc,
-          IsUserState-watching is_user BreakpointKind.port cc, if_same, none_enabled);
+          IsProgramState-watching is_program BreakpointKind.code cc,
+          IsProgramState-watching is_program BreakpointKind.port cc, if_same, none_enabled);
     }
 
     pub Yields-beforeFetch : Yields context regs (beforeFetch regs) tt
     unfolding beforeFetch virtualInterruptDue checkBreakpoints memoryBreakpoint codeBreakpoint
     Yields-beforeFetch = record {
-      out = simp (is_user.no_virtual_interrupts, IsUserState-in64BitMode is_user,
-          is_user.no_interrupt_shadow, is_user.no_pending_trap, no_hits.out, none_enabled,
+      out = simp (is_program.no_virtual_interrupts, IsProgramState-in64BitMode is_program,
+          is_program.no_interrupt_shadow, is_program.no_pending_trap, no_hits.out, none_enabled,
           and-false);
     }
 
@@ -77,32 +79,35 @@ mod _ {context : Sem.Env} {regs : Regs} where
           (no_breakpoints BreakpointKind.port cc).out)
 
   pub Yields-dialectOf : {privilege : Privilege} {start : Regs}
-      → IsUserState privilege start
+      → IsProgramState privilege start
       → Yields context regs
           (dialectOf start)
           (user_dialect context.cpu (start.cr4.osxsave && start.xcr0.apx))
   unfolding dialectOf
-  Yields-dialectOf is_user = record {
-    out = simp (is_user.no_pointer_masking, is_user.is_long_mode);
+  Yields-dialectOf is_program = record {
+    out = simp (is_program.no_pointer_masking, is_program.is_long_mode);
   }
 
   pub Yields-singleStep : {privilege : Privilege} {start : Regs} (instruction : Instr)
-      → IsUserState privilege start
+      → IsProgramState privilege start
       → regs.systemFlags.tf ≡ false
       → Yields context regs (singleStep instruction start) tt
   unfolding singleStep Instr-stepTrap
-  Yields-singleStep _ is_user still_off = record { out = simp (is_user.no_single_step, still_off) }
+  Yields-singleStep _ is_program still_off = record {
+    out = simp (is_program.no_single_step, still_off);
+  }
 
   pub Yields-checkEndbranch : {privilege : Privilege}
-      → IsUserState privilege context.start
+      → IsProgramState privilege context.start
       → Yields context regs checkEndbranch tt
   unfolding checkEndbranch Regs-awaitsEndbranch
-  Yields-checkEndbranch is_user = record { out = simp is_user.no_branch_tracking }
+  Yields-checkEndbranch is_program = record { out = simp is_program.no_branch_tracking }
 
 pub run_untracked : {context : Sem.Env} {privilege : Privilege}
-    → IsUserState privilege context.start
+    → IsProgramState privilege context.start
     → (instruction : Instr) (regs : Regs)
     → run instruction context regs ≡ dispatch instruction context regs
 unfolding run
-run_untracked is_user _ _ =
-    bind_of_Yields Yields-regs _ ∙ bind_of_Yields (Yields-when _ (Yields-checkEndbranch is_user)) _
+run_untracked is_program _ _ =
+    bind_of_Yields Yields-regs _
+    ∙ bind_of_Yields (Yields-when _ (Yields-checkEndbranch is_program)) _

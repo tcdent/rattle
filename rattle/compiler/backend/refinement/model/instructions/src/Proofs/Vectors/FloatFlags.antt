@@ -7,12 +7,12 @@
 from Prim.Native.Nat use ℕ
 from RattleLemmas.Processor use Core
 from RattleX86Execution.Environment use CanFault, Environment, Post, Wp
-from RattleX86Execution.Proofs.Representation use Represents-with_raised, Represents_is_user
+from RattleX86Execution.Proofs.Representation use Represents-with_raised, Represents_is_program
 from RattleX86Execution.Proofs.Rules use
     Wp-bind, Wp-maybe, Wp-modifyRegs, Wp-onFault, Wp-persist, Wp-pure, Wp-raise, Wp-regs, Wp-shows,
     Wp-when_false, Wp_weaken
 from RattleX86Execution.Representation use Represents, View
-from RattleX86Execution.User use IsUserState, with_raised
+from RattleX86Execution.User use IsProgramState, with_raised
 from RattleX86Floats.Formats use default_controls
 from RattleX86Instructions.Vectors use ReadsValue, set_results
 from RattleX86Words.Proofs.Equality use beq_of_eq
@@ -43,31 +43,31 @@ zip-map :
 zip-map _ [] = refl
 zip-map f (_ ∷ rest) = rw (zip-map f rest)
 
-mod _ {privilege : Privilege} {regs : Regs} (is_user : IsUserState privilege regs) where
-  pub IsUserState-default_controls : regs.mxcsr ≡ default_controls regs.mxcsr
+mod _ {privilege : Privilege} {regs : Regs} (is_program : IsProgramState privilege regs) where
+  pub IsProgramState-default_controls : regs.mxcsr ≡ default_controls regs.mxcsr
   unfolding Mxcsr.initial
-  IsUserState-default_controls =
+  IsProgramState-default_controls =
       ap
         (λ (it : Mxcsr). record it {
           raised = regs.mxcsr.raised;
           allowsMisaligned = regs.mxcsr.allowsMisaligned;
         })
-        is_user.has_default_floats
+        is_program.has_default_floats
 
   all_masked : (raised : List FloatException) → all raised (Table.get regs.mxcsr.masked) ≡ true
   unfolding Table.get Table.const
   all_masked [] = refl
   all_masked (first ∷ rest) =
-      rw (all_masked rest, ap (λ (it : Mxcsr). it.masked) IsUserState-default_controls)
+      rw (all_masked rest, ap (λ (it : Mxcsr). it.masked) IsProgramState-default_controls)
 
 mod _ {env : Environment} {regs : Regs} {memory : Contents} where
   pub Wp-raiseSimdExceptions : {raised : List FloatException} {Then : Post Unit}
-      → IsUserState env.space.privilege regs
+      → IsProgramState env.space.privilege regs
       → ((flags : FloatExceptions) → Then tt (with_raised regs flags) memory)
       → Wp env (raiseSimdExceptions raised Rounding.mxcsr) regs memory Then
   unfolding raiseSimdExceptions Mxcsr.flagging
-  Wp-raiseSimdExceptions is_user rest = Wp-bind (Wp-regs (Wp-bind
-        (Wp-modifyRegs _ (Wp-when_false _ (simp (all_masked is_user)) (rest _)))))
+  Wp-raiseSimdExceptions is_program rest = Wp-bind (Wp-regs (Wp-bind
+        (Wp-modifyRegs _ (Wp-when_false _ (simp (all_masked is_program)) (rest _)))))
 
   -- This excludes half precision, whose flags differ between processors.
   pub Wp-computeLanes :
@@ -81,14 +81,14 @@ mod _ {env : Environment} {regs : Regs} {memory : Contents} where
       → Wp env (computeLanes Rounding.mxcsr lanes old f) regs memory Then
   unfolding computeLanes computeLanesOn Rounding-apply Sem.mapM
   Wp-computeLanes _ _ _ represents not_half rest =
-      let is_user = Represents_is_user represents in
-      let as_is = rw (← IsUserState-default_controls is_user) at rest in
+      let is_program = Represents_is_program represents in
+      let as_is = rw (← IsProgramState-default_controls is_program) at rest in
       Wp-bind (Wp-regs (
         rw not_half (
           Wp-bind (
             Wp-pure [] (
               Wp-bind (
-                Wp-raiseSimdExceptions is_user λ flags. Wp-pure _ (
+                Wp-raiseSimdExceptions is_program λ flags. Wp-pure _ (
                   simp (map-map, zip-map) (as_is _ (Represents-with_raised represents flags)))))))))
 
 -- ## Loading an operand twice
