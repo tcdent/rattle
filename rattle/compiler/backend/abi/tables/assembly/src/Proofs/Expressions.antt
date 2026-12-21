@@ -17,8 +17,8 @@ from RattleTableAssembly.Machine use
     Registers, Stack, Supplies, changed
 from RattleTableAssembly.Proofs.Registers use
     Has, HasFrame, IsAboveZero, IsSmall, above_zero, bit_and_fits, both_true, changed-other,
-    changed-same, clearing, fitting, is_power_of_two, is_scoped, keeping, offset_points, popping,
-    pushing, quotient_fits, remainder_fits, replacing, stepped, still_points
+    changed-same, clearing, fitting, is_power_of_two, is_scoped, keeping, offset_points,
+    points_below, popping, pushing, quotient_fits, remainder_fits, replacing, stepped, still_points
 from RattleTableRuntime.Language use
     Expression, Operator, built_in, cache_size, cache_start, configured, entry, fixed, literal,
     masked, maximum, minus, mixed, operation, overflow, past, plus, quotient, remainder, scratch,
@@ -74,7 +74,7 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
   IsComputed expression =
       (values : List ℕ) (Then : ℕ → Type 0)
       → Means expression Then
-      → Leaves (compute expression (length values)) values values Then (IsSmall expression)
+      → Leaves (compute it.lift expression (length values)) values values Then (IsSmall expression)
 
   abbrev pub IsSource : Source → Registers → ℕ → Type 1
   IsSource source now n =
@@ -83,19 +83,21 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
   pub variable_source : {now : Registers} {values : List ℕ} (number : ℕ)
       → number < count
       → Has it frame now values
-      → IsSource (memory_at rsp (home number)) now (value_of number variables)
+      → IsSource (memory_at rsp (home it.lift number)) now (value_of number variables)
   variable_source number inside has Then holds =
       let fits = has_frame.fits in
       let is_frame = (clearing has).each.0 in
-      (frame - 8 * (number + 1), value_of number variables, omega only (fits, inside, is_frame),
-        inl (omega only (fits, inside),
+      let lifted = has_frame.is_lifted in
+      (frame + it.lift - 8 * (number + 1), value_of number variables,
+        points_below it.lift (8 * (number + 1)) _ _ (omega only (fits, inside, is_frame)),
+        inl (omega only (fits, inside, lifted),
           has_frame.has_variable number _ inside (omega only (fits, inside))),
         holds)
 
   pub variable_fits : (number : ℕ) → number < count → value_of number variables < 2 ^ 64
   variable_fits number inside =
       subst (◌< 2 ^ 64)
-        (has_frame.has_variable number (frame - 8 * (number + 1)) inside
+        (has_frame.has_variable number (frame + it.lift - 8 * (number + 1)) inside
           (omega only (has_frame.fits, inside)))
         (well_formed.stack_fits _)
 
@@ -110,7 +112,8 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
           → Has it frame later values
           → IsSource source later n
           → Does (emit (line source)) Next later)
-      → Does (with_source known (length values) (compute right (length values)) line) Next now
+      → Does (with_source known (length values) (compute it.lift right (length values)) line) Next
+          now
 
   computed_source : (right : Expression) → IsComputed right → GivesSource none right
   computed_source right computed values Then means line Next now has done =
@@ -121,11 +124,11 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
   pub second_operand : (right : Expression)
       → is_scoped count right ≡ true
       → IsComputed right
-      → GivesSource (simple right) right
+      → GivesSource (simple it.lift right) right
   second_operand (variable number) scoped _ =
       let inside : number < count = grind_qf only scoped in
       λ values Then means line Next now has done.
-        done _ now (memory_at rsp (home number)) means (variable_fits number inside) has
+        done _ now (memory_at rsp (home it.lift number)) means (variable_fits number inside) has
           (variable_source number inside has)
   second_operand (literal n) _ computed = either (ltb n (2 ^ 31)) refl
     where
@@ -148,9 +151,9 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
           → Calculates it operator a b Gets)
       → Leaves
           (with_source
-            (simple right)
+            (simple it.lift right)
             (suc (length values))
-            (compute right (suc (length values)))
+            (compute it.lift right (suc (length values)))
             (arithmetic operator (temporary (length values))))
           (a ∷ values)
           values Then Also
@@ -174,7 +177,9 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
       → ((b : ℕ) → Also (value a b))
       → Means right (Fitting right λ b. 0 < b × Then (value a b))
       → Leaves
-          (division none by_bits result (length values) (compute right (suc (length values))))
+          (division none by_bits result
+            (length values)
+            (compute it.lift right (suc (length values))))
           (a ∷ values)
           values Then Also
   by_division result value is_result by_bits right computed a values Then Also a_fits also means
@@ -264,7 +269,7 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
                 (shift_right (temporary (length values)))
                 rax
                 (length values)
-                (compute right (suc (length values))))
+                (compute it.lift right (suc (length values))))
               Next later
       either a later a_fits rest more none _ =
           by_division rax (λ m n. m / n)
@@ -294,7 +299,7 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
                 (keep_low (temporary (length values)))
                 rdx
                 (length values)
-                (compute right (suc (length values))))
+                (compute it.lift right (suc (length values))))
               Next later
       either a later a_fits rest more none _ =
           by_division rdx (λ m n. m % n) (λ _ _ _. changed-same _ _ _ _ refl)
@@ -317,7 +322,8 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
       (a : ℕ) (values : List ℕ) (Then : ℕ → Type 0)
       → ((address : ℕ) → Then address → IsAboveZero stride address)
       → Means index (λ i. Then (stepped stride a i))
-      → Leaves (add_index known stride (length values) (compute index (suc (length values))))
+      → Leaves
+          (add_index known stride (length values) (compute it.lift index (suc (length values))))
           (a ∷ values) values (PointsTo (left_over known stride) Then) λ _. Unit {0}
 
   adds_computed :
@@ -359,12 +365,12 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
       → ((address : ℕ) → Then address → IsAboveZero stride address)
       → Means base (λ a. Means index λ i. Then (stepped stride a i))
       → Leaves
-          (compute base (length values)
+          (compute it.lift base (length values)
             ▸ add_index
                 (small_literal index)
                 stride
                 (length values)
-                (compute index (suc (length values))))
+                (compute it.lift index (suc (length values))))
           values values
           (PointsTo (left_over (small_literal index) stride) Then)
           λ _. Unit {0}
@@ -383,7 +389,7 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
   word_is_there address n (in_scratch index inside at found) =
       let is_n : stack address ≡ n =
         ap stack at ∙ has_frame.has_scratch index inside.is_below ∙ found in
-      (inl (omega only (inside.is_below, at, has_frame.fits), is_n),
+      (inl (omega only (inside.is_below, at, has_frame.fits, has_frame.is_lifted), is_n),
         omega only (at, has_frame.fits, well_formed.top_fits, is_n, well_formed.stack_fits address))
 
   loads_word : (stride : Stride) (base index : Expression)
@@ -393,12 +399,12 @@ mod _ (it : Activation) (labels : Label → ℕ) (frame count : ℕ) (variables 
       → Means base
           (λ a. Means index λ i. (n : ℕ) × HasWord it.caller memory (stepped stride a i) n × Then n)
       → Leaves
-          (compute base (length values)
+          (compute it.lift base (length values)
             ▸ add_index
                 (small_literal index)
                 stride
                 (length values)
-                (compute index (suc (length values)))
+                (compute it.lift index (suc (length values)))
             ▸ emit (
                 move
                   (temporary (length values))

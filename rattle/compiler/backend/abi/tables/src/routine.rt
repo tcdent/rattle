@@ -8,18 +8,24 @@ ghost { from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as
 ghost { from Rattle.tables.specs.Labels use IsLabeled };
 ghost {
   from Rattle.tables.specs.Object use
-    DefinesRuntime, HasProcedures, IsBuiltIn, IsGroup, IsListingAt, IsRoutine, routine_index
+    DefinesRuntime, HasProcedures, IsBuiltIn, IsGroup, IsListingAt, IsRoutine, lift_if,
+    routine_index
 };
 ghost { from RattleTableAssembly.Listings use listings };
 ghost { use RattleTables.BuiltIn as spec };
+ghost { from native.Bool use ltb };
 ghost { from std.List use map };
 
+use crate::Stack;
 use crate::line::assemble;
 use crate::stubs;
 use base::Name;
 use limits::CompilationConfig;
 use object::{Contents, Data, Declaration, Definition, Object, Runtime, Symbol};
-use table_listings::{BUILT_IN, BUILT_IN_BYTES, COUNT, GROUP_0, GROUP_1, GROUP_2, GROUP_3, Line};
+use table_listings::{
+    BUILT_IN, BUILT_IN_BYTES, COUNT, GROUP_0, GROUP_1, GROUP_2, GROUP_3, LIFTED_GROUP_0,
+    LIFTED_GROUP_1, LIFTED_GROUP_2, LIFTED_GROUP_3, Line,
+};
 
 /// What compiled code calls. A routine takes `rdi`, `rsi`, `rdx` and `rcx` and gives `rax`. It may
 /// change those, `r8` to `r11` and the flags.
@@ -50,12 +56,23 @@ impl Routine {
     }
 }
 
-/// The routines that build witness tables. Every program is linked with this.
-pub fn object(config: CompilationConfig) -> Object
-    ensures defines { DefinesRuntime config result.definitions }
+/// Whether the runtime's frames have to lie above `rsp`, since less is spared below it than a frame
+/// takes.
+fn keeps_above(stack: Stack) -> bool
+    ensures { result ≡ ltb stack.spared 112 }
+{
+    stack.spared < 112
+}
+
+/// The routines that build witness tables, for a target whose stacks are these. Every program is
+/// linked with this.
+pub fn object(config: CompilationConfig, stack: Stack) -> Object
+    ensures defines {
+        (it : DefinesRuntime config result.definitions) × (it.is_lifted ≡ ltb stack.spared 112)
+    }
     ensures imports { result.imports ≡ [] }
 {
-    let mut definitions = procedures(config);
+    let mut definitions = procedures(config, keeps_above(stack));
     definitions.push(built_in());
     definitions.push(routine(
         Routine::ReadVariant as u8,
@@ -89,69 +106,105 @@ fn built_in_bytes() -> &'static [u8]
     BUILT_IN_BYTES
 }
 
-fn procedures(config: CompilationConfig) -> Vec<Definition>
-    ensures { HasProcedures config result }
+fn procedures(config: CompilationConfig, is_lifted: bool) -> Vec<Definition>
+    ensures { HasProcedures config result is_lifted }
 {
     let mut definitions = Vec::new();
     for index in 0..COUNT {
-        definitions.push(procedure(index, config));
+        definitions.push(procedure(index, config, is_lifted));
     }
     definitions
 }
 
-fn procedure(index: u8, config: CompilationConfig) -> Definition
-    requires { index < length listings }
-    ensures { (lines : _) × IsListingAt index lines × IsRoutine config result index lines }
+fn procedure(index: u8, config: CompilationConfig, is_lifted: bool) -> Definition
+    requires { index < length (listings (lift_if is_lifted)) }
+    ensures {
+        (lines : _) × IsListingAt is_lifted index lines × IsRoutine config result index lines
+    }
 {
-    routine(index, &name_of(index), listing(index), config)
+    routine(index, &name_of(index), listing(index, is_lifted), config)
 }
 
 fn name_of(index: u8) -> String {
     format!("_table_{index}")
 }
 
-fn listing(index: u8) -> &'static [Line]
-    requires { index < length listings }
-    ensures { IsListingAt index result.now }
+fn listing(index: u8, is_lifted: bool) -> &'static [Line]
+    requires { index < length (listings (lift_if is_lifted)) }
+    ensures { IsListingAt is_lifted index result.now }
 {
-    let all = group(index / 32);
+    let all = group(index / 32, is_lifted);
     all[index as usize % 32]
 }
 
-fn group(number: u8) -> &'static [&'static [Line]]
+/// The listings whose frames lie above `rsp` if `is_lifted`, and else below it.
+fn group(number: u8, is_lifted: bool) -> &'static [&'static [Line]]
     requires { number < 4 }
-    ensures { IsGroup number (map (λ it. it.now) result.now) }
+    ensures { IsGroup is_lifted number (map (λ it. it.now) result.now) }
 {
-    match number {
-        0 => group_0(),
-        1 => group_1(),
-        2 => group_2(),
-        _ => group_3(),
+    if is_lifted {
+        match number {
+            0 => lifted_group_0(),
+            1 => lifted_group_1(),
+            2 => lifted_group_2(),
+            _ => lifted_group_3(),
+        }
+    } else {
+        match number {
+            0 => group_0(),
+            1 => group_1(),
+            2 => group_2(),
+            _ => group_3(),
+        }
     }
 }
 
 fn group_0() -> &'static [&'static [Line]]
-    ensures { IsGroup 0 (map (λ it. it.now) result.now) }
+    ensures { IsGroup false 0 (map (λ it. it.now) result.now) }
 {
     GROUP_0
 }
 
 fn group_1() -> &'static [&'static [Line]]
-    ensures { IsGroup 1 (map (λ it. it.now) result.now) }
+    ensures { IsGroup false 1 (map (λ it. it.now) result.now) }
 {
     GROUP_1
 }
 
 fn group_2() -> &'static [&'static [Line]]
-    ensures { IsGroup 2 (map (λ it. it.now) result.now) }
+    ensures { IsGroup false 2 (map (λ it. it.now) result.now) }
 {
     GROUP_2
 }
 
 fn group_3() -> &'static [&'static [Line]]
-    ensures { IsGroup 3 (map (λ it. it.now) result.now) }
+    ensures { IsGroup false 3 (map (λ it. it.now) result.now) }
 {
     GROUP_3
+}
+
+fn lifted_group_0() -> &'static [&'static [Line]]
+    ensures { IsGroup true 0 (map (λ it. it.now) result.now) }
+{
+    LIFTED_GROUP_0
+}
+
+fn lifted_group_1() -> &'static [&'static [Line]]
+    ensures { IsGroup true 1 (map (λ it. it.now) result.now) }
+{
+    LIFTED_GROUP_1
+}
+
+fn lifted_group_2() -> &'static [&'static [Line]]
+    ensures { IsGroup true 2 (map (λ it. it.now) result.now) }
+{
+    LIFTED_GROUP_2
+}
+
+fn lifted_group_3() -> &'static [&'static [Line]]
+    ensures { IsGroup true 3 (map (λ it. it.now) result.now) }
+{
+    LIFTED_GROUP_3
 }
 
 fn routine(index: u8, name: &str, lines: &[Line], config: CompilationConfig) -> Definition

@@ -4,13 +4,16 @@
 -- Calling a procedure's assembly does what `Calls` says.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleTableAssembly.Assembly use Code, Label, Register, rax, rcx, rdi, rdx, rsi, rsp
+from RattleTableAssembly.Assembly use
+    Code, Label, Register, add, arithmetic, emit, immediate, nothing, r11, rax, rcx, rdi, rdx, rsi,
+    rsp
 from RattleTableAssembly.Compile use compile, entrance, frame_bytes, max_variables, scratch_bytes
 from RattleTableAssembly.Machine use
-    Activation, IsFrame, Registers, Rules, Spans, Stack, bottom, ceiling, changed, scratch_at, top
+    Activation, IsFrame, Performs, Predicate, Registers, Rules, Spans, Stack, bottom, ceiling,
+    changed, scratch_at, top
 from RattleTableAssembly.Proofs.Attempts use inner, inner_rules
 from RattleTableAssembly.Proofs.Frames use ComesBack, HasScratch, is_well_scoped
-from RattleTableAssembly.Proofs.Registers use Has, changed-other, changed-same
+from RattleTableAssembly.Proofs.Registers use Has, changed-other, changed-same, points_below
 from RattleTableAssembly.Proofs.Statements use CanAttempt, IsCallable, compiles, performs
 from RattleTableRuntime.Language use Name, Procedure, fill
 from RattleTableRuntime.Meaning use Memory, Postcondition, Runs, Variables, value_of
@@ -19,10 +22,10 @@ from RattleTableRuntime.Runtime use Calls, Enters, Nested, Tries, WithVariables,
 from RattleTables.Proofs.View use same_view
 from RattleTables.Stored use Tables
 from RattleTables.Table use word_at
-from native.Bool use leb
+from native.Bool use eqb, leb
 from native.Decide use dec_lt
 from native.List use length
-from std.Bool use Bool, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
@@ -71,7 +74,7 @@ mod _ (it : Activation) (rules : Rules it) where
 
   abbrev pub HasProcedures : Type 0
   HasProcedures =
-      (name : Name) → HasCode (compile (procedure_named name).body 0) (it.address_of name)
+      (name : Name) → HasCode (compile it.lift (procedure_named name).body 0) (it.address_of name)
 
   enters_body :
       (frame : ℕ) (Call : Name → List ℕ → Memory → Postcondition → Type 0)
@@ -81,7 +84,7 @@ mod _ (it : Activation) (rules : Rules it) where
       → bottom it + 2 * frame_bytes ≤ frame × IsFrame it frame
       → leb (variable_total own) max_variables && is_well_scoped (variable_total own) own.body
         ≡ true
-      → HasCode (compile own.body 0) from
+      → HasCode (compile it.lift own.body 0) from
       → IsCallable it (frame - frame_bytes) Call
       → CanAttempt it (frame - frame_bytes) Try
       → it.handler ≤ top it
@@ -89,7 +92,7 @@ mod _ (it : Activation) (rules : Rules it) where
       → Has it frame now []
       → ((number address : ℕ)
           → number < length arguments
-          → address + 8 * (number + 1) ≡ frame
+          → address + 8 * (number + 1) ≡ frame + it.lift
           → stack address ≡ value_of number arguments)
       → HasScratch it frame stack memory.scratch_word stack
       → ComesBack it frame stack Return
@@ -101,7 +104,7 @@ mod _ (it : Activation) (rules : Rules it) where
           (λ others.
             Runs it.caller Call Try Return own.body (λ _ _. ⊥) (followed_by arguments others)
               memory)
-          (λ number. stack (frame - 8 * (length arguments + number + 1))) entered.1 in
+          (λ number. stack (frame + it.lift - 8 * (length arguments + number + 1))) entered.1 in
       let few : variable_total own ≤ max_variables = grind_qf only fits in
       compiles it rules code.0 frame (variable_total own) stack Call Try Return bounds.0 callable
         can_attempt handler_fits comes_back own.body 0 (grind_qf only fits) from code.1 (λ _ _. ⊥)
@@ -114,6 +117,7 @@ mod _ (it : Activation) (rules : Rules it) where
                   passed number address early at ∙ value_of_first arguments rest number early
               | no late ↦
                   let place : address ≡ frame
+                        + it.lift
                         - 8 * (length arguments + (number - length arguments) + 1) =
                     omega only (late, at) in
                   ap stack place
@@ -122,6 +126,7 @@ mod _ (it : Activation) (rules : Rules it) where
             ];
             has_scratch = has_scratch;
             fits = omega only (bounds, few);
+            is_lifted = rules.is_lifted;
           };
           keeps_callers = λ _ _. refl;
         })
@@ -138,17 +143,20 @@ are_callable (suc room) it rules loaded handler_fits frame bounds =
       let below = frame - frame_bytes in
       enters_body it rules frame (Calls it.caller room) (Tries it.caller room)
         (procedure_named name) (it.address_of name) arguments memory Return now stack
-        (omega only bounds) (all_fit name) (loaded name)
-        (are_callable room it rules loaded handler_fits below (omega only bounds))
+        (omega only (bounds, rules.is_lifted)) (all_fit name) (loaded name)
+        (are_callable room it rules loaded handler_fits below
+          (omega only (bounds, rules.is_lifted)))
         (λ callee values before Then registers base tried has passed has_scratch comes_back.
           are_callable room (inner it tried.may_fail below base before.tables)
-            (inner_rules it tried.may_fail below base before.tables (omega only bounds) rules Then
+            (inner_rules it tried.may_fail below base before.tables
+              (omega only (bounds, rules.is_lifted)) rules Then
               (λ fails after is_cache extends same.
                 tried.recovers fails after is_cache extends
                   λ index within. same index within ∙ has_scratch index (omega only within))
               comes_back)
-            loaded (omega only bounds) below (omega only bounds) callee values before Then registers
-            base tried.runs (record { each = has.each }) passed has_scratch
+            loaded (omega only (bounds, rules.is_lifted)) below
+            (omega only (bounds, rules.is_lifted)) callee values before Then registers base
+            tried.runs (record { each = has.each }) passed has_scratch
             (λ after later final returned facts same_scratch kept _.
               comes_back after later final returned facts same_scratch kept)
             (record {
@@ -159,6 +167,24 @@ are_callable (suc room) it rules loaded handler_fits frame bounds =
             }))
         handler_fits called.runs
 
+mod _ (it : Activation) where
+  -- The entrance points `r11` at the scratch words, which lie `lift` above `rsp`.
+  adjusts :
+      (labels : Label → ℕ) (is_plain : Bool) (lift : ℕ) (Next : Predicate) (now : Registers)
+      (stack : Stack) (tables : Tables)
+      → (is_plain ≡ true → lift ≡ 0)
+      → ((ready : Registers)
+          → ((name : Register) → ¬ (name ≡ r11) → ready name ≡ now name)
+          → ready r11 ≡ now r11 + lift
+          → Next ready stack tables)
+      → Performs it labels
+          (cond is_plain nothing (emit (arithmetic add r11 (immediate lift))))
+          Next now stack tables
+  adjusts _ true _ _ now _ _ is_zero done = done now (λ _ _. refl) (omega only (is_zero refl))
+  adjusts _ false lift _ now _ _ _ done =
+      done (changed now r11 (now r11 + lift)) (λ name other. changed-other now r11 _ name other)
+        (changed-same now r11 _ r11 refl)
+
 mod _ (it : Activation) (rules : Rules it) where
   -- A call from compiled code returns to it as the procedure's contract says, or aborts as it
   -- allows.
@@ -166,11 +192,11 @@ mod _ (it : Activation) (rules : Rules it) where
       HasProcedures it rules
       → (name : Name) (from room : ℕ) (arguments : List ℕ) (Return : Postcondition)
         (now : Registers) (stack : Stack) (tables : Tables)
-      → HasCode it rules (entrance name) from
+      → HasCode it rules (entrance it.lift name) from
       → room ≤ max_calls
         × length arguments ≤ 4
         × (now rsp ≡ ceiling it)
-        × ((top it + 8 ≡ scratch_at it) × 0 < bottom it)
+        × ((top it + it.lift + 8 ≡ scratch_at it) × 0 < bottom it)
         × (it.handler ≡ 0)
       → ((name : Register) → now name < 2 ^ 64)
       → ((number : ℕ)
@@ -188,56 +214,75 @@ mod _ (it : Activation) (rules : Rules it) where
   unfolding changed
   entrance_is_safe loaded name from room arguments Return now stack tables code facts fits passed
         called returns =
-      performs it rules code.0 (entrance name) from code.1 (λ _ _ _. ⊥) code.2
-        (λ _ _ _ never. absurd never) now stack tables (omega only facts, (top it - 8,
-          omega only (facts, fits rdi), (top it - 16, omega only (facts, fits rsi), (top it - 24,
-          omega only (facts, fits rdx), (top it - 32, omega only (facts, fits rcx), (top it,
-          omega only facts,
-          λ back _ returning.
-            let pushed = changed saved (top it) back in
-            are_callable room it rules loaded (omega only facts) (top it) (omega only facts) name
-              arguments
-              (record {
-                tables = tables;
-                scratch_word = λ index. pushed (word_at (scratch_at it) index);
-              })
-              Return _ pushed (called _) (record { each = (refl, omega only facts, sym facts.4) })
-              (λ number address inside at.
-                changed-other saved (top it) back address (omega only at)
-                ∙ is_saved number address (omega only (inside, facts)) at
-                ∙ passed number inside)
-              (λ _ _. refl)
-              λ memory later after returned result _ kept.
-                let is_up : later rsp + scratch_bytes ≡ ceiling it = omega only (result.1, facts) in
-                let last =
-                  changed (changed later rsp (later rsp + scratch_bytes)) rsp
-                    (later rsp + scratch_bytes + 8) in
-                subst⁻¹ (λ at. it.IsSafe at later after memory.tables)
-                  (changed-same saved (top it) back (top it) refl)
-                  (returning later after memory.tables (omega only (is_up, facts),
-                    subst⁻¹ (λ at. it.IsSafe at last after memory.tables)
-                      (ap after is_up
-                        ∙ kept (ceiling it) (omega only facts)
-                        ∙ changed-other saved (top it) back (ceiling it) (omega only facts)
-                        ∙ is_kept (ceiling it) (omega only facts))
-                      (returns memory last after returned (result.0, ap (λ n. n + 8) is_up))))))))))
+      let lifted = rules.is_lifted in
+      let room_above = scratch_bytes + it.lift in
+      performs it rules code.0 (entrance it.lift name) from code.1 (λ _ _ _. ⊥) code.2
+        (λ _ _ _ never. absurd never) now stack tables (omega only facts, (top it + it.lift - 8,
+          (points_below it.lift 16 _ _ (omega only facts), omega only (facts, lifted), fits rdi),
+          (top it + it.lift - 16,
+          (points_below it.lift 24 _ _ (omega only facts), omega only (facts, lifted), fits rsi),
+          (top it + it.lift - 24,
+          (points_below it.lift 32 _ _ (omega only facts), omega only (facts, lifted), fits rdx),
+          (top it + it.lift - 32,
+          (points_below it.lift 40 _ _ (omega only facts), omega only (facts, lifted), fits rcx),
+          adjusts it code.0 (eqb it.lift 0) it.lift _ _ saved tables
+            (λ is_zero. grind_qf only is_zero)
+            λ ready others is_r11.
+              let is_rsp : ready rsp + room_above ≡ ceiling it =
+                omega only (others rsp omega, facts) in
+              (top it, omega only (facts, is_rsp),
+                λ back _ returning.
+                  let pushed = changed saved (top it) back in
+                  are_callable room it rules loaded (omega only facts) (top it)
+                    (omega only (facts, lifted)) name arguments
+                    (record {
+                      tables = tables;
+                      scratch_word = λ index. pushed (word_at (scratch_at it) index);
+                    })
+                    Return _ pushed (called _)
+                    (record { each = (refl, omega only (facts, is_r11), sym facts.4) })
+                    (λ number address inside at.
+                      changed-other saved (top it) back address
+                        (omega only (at, inside, facts, lifted))
+                      ∙ is_saved number address (omega only (inside, facts)) at
+                      ∙ passed number inside)
+                    (λ _ _. refl)
+                    λ memory later after returned result _ kept.
+                      let is_up : later rsp + room_above ≡ ceiling it =
+                        omega only (result.1, facts) in
+                      let last =
+                        changed (changed later rsp (later rsp + room_above)) rsp
+                          (later rsp + room_above + 8) in
+                      subst⁻¹ (λ at. it.IsSafe at later after memory.tables)
+                        (changed-same saved (top it) back (top it) refl)
+                        (returning later after memory.tables (omega only (is_up, facts, lifted),
+                          subst⁻¹ (λ at. it.IsSafe at last after memory.tables)
+                            (ap after is_up
+                              ∙ kept (ceiling it) (omega only (facts, lifted))
+                              ∙ changed-other saved (top it) back (ceiling it) (omega only facts)
+                              ∙ is_kept (ceiling it) (omega only facts))
+                            (returns memory last after returned
+                              (result.0, ap (λ n. n + 8) is_up))))))))))
     where
+      high : ℕ
+      high = top it + it.lift
+
       saved : Stack
       saved =
           changed
-            (changed (changed (changed stack (top it - 8) (now rdi)) (top it - 16) (now rsi))
-              (top it - 24) (now rdx))
-            (top it - 32) (now rcx)
+            (changed (changed (changed stack (high - 8) (now rdi)) (high - 16) (now rsi))
+              (high - 24) (now rdx))
+            (high - 32) (now rcx)
 
       is_high : 32 ≤ top it
       is_high = omega only facts
 
-      is_kept : (address : ℕ) → top it ≤ address → saved address ≡ stack address
+      is_kept : (address : ℕ) → high ≤ address → saved address ≡ stack address
       is_kept _ above = grind_qf only (above, is_high)
 
       is_saved : (number address : ℕ)
           → number < 4
-          → address + 8 * (number + 1) ≡ top it
+          → address + 8 * (number + 1) ≡ high
           → saved address ≡ value_of number [ now rdi, now rsi, now rdx, now rcx ]
       is_saved (suc (suc (suc (suc _)))) _ inside _ = absurd (omega only inside)
       is_saved _ address _ at = grind_qf only (at, is_high)

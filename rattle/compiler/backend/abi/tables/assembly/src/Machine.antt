@@ -14,6 +14,7 @@ from RattleTableAssembly.Assembly use
     keep_low, label, load_built_in, load_cache, load_cache_size, load_entry, load_limit,
     load_overflow, load_shared, load_target, mask, memory_at, move, move_large, multiply, nothing,
     out_of_room, r11, rax, rdx, register, ret, rsp, scramble, shift_right, store, subtract, up, ◌▸◌
+from RattleTableAssembly.Compile use frame_bytes
 from RattleTableAssembly.Reserve use frames_bytes, stack_bytes
 from RattleTableRuntime.Language use Name
 from RattleTableRuntime.Meaning use
@@ -48,6 +49,7 @@ Points base (down n) address = address + n ≡ base
 pub record Activation : Type 1 where
   pub caller : Caller
   pub address_of : Name → ℕ
+  pub lift : ℕ  -- how far a frame's variables reach above its return address
   pub first_frame : ℕ
   pub handler : ℕ  -- that frame in an `attempt`, and otherwise 0
   -- From this address and state, the code goes on as it should.
@@ -58,11 +60,11 @@ mod _ (it : Activation) where
   scratch_at = it.caller.scratch_address
 
   abbrev pub bottom : ℕ
-  bottom = scratch_at - frames_bytes
+  bottom = scratch_at - frames_bytes it.lift
 
   -- Compiled code's return address is here.
   abbrev pub ceiling : ℕ
-  ceiling = bottom + stack_bytes
+  ceiling = bottom + stack_bytes it.lift
 
   -- The first procedure's return address is here.
   abbrev pub top : ℕ
@@ -72,12 +74,16 @@ mod _ (it : Activation) where
   IsFrame frame =
       frame ≤ top
       × (frame % 8 ≡ bottom % 8)
-      × top + 8 ≤ scratch_at
-      × (scratch_at ≡ bottom + frames_bytes)
+      × top + it.lift + 8 ≤ scratch_at
+      × (scratch_at ≡ bottom + frames_bytes it.lift)
+      × ((frame ≡ top) ⊎ (frame + it.lift ≤ top))
 
-  -- A procedure with this frame leaves such a word alone.
+  -- A procedure with this frame leaves such a word alone: its return address, and what lies above
+  -- its variables.
   abbrev pub IsCallers : (frame address : ℕ) → Type 0
-  IsCallers frame address = frame ≤ address × ((address < scratch_at) ⊎ (ceiling ≤ address))
+  IsCallers frame address =
+      ((address ≡ frame) ⊎ (frame + it.lift ≤ address))
+      × ((address < scratch_at) ⊎ (ceiling ≤ address))
 
   abbrev pub IsReadable : (address : ℕ) → Type 0
   IsReadable address = bottom ≤ address × address ≤ ceiling × (address % 8 ≡ bottom % 8)
@@ -90,6 +96,7 @@ mod _ (it : Activation) where
       × (address % 8 ≡ bottom % 8)
       × ((it.handler ≡ 0)
           ⊎ (address < top)
+          ⊎ (top < address × address < top + it.lift)
           ⊎ (scratch_at ≤ address × address < scratch_at + 8 * function_frame)
           ⊎ (scratch_at + 8 * item_frame ≤ address))
 
@@ -216,6 +223,7 @@ mod _ (it : Activation) where
         → (now : Registers) (stack : Stack) (tables : Tables)
         → Executes labels line Next now stack tables
         → it.IsSafe from now stack tables
+    pub is_lifted : (it.lift ≡ 0) ⊎ (it.lift ≡ frame_bytes)
     pub only_if_trying : it.caller.is_trying ≡ false → it.handler ≡ 0
     pub recovers :
         ¬ (it.handler ≡ 0)

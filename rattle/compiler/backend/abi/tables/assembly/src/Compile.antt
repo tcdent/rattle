@@ -3,10 +3,14 @@
 
 -- Compiles the runtime's language to assembly.
 --
--- Every frame has the same size, and lies just below `rsp`, so a procedure has no prologue. A signal's
--- handler spares only the 128 bytes there. So the scratch words lie above the frames, and a caller
--- lowers `rsp` before it writes its callee's arguments. `r11` holds the address of the scratch words,
--- and the result is in `rax`.
+-- Every frame has the same size, and a caller makes room for its callee's, so a procedure has no
+-- prologue. `lift` says where `rsp` stands in a frame. With 0 it is at the top, and the frame lies
+-- just below it: that is for Linux, where a signal's handler spares the 128 bytes there. With
+-- `frame_bytes` it is at the bottom, and nothing lies below it: that is for a machine whose
+-- interrupts arrive on this stack. The frames are at the same addresses either way.
+--
+-- The scratch words lie above the frames, and a caller lowers `rsp` before it writes its callee's
+-- arguments. `r11` holds the address of the scratch words, and the result is in `rax`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from RattleLanguage.Options use only_if
@@ -24,7 +28,7 @@ from RattleTableRuntime.Language use
     operation, overflow, past, plus, quotient, remainder, return, scratch, set_scratch, skip, slots,
     target, times, variable, words, ◌⨾◌
 from RattleTableRuntime.Scratch use scratch_words
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -39,8 +43,12 @@ frame_bytes = 8 * (max_variables + 1)
 abbrev pub scratch_bytes : ℕ
 scratch_bytes = 8 * scratch_words
 
-abbrev pub home : Variable → Offset
-home number = down (8 * (number + 1))
+-- This far below a frame's top, from an `rsp` that is `lift` below it.
+abbrev pub below_top : (lift distance : ℕ) → Offset
+below_top lift distance = cond (leb distance lift) (up (lift - distance)) (down (distance - lift))
+
+abbrev pub home : (lift : ℕ) → Variable → Offset
+home lift number = below_top lift (8 * (number + 1))
 
 -- ## Expressions
 
@@ -49,10 +57,10 @@ small_literal (literal n) = only_if (ltb n (2 ^ 27)) n
 small_literal _ = none
 
 -- An operand that an instruction can read directly.
-abbrev pub simple : Expression → Option Source
-simple (variable number) = some (memory_at rsp (home number))
-simple (literal n) = only_if (ltb n (2 ^ 31)) (immediate n)
-simple _ = none
+abbrev pub simple : (lift : ℕ) → Expression → Option Source
+simple lift (variable number) = some (memory_at rsp (home lift number))
+simple lift (literal n) = only_if (ltb n (2 ^ 31)) (immediate n)
+simple lift _ = none
 
 abbrev pub exponent_below : (limit n : ℕ) → Option ℕ
 exponent_below zero _ = none
@@ -81,22 +89,23 @@ division none _ result depth right =
     ▸ emit (move (temporary depth) (register rax))
 
 -- The left operand is already computed.
-abbrev pub operate : Operator → (right : Expression) (depth : ℕ) (code : Code) → Code
-operate plus right depth code =
-    with_source (simple right) (suc depth) code (arithmetic add (temporary depth))
-operate minus right depth code =
-    with_source (simple right) (suc depth) code (arithmetic subtract (temporary depth))
-operate times right depth code =
-    with_source (simple right) (suc depth) code (arithmetic multiply (temporary depth))
-operate masked right depth code =
-    with_source (simple right) (suc depth) code (arithmetic mask (temporary depth))
-operate quotient right depth code =
+abbrev pub operate : (lift : ℕ) → Operator → (right : Expression) (depth : ℕ) (code : Code) → Code
+operate lift plus right depth code =
+    with_source (simple lift right) (suc depth) code (arithmetic add (temporary depth))
+operate lift minus right depth code =
+    with_source (simple lift right) (suc depth) code (arithmetic subtract (temporary depth))
+operate lift times right depth code =
+    with_source (simple lift right) (suc depth) code (arithmetic multiply (temporary depth))
+operate lift masked right depth code =
+    with_source (simple lift right) (suc depth) code (arithmetic mask (temporary depth))
+operate lift quotient right depth code =
     division (power_of_two 64 right) (shift_right (temporary depth)) rax depth code
-operate remainder right depth code =
+operate lift remainder right depth code =
     division (power_of_two 31 right) (keep_low (temporary depth)) rdx depth code
-operate maximum _ depth code = code ▸ emit (keep_larger (temporary depth) (temporary (suc depth)))
-operate mixed right depth code =
-    with_source (simple right) (suc depth) code (arithmetic add (temporary depth))
+operate lift maximum _ depth code =
+    code ▸ emit (keep_larger (temporary depth) (temporary (suc depth)))
+operate lift mixed right depth code =
+    with_source (simple lift right) (suc depth) code (arithmetic add (temporary depth))
     ▸ emit (scramble (temporary depth))
 
 -- An address is its base plus a stride for each step, plus a constant.
@@ -134,55 +143,57 @@ left_over (some index) stride = offset_of stride index
 left_over none stride = offset_of stride 0
 
 -- It leaves the value in the temporary for that depth, and may use the deeper ones.
-abbrev pub compute : Expression → (depth : ℕ) → Code
-compute (variable number) depth = emit (move (temporary depth) (memory_at rsp (home number)))
-compute (literal n) depth =
+abbrev pub compute : (lift : ℕ) → Expression → (depth : ℕ) → Code
+compute lift (variable number) depth =
+    emit (move (temporary depth) (memory_at rsp (home lift number)))
+compute lift (literal n) depth =
     emit (
       cond (ltb n (2 ^ 31)) (move (temporary depth) (immediate n)) (move_large (temporary depth) n))
-compute (operation operator left right) depth =
-    compute left depth ▸ operate operator right depth (compute right (suc depth))
-compute (fixed direction base index) depth =
-    compute base depth
-    ▸ add_index (small_literal index) (stride_of direction) depth (compute index (suc depth))
+compute lift (operation operator left right) depth =
+    compute lift left depth ▸ operate lift operator right depth (compute lift right (suc depth))
+compute lift (fixed direction base index) depth =
+    compute lift base depth
+    ▸ add_index (small_literal index) (stride_of direction) depth (compute lift index (suc depth))
     ▸ emit (
         move (temporary depth)
           (memory_at (temporary depth) (left_over (small_literal index) (stride_of direction))))
-compute (entry base index) depth =
-    compute base depth
-    ▸ add_index (small_literal index) by_entries depth (compute index (suc depth))
+compute lift (entry base index) depth =
+    compute lift base depth
+    ▸ add_index (small_literal index) by_entries depth (compute lift index (suc depth))
     ▸ emit (load_entry (temporary depth) (left_over (small_literal index) by_entries))
-compute (target base index) depth =
-    compute base depth
-    ▸ add_index (small_literal index) by_entries depth (compute index (suc depth))
+compute lift (target base index) depth =
+    compute lift base depth
+    ▸ add_index (small_literal index) by_entries depth (compute lift index (suc depth))
     ▸ emit (load_target (temporary depth) (left_over (small_literal index) by_entries))
-compute (past base index) depth =
-    compute base depth ▸ add_index none by_entries depth (compute index (suc depth))
-compute built_in depth = emit (load_built_in (temporary depth))
-compute overflow depth = emit (load_overflow (temporary depth))
-compute scratch depth = emit (move (temporary depth) (register r11))
-compute cache_start depth = emit (load_cache (temporary depth))
-compute cache_size depth = emit (load_cache_size (temporary depth))
-compute (configured which) depth = emit (load_limit (temporary depth) which)
+compute lift (past base index) depth =
+    compute lift base depth ▸ add_index none by_entries depth (compute lift index (suc depth))
+compute lift built_in depth = emit (load_built_in (temporary depth))
+compute lift overflow depth = emit (load_overflow (temporary depth))
+compute lift scratch depth = emit (move (temporary depth) (register r11))
+compute lift cache_start depth = emit (load_cache (temporary depth))
+compute lift cache_size depth = emit (load_cache_size (temporary depth))
+compute lift (configured which) depth = emit (load_limit (temporary depth) which)
 
-abbrev pub locate : Direction → (base index : Expression) → Code
-locate direction base index =
-    compute base 0 ▸ add_index (small_literal index) (stride_of direction) 0 (compute index 1)
+abbrev pub locate : (lift : ℕ) → Direction → (base index : Expression) → Code
+locate lift direction base index =
+    compute lift base 0
+    ▸ add_index (small_literal index) (stride_of direction) 0 (compute lift index 1)
 
 -- ## Statements
 
-abbrev pub test : Condition → (otherwise : Label) → Code
-test (compare comparison left right) otherwise =
-    compute left 0
-    ▸ with_source (simple right) 1 (compute right 1)
+abbrev pub test : (lift : ℕ) → Condition → (otherwise : Label) → Code
+test lift (compare comparison left right) otherwise =
+    compute lift left 0
+    ▸ with_source (simple lift right) 1 (compute lift right 1)
         λ source. jump_unless comparison rcx source otherwise
 
 -- It holds the arguments in temporaries, and leaves `rsp` just above the callee's frame.
-abbrev pub pass : List Expression → (first : Variable) → Code
-pass [] _ = emit (arithmetic subtract rsp (immediate (frame_bytes - 8)))
-pass (argument ∷ rest) first =
-    compute argument first
-    ▸ pass rest (suc first)
-    ▸ emit (store rsp (home (suc first)) (temporary first))
+abbrev pub pass : (lift : ℕ) → List Expression → (first : Variable) → Code
+pass lift [] _ = emit (arithmetic subtract rsp (immediate (frame_bytes - 8)))
+pass lift (argument ∷ rest) first =
+    compute lift argument first
+    ▸ pass lift rest (suc first)
+    ▸ emit (store rsp (home lift (suc first)) (temporary first))
 
 abbrev pub label_count : Statement → ℕ
 label_count (first ⨾ rest) = label_count first + label_count rest
@@ -200,76 +211,78 @@ abbrev pub unwind : Code
 unwind = emit (move rsp (register handler)) ▸ emit (move rax (immediate 0)) ▸ emit ret
 
 -- It uses the labels from `next` on.
-abbrev pub compile : Statement → (next : Label) → Code
-compile skip _ = nothing
-compile (first ⨾ rest) next = compile first next ▸ compile rest (next + label_count first)
-compile (assign to value) _ = compute value 0 ▸ emit (store rsp (home to) rcx)
-compile (set_scratch index value) _ =
-    locate words scratch index
-    ▸ compute value 1
+abbrev pub compile : (lift : ℕ) → Statement → (next : Label) → Code
+compile lift skip _ = nothing
+compile lift (first ⨾ rest) next =
+    compile lift first next ▸ compile lift rest (next + label_count first)
+compile lift (assign to value) _ = compute lift value 0 ▸ emit (store rsp (home lift to) rcx)
+compile lift (set_scratch index value) _ =
+    locate lift words scratch index
+    ▸ compute lift value 1
     ▸ emit (store rcx (left_over (small_literal index) by_words) rsi)
-compile (atomic_read to direction base index) _ =
-    locate direction base index
+compile lift (atomic_read to direction base index) _ =
+    locate lift direction base index
     ▸ emit (load_shared rcx (left_over (small_literal index) (stride_of direction)))
-    ▸ emit (store rsp (home to) rcx)
-compile (atomic_exchange to direction base index expected new) _ =
-    locate direction base index
-    ▸ compute expected 1
-    ▸ compute new 2
+    ▸ emit (store rsp (home lift to) rcx)
+compile lift (atomic_exchange to direction base index expected new) _ =
+    locate lift direction base index
+    ▸ compute lift expected 1
+    ▸ compute lift new 2
     ▸ emit (move rax (register rsi))
     ▸ emit (compare_swap rcx (left_over (small_literal index) (stride_of direction)) rdi)
-    ▸ emit (store rsp (home to) rax)
-compile (if_else condition on_true on_false) next =
-    test condition next
-    ▸ compile on_true (next + 2)
+    ▸ emit (store rsp (home lift to) rax)
+compile lift (if_else condition on_true on_false) next =
+    test lift condition next
+    ▸ compile lift on_true (next + 2)
     ▸ cond (is_skip on_false) (emit (label next)) (
         emit (jump (next + 1))
         ▸ emit (label next)
-        ▸ compile on_false (next + 2 + label_count on_true)
+        ▸ compile lift on_false (next + 2 + label_count on_true)
         ▸ emit (label (next + 1)))
-compile (count_to counter limit body) next =
+compile lift (count_to counter limit body) next =
     emit (move rcx (immediate 0))
     ▸ emit (label next)
-    ▸ emit (store rsp (home counter) rcx)
-    ▸ with_source (simple limit) 1 (compute limit 1)
+    ▸ emit (store rsp (home lift counter) rcx)
+    ▸ with_source (simple lift limit) 1 (compute lift limit 1)
         (λ source. jump_unless below rcx source (next + 1))
-    ▸ compile body (next + 2)
-    ▸ emit (move rcx (memory_at rsp (home counter)))
+    ▸ compile lift body (next + 2)
+    ▸ emit (move rcx (memory_at rsp (home lift counter)))
     ▸ emit (arithmetic add rcx (immediate 1))
     ▸ emit (jump next)
     ▸ emit (label (next + 1))
-compile (invoke to name arguments) _ =
-    pass arguments 0
+compile lift (invoke to name arguments) _ =
+    pass lift arguments 0
     ▸ emit (call_procedure name)
     ▸ emit (arithmetic add rsp (immediate (frame_bytes - 8)))
-    ▸ emit (store rsp (home to) rax)
-compile (attempt to name arguments) _ =
-    pass arguments 0
-    ▸ emit (store rsp (up (frame_bytes - 8 * (to + 2))) handler)
+    ▸ emit (store rsp (home lift to) rax)
+compile lift (attempt to name arguments) _ =
+    pass lift arguments 0
+    ▸ emit (store rsp (up (frame_bytes + lift - 8 * (to + 2))) handler)
     ▸ emit (move handler (register rsp))
     ▸ emit (arithmetic subtract handler (immediate 8))
     ▸ emit (call_procedure name)
     ▸ emit (arithmetic add rsp (immediate (frame_bytes - 8)))
-    ▸ emit (move handler (memory_at rsp (home to)))
-    ▸ emit (store rsp (home to) rax)
-compile (return value) _ = compute value 0 ▸ emit (move rax (register rcx)) ▸ emit ret
-compile no_value next =
+    ▸ emit (move handler (memory_at rsp (home lift to)))
+    ▸ emit (store rsp (home lift to) rax)
+compile lift (return value) _ = compute lift value 0 ▸ emit (move rax (register rcx)) ▸ emit ret
+compile lift no_value next =
     emit (jump_unless equal handler (immediate 0) next)
     ▸ emit jump_to_abort
     ▸ emit (label next)
     ▸ unwind
-compile no_room _ = emit out_of_room
+compile lift no_room _ = emit out_of_room
 
 -- Where compiled code enters a procedure, with up to four arguments in System V's registers.
-abbrev pub entrance : Name → Code
-entrance name =
-    emit (arithmetic subtract rsp (immediate scratch_bytes))
-    ▸ emit (store rsp (home 1) rdi)
-    ▸ emit (store rsp (home 2) rsi)
-    ▸ emit (store rsp (home 3) rdx)
-    ▸ emit (store rsp (home 4) rcx)
+abbrev pub entrance : (lift : ℕ) → Name → Code
+entrance lift name =
+    emit (arithmetic subtract rsp (immediate (scratch_bytes + lift)))
+    ▸ emit (store rsp (home lift 1) rdi)
+    ▸ emit (store rsp (home lift 2) rsi)
+    ▸ emit (store rsp (home lift 3) rdx)
+    ▸ emit (store rsp (home lift 4) rcx)
     ▸ emit (move r11 (register rsp))
+    ▸ cond (eqb lift 0) nothing (emit (arithmetic add r11 (immediate lift)))
     ▸ emit (move handler (immediate 0))
     ▸ emit (call_procedure name)
-    ▸ emit (arithmetic add rsp (immediate scratch_bytes))
+    ▸ emit (arithmetic add rsp (immediate (scratch_bytes + lift)))
     ▸ emit ret

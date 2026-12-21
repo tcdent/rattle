@@ -29,9 +29,9 @@ abbrev pub always_framed : (is_checked : Bool) → ℕ → Known
 always_framed is_checked _ = record { stance = framed; is_checked = is_checked; is_based = false }
 
 pub fits_when_checked :
-    (names : Names) (items : List Item) (size i : ℕ) (is_late : Bool) (it : Item)
+    {zone : ℕ} (names : Names) (items : List Item) (size i : ℕ) (is_late : Bool) (it : Item)
     → SparesReserved it
-    → Fits names items size is_late (λ own. own) 0 (always_framed true) i it
+    → Fits names items zone size is_late (λ own. own) 0 (always_framed true) i it
 fits_when_checked _ _ _ _ _ (Item.Here _) _ = (refl, λ checked. checked, λ never. inl never)
 fits_when_checked _ _ _ _ _ (Item.Jmp _) _ = λ _ _. (refl, λ checked. checked, λ never. inl never)
 fits_when_checked _ _ _ _ _ (Item.Jcc _ _) _ =
@@ -59,8 +59,9 @@ fits_when_checked _ _ _ _ _ (Item.Inst (Inst.Push _)) never = never
 fits_when_checked _ _ _ _ _ (Item.Inst (Inst.Pop _)) never = never
 fits_when_checked _ _ _ _ _ (Item.Inst _) _ = (refl, λ checked. checked, λ never. inl never)
 
-pub keeps_no_base : (names : Names) (items : List Item) (size i : ℕ) (is_checked : Bool) (it : Item)
-    → KeepsBase names items size is_checked (λ own. own) 0 (always_framed is_checked) i it
+pub keeps_no_base :
+    {zone : ℕ} (names : Names) (items : List Item) (size i : ℕ) (is_checked : Bool) (it : Item)
+    → KeepsBase names items zone size is_checked (λ own. own) 0 (always_framed is_checked) i it
 keeps_no_base _ _ _ _ _ (Item.Inst (Inst.Op _ _)) = λ never. absurd (cc only never)
 keeps_no_base _ _ _ _ _ (Item.AddrOf _ _) = λ never. absurd (cc only never)
 keeps_no_base _ _ _ _ _ (Item.Inst _) = λ never. absurd (cc only never)
@@ -81,7 +82,7 @@ store_is_rebased = record {
 
 -- A cell 8 bytes above the body's stack pointer is 16 below the entry's.
 pub store_is_shifted :
-    IsShifted 24
+    IsShifted red_zone 24
       (Op.Store Width.W64 (above 4 (pos 8)) (register 3))
       (Op.Store Width.W64 (above 4 (negsuc 15)) (register 3))
 unfolding meaning
@@ -93,12 +94,33 @@ store_is_shifted = record {
 }
 
 pub far_cell_is_refused :
-    (new : Op) → ¬ IsShifted 256 (Op.Store Width.W64 (above 4 (pos 8)) (register 3)) new
+    (new : Op) → ¬ IsShifted red_zone 256 (Op.Store Width.W64 (above 4 (pos 8)) (register 3)) new
 unfolding meaning
 far_cell_is_refused _ it = grind_qf only it.writes
 
-mod _ {names : Names} {places : ℕ → Places} {function : Graph} {items : List Item} {size : ℕ}
-    {lines : List Line} (it : Rewritten names places function items size lines) (i : ℕ) where
+-- Where nothing is spared, as with interrupts, that cell below the entry's stack pointer is
+-- refused.
+pub low_cell_is_refused :
+    (new : Op) → ¬ IsShifted 0 24 (Op.Store Width.W64 (above 4 (pos 8)) (register 3)) new
+unfolding meaning
+low_cell_is_refused _ it = grind_qf only it.writes
+
+-- One at or above it still shifts: an argument that came on the stack.
+pub high_cell_is_shifted :
+    IsShifted 0 24
+      (Op.Store Width.W64 (above 4 (pos 32)) (register 3))
+      (Op.Store Width.W64 (above 4 (pos 8)) (register 3))
+unfolding meaning
+high_cell_is_shifted = record {
+  computes = refl;
+  reads = (inl (λ same. omega, refl), tt);
+  writes = (inr (refl, (refl, refl, omega, omega)), tt);
+  is_near = tt;
+}
+
+mod _ {names : Names} {places : ℕ → Places} {function : Graph} {items : List Item}
+    {zone size : ℕ} {lines : List Line}
+    (it : Rewritten names places function items zone size lines) (i : ℕ) where
   mod _ (callee : ℕ) (calls : get_elem? items i ≡ some (Item.Call (record { id = callee }))) where
     pub routine_needs_check :
         (names.callee callee).action ≡ to_symbol (Symbol.Runtime Runtime.Copy)
@@ -147,7 +169,7 @@ mod _ {names : Names} {places : ℕ → Places} {function : Graph} {items : List
           | inr (inr (_, pops)) ↦ cc only (unchecked, pops.stays_checked checked)
         ]
 
-  mod _ (is_large : red_zone + 8 < size) where
+  mod _ (is_large : zone + 8 < size) where
     pub large_frame_stays : (label : ℕ)
         → get_elem? items i ≡ some (Item.Here (record { id = label }))
         → (it.known i).stance ≡ framed
