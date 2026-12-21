@@ -1,0 +1,300 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- In ring 0, a cycle leads to running the instruction that the code encodes, if every look-up of
+-- the image's own addresses finds the same address. `RattleX86Instructions.Proofs.Fetching` has
+-- the same for a user's thread.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.metal.specs.Lemmas.Supervisor use
+    IsSupervisorState, IsSupervisorState-addressWidth, IsSupervisorState-after_fetch,
+    IsSupervisorState-in64BitMode, IsSupervisorState-with_rip, Yields-beforeFetch, Yields-dialectOf,
+    Yields-programAccess, supervisor_access, watchingAccesses_unwatched
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.Proofs.Addresses use wrap-b64
+from RattleX86Execution.Proofs.Yields use
+    Yields-bind, Yields-lift, Yields-pure, Yields-regs, Yields-when_false, bind_of_Yields
+from RattleX86Execution.User use Yields, with_rip
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Words.Lists use Every
+from RattleX86Words.Proofs.Addresses use flat_of_low
+from RattleX86Words.Proofs.Equality use beq_of_eq
+from RattleX86Words.Proofs.Lists use Every-cons
+from RattleX86Words.Proofs.Words use toNat-add-ofNat_of_lt, zero-add
+from X86.Base.Address use Bytes, Bytes-loc, Contents, Loc, PAddr
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Table
+from X86.Cycle use
+    Instr-runWithTraps, Instr-runWithTrapsAs, cycleWith, cycleWithin, instructionCycle, runFetched,
+    singleStep
+from X86.Decode.Parser use Parser
+from X86.Fetch use fetch, nextByte, within
+from X86.Init use
+    Bool, List, Option, [], eqBits, eqList, false, refl, some, true, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌,
+    ◌∷◌, ◌≡◌
+from X86.Insn.Instr use run
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Sem.Access
+from X86.Sem.Access use fetchCode, locateCode
+from X86.Sem.Physical use aligned, translate
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, pure, ◌>>=◌, ◌>>◌
+from X86.State.Regs use Regs, Seg, eqSeg
+from X86.State.Translation use Access, Access-isShadow, Access-isUser, Access-needsDirty, AccessKind, Translation
+from X86.Std.BitVec use add
+from X86.Std.List use get?, length, map
+from X86.Syntax.Instr use Instr
+from std.Path use subst
+
+-- ## What a fetch asks
+
+-- The tree only translates the image's own addresses and fetches its code, until `rest` is left.
+-- Each translation finds the address itself.
+pub data TreeLeadsTo {A : Type 0} (IsOwn : PAddr → Type 0) (memory : Contents) (rest : Prog A)
+    : Prog A → Type 0 where
+  arrives : {tree : Prog A} → tree ≡ rest → TreeLeadsTo IsOwn memory rest tree
+  translates : {address : Bits 64} {access : Access} {next : Translation → Prog A}
+      → IsOwn (toNat address)
+      → Access-isUser access ≡ false
+      → Access-isShadow access ≡ false
+      → Access-needsDirty access ≡ false
+      → TreeLeadsTo IsOwn memory rest (next (Translation.ok (toNat address)))
+      → TreeLeadsTo IsOwn memory rest (Prog.ask (Req.translate address access) next)
+  fetches : {places : Loc} {next : Option (List Byte) → Prog A}
+      → Every places IsOwn
+      → TreeLeadsTo IsOwn memory rest (next (some (map (Table.get memory) places)))
+      → TreeLeadsTo IsOwn memory rest (Prog.ask (Req.fetch places) next)
+
+pub record LeadsTo {A : Type 0} (IsOwn : PAddr → Type 0) (memory : Contents) (context : Sem.Env)
+    (action : Sem A) (regs : Regs) (rest : Sem A) (after : Regs) : Type 0 where
+  pub out : TreeLeadsTo IsOwn memory (rest context after) (action context regs)
+
+mod _ {IsOwn : PAddr → Type 0} {memory : Contents} where
+  pub TreeLeadsTo-bind :
+      {A B : Type 0} {result : A} {second : A → Prog B} {rest : Prog B} {first : Prog A}
+      → TreeLeadsTo IsOwn memory (Prog.ret result) first
+      → TreeLeadsTo IsOwn memory rest (second result)
+      → TreeLeadsTo IsOwn memory rest (Prog.bind first second)
+  unfolding Prog.bind
+  TreeLeadsTo-bind (arrives returns) goes_on = rw returns goes_on
+  TreeLeadsTo-bind {second} (translates is_own is_kernel is_plain is_clean later) goes_on =
+      translates is_own is_kernel is_plain is_clean (TreeLeadsTo-bind {second = second} later goes_on)
+  TreeLeadsTo-bind {second} (fetches are_own later) goes_on =
+      fetches are_own (TreeLeadsTo-bind {second = second} later goes_on)
+
+  -- What follows a tree follows what it leads to.
+  pub TreeLeadsTo-then : {A B : Type 0} {rest tree : Prog A} (after : A → Prog B)
+      → TreeLeadsTo IsOwn memory rest tree
+      → TreeLeadsTo IsOwn memory (Prog.bind rest after) (Prog.bind tree after)
+  unfolding Prog.bind
+  TreeLeadsTo-then after (arrives same) = arrives (rw same)
+  TreeLeadsTo-then after (translates is_own is_kernel is_plain is_clean later) =
+      translates is_own is_kernel is_plain is_clean (TreeLeadsTo-then after later)
+  TreeLeadsTo-then after (fetches are_own later) = fetches are_own (TreeLeadsTo-then after later)
+
+  mod _ {context : Sem.Env} {A : Type 0} {regs : Regs} where
+    pub LeadsTo_refl : {action : Sem A} → LeadsTo IsOwn memory context action regs action regs
+    LeadsTo_refl = record { out = arrives refl }
+
+    pub LeadsTo-lift : {tree : Prog A} {result : A}
+        → TreeLeadsTo IsOwn memory (Prog.ret result) tree
+        → LeadsTo IsOwn memory context (Sem.lift tree) regs (pure result) regs
+    unfolding Sem.lift pure
+    LeadsTo-lift returns = record { out = TreeLeadsTo-bind returns (arrives refl) }
+
+    mod _ {B : Type 0} {first : Sem A} {result : A} {second : A → Sem B} {rest : Sem B}
+        {after : Regs} where
+      pub LeadsTo-bind : {between : Regs}
+          → LeadsTo IsOwn memory context first regs (pure result) between
+          → LeadsTo IsOwn memory context (second result) between rest after
+          → LeadsTo IsOwn memory context (◌>>=◌ first second) regs rest after
+      unfolding ◌>>=◌ pure
+      LeadsTo-bind returns goes_on = record { out = TreeLeadsTo-bind returns.out goes_on.out }
+
+      pub LeadsTo-Yields :
+          Yields context regs first result
+          → LeadsTo IsOwn memory context (second result) regs rest after
+          → LeadsTo IsOwn memory context (◌>>=◌ first second) regs rest after
+      LeadsTo-Yields yields goes_on = record { out = rw (bind_of_Yields yields second) goes_on.out }
+
+-- ## The checks of an address of code
+
+mod _ {context : Sem.Env} {regs : Regs} (is_supervisor : IsSupervisorState regs) (offset : Bits 64)
+    (is_low : toNat offset < 2 ^ 47) where
+  starts_at_zero : Segmentation.start regs Seg.cs offset ≡ offset
+  unfolding Segmentation.start Segmentation.longModeBase
+  starts_at_zero =
+      rw (IsSupervisorState-addressWidth is_supervisor, wrap-b64,
+          IsSupervisorState-in64BitMode is_supervisor)
+        (zero-add offset)
+
+  linear_is_offset : Segmentation.linear regs Seg.cs offset 1 AccessKind.execute ≡ Prog.ret offset
+  unfolding Segmentation.linear
+  linear_is_offset =
+      rw is_supervisor.is_long_mode
+        (flat_of_low regs offset 1 omega Seg.cs AccessKind.execute starts_at_zero)
+
+  Yields-checkLass : Yields context regs (Access.checkLass Seg.cs offset 1 AccessKind.execute) tt
+  unfolding Access.checkLass Sem.raiseIf Segmentation.lassViolation
+  Yields-checkLass =
+      Yields-bind (Yields-programAccess is_supervisor AccessKind.execute)
+        (Yields-bind Yields-regs (Yields-when_false (rw is_supervisor.no_address_split) _))
+
+  pub Yields-linearAddress :
+      Yields context regs (Access.linearAddress Seg.cs offset 1 AccessKind.execute) offset
+  unfolding Access.linearAddress Segmentation.longModeBase
+  Yields-linearAddress = Yields-bind Yields-regs (
+      Yields-bind (Yields-lift linear_is_offset) (
+        Yields-bind (Yields-when_false refl _) (
+          Yields-bind (Yields-when_false refl _) (
+            Yields-bind (Yields-when_false refl _)
+              (Yields-bind (Yields-when_false refl _) (Yields-pure refl))))))
+
+  pub Yields-checkCode :
+      Yields context regs (Access.checkLass Seg.cs offset 1 AccessKind.execute) tt
+  Yields-checkCode = Yields-checkLass
+
+-- The image has this code from `first` on.
+abbrev pub IsCode : (IsOwn : PAddr → Type 0) (memory : Contents) (first : ℕ) → List Byte → Type 0
+IsCode IsOwn memory first code =
+    (index : ℕ) (byte : Byte)
+    → get? code index ≡ some byte
+    → IsOwn (first + index) × (Table.get memory (first + index) ≡ byte)
+
+-- ## One byte, and then the rest
+
+mod _ {IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env}
+    (is_low : (address : PAddr) → IsOwn address → address + 1 < 2 ^ 47) where
+  TreeLeadsTo-translate : (regs : Regs) (address : Bits 64)
+      → IsOwn (toNat address)
+      → TreeLeadsTo IsOwn memory
+          (Prog.ret (toNat address))
+          (translate address (supervisor_access regs AccessKind.execute))
+  unfolding translate Prog.request Prog.bind Access-isUser Access-isShadow Access-needsDirty
+  TreeLeadsTo-translate regs address is_own =
+      rw (wrap-b64 address) (translates is_own refl refl refl (arrives refl))
+
+  -- With each byte the model fetches the earlier ones of its 8-byte block again, and starts over if
+  -- they have changed. These haven't.
+  abbrev IsCurrent : Bytes → Type 0
+  IsCurrent held =
+      Every (Bytes-loc held) IsOwn
+      × (map (Table.get memory) (Bytes-loc held) ≡ map (λ it. it.1) held)
+
+  IsCurrent-nil : IsCurrent []
+  unfolding Bytes-loc
+  IsCurrent-nil = (λ _ listed. elim listed [ ], refl)
+
+  IsCurrent-cons : (place : PAddr) (held : Bytes)
+      → IsOwn place
+      → IsCurrent held
+      → IsCurrent ((place, Table.get memory place) ∷ held)
+  unfolding Bytes-loc
+  IsCurrent-cons place held is_own (are_own, same) =
+      (Every-cons {P = IsOwn} is_own are_own, rw same)
+
+  IsCurrent_in_block : (starts_block : Bool) (held : Bytes)
+      → IsCurrent held
+      → IsCurrent (if starts_block then [] else held)
+  IsCurrent_in_block true _ _ = IsCurrent-nil
+  IsCurrent_in_block false _ is_current = is_current
+
+  mod _ {regs : Regs} (is_supervisor : IsSupervisorState regs)
+      (is_own : IsOwn (toNat regs.rip)) where
+    abbrev place : PAddr
+    place = toNat regs.rip
+
+    LeadsTo-locateCode : LeadsTo IsOwn memory context (locateCode regs.rip) regs (pure place) regs
+    unfolding locateCode
+    LeadsTo-locateCode =
+        let low : toNat regs.rip < 2 ^ 47 = omega (is_low _ is_own) in
+        LeadsTo-Yields (Yields-linearAddress is_supervisor regs.rip low) (
+          LeadsTo-Yields (Yields-checkCode is_supervisor regs.rip low) (
+            LeadsTo-Yields (Yields-programAccess is_supervisor AccessKind.execute)
+              (LeadsTo-lift (TreeLeadsTo-translate regs regs.rip is_own))))
+
+    LeadsTo-nextByte : (held : Bytes)
+        → IsCurrent held
+        → (more : Bytes) × IsCurrent more
+          × LeadsTo IsOwn memory context
+              (nextByte held)
+              regs
+              (pure (some (Table.get memory place, more)))
+              (with_rip regs (add regs.rip (1 # 64)))
+    unfolding nextByte
+    LeadsTo-nextByte held is_current =
+        let block : Bytes = if aligned place 8 then [] else held in
+        let earlier = IsCurrent_in_block (aligned place 8) held is_current in
+        let with_new = IsCurrent-cons place block is_own earlier in
+        ((place, Table.get memory place) ∷ block, with_new,
+          LeadsTo-Yields Yields-regs (
+            LeadsTo-bind LeadsTo-locateCode
+              unfold fetchCode Bytes-loc ◌>>=◌ pure Sem.ask Sem.lift Sem.modifyRegs Prog.request
+                  Prog.bind in
+                record { out = fetches with_new.0 (arrives (rw (beq_of_eq _ _ earlier.1))) }))
+
+  mod _ {instruction : Instr} where
+    LeadsTo-fetch : (parser : Parser Instr) (code seen : List Byte) (held : Bytes) (regs : Regs)
+        → IsSupervisorState regs
+        → IsCurrent held
+        → IsCode IsOwn memory (toNat regs.rip) code
+        → Parser-feed parser code ≡ some (instruction, [])
+        → (next : Bits 64) × (toNat next ≡ toNat regs.rip + length code)
+          × LeadsTo IsOwn memory context
+              (fetch (λ _ _. true) seen held parser)
+              regs
+              (pure (some instruction))
+              (with_rip regs next)
+    unfolding Parser-feed fetch within
+    LeadsTo-fetch (Parser.ret result) code _ _ regs _ _ _ decodes =
+        let same : (result ≡ instruction) × (code ≡ []) = grind_qf only decodes in
+        (regs.rip, rw same.1 omega, rw same.0 LeadsTo_refl)
+    LeadsTo-fetch (Parser.next parser) (byte ∷ code) seen held regs is_supervisor is_current is_code
+          decodes =
+        let at_rip = is_code 0 byte refl in
+        let here : toNat regs.rip + 0 ≡ toNat regs.rip = omega in
+        let is_own : IsOwn (toNat regs.rip) = subst IsOwn here at_rip.0 in
+        let finds : Table.get memory (toNat regs.rip) ≡ byte =
+          subst (λ place. Table.get memory place ≡ byte) here at_rip.1 in
+        let second = add regs.rip (1 # 64) in
+        let advances = toNat-add-ofNat_of_lt regs.rip 1 (omega (is_low _ is_own)) in
+        let (more, still_current, takes_byte) =
+          LeadsTo-nextByte is_supervisor is_own held is_current in
+        let (next, ends, takes_rest) =
+          LeadsTo-fetch (parser byte) code (seen ++ [ byte ]) more (with_rip regs second)
+            (IsSupervisorState-with_rip is_supervisor second) still_current
+            (λ index other listed. grind_qf only (advances, is_code (suc index) other listed))
+            decodes in
+        (next, omega, LeadsTo-bind takes_byte (rw finds takes_rest))
+    LeadsTo-fetch _ _ _ _ _ _ _ _ decodes = absurd (grind_qf only decodes)
+
+    -- The cycle of a processor in ring 0 that is at this code.
+    pub LeadsTo-instructionCycle : {regs : Regs} (code : List Byte)
+        → IsSupervisorState regs
+        → IsCode IsOwn memory (toNat regs.rip) code
+        → Decodes context.cpu code instruction
+        → (next : Bits 64) × (toNat next ≡ toNat regs.rip + length code)
+          × LeadsTo IsOwn memory context instructionCycle regs
+              (do run instruction; singleStep instruction regs)
+              (after_fetch regs next)
+    unfolding instructionCycle cycleWithin cycleWith
+    LeadsTo-instructionCycle {regs} code is_supervisor is_code decodes =
+        let (next, ends, takes_code) =
+          LeadsTo-fetch _ code [] [] regs is_supervisor IsCurrent-nil is_code
+            (decodes.out (regs.cr4.osxsave && regs.xcr0.apx)) in
+        let no_wrapping =
+          IsSupervisorState-addressWidth (IsSupervisorState-with_rip is_supervisor next) in
+        let unwatched =
+          watchingAccesses_unwatched {context = context}
+            (IsSupervisorState-after_fetch is_supervisor next) in
+        (next, ends,
+          LeadsTo-Yields Yields-regs (
+            LeadsTo-Yields (Yields-beforeFetch is_supervisor) (
+              LeadsTo-Yields (Yields-dialectOf is_supervisor) (
+                LeadsTo-bind takes_code
+                  unfold runFetched Instr-runWithTraps Instr-runWithTrapsAs ◌>>=◌ Sem.modifyRegs
+                      Prog.bind in
+                    record { out = arrives (simp (no_wrapping, wrap-b64, unwatched)) }))))

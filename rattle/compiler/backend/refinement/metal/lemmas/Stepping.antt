@@ -1,0 +1,527 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each step of a processor in ring 0 does while it runs one instruction that stores nothing:
+-- its own look-ups, its copies of code and its answers leave everything that the instruction
+-- relies on as it was, and only the answer to a port write shows.
+
+from Rattle.metal.specs.Lemmas.Ahead use Watches, after_translate, answers_nothing, reads_ahead
+from Rattle.metal.specs.Lemmas.Fetching use TreeLeadsTo
+from Rattle.metal.specs.Lemmas.PortWrite use out_tree, port_of
+from Rattle.metal.specs.Lemmas.Quiet use IsUndisturbed, accepts_nothing
+from Rattle.metal.specs.Lemmas.Settled use IsHarmless, IsWalkRead, Shows
+from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState
+from Rattle.metal.specs.Lemmas.Translating use evict_keeps, fill_keeps, own_answer
+from Rattle.metal.specs.Loaded use MapsItself, WalksTo
+from X86.Base.Address use Contents, Loc, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use Bool, List, Option, [], false, none, refl, some, true, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from X86.Machine.Memory use Fence, MemEvent
+use X86.Machine.Mmu
+from X86.Machine.Mmu use Mmu
+use X86.Machine.Processor
+from X86.Machine.Processor use
+    EntryPoint, Isa, Processor, ProcessorEvent, ProcessorEvent-isWalkUpdate,
+    ProcessorEvent-ofTranslation, Req-lookup, Status, Status-accepts
+from X86.Machine.Prog use Exit, Prog
+use X86.Machine.ReadAhead
+from X86.Machine.ReadAhead use ReadAhead
+from X86.Machine.Request use PlatformReq, Port, Port-Value, Req, Req-Ans
+from X86.Machine.Step use Processor-Answer, Processor-Step
+use X86.Machine.Tlb
+from X86.Machine.Tlb use Tlb
+use X86.Machine.Walk
+from X86.Machine.Walk use PhysFrame, Walk, WalkResult
+from X86.Proofs.Bare use leases_plain, useLease_none
+from X86.State.Mode use Regs-paging
+from X86.State.Paging use Paging
+from X86.State.Regs use Gpr, Regs
+from X86.State.Translation use
+    Access, Access-isShadow, Access-isUser, Access-needsDirty, Lookup, Lookup-linear?, Translation
+use X86.State.Virt
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+use X86.Std.Option
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ## What the instruction still asks
+
+-- A write to a port.
+abbrev pub Written : Type 0
+Written = (port : Port) × Port-Value port
+
+-- The rest of the instruction looks up the image's own addresses, fetches its code, waits for
+-- older stores, makes these writes in this order, and ends with the registers `last`.
+pub data Asks (IsOwn : PAddr → Type 0) (contents : Contents) (last : Regs)
+    : List Written → Prog Regs → Type 0 where
+  returns : Asks IsOwn contents last [] (Prog.ret last)
+  translates :
+      {writes : List Written} {address : Bits 64} {access : Access} {next : Translation → Prog Regs}
+      → IsOwn (toNat address)
+      → Access-isUser access ≡ false
+      → Access-isShadow access ≡ false
+      → Access-needsDirty access ≡ false
+      → Asks IsOwn contents last writes (next (Translation.ok (toNat address)))
+      → Asks IsOwn contents last writes (Prog.ask (Req.translate address access) next)
+  fetches : {writes : List Written} {places : Loc} {next : Option (List Byte) → Prog Regs}
+      → Asks IsOwn contents last writes (next (some (List.map (Table.get contents) places)))
+      → Asks IsOwn contents last writes (Prog.ask (Req.fetch places) next)
+  drains : {writes : List Written} {next : Unit → Prog Regs}
+      → Asks IsOwn contents last writes (next tt)
+      → Asks IsOwn contents last writes (Prog.ask (Req.fence Fence.drain) next)
+  sends : {writes : List Written} (port : Port) (value : Port-Value port) {next : Unit → Prog Regs}
+      → Asks IsOwn contents last writes (next tt)
+      → Asks IsOwn contents last
+          ((port, value) ∷ writes)
+          (Prog.ask (Req.platform (PlatformReq.portOut port value)) next)
+
+pub asks_of_tree :
+    {IsOwn : PAddr → Type 0} {contents : Contents} {last : Regs} {writes : List Written}
+    {rest tree : Prog Regs}
+    → Asks IsOwn contents last writes rest
+    → TreeLeadsTo IsOwn contents rest tree
+    → Asks IsOwn contents last writes tree
+asks_of_tree {IsOwn} {contents} {last} {writes} asks (TreeLeadsTo.arrives same) =
+    subst (Asks IsOwn contents last writes) (sym same) asks
+asks_of_tree asks (TreeLeadsTo.translates is_own is_kernel is_plain is_clean later) =
+    Asks.translates is_own is_kernel is_plain is_clean (asks_of_tree asks later)
+asks_of_tree asks (TreeLeadsTo.fetches _ later) = Asks.fetches (asks_of_tree asks later)
+
+abbrev pub out_write : Regs → Written
+out_write regs = (port_of regs, Bits.zext 8 (Table.get regs.gpr Gpr.rax))
+
+pub asks_out : {IsOwn : PAddr → Type 0} {contents : Contents} (regs : Regs)
+    → Asks IsOwn contents regs [ out_write regs ] (out_tree regs (Prog.ret regs))
+asks_out regs = Asks.drains (Asks.sends _ _ (Asks.drains Asks.returns))
+
+-- ## What the instruction relies on
+
+-- Facts about the registers and the page tables that no step here changes.
+pub record Setting (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
+    (IsOwn : PAddr → Type 0) (regs : Regs) : Type 0 where
+  pub is_supervisor : IsSupervisorState regs
+  pub is_bare : regs.virt ≡ Virt.initial
+  pub is_long : regs.efer.lma ≡ true
+  pub is_paging : regs.cr0.pg ≡ true
+  pub maps_itself : (address : Bits 64) (access : Access)
+      → IsOwn (toNat address)
+      → Access-isUser access ≡ false
+      → Access-isShadow access ≡ false
+      → MapsItself cpu (Regs-paging regs) is_ram contents address access
+  pub tables_in_memory : (address : Bits 64) (walk : Walk) (table : PhysFrame)
+      → WalksTo cpu (Regs-paging regs) is_ram contents address walk
+      → walk.result ≡ WalkResult.table table
+      → (table.writeBack && is_ram table.base) ≡ true
+  -- For now: the processor has no flag to set in the tables.
+  pub all_accessed : (address : Bits 64) (walk : Walk)
+      → WalksTo cpu (Regs-paging regs) is_ram contents address walk
+      → Walk.Walk-failed walk ≡ false
+      → walk.permissions.accessed ≡ true
+
+pub record IsCalm (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
+    (IsOwn : PAddr → Type 0) (processor : Processor) : Type 0 where
+  pub setting : Setting cpu is_ram contents IsOwn processor.regs
+  pub holds_tables : (walk : Walk)
+      → walk ∈ processor.tlb
+      → (address : Bits 64) × WalksTo cpu (Regs-paging processor.regs) is_ram contents address walk
+  pub watches : Watches contents processor.readAhead
+  pub undisturbed : IsUndisturbed processor.regs processor.apic
+
+-- ## Steps that the instruction doesn't ask for
+
+-- What the rest of the machine shows with an event: memory shows what it holds, and no signal
+-- arrives.
+abbrev pub IsServed : Contents → ProcessorEvent → Type 0
+IsServed contents (ProcessorEvent.memory event) = Shows contents event
+IsServed contents (ProcessorEvent.speculative event) = Shows contents event
+IsServed _ (ProcessorEvent.receive _) = ⊥
+IsServed _ _ = Unit
+
+-- The event changes no memory, and isn't a request to the platform.
+abbrev pub IsUnseen : ProcessorEvent → Type 0
+IsUnseen (ProcessorEvent.memory event) = IsHarmless event
+IsUnseen (ProcessorEvent.speculative event) = IsHarmless event
+IsUnseen (ProcessorEvent.platform _ _) = ⊥
+IsUnseen (ProcessorEvent.receive _) = ⊥
+IsUnseen (ProcessorEvent.raise _) = ⊥
+IsUnseen (ProcessorEvent.interrupt _) = ⊥
+IsUnseen _ = Unit
+
+harmless_read : (event : MemEvent) → IsWalkRead event → IsHarmless event
+harmless_read (MemEvent.walkRead _ _) _ = tt
+harmless_read (MemEvent.load _) is_read = absurd is_read
+harmless_read (MemEvent.store _ _) is_read = absurd is_read
+harmless_read (MemEvent.rmw _ _) is_read = absurd is_read
+harmless_read (MemEvent.fence _) is_read = absurd is_read
+harmless_read (MemEvent.fetch _ _) is_read = absurd is_read
+harmless_read (MemEvent.prefetch _) is_read = absurd is_read
+harmless_read (MemEvent.walkUpdate _) is_read = absurd is_read
+
+mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
+    (IsOwn : PAddr → Type 0) where
+  abbrev Calm : Processor → Type 0
+  Calm = IsCalm cpu is_ram contents IsOwn
+
+  abbrev Given : Paging → Tlb → Type 0
+  Given registers cached =
+      (walk : Walk)
+      → walk ∈ cached
+      → (address : Bits 64) × WalksTo cpu registers is_ram contents address walk
+
+  -- The processor goes on as it was, but for what it has cached.
+  pub record Idles (before : Processor) (event : ProcessorEvent) (after : Processor) : Type 0 where
+    pub calm : Calm after
+    pub regs : after.regs ≡ before.regs
+    pub status : after.status ≡ before.status
+    pub unseen : IsUnseen event
+
+  mod _ {processor : Processor} (calm : Calm processor) where
+    outside_guest : (Regs-paging processor.regs).inGuest ≡ false
+    unfolding Virt.inGuest Virt.initial
+    outside_guest = rw calm.setting.is_bare
+
+    with_cache : (mmu : Mmu) (ahead : Option ReadAhead)
+        → Given (Regs-paging processor.regs) mmu.tlb
+        → Watches contents ahead
+        → Calm (record processor { mmu = mmu; readAhead = ahead })
+    with_cache mmu ahead given watches = record {
+      setting = calm.setting;
+      holds_tables = given;
+      watches = watches;
+      undisturbed = calm.undisturbed;
+    }
+
+    fill_given : {event : MemEvent} {after : Mmu}
+        → Mmu.Fill profile cpu (Regs-paging processor.regs) processor.mmu event after
+        → Shows contents event
+        → Given (Regs-paging processor.regs) after.tlb × IsWalkRead event
+    fill_given (Mmu.Fill.host fill _) shows =
+        fill_keeps cpu (Regs-paging processor.regs) calm.setting.is_long calm.setting.is_paging
+          is_ram contents profile calm.setting.tables_in_memory calm.setting.all_accessed
+          processor.tlb calm.holds_tables fill shows
+    fill_given (Mmu.Fill.guest _ inside) _ = absurd (cc (inside, outside_guest))
+
+    evict_given :
+        {after : Mmu} → Mmu.Evict processor.mmu after → Given (Regs-paging processor.regs) after.tlb
+    evict_given (Mmu.Evict.host first rest walk split) =
+        evict_keeps cpu (Regs-paging processor.regs) calm.setting.is_long calm.setting.is_paging
+          is_ram contents processor.tlb first rest walk calm.holds_tables split
+    evict_given (Mmu.Evict.linear _ _) = calm.holds_tables
+    evict_given (Mmu.Evict.nested _ _) = calm.holds_tables
+
+    -- It has no structure of a virtual machine to touch.
+    no_lease :
+        {event : MemEvent} {after : Processor} → Processor.useLease processor event ≡ some after → ⊥
+    no_lease {event} used =
+        let none_used =
+          useLease_none processor (leases_plain processor calm.setting.is_supervisor.runs_plainly)
+            event in
+        absurd (cc (used, none_used))
+
+    -- ## Between instructions
+
+    pub from_ready : {event : ProcessorEvent} {after : Processor}
+        → Processor-Step isa profile cpu is_ram processor event after
+        → processor.status ≡ Status.ready
+        → IsServed contents event
+        → Idles processor event after
+          ⊎ ((event ≡ ProcessorEvent.tau)
+              × (after ≡ Processor.enter processor isa cpu EntryPoint.instruction))
+    from_ready (Processor-Step.start _) _ _ = inr (refl, refl)
+    from_ready (Processor-Step.answer asking _) ready _ = absurd (cc (asking, ready))
+    from_ready (Processor-Step.answerEarly asking _ _) ready _ = absurd (cc (asking, ready))
+    from_ready (Processor-Step.commit finished) ready _ = absurd (cc (finished, ready))
+    from_ready (Processor-Step.stop stopping) ready _ = absurd (cc (stopping, ready))
+    from_ready (Processor-Step.resume resuming) ready _ = absurd (cc (resuming, ready))
+    from_ready (Processor-Step.wake waiting) ready _ = absurd (cc (waiting, ready))
+    from_ready (Processor-Step.raise raised) ready _ = absurd (cc (raised, ready))
+    from_ready (Processor-Step.interrupt {e = event} admitted accepted) ready _ = absurd (
+        accepts_nothing calm.setting.is_supervisor calm.setting.is_bare calm.undisturbed accepted
+          (subst (λ status. Status-accepts status event ≡ true) ready admitted))
+    from_ready Processor-Step.receive _ served = absurd served
+    from_ready (Processor-Step.lose _ _) _ served = absurd served
+    from_ready (Processor-Step.walk {e = event} fill) _ served =
+        let (given, is_read) = fill_given fill served in
+        inl (record {
+          calm = with_cache _ processor.readAhead given calm.watches;
+          regs = refl;
+          status = refl;
+          unseen = harmless_read event is_read;
+        })
+    from_ready (Processor-Step.setDirty asking _ _) ready _ = absurd (cc (asking, ready))
+    from_ready (Processor-Step.readAhead _ asking _) ready _ = absurd (cc (asking, ready))
+    from_ready (Processor-Step.evict evicted) _ _ = inl (record {
+      calm = with_cache _ processor.readAhead (evict_given evicted) calm.watches;
+      regs = refl;
+      status = refl;
+      unseen = tt;
+    })
+    from_ready (Processor-Step.prefetch _ _) _ _ =
+        inl (record { calm = calm; regs = refl; status = refl; unseen = tt })
+    from_ready (Processor-Step.lease used) _ _ = absurd (no_lease used)
+
+  -- ## Inside the instruction
+
+  -- One step of the instruction: it goes on and nothing shows, or it makes its next write, or it
+  -- ends.
+  pub data Proceeds (last : Regs) (before : Processor) (event : ProcessorEvent) (after : Processor)
+      : List Written → Type 0 where
+    goes : {writes : List Written} (rest : Prog Regs)
+        → Calm after
+        → after.regs ≡ before.regs
+        → after.status ≡ Status.running EntryPoint.instruction rest
+        → Asks IsOwn contents last writes rest
+        → IsUnseen event
+        → Proceeds last before event after writes
+    writes_port : {writes : List Written} (port : Port) (value : Port-Value port) (rest : Prog Regs)
+        → Calm after
+        → after.regs ≡ before.regs
+        → after.status ≡ Status.running EntryPoint.instruction rest
+        → Asks IsOwn contents last writes rest
+        → event ≡ ProcessorEvent.platform (PlatformReq.portOut port value) tt
+        → Proceeds last before event after ((port, value) ∷ writes)
+    ends :
+        event ≡ ProcessorEvent.commit EntryPoint.instruction last
+        → after ≡ record before { regs = last; status = Status.ready }
+        → Proceeds last before event after []
+
+  -- What a processor runs, if it runs these.
+  same_run : {entry : EntryPoint} {tree rest : Prog Regs} {status : Status}
+      → status ≡ Status.running entry rest
+      → status ≡ Status.running EntryPoint.instruction tree
+      → (tree ≡ rest) × (entry ≡ EntryPoint.instruction)
+  same_run one other = (cc (one, other), cc (one, other))
+
+  served_look_up : (event : Option MemEvent)
+      → IsServed contents (ProcessorEvent-ofTranslation event)
+      → (seen : MemEvent) → event ≡ some seen
+      → Shows contents seen
+  unfolding ProcessorEvent-ofTranslation
+  served_look_up none _ seen same = absurd (cc same)
+  served_look_up (some event) served seen same =
+      subst (Shows contents) (some-injective event seen same) served
+
+  forgets : (found : Option ReadAhead) (rest : ReadAhead → Option ReadAhead)
+      → ((ahead : ReadAhead) → rest ahead ≡ none)
+      → Watches contents (Option.bind found rest)
+  forgets none _ _ = tt
+  forgets (some ahead) rest drops = subst (Watches contents) (sym (drops ahead)) tt
+
+  mod _ {processor : Processor} (calm : Calm processor) {last : Regs} where
+    on_with : (mmu : Mmu) (rest : Prog Regs) (ahead : Option ReadAhead)
+        → Given (Regs-paging processor.regs) mmu.tlb
+        → Watches contents ahead
+        → Calm (record processor {
+          mmu = mmu;
+          status = Status.running EntryPoint.instruction rest;
+          readAhead = ahead;
+        })
+    on_with mmu rest ahead given watches = record {
+      setting = calm.setting;
+      holds_tables = given;
+      watches = watches;
+      undisturbed = calm.undisturbed;
+    }
+
+    looked_up_own :
+        {address : Bits 64} {access : Access} {event : Option MemEvent} {answer : Translation}
+        {after : Mmu}
+        → IsOwn (toNat address)
+        → Access-isUser access ≡ false
+        → Access-isShadow access ≡ false
+        → Access-needsDirty access ≡ false
+        → Mmu.Translate profile cpu is_ram
+            (Regs-paging processor.regs)
+            processor.mmu
+            (Lookup.linear address access)
+            event answer after
+        → IsServed contents (ProcessorEvent-ofTranslation event)
+        → (answer ≡ Translation.ok (toNat address)) × (after ≡ processor.mmu) × (event ≡ none)
+    unfolding Lookup-linear?
+    looked_up_own {address} {access} {event} is_own is_kernel is_plain is_clean
+          (Mmu.Translate.host look _) served =
+        let (found, cached, silent) =
+          own_answer cpu (Regs-paging processor.regs) calm.setting.is_long calm.setting.is_paging
+            is_ram contents profile address access
+            (calm.setting.maps_itself address access is_own is_kernel is_plain)
+            calm.setting.tables_in_memory is_clean processor.tlb calm.holds_tables look
+            (served_look_up event served) in
+        (found, ap (λ tlb. record processor.mmu { tlb = tlb }) cached, silent)
+    looked_up_own _ _ _ _ (Mmu.Translate.guest _ inside) _ =
+        let outside : (Regs-paging processor.regs).inGuest || false ≡ false =
+          rw (outside_guest calm) in
+        absurd (cc (inside, outside))
+
+    answered :
+        {writes : List Written} {request : Req} {next : Req-Ans request → Prog Regs}
+        {answer : Req-Ans request} {event : ProcessorEvent} {after : Processor}
+        → Asks IsOwn contents last writes (Prog.ask request next)
+        → Processor-Answer profile cpu is_ram processor request answer event after
+        → IsServed contents event
+        → Proceeds last processor event
+            (record after {
+              status = Status.running EntryPoint.instruction (next answer);
+              readAhead = Option.bind processor.readAhead λ ahead.
+                  ReadAhead.after ahead
+                    (Regs-paging processor.regs)
+                    (ProcessorEvent-isWalkUpdate event)
+                    request;
+            })
+            writes
+    unfolding ReadAhead.after ProcessorEvent-ofTranslation
+    answered {next} (Asks.translates {address} {access} is_own is_kernel is_plain is_clean later)
+          (Processor-Answer.translate {m = mmu} look) served =
+        let (found, cached, silent) =
+          looked_up_own is_own is_kernel is_plain is_clean look served in
+        Proceeds.goes _
+          (on_with mmu _ _
+            (subst (λ it. Given (Regs-paging processor.regs) it.tlb) (sym cached) calm.holds_tables)
+            (after_translate contents processor.readAhead (Regs-paging processor.regs) _ address
+              access calm.watches))
+          refl refl (subst (λ it. Asks IsOwn contents last _ (next it)) (sym found) later)
+          (subst (λ it. IsUnseen (ProcessorEvent-ofTranslation it)) (sym silent) tt)
+    answered {next} (Asks.fetches later) Processor-Answer.fetch served =
+        Proceeds.goes _
+          (on_with processor.mmu _ _ calm.holds_tables (forgets processor.readAhead _ λ _. refl))
+          refl refl (subst (λ it. Asks IsOwn contents last _ (next it)) (sym served) later) tt
+    answered (Asks.drains later) Processor-Answer.fence _ =
+        Proceeds.goes _
+          (on_with processor.mmu _ _ calm.holds_tables (forgets processor.readAhead _ λ _. refl))
+          refl refl later tt
+    answered (Asks.sends port value later) Processor-Answer.platform _ =
+        Proceeds.writes_port port value _
+          (on_with processor.mmu _ _ calm.holds_tables (forgets processor.readAhead _ λ _. refl))
+          refl refl later refl
+
+    -- What is left of the instruction neither faults nor stops.
+    ends_well : {writes : List Written} {reason : Exit}
+        → Asks IsOwn contents last writes (Prog.exit reason)
+        → ⊥
+    ends_well asks = elim asks [ ]
+
+    finishes : {writes : List Written} {regs : Regs}
+        → Asks IsOwn contents last writes (Prog.ret regs)
+        → Proceeds last processor
+            (ProcessorEvent.commit EntryPoint.instruction regs)
+            (record processor { regs = regs; status = Status.ready })
+            writes
+    finishes Asks.returns = Proceeds.ends refl refl
+
+    marks_none :
+        {writes : List Written} {request : Req} {next : Req-Ans request → Prog Regs}
+        {looked : Lookup} {nested : Bool} {event : MemEvent} {after : Mmu}
+        → Asks IsOwn contents last writes (Prog.ask request next)
+        → Req-lookup request ≡ some looked
+        → Mmu.SetDirty profile cpu
+            (Regs-paging processor.regs)
+            processor.mmu looked nested event after
+        → ⊥
+    unfolding Req-lookup
+    marks_none (Asks.translates _ _ _ is_clean _) same
+          (Mmu.SetDirty.host (Tlb.SetDirty.dirty _ _ _ _ _ _ _ _ _ write _ _ _ _ _ _ _ _) _) =
+        absurd (cc (same, is_clean, write))
+    marks_none _ _ (Mmu.SetDirty.guest _ inside) = absurd (cc (inside, outside_guest calm))
+    marks_none (Asks.fetches _) same _ = absurd (cc same)
+    marks_none (Asks.drains _) same _ = absurd (cc same)
+    marks_none (Asks.sends _ _ _) same _ = absurd (cc same)
+
+    waits : {writes : List Written} {tree : Prog Regs} {event : ProcessorEvent} {after : Processor}
+        → processor.status ≡ Status.running EntryPoint.instruction tree
+        → Asks IsOwn contents last writes tree
+        → Idles processor event after
+        → Proceeds last processor event after writes
+    waits running asks idle =
+        Proceeds.goes _ idle.calm idle.regs (idle.status ∙ running) asks idle.unseen
+
+    -- Every step that a processor takes inside the instruction.
+    pub from_running :
+        {writes : List Written} {tree : Prog Regs} {event : ProcessorEvent} {after : Processor}
+        → Processor-Step isa profile cpu is_ram processor event after
+        → processor.status ≡ Status.running EntryPoint.instruction tree
+        → Asks IsOwn contents last writes tree
+        → IsServed contents event
+        → Proceeds last processor event after writes
+    unfolding Status-accepts
+    from_running (Processor-Step.start ready) running _ _ = absurd (cc (ready, running))
+    from_running (Processor-Step.answer {k = next} {a = found} {c' = after} asking answer) running
+          asks served =
+        let (same_tree, same_entry) = same_run asking running in
+        subst
+          (λ at.
+            Proceeds last processor _
+              (record after { status = Status.running at (next found); readAhead = _ }) _)
+          (sym same_entry)
+          (answered (subst (Asks IsOwn contents last _) same_tree asks) answer served)
+    from_running (Processor-Step.answerEarly asking held answer) running asks _ =
+        let found = subst (Watches contents) held calm.watches in
+        absurd (cc (answer, answers_nothing contents _ _ found))
+    from_running (Processor-Step.commit {r = regs} finished) running asks _ =
+        let (same_tree, same_entry) = same_run finished running in
+        subst
+          (λ at.
+            Proceeds last processor (ProcessorEvent.commit at regs)
+              (record processor { regs = regs; status = Status.ready }) _)
+          (sym same_entry) (finishes (subst (Asks IsOwn contents last _) same_tree asks))
+    from_running (Processor-Step.stop stopping) running asks _ =
+        absurd (ends_well (subst (Asks IsOwn contents last _) (same_run stopping running).0 asks))
+    from_running (Processor-Step.resume resuming) running asks _ =
+        absurd (ends_well (subst (Asks IsOwn contents last _) (same_run resuming running).0 asks))
+    from_running (Processor-Step.wake waiting) running _ _ = absurd (cc (waiting, running))
+    from_running (Processor-Step.raise raised) running asks _ =
+        absurd (ends_well (subst (Asks IsOwn contents last _) (same_run raised running).0 asks))
+    from_running (Processor-Step.interrupt {e = event} admitted _) running _ _ =
+        let let_in : false ≡ true =
+          subst (λ status. Status-accepts status event ≡ true) running admitted in
+        absurd (cc let_in)
+    from_running Processor-Step.receive _ _ served = absurd served
+    from_running (Processor-Step.lose _ _) _ _ served = absurd served
+    from_running (Processor-Step.walk {e = event} fill) running asks served =
+        let (given, is_read) = fill_given calm fill served in
+        waits running asks (record {
+          calm = with_cache calm _ processor.readAhead given calm.watches;
+          regs = refl;
+          status = refl;
+          unseen = harmless_read event is_read;
+        })
+    from_running (Processor-Step.setDirty asking marked lookup) running asks _ = absurd (
+        marks_none (subst (Asks IsOwn contents last _) (same_run asking running).0 asks) lookup
+          marked)
+    from_running
+          (Processor-Step.readAhead {la = address} {acc = access} {e = event} {m = mmu} _ _ step)
+          running asks served =
+        let (same, how) =
+          reads_ahead cpu (Regs-paging processor.regs) calm.setting.is_long calm.setting.is_paging
+            (outside_guest calm) is_ram contents profile address access processor.mmu
+            calm.holds_tables step calm.watches served in
+        waits running asks (elim how [
+          | inl kept ↦ record {
+            calm =
+                with_cache calm mmu _
+                  (subst (λ it. Given (Regs-paging processor.regs) it.tlb) (sym kept.0)
+                    calm.holds_tables)
+                  same;
+            regs = refl;
+            status = refl;
+            unseen = kept.1;
+          }
+          | inr fill ↦ record {
+            calm = with_cache calm mmu _ (fill_given calm fill served).0 same;
+            regs = refl;
+            status = refl;
+            unseen = harmless_read event (fill_given calm fill served).1;
+          }
+        ])
+    from_running (Processor-Step.evict evicted) running asks _ = waits running asks (record {
+      calm = with_cache calm _ processor.readAhead (evict_given calm evicted) calm.watches;
+      regs = refl;
+      status = refl;
+      unseen = tt;
+    })
+    from_running (Processor-Step.prefetch _ _) running asks _ =
+        waits running asks (record { calm = calm; regs = refl; status = refl; unseen = tt })
+    from_running (Processor-Step.lease used) _ _ _ = absurd (no_lease calm used)
