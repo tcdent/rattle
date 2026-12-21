@@ -18,8 +18,8 @@ from RattleLanguage.Bytes use
 from RattleLanguage.Layout use Layout, layout_of
 from RattleLanguage.Layout.Scalars use is_byte
 from RattleLanguage.MemoryOp use
-    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
-    free_thread_local, load, map_pages, store, unmap_pages
+    MemoryAnswer, MemoryOp, adopt, allocate_stack, claim, expose, find_exposed, find_static,
+    free_stack, free_thread_local, load, map_pages, release, store, unmap_pages
 from RattleLanguage.Options use all, any, bind, is_some, only_if
 from RattleLanguage.Proofs.Copying use stores_bytes
 from RattleLanguage.Proofs.Information use AreBytes
@@ -30,16 +30,18 @@ from RattleLanguage.Value use BlockId, Byte, Pointer, Value, byte, fits, no_prov
 from RattleMachine.History use
     Access, History, Message, insert_message, join, learn, message_at_age, messages_at,
     record_access, set_messages
-from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_memory, initial_statics, value_of_constant
 from RattleMachine.World use
     RequestChoice, World, access_at, before_seq_cst, fill_buffers, may_write, needs_a_number,
     perform, perform_atomic, perform_plain, plain_access, reads, send_buffers, skips_nothing_fenced,
     start_call, written
 from RattleMemory.Memory use
-    Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, deallocate,
-    find_block, holds_static, is_clear_of, is_outside, is_pages, is_stack, is_thread_local, load_bytes,
-    mark_exposed, new_block, pages, perform_memory, pointer_into, stack, static, store_bytes,
-    thread_local, unmap, write_block
+    Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, claim_range,
+    deallocate, find_block, granted, holds_static, is_clear_of, is_granted, is_memory, is_outside,
+    is_pages, is_stack, is_thread_local, is_usable, is_usable_at, load_bytes, mark_exposed,
+    new_block, pages, perform_memory, pointer_into, release_range, set_aside, stack, static,
+    store_bytes, thread_local, unmap, usable, write_block
 from RattleMemory.Proofs.Memory use IfDone
 from RattleMemory.Result use Result, assume, assumed, done, require, required, ◌>>=◌
 from RattleMemory.ThreadLocals use cleanup, is_copy_of, own_copy
@@ -52,7 +54,7 @@ from RattlePruning.Pruned use context_in, static_terms
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, get_or, length, set
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], map, ◌∷◌
+from std.List use List, map, [], ◌++◌, ◌∷◌
 from std.Logic use inl
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
@@ -87,6 +89,18 @@ overwritten r new old first second i =
         | true ↦ first _
         | false ↦ second i
       ]
+
+-- Usable memory that is set aside has no bytes to be wrong.
+set_aside_has_bytes : (target : Target) (ranges : List Range) (memory : Memory)
+    → HasBytes memory
+    → IfDone (set_aside target ranges memory) HasBytes
+set_aside_has_bytes target [] memory valid = valid
+set_aside_has_bytes target (r ∷ rest) memory valid =
+    let block : Block = record (new_block usable r λ _. uninit) { live = false } in
+    after_any HasBytes (assume (is_memory target r && all (is_outside r) memory)) _ λ _.
+      after_any HasBytes (assume (all (is_clear_of r) memory)) _ λ _.
+        set_aside_has_bytes target rest (memory ++ [ block ])
+          (every_both memory [ block ] valid (every_cons (λ _. refl) no_element))
 
 mod _ (memory : Memory) (valid : HasBytes memory) where
   abbrev IsValid : Block → Type 0
@@ -145,6 +159,13 @@ mod _ (memory : Memory) (valid : HasBytes memory) where
             after_any Allocated (assume (all (is_outside new.addresses) memory)) _
               λ _. (tt, every_both memory [ new ] valid (every_cons contents no_element))
 
+  claim_has_bytes : (r : Range) → IfDone (claim_range r memory) Allocated
+  claim_has_bytes r =
+      let new = new_block granted r λ _. uninit in
+      after_any Allocated (require (ltb 0 r.size && any (is_usable_at r) memory)) _ λ _.
+        after_any Allocated (require (all (is_clear_of r) memory)) _
+          λ _. (tt, every_both memory [ new ] valid (every_cons (λ _. refl) no_element))
+
   free_has_bytes : (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
       → IfDone (deallocate memory pointer size may_free) HasBytes
   free_has_bytes pointer size may_free =
@@ -165,6 +186,14 @@ mod _ (memory : Memory) (valid : HasBytes memory) where
               && (eqb (size % page_size) 0
                   || eqb (pointer.address + size) (end_of found.1.addresses))))
             _ λ _. every_set memory found.0 _ valid it
+
+  release_has_bytes :
+      (pointer : Pointer) (size : ℕ) → IfDone (release_range memory pointer size) HasBytes
+  release_has_bytes pointer size =
+      after HasBytes Accessed (access memory pointer size) _ (access_has_bytes pointer size)
+        λ found it.
+          after_any HasBytes (require (is_granted found.1.kind && ltb 0 size)) _
+            λ _. every_set memory found.0 _ valid it
 
   expose_has_bytes : (found : Option BlockId) → HasBytes (mark_exposed found memory)
   expose_has_bytes none = valid
@@ -232,6 +261,16 @@ mod _ (memory : Memory) (valid : HasBytes memory) where
       after (Performed (unmap_pages pointer size)) HasBytes
         (unmap memory pointer target.page_size size) _
         (unmap_has_bytes pointer target.page_size size) λ _ it. (tt, it)
+  memory_op_has_bytes _ (claim address size) _ _ = claim_has_bytes (range address size)
+  memory_op_has_bytes _ (release pointer size) _ _ =
+      after (Performed (release pointer size)) HasBytes (release_range memory pointer size) _
+        (release_has_bytes pointer size) λ _ it. (tt, it)
+  memory_op_has_bytes _ (adopt _) false _ = (tt, valid)
+  memory_op_has_bytes target (adopt ranges) true _ =
+      after_any (Performed (adopt ranges))
+        (assume (not (any (λ (block : Block). is_usable block.kind) memory))) _ λ _.
+          after (Performed (adopt ranges)) HasBytes (set_aside target ranges memory) _
+            (set_aside_has_bytes target ranges memory valid) λ _ it. (tt, it)
   memory_op_has_bytes _ (expose pointer) _ _ = (tt, expose_has_bytes (block_id pointer))
   memory_op_has_bytes _ (find_exposed address) _ _ = (tt, valid)
   memory_op_has_bytes _ (find_static id) _ _ =
@@ -583,6 +622,9 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
 
   pub starts_in_bytes : IfDone (initial_memory program placement) HasBytes
   starts_in_bytes =
-      after_any HasBytes
-        (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics []) _
-        λ _. adds_all program.statics [] no_element
+      after HasBytes HasBytes (initial_statics program placement) _
+        (after_any HasBytes
+          (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics []) _
+          λ _. adds_all program.statics [] no_element)
+        λ memory valid.
+          set_aside_has_bytes program.declarations.target program.usable memory valid
