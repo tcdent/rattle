@@ -5,6 +5,7 @@
 //!
 //! The stack arguments that it was given are at `r10`, and it saves the registers in the red zone below
 //! them. From `rsp` up, its frame has the callee's stack arguments, the result, and a red zone's room.
+//! Where an interrupt may arrive on the stack, it opens the frame before it saves them.
 
 use crate::classes::Value;
 use crate::plan::{Convention, FLOAT_REGISTERS, Piece, Plan, Slot, WORD_REGISTERS, aligned};
@@ -50,11 +51,18 @@ pub fn bound_floats() -> Instruction {
     Mov(Rax, Imm(FLOAT_REGISTERS as i32))
 }
 
-/// Rattle calls this, and it calls a C function, or else its own first argument.
-pub fn call(plan: &Plan, callee: Option<ItemId>) -> Option<Code> {
-    let mut adapter = Adapter::new(plan, Direction::ToC);
-    adapter.save_arguments();
-    adapter.open_frame()?;
+/// Rattle calls this, and it calls a C function, or else its own first argument. With `keeps_above`,
+/// it keeps nothing below `rsp`.
+pub fn call(plan: &Plan, callee: Option<ItemId>, keeps_above: bool) -> Option<Code> {
+    let mut adapter = Adapter::new(plan, Direction::ToC, keeps_above);
+    if keeps_above {
+        // This changes only `rax`, which has no argument.
+        adapter.open_frame()?;
+        adapter.save_arguments();
+    } else {
+        adapter.save_arguments();
+        adapter.open_frame()?;
+    }
     adapter.pass_arguments();
 
     if let Some(id) = callee {
@@ -78,9 +86,10 @@ fn interrupts_off() -> Symbol {
     Symbol::Runtime(Runtime::SystemCall(ItemId::root("interrupts_off")))
 }
 
-/// C calls this, and it calls a Rattle function.
+/// C calls this, and it calls a Rattle function. Only a program that libc starts has one, so it may use
+/// the red zone.
 pub fn entry(plan: &Plan, function: ItemId) -> Option<Code> {
-    let mut adapter = Adapter::new(plan, Direction::FromC);
+    let mut adapter = Adapter::new(plan, Direction::FromC, false);
     adapter.save_arguments();
     adapter.emit(Relative(LoadAddress(R11), JUMP_BYTES));
     adapter.refer(Jump, crate::enter().symbol());
@@ -121,14 +130,16 @@ struct Adapter<'a> {
     steps: Vec<Step>,
     plan: &'a Plan,
     direction: Direction,
+    keeps_above: bool,
 }
 
 impl<'a> Adapter<'a> {
-    fn new(plan: &'a Plan, direction: Direction) -> Self {
+    fn new(plan: &'a Plan, direction: Direction, keeps_above: bool) -> Self {
         Adapter {
             steps: Vec::new(),
             plan,
             direction,
+            keeps_above,
         }
     }
 
@@ -160,8 +171,14 @@ impl<'a> Adapter<'a> {
             return None;
         }
 
-        self.emit(Store(Bits64, at(Rsp, -8), Rbp));
-        self.emit(Lea(Rbp, at(Rsp, -8)));
+        if self.keeps_above {
+            self.emit(Lea(Rsp, at(Rsp, -8)));
+            self.emit(Store(Bits64, at(Rsp, 0), Rbp));
+            self.emit(Mov(Rbp, Reg(Rsp)));
+        } else {
+            self.emit(Store(Bits64, at(Rsp, -8), Rbp));
+            self.emit(Lea(Rbp, at(Rsp, -8)));
+        }
         self.emit(MovAbs(Rax, size.wrapping_neg()));
         self.emit(Alu(Add, Rax, Reg(Rsp)));
         self.emit(Alu(And, Rax, Imm(-16)));
@@ -176,7 +193,12 @@ impl<'a> Adapter<'a> {
     /// The first word may be a callee or a result's address, which no piece names.
     fn save_arguments(&mut self) {
         let plan = self.plan;
-        self.emit(Lea(R10, at(Rsp, 8)));
+        let given = if self.keeps_above {
+            at(Rbp, 16)
+        } else {
+            at(Rsp, 8)
+        };
+        self.emit(Lea(R10, given));
         self.save(Slot::Word(0), Rdi);
         for &piece in plan.arguments.as_slice() {
             let (from, _) = self.direction.slots(piece);
@@ -254,8 +276,14 @@ impl<'a> Adapter<'a> {
             self.return_in_registers();
         }
 
-        self.emit(Lea(Rsp, at(Rbp, 8)));
-        self.emit(Mov(Rbp, Mem(at(Rbp, 0))));
+        if self.keeps_above {
+            self.emit(Lea(Rsp, at(Rbp, 0)));
+            self.emit(Mov(Rbp, Mem(at(Rsp, 0))));
+            self.emit(Lea(Rsp, at(Rsp, 8)));
+        } else {
+            self.emit(Lea(Rsp, at(Rbp, 8)));
+            self.emit(Mov(Rbp, Mem(at(Rbp, 0))));
+        }
         self.emit(Ret);
         assemble(&self.steps)
     }
