@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Writes a flat image whose loader passes a value of 13 bytes, to the path that it is given. The word
-//! after that says whether it has the start code for Metal, and the last one whether the value comes in
-//! `rcx` and `rdx`.
+//! Writes a flat image whose loader passes a value of 13 bytes, to the path that it is given. With
+//! `spoiled` after that, `main` itself does what the three signs are to find. With `words` as the last one,
+//! the value comes in `rcx` and `rdx`.
 //!
 //! The image's `main` first writes zeros over the loader's copy of the value, as a program may that
 //! claims that memory. Then it sends to the first serial port what its own static has, and after that
@@ -41,7 +41,7 @@ const DEFAULT_FLOATS: i32 = 0x1f80;
 
 fn main() {
     let path = std::env::args().nth(1).expect("a path");
-    let is_metal = std::env::args().nth(2).as_deref() == Some("metal");
+    let is_spoiled = std::env::args().nth(2).as_deref() == Some("spoiled");
     // The value's bytes come in two registers, and not from memory.
     let launch = match std::env::args().nth(3).as_deref() {
         Some("words") => Launch::Words,
@@ -50,9 +50,8 @@ fn main() {
             align: ALIGN as u64,
         },
     };
-    let bare = BareConfig {
-        own_stack: true,
-    };
+    let bare = BareConfig { own_stack: true };
+    let imported = [foreign_id("entry_register"), foreign_id("port_out8")];
     let objects = vec![
         runtime::bare_object(
             declare_main(),
@@ -65,26 +64,35 @@ fn main() {
             link::MEMORY_END_OFFSET,
             bare,
             Some(launch),
-            is_metal,
         ),
-        runtime::bare_routines(),
+        runtime::bare_routines(&imported),
         program(match launch {
             Launch::Copied { .. } => ALIGN,
             Launch::Words => 8,
-        }),
+        }, is_spoiled),
     ];
-    let image = link::link_flat(&objects, Flat::Image, runtime::ending_symbol(), &Pool::new(1))
-        .expect("the image links");
+    let image = link::link_flat(
+        &objects,
+        Flat::Image,
+        runtime::ending_symbol(),
+        &Pool::new(1),
+    )
+    .expect("the image links");
     let mut file = std::fs::File::create(&path).expect("the path can be written");
-    file.write_all(image.to_vec().as_slice()).expect("there is room");
+    file.write_all(image.to_vec().as_slice())
+        .expect("there is room");
 }
 
 fn declare_main() -> Declaration {
-    Declaration::new(Symbol::Function(ItemId::root("main")), Name::new("main"), Vec::new())
+    Declaration::new(
+        Symbol::Function(ItemId::root("main")),
+        Name::new("main"),
+        Vec::new(),
+    )
 }
 
 /// `main`, and the routine that copies bytes, which `codegen` gives other programs.
-fn program(align: i32) -> Object {
+fn program(align: i32, is_spoiled: bool) -> Object {
     let copy = Declaration::new(
         Symbol::Runtime(Runtime::Copy),
         Name::new("rattle_copy"),
@@ -92,26 +100,24 @@ fn program(align: i32) -> Object {
     );
     // `mov rcx, rdx`, `rep movsb`, `ret`.
     let code = Code::new(vec![0x48, 0x89, 0xd1, 0xf3, 0xa4, 0xc3], Vec::new());
-    let value = Declaration::new(
-        runtime::launch_symbol(),
-        Name::new("_launch_value"),
-        Vec::new(),
-    );
     Object::new(
         vec![
-            Definition::new(declare_main(), Contents::Code(main_code(align))),
+            Definition::new(declare_main(), Contents::Code(main_code(align, is_spoiled))),
             Definition::new(copy, Contents::Code(code)),
         ],
         vec![
-            value,
+            runtime::launch_declaration(),
             Declaration::foreign("entry_register"),
             Declaration::foreign("port_out8"),
         ],
     )
 }
 
-fn main_code(align: i32) -> Code {
+fn main_code(align: i32, is_spoiled: bool) -> Code {
     let mut asm = Assembler::new();
+    if is_spoiled {
+        spoil(&mut asm);
+    }
     entry_register(&mut asm, 0);
     each(&mut asm, SIZE, |asm| {
         asm.emit(Mov(Rax, Imm(0)));
@@ -165,6 +171,15 @@ fn sign(asm: &mut Assembler, expected: i32, other: u8) {
     asm.emit(Mov(Rsi, Imm(other as i32)));
     asm.bind(same);
     send(asm);
+}
+
+/// Does what the start code mustn't leave: a write on the loader's stack, `std`, and floats that are
+/// rounded up, with `push 0x5f80`, `ldmxcsr [rsp]` and `pop rax`.
+fn spoil(asm: &mut Assembler) {
+    entry_register(asm, 6);
+    asm.emit(Store(Width::Bits64, at(Rbx, -8), Rbx));
+    let bytes = vec![0xfd, 0x68, 0x80, 0x5f, 0, 0, 0x0f, 0xae, 0x14, 0x24, 0x58];
+    asm.append(&Code::new(bytes, Vec::new()));
 }
 
 /// Leaves that register of the loader's in `rbx`.

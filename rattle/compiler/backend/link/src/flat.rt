@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Writes a flat image, for a machine with nothing under the program, or the same as a PE32+
-//! image. No theorem covers either.
+//! image. No theorem covers the latter.
 //!
 //! The image is laid out as the executable is in memory, with a page of our own in place of ELF's
 //! headers. Whoever loads it copies the file to any address that is a multiple of a page, leaves
@@ -21,7 +21,12 @@
 //! which may be loaded anywhere. A last page holds an empty list of relocations, since some
 //! loaders refuse a file without one.
 
+ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
+ghost { from Rattle.link.specs.Image use first_words };
+ghost { from Rattle.link.specs.Internal.Bytes use HasAt };
 ghost { use Rattle.link.specs.Internal.Elf as spec };
+ghost { from Rattle.link.specs.Internal.Sections use locals_end, start_of };
+ghost { from Rattle.link.types use Bss };
 
 use crate::Rope;
 use crate::elf::{put_u16s, put_u32s, put_u64s};
@@ -43,7 +48,13 @@ const JUMP_BYTES: u64 = 5;
 /// `body` is what `elf::join_sections` gives, and `entry` is within 2 GiB of the first byte.
 /// `ending` is where that block is.
 pub fn write(sizes: &Sizes, entry: u64, ending: u64, body: Rope) -> Rope
-    requires { spec.CanWrite sizes.now entry body }
+    requires { spec.CanWrite sizes.now entry body × (5 ≤ entry) × (entry ≤ MAX_OFFSET) }
+    ensures first_page {
+        HasAt result 0
+          (first_words entry (start_of sizes.now Bss) (locals_end sizes.now) ending)
+    }
+    ensures body { HasAt result 4096 body }
+    ensures len { length result ≡ start_of sizes.now Bss }
 {
     let mut file = Rope::new();
     file.push(first_page(sizes, entry, ending));
@@ -52,19 +63,29 @@ pub fn write(sizes: &Sizes, entry: u64, ending: u64, body: Rope) -> Rope
 }
 
 fn first_page(sizes: &Sizes, entry: u64, ending: u64) -> Vec<u8>
+    requires { (5 ≤ entry) × (entry ≤ MAX_OFFSET) }
     ensures len { length result ≡ 4096 }
+    ensures words {
+        HasAt result 0
+          (first_words entry (start_of sizes.now Bss) (locals_end sizes.now) ending)
+    }
 {
     let mut page = Vec::with_capacity(PAGE_BYTES as usize);
     page.push(JUMP);
     put_u32s(&mut page, &[low_half(entry.wrapping_sub(JUMP_BYTES))]);
     page.resize(8, 0);
-    put_u64s(&mut page, &[MAGIC, sizes.start(Section::Bss), sizes.locals_end(), ending]);
+    put_u64s(
+        &mut page,
+        &[MAGIC, sizes.start(Section::Bss), sizes.locals_end(), ending],
+    );
     page.resize(PAGE_BYTES as usize, 0);
     page
 }
 
 /// The low 32 bits, which are all of a number that the caller has found to be that small.
-fn low_half(value: u64) -> u32 {
+fn low_half(value: u64) -> u32
+    ensures { result ≡ value % 2 ^ 32 }
+{
     (value % (1 << 32)) as u32
 }
 
@@ -122,7 +143,10 @@ fn pe_header(file_end: u64, memory_end: u64, entry: u64, ending: u64) -> Vec<u8>
 
     let mut header = vec![b'M', b'Z'];
     header.resize(8, 0);
-    put_u64s(&mut header, &[MAGIC, file_end as u64, memory_end as u64, ending]);
+    put_u64s(
+        &mut header,
+        &[MAGIC, file_end as u64, memory_end as u64, ending],
+    );
     header.resize(PE_OFFSET_FIELD, 0);
     put_u32s(&mut header, &[PE_OFFSET]);
 
@@ -133,7 +157,16 @@ fn pe_header(file_end: u64, memory_end: u64, entry: u64, ending: u64) -> Vec<u8>
 
     // The sizes of code and of data, the entry and where the code starts.
     put_u16s(&mut header, &[PE32_PLUS, 0]);
-    put_u32s(&mut header, &[in_file, 0, memory_end.saturating_sub(file_end), low_half(entry), page]);
+    put_u32s(
+        &mut header,
+        &[
+            in_file,
+            0,
+            memory_end.saturating_sub(file_end),
+            low_half(entry),
+            page,
+        ],
+    );
     // The preferred address, and how sections are aligned in memory and in the file.
     put_u64s(&mut header, &[0]);
     put_u32s(&mut header, &[page, page]);
@@ -150,10 +183,24 @@ fn pe_header(file_end: u64, memory_end: u64, entry: u64, ending: u64) -> Vec<u8>
     put_u64s(&mut header, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     header.extend_from_slice(b".text\0\0\0");
-    put_u32s(&mut header, &[memory_end.saturating_sub(page), page, in_file, page, 0, 0, 0]);
+    put_u32s(
+        &mut header,
+        &[
+            memory_end.saturating_sub(page),
+            page,
+            in_file,
+            page,
+            0,
+            0,
+            0,
+        ],
+    );
     put_u32s(&mut header, &[IMAGE_SECTION_FLAGS]);
     header.extend_from_slice(b".reloc\0\0");
-    put_u32s(&mut header, &[RELOCATION_BYTES, memory_end, page, file_end, 0, 0, 0]);
+    put_u32s(
+        &mut header,
+        &[RELOCATION_BYTES, memory_end, page, file_end, 0, 0, 0],
+    );
     put_u32s(&mut header, &[RELOCATION_SECTION_FLAGS]);
     header.resize(PAGE_BYTES as usize, 0);
     header

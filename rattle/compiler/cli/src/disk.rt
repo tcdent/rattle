@@ -107,6 +107,19 @@ fn after_limits<'a>(
     Ok(rest)
 }
 
+/// An object also records what its code expects a stack to spare. On one that spares less, an interrupt
+/// would overwrite what the code keeps there.
+fn after_stack<'a>(path: &str, file: &'a [u8], stack: codegen::Stack) -> Result<&'a [u8], String> {
+    let Some((found, rest)) = file.split_first_chunk::<4>() else {
+        return Err(damaged(path));
+    };
+    let found = u32::from_le_bytes(*found);
+    if found != stack.spared {
+        return Err(messages::other_stack(path, found, stack.spared));
+    }
+    Ok(rest)
+}
+
 #[unconfined]
 pub fn read_interface(path: &str) -> Result<(Versions, Interface), String> {
     interface_in(path, read(path)?)
@@ -155,15 +168,29 @@ pub fn write_interface(path: &str, interface: &Interface, file: Vec<u8>) -> Resu
 pub fn read_object(
     path: &str,
     limits: CompilationConfig,
+    stack: codegen::Stack,
     pool: &Pool,
 ) -> Result<(Versions, Object), String> {
     let file = read(path)?;
     let (versions, rest) = header::check(path, &file, Kind::Object)?;
-    let rest = object::without_listing(after_limits(path, rest, limits)?);
+    let rest = after_stack(path, after_limits(path, rest, limits)?, stack)?;
+    let rest = object::without_listing(rest);
     match rest.and_then(|it| Object::from_bytes(it, pool)) {
         Some(object) => Ok((versions, object)),
         None => Err(damaged(path)),
     }
+}
+
+/// The same as [`check_header`], for an object, which records its stack too.
+pub(crate) fn check_object_header(
+    path: &str,
+    bytes: &[u8],
+    limits: CompilationConfig,
+    stack: codegen::Stack,
+) -> Option<Versions> {
+    let (versions, rest) = header::check(path, bytes, Kind::Object).ok()?;
+    let rest = after_stack(path, after_limits(path, rest, limits).ok()?, stack).ok()?;
+    rest.is_empty().then_some(versions)
 }
 
 /// Gives `None` unless the bytes are just a header of this kind, and these limits.
@@ -269,12 +296,14 @@ pub fn write_object(
     path: &str,
     versions: Versions,
     limits: CompilationConfig,
+    stack: codegen::Stack,
     object: &Object,
     pool: &Pool,
 ) -> Result<(), String> {
     let mut chunks = vec![
         header::new(Kind::Object, versions),
-        encoding::to_bytes(&limits)
+        encoding::to_bytes(&limits),
+        stack.spared.to_le_bytes().to_vec(),
     ];
     let file = object.to_file(&stored::crossings_in(object), pool);
     chunks.append(&mut file.map_err(|_| too_large(path))?);

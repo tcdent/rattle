@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! An application for UEFI that ends firmware's services, as a boot program does, and then stops the
+//! other processors. It writes the answer to the first serial port. The test looks at the processors.
+
+#![targets("x86_64-metal")]
+
+use bare::EntryRegister;
+
+const COM1: u16 = 0x3f8;
+
+/// Offsets in the system table, and in the table of boot services that it points to.
+const BOOT_SERVICES: usize = 96;
+
+const GET_MEMORY_MAP: usize = 56;
+
+const EXIT_BOOT_SERVICES: usize = 232;
+
+const MAP_BYTES: usize = 32768;
+
+unsafe extern "win64" {
+    /// Assumed: `function` is firmware's `GetMemoryMap`, which writes only these five.
+    unsafe fn get_memory_map(
+        function: usize,
+        size: &mut usize,
+        map: &mut [u8; 32768],
+        key: &mut usize,
+        stride: &mut usize,
+        version: &mut u32,
+    ) -> usize
+        requires { ⊤ };
+
+    /// Assumed: `function` is firmware's `ExitBootServices`.
+    unsafe fn exit_boot_services(function: usize, image: usize, key: usize) -> usize
+        requires { ⊤ };
+}
+
+unsafe fn word_at(address: usize) -> usize {
+    unsafe { *(address as *const usize) }
+}
+
+fn put(text: &[u8]) {
+    for &byte in text {
+        while bare::port_in8(COM1 + 5) & 0x20 == 0 {}
+        bare::port_out8(COM1, byte);
+    }
+}
+
+fn main() -> u8 {
+    let table = bare::entry_register(EntryRegister::Rdx);
+    let services = unsafe { word_at(table + BOOT_SERVICES) };
+    let get_map = unsafe { word_at(services + GET_MEMORY_MAP) };
+    let exit = unsafe { word_at(services + EXIT_BOOT_SERVICES) };
+    let image = bare::entry_register(EntryRegister::Rcx);
+
+    // The map may change between the two calls, and then the key is refused.
+    let mut map = [0u8; MAP_BYTES];
+    loop {
+        let (mut size, mut key, mut stride, mut version) = (MAP_BYTES, 0usize, 0usize, 0u32);
+        let status = unsafe {
+            get_memory_map(
+                get_map,
+                &mut size,
+                &mut map,
+                &mut key,
+                &mut stride,
+                &mut version,
+            )
+        };
+        if status == 0 && unsafe { exit_boot_services(exit, image, key) } == 0 {
+            break;
+        }
+    }
+
+    put(b"stop_others answers ");
+    put(if launch::stop_others() == 1 {
+        b"1\n"
+    } else {
+        b"0\n"
+    });
+    bare::halt()
+}

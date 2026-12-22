@@ -30,6 +30,7 @@ pub enum Input {
 pub struct ObjectFile {
     path: String,
     limits: CompilationConfig,
+    stack: codegen::Stack,
     /// What it recorded when it was opened.
     versions: Versions,
     /// Where the blocks start.
@@ -45,12 +46,13 @@ impl Input {
     pub fn open(
         path: &str,
         limits: CompilationConfig,
+        stack: codegen::Stack,
         pool: &Pool,
     ) -> Result<(Versions, Input), String> {
-        if let Some((versions, file)) = ObjectFile::open(path, limits) {
+        if let Some((versions, file)) = ObjectFile::open(path, limits, stack) {
             return Ok((versions, Input::Stored(file)));
         }
-        let (versions, object) = disk::read_object(path, limits, pool)?;
+        let (versions, object) = disk::read_object(path, limits, stack, pool)?;
         if disk::is_file(path) {
             return Err(disk::damaged(path));
         }
@@ -69,7 +71,7 @@ impl Input {
         match self {
             Input::Loaded(object) => Ok(object),
             Input::Stored(file) => {
-                let (versions, object) = disk::read_object(&file.path, file.limits, pool)?;
+                let (versions, object) = disk::read_object(&file.path, file.limits, file.stack, pool)?;
                 disk::check_unchanged(&file.path, &file.versions, versions)?;
                 Ok(object)
             }
@@ -194,7 +196,11 @@ fn load_all(inputs: &[Input], chosen: &[Kept], pool: &Pool) -> Vec<Result<Loaded
 
 impl ObjectFile {
     #[unconfined]
-    fn open(path: &str, limits: CompilationConfig) -> Option<(Versions, Self)> {
+    fn open(
+        path: &str,
+        limits: CompilationConfig,
+        stack: codegen::Stack,
+    ) -> Option<(Versions, Self)> {
         let file = Opened::new(path).ok()?;
         let footer_at = file.len().ok()?.checked_sub(FOOTER_BYTES as u64)?;
         let (read, whole) = StoredObject::lengths_in(&file.read_part(footer_at, FOOTER_BYTES)?)?;
@@ -204,10 +210,11 @@ impl ObjectFile {
         let start = footer_at.checked_sub(whole as u64)?;
         let first = start.checked_sub(object.front())?;
         let before = file.read_part(0, first as usize)?;
-        let versions = disk::check_header(path, &before, Kind::Object, limits)?;
+        let versions = disk::check_object_header(path, &before, limits, stack)?;
         let opened = ObjectFile {
             path: String::from(path),
             limits,
+            stack,
             versions: versions.copy(),
             first,
             pages: (start.checked_add(object.declared())?, end),

@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use base::{ItemId, Name};
+use codegen::{BuildError, Stack, link_bare, runtime_config};
+use limits::CompilationConfig;
+use link::{Error, Flat};
+use object::{Contents, Data, Declaration, Definition, Object, Pointer, Symbol};
+use pool::Pool;
+use runtime::{BareConfig, Launch};
+
+/// Points to the static that has the launch value, and declares it as little as compiled code does.
+fn reader() -> Object {
+    let declared = Declaration::new(
+        Symbol::Static(ItemId::root("READER")),
+        Name::new("READER"),
+        Vec::new(),
+    );
+    let pointer = Pointer::new(0, runtime::launch_symbol(), 0);
+    let contents = Contents::Variable(Data::new(vec![0; 8], vec![pointer], 8));
+    Object::new(vec![Definition::new(declared, contents)], Vec::new())
+}
+
+fn first_error(launch: Option<Launch>) -> Error {
+    let stack = Stack::metal(0, 0).expect("it has room");
+    let linked = link_bare(
+        vec![reader()],
+        "app",
+        Flat::Image,
+        CompilationConfig::default(),
+        runtime_config(),
+        BareConfig { own_stack: true },
+        launch,
+        stack,
+        &Pool::new(1),
+    );
+    match linked {
+        Err(BuildError::Link(error)) => error,
+        _ => panic!("nothing defines `main`"),
+    }
+}
+
+#[test]
+fn only_a_link_with_a_launch_value_lets_code_name_it() {
+    assert!(matches!(first_error(None), Error::UnknownTarget(name, _) if name.as_str() == "READER"));
+
+    // Then the first error is another.
+    for launch in [
+        Launch::Words,
+        Launch::Copied {
+            size: 13,
+            align: 64,
+        },
+    ] {
+        let error = first_error(Some(launch));
+        assert!(matches!(error, Error::Undefined(name) if name.as_str() == "app::main"));
+    }
+}

@@ -10,7 +10,7 @@ use crate::stored::{self, Input};
 use crate::{disk, messages, render};
 use base::{ItemId, Name};
 use codegen::{BuildError, Unit};
-use driver::{Diagnostic, Loaded, Session, Tests};
+use driver::{Diagnostic, Loaded, Scratches, Session, Tests};
 use encoding::Encode;
 use engine::Mode;
 use files::Disk;
@@ -145,7 +145,14 @@ pub fn object(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 
     // As in `interface`.
     std::mem::forget(session);
-    let outcome = disk::write_object(arguments.output, versions, arguments.limits, &object, pool);
+    let outcome = disk::write_object(
+        arguments.output,
+        versions,
+        arguments.limits,
+        arguments.stack()?,
+        &object,
+        pool,
+    );
     std::mem::forget(object);
     outcome
 }
@@ -250,7 +257,7 @@ fn link_bare(arguments: &Arguments<'_>, objects: Vec<Object>, pool: &Pool) -> Re
         return Err(format!("error: {} has no `main`", arguments.crate_name));
     }
     check_foreign_has_room(arguments, adapters::win64_call(&objects))?;
-    let stack = arguments.bare_stack()?;
+    let stack = arguments.stack()?;
     let objects = adapters::add(objects, arguments.limits, stack.keeps_above()).map_err(
         |error| format!("error: {}", messages::adapter_error(&error)),
     )?;
@@ -377,9 +384,10 @@ fn read_objects(
     arguments: &Arguments<'_>,
     pool: &Pool,
 ) -> Result<(Vec<Versions>, Vec<Object>), String> {
-    let (mut all, mut objects, limits) = (Vec::new(), Vec::new(), arguments.limits);
+    let (mut all, mut objects) = (Vec::new(), Vec::new());
+    let (limits, stack) = (arguments.limits, arguments.stack()?);
     for outcome in pool.map(&arguments.inputs, |path| {
-        disk::read_object(path, limits, pool)
+        disk::read_object(path, limits, stack, pool)
     }) {
         let (versions, object) = outcome?;
         all.push(versions);
@@ -393,8 +401,9 @@ fn open_objects(
     arguments: &Arguments<'_>,
     pool: &Pool,
 ) -> Result<(Vec<Versions>, Vec<Input>), String> {
-    let (mut all, mut inputs, limits) = (Vec::new(), Vec::new(), arguments.limits);
-    for outcome in pool.map(&arguments.inputs, |path| Input::open(path, limits, pool)) {
+    let (mut all, mut inputs) = (Vec::new(), Vec::new());
+    let (limits, stack) = (arguments.limits, arguments.stack()?);
+    for outcome in pool.map(&arguments.inputs, |path| Input::open(path, limits, stack, pool)) {
         let (versions, input) = outcome?;
         all.push(versions);
         inputs.push(input);
@@ -502,6 +511,7 @@ fn load(
     session.set_variables(arguments.variables_of(arguments.crate_name));
     session.set_may_be_library(has_name(&arguments.library_crates, arguments.crate_name));
     session.set_target(arguments.target);
+    session.share_scratches(Scratches::new(arguments.stack()?));
     let mut outcome = session.load(&Disk, root, pool);
     if outcome.is_ok() {
         outcome = session.load_asked(&Disk, root, pool);
