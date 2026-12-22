@@ -1,0 +1,131 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the start code adds the states of x87, SSE and AVX to XCR0: what `xgetbv` and `xsetbv` do in
+-- ring 0, and that the processor takes the word.
+
+from Rattle.metal_image.specs.Lemmas.Controls use not_newly
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleX86Words.Proofs.Bits use
+    bit-append, bit-or, bit-setBit, bit-slice, bit-zero, bit-zext, same_bits
+use X86.Base.Bits
+from X86.Base.Bits use Bits, subsetOf
+use X86.Base.Table
+from X86.Cycle use singleStep
+from X86.Init use eqBits, eqBool, false, some, true, ◌#◌, ◌+++◌, ◌|||◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+from X86.Insn.ReadWrite use readEdxEax, readGpr, readGprPair, writeEdxEax, writeGpr, writeGprPair
+from X86.Insn.StepTrap use Instr-stepTrap
+use X86.Insn.Xsave.StateInstr as States
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Msr.XsaveOffsets use CpuModel-reportedComponents, CpuModel-userComponents
+from X86.Proofs.Basics use beq_self
+use X86.Proofs.Unfold
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Fault
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>=◌, ◌>>◌
+from X86.State.Control use Xcr0, Xcr0-consistent, Xcr0-ofBits, Xcr0-toBits
+from X86.State.Mode use Regs-awaitsEndbranch
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.BitVec
+from X86.Syntax.Instr use Instr
+from X86.Syntax.System use StateInstr
+from std.Path use refl, ◌∙◌
+
+abbrev pub low_word : Bits 64 → Bits 32
+low_word = Bits.zext 32
+
+abbrev pub xgetbv : Instr
+xgetbv = Instr.state StateInstr.xgetbv
+
+abbrev pub xsetbv : Instr
+xsetbv = Instr.state StateInstr.xsetbv
+
+-- XCR0 in `rdx` and `rax`, as two halves.
+abbrev pub with_halves : Regs → Bits 64 → Regs
+with_halves regs word = record regs {
+  user.gpr =
+      Table.set (Table.set regs.gpr Gpr.rax (Bits.zext 64 (Bits.slice word 0 32))) Gpr.rdx
+        (Bits.zext 64 (Bits.slice word 32 32));
+}
+
+-- The word that those halves make.
+abbrev pub in_halves : Regs → Bits 64
+in_halves regs = low_word (Table.get regs.gpr Gpr.rdx) +++ low_word (Table.get regs.gpr Gpr.rax)
+
+-- The states that compiled code uses.
+abbrev pub with_vector_state : Xcr0 → Xcr0
+with_vector_state old = record old { x87 = true; sse = true; avx = true }
+
+seven :
+    (7 # 64 ≡ Bits.setBit (Bits.setBit (Bits.setBit (0 # 64) 0 true) 1 true) 2 true)
+    × (7 # 32 ≡ Bits.setBit (Bits.setBit (Bits.setBit (0 # 32) 0 true) 1 true) 2 true)
+unfolding X86.Proofs.Unfold.all
+seven = (refl, refl)
+
+rejoined : (word : Bits 64)
+    → low_word (Bits.zext 64 (Bits.slice word 32 32))
+        +++ low_word (Bits.zext 64 (low_word (Bits.zext 64 (Bits.slice word 0 32)) ||| 7 # 32))
+      ≡ word ||| 7 # 64
+rejoined word =
+    rw (seven.0, seven.1)
+      (same_bits _ _ λ i small.
+        simp (bit-append, bit-zext, bit-slice, bit-or, bit-setBit, bit-zero) (grind_qf only small))
+
+adds_three : (old : Xcr0) → Xcr0-toBits old ||| 7 # 64 ≡ Xcr0-toBits (with_vector_state old)
+unfolding Xcr0-toBits Bits.ofFlags
+adds_three old =
+    rw seven.0 (same_bits _ _ λ i small. simp (bit-or, bit-setBit, bit-zero) (grind_qf only small))
+
+-- What `enable_vectors` leaves in the halves: `or eax, 7` clears the upper half of `rax`.
+pub states_after : (old : Xcr0)
+    → let word = Xcr0-toBits old in
+      low_word (Bits.zext 64 (Bits.slice word 32 32))
+        +++ low_word (Bits.zext 64 (low_word (Bits.zext 64 (Bits.slice word 0 32)) ||| 7 # 32))
+      ≡ Xcr0-toBits (with_vector_state old)
+states_after old = rejoined (Xcr0-toBits old) ∙ adds_three old
+
+pub reads_back : (it : Xcr0) → Xcr0-ofBits (Xcr0-toBits it) ≡ some it
+unfolding Xcr0-ofBits Xcr0-toBits Bits.ofFlags
+reads_back it = simp (bit-setBit, bit-zero, beq_self)
+
+pub still_consistent :
+    (old : Xcr0) → Xcr0-consistent old ≡ true → Xcr0-consistent (with_vector_state old) ≡ true
+unfolding Xcr0-consistent
+still_consistent old was = grind_qf only was
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) (is_on : regs.cr4.osxsave ≡ true)
+    (first : low_word (Table.get regs.gpr Gpr.rcx) ≡ 0 # 32) where
+  pub xgetbv_asks :
+      (do run xgetbv; singleStep xgetbv context.start) context regs
+      ≡ Prog.ret (tt, with_halves regs (Xcr0-toBits regs.xcr0))
+  unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+      ExecUnit.StateInstr-unit ExecUnit.enter ExecUnit.requireXsave ◌>>=◌ ◌>>◌ Sem.when Sem.regs
+      Sem.startRegs Sem.quirk Sem.cpu Sem.pure Sem.raiseIf Sem.modifyRegs Prog.bind States.run
+      States.execXgetbv writeEdxEax writeGprPair writeGpr readGpr Registers.gpr Registers.setGpr
+      Fault.udIf BitVec.toNat BitVec.ofNat
+  xgetbv_asks = simp (is_on, first, no_tracking, no_step, is.no_single_step)
+
+  -- It takes the word if that only adds the three states, and the processor has them.
+  pub xsetbv_asks : (states : Xcr0)
+      → in_halves regs ≡ Xcr0-toBits states
+      → states.zmmHi256 ≡ regs.xcr0.zmmHi256
+      → Xcr0-consistent states ≡ true
+      → subsetOf (Xcr0-toBits states) (CpuModel-reportedComponents context.cpu) ≡ true
+      → subsetOf (Xcr0-toBits states) (CpuModel-userComponents context.cpu) ≡ true
+      → (do run xsetbv; singleStep xsetbv context.start) context regs
+        ≡ Prog.ret (tt, record regs { system.xcr0 = states })
+  unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+      ExecUnit.StateInstr-unit ExecUnit.enter ExecUnit.requireXsave ◌>>=◌ ◌>>◌ Sem.when Sem.regs
+      Sem.startRegs Sem.quirk Sem.cpu Sem.pure Sem.raiseIf Sem.modifyRegs Prog.bind States.run
+      States.setXcr0 readEdxEax readGprPair readGpr Registers.gpr Fault.udIf Fault.gpIf
+      Fault.requireCpl0 Fault.stuckUnless Fault.orStuck BitVec.toNat BitVec.ofNat
+  xsetbv_asks states word same_upper consistent reported modelled = simp (is_on, first, no_tracking,
+      no_step, is.no_single_step, is.in_ring_0, word, same_upper, consistent, reported, modelled,
+      reads_back, not_newly)

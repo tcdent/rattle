@@ -18,7 +18,7 @@ from X86.Base.Bits use Bits, Byte, toNat
 from X86.Base.Size use Size32Down, Size32Down-size, bits as Size-bits
 use X86.Base.Table
 from X86.Config.Config use CpuModel
-from X86.Cycle use instructionCycle, singleStep
+from X86.Cycle use singleStep
 from X86.Decode.Decoder use decode
 from X86.Init use
     Bool, List, [], eqBits, false, none, refl, some, true, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌==◌,
@@ -87,7 +87,29 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
   unfolding Regs-awaitsEndbranch
   not_awaited = rw is_supervisor.no_branch_tracking
 
-  -- In ring 0, a processor that is at the instruction fetches it and does that.
+  -- In ring 0, a processor that is at the instruction fetches it and runs it.
+  pub cycle_to : {instr : Instr} {bytes : List Byte}
+      → Decodes cpu bytes instr
+      → IsCode IsFetched memory (toNat regs.rip) bytes
+      → let context : Sem.Env = record { cpu = cpu; start = regs } in
+        (next : Bits 64) × (toNat next ≡ toNat regs.rip + length bytes)
+        × TreeLeadsTo IsFetched IsOwn memory
+            (Prog.bind
+              ((do run instr; singleStep instr regs) context (after_fetch regs next))
+              λ result. Prog.ret result.1)
+            (x86Isa cpu regs EntryPoint.instruction)
+  unfolding Sem.run
+  cycle_to {bytes} decodes is_code =
+      let context : Sem.Env = record { cpu = cpu; start = regs } in
+      let (next, ends, fetched) =
+        LeadsTo-instructionCycle {context = context} is_low fetched_is_own bytes is_supervisor
+          is_code decodes in
+      (next, ends,
+        subst⁻¹ (TreeLeadsTo IsFetched IsOwn memory _)
+          (x86Isa_plain regs is_supervisor.runs_plainly cpu)
+          (TreeLeadsTo-then (λ result. Prog.ret result.1) fetched.out))
+
+  -- So it does what the instruction asks for.
   pub cycle_of :
       {instr : Instr} {bytes : List Byte} {IsFit : Regs → Type 0}
       {tree : Regs → Prog (Unit {0} × Regs)}
@@ -99,22 +121,18 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
         × TreeLeadsTo IsFetched IsOwn memory
             (Prog.bind (tree (after_fetch regs next)) λ result. Prog.ret result.1)
             (x86Isa cpu regs EntryPoint.instruction)
-  unfolding Sem.run
-  cycle_of {instr} {bytes} {IsFit} {tree} decodes asks is_fit is_code =
-      let context : Sem.Env = record { cpu = cpu; start = regs } in
-      let (next, ends, fetched) =
-        LeadsTo-instructionCycle {context = context} is_low fetched_is_own bytes is_supervisor
-          is_code decodes in
+  cycle_of decodes asks is_fit is_code =
+      let (next, ends, leads) = cycle_to decodes is_code in
       let runs =
-        asks.out context (after_fetch regs next) (IsSupervisorState-after_fetch is_supervisor next)
-          (is_fit next) not_awaited is_supervisor.no_single_step in
-      let whole =
-        TreeLeadsTo-then (λ result. Prog.ret result.1)
-          (subst (λ rest. TreeLeadsTo IsFetched IsOwn memory rest (instructionCycle context regs))
-            runs fetched.out) in
+        asks.out (record { cpu = cpu; start = regs }) (after_fetch regs next)
+          (IsSupervisorState-after_fetch is_supervisor next) (is_fit next) not_awaited
+          is_supervisor.no_single_step in
       (next, ends,
-        subst⁻¹ (TreeLeadsTo IsFetched IsOwn memory _)
-          (x86Isa_plain regs is_supervisor.runs_plainly cpu) whole)
+        subst
+          (λ did.
+            TreeLeadsTo IsFetched IsOwn memory (Prog.bind did λ result. Prog.ret result.1)
+              (x86Isa cpu regs EntryPoint.instruction))
+          runs leads)
 
 -- ## Ports
 
