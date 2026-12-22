@@ -14,6 +14,7 @@ check_assuming() {
 
     edit $source 'second(7, 84)' 'second(8, 85)'
     proves assuming 'another dividend'
+    grep -q 'MIR for x86_64-linux keeps' "$out/assuming.verdict.axioms"
     grep -q 'axiom numbers::last' "$out/assuming.verdict.axioms"
     grep -qF "// Its type is \`fn(&'0 mut u32, &'1 mut u32) -> ()\`." "$out/assuming.verdict.axioms"
     grep -A2 -F '// Drops a `std::string::String`.' "$out/assuming.verdict.axioms" | grep -qF 'fn drop(&mut self);'

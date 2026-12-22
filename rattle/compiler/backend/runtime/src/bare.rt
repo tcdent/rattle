@@ -144,7 +144,7 @@ const JUMP: [u8; 25] = [
 const INTERRUPTS_OFF: &str = "interrupts_off";
 
 /// What an import's `link_name` can be, with the routine's code. Only `call_win64` uses the stack.
-/// [`ENTRY_REGISTER`] and [`SCRATCH`] are routines too.
+/// [`ENTRY_REGISTER`] is a routine too.
 const ROUTINES: &[(&str, &[u8])] = &[
     // fn() -> !
     ("halt", &HALT),
@@ -173,13 +173,9 @@ const ROUTINES: &[(&str, &[u8])] = &[
 
 const ENTRY_REGISTER: &str = "entry_register";
 
-const SCRATCH: &str = "scratch";
-
 /// What a link chooses for a program with nothing under it.
 #[derive(Clone, Copy)]
 pub struct BareConfig {
-    /// How many zeroed bytes the routine `scratch` hands out.
-    pub scratch: u64,
     /// Whether the stack is a block of the image's own memory, and not what lies below the loader's.
     pub own_stack: bool,
 }
@@ -334,13 +330,10 @@ fn own_stack_symbol() -> Symbol {
     Symbol::Static(foreign_id("_own_stack"))
 }
 
-/// What a program's imports can name, as C functions. `scratch` is how many zeroed bytes the routine of
-/// that name hands out. They need the settings and the overflow routine, which any runtime has.
-pub fn routines(scratch: u64) -> Object {
+/// What a program's imports can name, as C functions. They need the settings, which any runtime has.
+pub fn routines() -> Object {
     let mut definitions = vec![
-        scratch_space(scratch),
         foreign(ENTRY_REGISTER, entry_register()),
-        foreign(SCRATCH, scratch_routine(scratch)),
         enter(),
     ];
     for routine in ROUTINES {
@@ -351,17 +344,12 @@ pub fn routines(scratch: u64) -> Object {
         Name::new("_settings"),
         Vec::new(),
     );
-    let overflow = Declaration::new(
-        Symbol::Runtime(Runtime::Overflow),
-        Name::new("_overflow"),
-        Vec::new(),
-    );
-    Object::new(definitions, vec![settings, overflow])
+    Object::new(definitions, vec![settings])
 }
 
 /// The names that an import's `link_name` can have in a program for this machine.
 pub fn routine_names() -> Vec<String> {
-    let mut names = vec![String::from(ENTRY_REGISTER), String::from(SCRATCH)];
+    let mut names = vec![String::from(ENTRY_REGISTER)];
     for routine in ROUTINES {
         names.push(String::from(routine.0));
     }
@@ -389,33 +377,6 @@ fn enter() -> Definition {
     let symbol = Symbol::Function(foreign_id("main").child("enter"));
     let declaration = Declaration::new(symbol, Name::new("_enter"), Vec::new());
     Definition::new(declaration, Contents::Code(plain(&HALT)))
-}
-
-fn scratch_symbol() -> Symbol {
-    Symbol::Static(foreign_id("_scratch_space"))
-}
-
-/// At least a word, so that the symbol has an address.
-fn scratch_space(size: u64) -> Definition {
-    let declaration = Declaration::new(scratch_symbol(), Name::new("_scratch_space"), Vec::new());
-    Definition::new(declaration, Contents::Zeroed(size.max(8), 4096))
-}
-
-/// `fn(size: usize) -> *mut u8`, which gives the same zeroed block each time, and halts if it is
-/// smaller than `size`.
-fn scratch_routine(space: u64) -> Code {
-    let mut asm = Assembler::new();
-    let fits = asm.new_label();
-    let to_fits = fits.label();
-
-    asm.emit(MovAbs(Rax, space));
-    asm.emit(Alu(Cmp, Rdi, Reg(Rax)));
-    asm.jump(JumpIf(Condition::BelowOrEqual), to_fits);
-    asm.refer(Jump, Symbol::Runtime(Runtime::Overflow));
-    asm.bind(fits);
-    asm.refer(LoadAddress(Rax), scratch_symbol());
-    asm.emit(Ret);
-    asm.finish_short()
 }
 
 fn plain(bytes: &[u8]) -> Code {

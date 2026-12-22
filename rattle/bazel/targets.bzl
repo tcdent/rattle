@@ -8,6 +8,9 @@ PLATFORM_LOGIC = {
     "x86_64-metal": Label("//bazel:checked_metal_logic"),
 }
 
+# With nothing under the program. No theorem covers its image, so its verdict is conditional.
+UNCOVERED_TARGETS = ["x86_64-metal"]
+
 DEFAULT_TARGET = "x86_64-linux"
 
 TARGET_ATTRIBUTES = {

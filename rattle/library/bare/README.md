@@ -4,4 +4,4 @@ Imports of [the routines](../../docs/BARE.md#routines) that any program with not
 
 The other routines have no import here, since what one assumes depends on its use. A program imports those itself, with a contract for each use.
 
-Only `rattle link --bare` provides the routines, so a Linux program that calls one doesn't link.
+Only a link for `x86_64-metal` provides the routines, so that is the one target that this crate lists.
