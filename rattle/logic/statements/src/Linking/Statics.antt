@@ -5,7 +5,9 @@
 
 mod Statics {𝓁} where
 from Prim.Native.Nat use zero, ℕ, ◌+◌, ◌^◌
-from RattleAssertions.Assertion {𝓁} use Resources
+from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use half, whole
 from RattleContracts.Proofs.Loading {𝓁} use HaveAddresses, IsAddress, bytes_for, static_points
 from RattleContracts.Proofs.Program {𝓁} use both_true
 from RattleDenotation.Context use Context, concrete, has_type, type_layout
@@ -33,6 +35,7 @@ from RattleLanguage.Value use
 from RattleMachine.Statics use Placement, position_of, value_of_constant, values_of_constants
 from RattleMemory.Memory use pointer_into
 from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Place {𝓁} use points
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
 from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
@@ -53,6 +56,7 @@ from RattleSpecs.Proofs.SepAssertion {𝓁} use itself, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
 from RattleSpecs.Proofs.SepQuantifiers use choosing, give
 from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Memory {𝓁} use static_at
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -131,10 +135,9 @@ mod _ (P : Program) (placement : Placement P.declarations.target) (own : StaticI
     (placed : StaticId → Option Pointer)
     (are_placed : (id : StaticId) → placed id ≡ static_from P placement 0 P.statics id) where
   code_denotes : (id : ℕ) (found : Option (List Concrete)) (v : Value)
-      → bind found
-          (λ all.
-            let f : Callee = record { id = id; generic_args = all } in
-            some (pointer_to (λ origin. to_function origin f) (placement.of_function own f).0))
+      → bind found (λ all.
+        let f : Callee = record { id = id; generic_args = all } in
+        some (pointer_to (λ origin. to_function origin f) (placement.of_function own f).0))
         ≡ some v
       → PointsToCode id found v
   code_denotes id (some all) v e =
@@ -162,24 +165,23 @@ mod _ (P : Program) (placement : Placement P.declarations.target) (own : StaticI
   AreDenoted = AllDenote C.declarations.target placed (lookup C.environment)
 
   mutual
-    denotes : (k : Constant) (v : Value)
-        → value_of_constant P placement own C k ≡ some v
-        → IsDenoted k v
+    denotes :
+        (k : Constant) (v : Value) → value_of_constant P placement own C k ≡ some v → IsDenoted k v
     denotes (scalar_constant ty bits) v e = scalar_denotes C bits v ty e
     denotes (aggregate_constant ty n ks) v e =
         let values = values_of_constants P placement own C ks in
         let c = bound_in (concrete C ty) (λ c. bind values λ w. some (aggregate c n w)) v e in
         let w = bound_in values (λ w. some (aggregate c.0 n w)) v c.2 in
-        subst (IsDenoted (aggregate_constant ty n ks))
-          (same_contents w.2) (refl, all_denote ks w.0 w.1)
+        subst (IsDenoted (aggregate_constant ty n ks)) (same_contents w.2)
+          (refl, all_denote ks w.0 w.1)
     denotes (repeat_constant ty count k) v e =
         let element = value_of_constant P placement own C k in
         let array =
           λ (c : Concrete) (w : Value). some (aggregate c 0 (to_values (repeat count w))) in
         let c = bound_in (concrete C ty) (λ c. bind element (array c)) v e in
         let w = bound_in element (array c.0) v c.2 in
-        subst (IsDenoted (repeat_constant ty count k))
-          (same_contents w.2) (w.0, refl, denotes k w.0 w.1)
+        subst (IsDenoted (repeat_constant ty count k)) (same_contents w.2)
+          (w.0, refl, denotes k w.0 w.1)
     denotes (static_constant id zero) v e =
         let into = λ (n : ℕ). pointer_into n (placement.of_static id + 0) in
         let n = bound_in (position_of id P.statics) (λ n. some (ptr (into n))) v e in
@@ -209,43 +211,58 @@ mod _ (P : Program) (placement : Placement P.declarations.target) (own : StaticI
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (P : Program) (placement : Placement P.declarations.target)
     (same_types : P.declarations ≡ S.declarations) where
+  -- Its type, its first value and its address.
+  abbrev pub Denoted : Static → Type 0
+  Denoted s =
+      (c : Concrete) × (v : Value) × Pointer
+      × (type_of_static S.declarations s ≡ some c)
+      × Denotes S.declarations.target S.machine.static_pointer (witnesses_of S.declarations s)
+          s.initial v
+
+  pub static_denoted : (s : Static)
+      → static_bytes P placement s
+        ⇛ exists λ (z : Denoted s).
+          static_at s.id z.2 ∗ points z.0 (cond s.writable whole (half whole)) z.2 z.1
+  static_denoted s = by do
+    begin [ "bytes" ]
+    it ← obtain "bytes" itself
+    are_placed ← obtain "bytes" itself
+    let C = context_with P placement it.environment
+    let evaluated = λ (e : Environment).
+        value_of_constant P placement s.id (context_with P placement e) s.initial
+    let c = bound_in (concrete C s.type) (layout_of P.declarations) it.layout it.laid_out
+    let v =
+        bound_in (evaluated it.environment) (it.layout.encode (placement.of_nans s.id)) it.bytes
+          it.encoded
+    let typed_by = λ (e : Environment). concrete_type P.declarations.target e s.type
+    let paired = λ (a : Option Concrete) (b : Option Value).
+        bind {B = Concrete × Value} a λ d. bind b λ w. some (d, w)
+    let denoted =
+        λ (target : Target) (E : Witnesses). Denotes target S.machine.static_pointer E s.initial v.0
+    let same_terms : witnesses_of P.declarations s ≡ lookup it.environment =
+        λ i term. bind (it.terms i) λ e. lookup e term
+    p ← obtain "bytes" (
+        choosing _ it (give are_placed)
+        ⨾ static_points {c = c.0} {v = v.0} P placement s same_types (
+            ap (λ o. bind o λ e. paired (typed_by e) (evaluated e)) it.terms ∙ λ i.
+            paired (c.1 i) (v.1 i)))
+    let is_typed =
+        ap (λ D. type_of_static D s) (sym same_types) ∙ ap (λ o. bind o typed_by) it.terms ∙ c.1
+    let is_value =
+        subst (λ (D : Declarations). denoted D.target (witnesses_of D s)) same_types
+          (subst (denoted P.declarations.target) (sym same_terms)
+            (denotes P placement s.id C S.machine.static_pointer are_placed.1 s.initial v.0 v.1))
+    finish [ "bytes" ] (choosing _ (c.0, v.0, p, is_typed, is_value) itself)
+
   pub starts_as_denoted : (s : AnyStatic)
       → StartsWith s none
       → static_bytes P placement s.mir
         ⇛ mean (fstatic s.mir.id (s.type S.declarations.target) s.model)
   starts_as_denoted s starts = by do
     begin [ "bytes" ]
-    it ← obtain "bytes" itself
-    are_placed ← obtain "bytes" itself
-    let C = context_with P placement it.environment
-    let evaluated = λ (e : Environment).
-        value_of_constant P placement s.mir.id (context_with P placement e) s.mir.initial
-    let c = bound_in (concrete C s.mir.type) (layout_of P.declarations) it.layout it.laid_out
-    let v =
-        bound_in (evaluated it.environment) (it.layout.encode (placement.of_nans s.mir.id)) it.bytes
-          it.encoded
-    let typed_by = λ (e : Environment). concrete_type P.declarations.target e s.mir.type
-    let paired = λ (a : Option Concrete) (b : Option Value).
-        bind {B = Concrete × Value} a λ d. bind b λ w. some (d, w)
-    let denoted = λ (target : Target) (E : Witnesses).
-        Denotes target S.machine.static_pointer E s.mir.initial v.0
-    let same_terms : witnesses_of P.declarations s.mir ≡ lookup it.environment =
-        λ i term. bind (it.terms i) λ e. lookup e term
-    p ← obtain "bytes" (
-        choosing _ it (give are_placed)
-        ⨾ static_points {c = c.0} {v = v.0} P placement s.mir same_types (
-            ap (λ o. bind o λ e. paired (typed_by e) (evaluated e)) it.terms ∙ λ i.
-            paired (c.1 i) (v.1 i)))
-    update [ "bytes" ] [ "static" ] (
-        starts c.0 v.0
-          (ap (λ D. type_of_static D s.mir) (sym same_types)
-            ∙ ap (λ o. bind o typed_by) it.terms
-            ∙ c.1)
-          (subst (λ (D : Declarations). denoted D.target (witnesses_of D s.mir)) same_types (
-            subst (denoted P.declarations.target) (sym same_terms)
-              (denotes P placement s.mir.id C S.machine.static_pointer are_placed.1 s.mir.initial
-                v.0 v.1)))
-          p)
+    update [ "bytes" ] [ "bytes" ] (static_denoted s.mir)
+    z ← obtain "bytes" itself
+    update [ "bytes" ] [ "static" ] (starts z.0 z.1 z.3 z.4 z.2)
     finish [ "static" ] itself
 
 -- ---- Its bytes
