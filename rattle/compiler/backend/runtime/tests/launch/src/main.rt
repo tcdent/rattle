@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Writes a flat image whose loader passes a value of 13 bytes, to the path that it is given. The word
-//! after that says whether it has the start code for Metal.
+//! after that says whether it has the start code for Metal, and the last one whether the value comes in
+//! `rcx` and `rdx`.
 //!
 //! The image's `main` first writes zeros over the loader's copy of the value, as a program may that
 //! claims that memory. Then it sends to the first serial port what its own static has, and after that
@@ -24,7 +25,9 @@ use pool::Pool;
 use runtime::{BareConfig, Fills, Launch, RuntimeConfig};
 use std::io::Write;
 
-const LAUNCH: Launch = Launch { size: 13, align: 64 };
+const SIZE: i32 = 13;
+
+const ALIGN: i32 = 64;
 
 const RESERVE: u32 = 4112;
 
@@ -39,6 +42,14 @@ const DEFAULT_FLOATS: i32 = 0x1f80;
 fn main() {
     let path = std::env::args().nth(1).expect("a path");
     let is_metal = std::env::args().nth(2).as_deref() == Some("metal");
+    // The value's bytes come in two registers, and not from memory.
+    let launch = match std::env::args().nth(3).as_deref() {
+        Some("words") => Launch::Words,
+        _ => Launch::Copied {
+            size: SIZE as u64,
+            align: ALIGN as u64,
+        },
+    };
     let bare = BareConfig {
         scratch: 0,
         own_stack: true,
@@ -54,11 +65,14 @@ fn main() {
             link::ZEROS_START_OFFSET,
             link::MEMORY_END_OFFSET,
             bare,
-            Some(LAUNCH),
+            Some(launch),
             is_metal,
         ),
         runtime::bare_routines(bare.scratch),
-        program(),
+        program(match launch {
+            Launch::Copied { .. } => ALIGN,
+            Launch::Words => 8,
+        }),
     ];
     let image = link::link_flat(&objects, Flat::Image, runtime::ending_symbol(), &Pool::new(1))
         .expect("the image links");
@@ -71,7 +85,7 @@ fn declare_main() -> Declaration {
 }
 
 /// `main`, and the routine that copies bytes, which `codegen` gives other programs.
-fn program() -> Object {
+fn program(align: i32) -> Object {
     let copy = Declaration::new(
         Symbol::Runtime(Runtime::Copy),
         Name::new("rattle_copy"),
@@ -86,7 +100,7 @@ fn program() -> Object {
     );
     Object::new(
         vec![
-            Definition::new(declare_main(), Contents::Code(main_code())),
+            Definition::new(declare_main(), Contents::Code(main_code(align))),
             Definition::new(copy, Contents::Code(code)),
         ],
         vec![
@@ -97,20 +111,20 @@ fn program() -> Object {
     )
 }
 
-fn main_code() -> Code {
+fn main_code(align: i32) -> Code {
     let mut asm = Assembler::new();
     entry_register(&mut asm, 0);
-    each(&mut asm, LAUNCH.size as i32, |asm| {
+    each(&mut asm, SIZE, |asm| {
         asm.emit(Mov(Rax, Imm(0)));
         asm.emit(Store(Width::Bits8, at(Rbx, 0), Rax));
     });
 
-    // The address is a multiple of 64, or `rbp` isn't 0 and the first byte sent is another.
+    // The address is a multiple of `align`, or `rbp` isn't 0 and the first byte sent is another.
     asm.refer(LoadAddress(Rbx), runtime::launch_symbol());
     asm.emit(Mov(Rbp, Reg(Rbx)));
-    asm.emit(Alu(And, Rbp, Imm(LAUNCH.align as i32 - 1)));
+    asm.emit(Alu(And, Rbp, Imm(align - 1)));
     asm.emit(Alu(Add, Rbx, Reg(Rbp)));
-    each(&mut asm, LAUNCH.size as i32, |asm| {
+    each(&mut asm, SIZE, |asm| {
         asm.emit(Load(Rsi, Width::Bits8, at(Rbx, 0)));
         send(asm);
     });

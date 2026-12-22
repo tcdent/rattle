@@ -68,6 +68,10 @@ long:
     mov $rounds_up, %eax
     ldmxcsr (%rax)
     std
+    /* The value again, in the two registers where Microsoft's convention has the first arguments. */
+    mov $value, %eax
+    mov (%rax), %rcx
+    mov 8(%rax), %rdx
 #else
     mov $0x1234abcd, %edi
 #endif

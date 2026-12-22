@@ -9,8 +9,8 @@
 //! that those are free, or that the processor has AVX2. With `--own-stack` the stack is a block of
 //! the image's own memory instead.
 //!
-//! A loader can pass a [`Launch`] value, by its address and its size. The start code copies it into the
-//! image, so the program needs none of the loader's memory once it runs.
+//! A loader can pass a [`Launch`] value. The start code copies it into the image, so the program needs
+//! none of the loader's memory once it runs.
 //!
 //! Interrupts stay off, since compiled code keeps values in the 128 bytes below `rsp`. A program that
 //! turns them on has to give every vector its own stack first, through the interrupt stack table.
@@ -184,12 +184,25 @@ pub struct BareConfig {
     pub own_stack: bool,
 }
 
-/// The size and the alignment of the type of value that the loader passes. The alignment is at most a
-/// page's, which is all that a loader keeps to.
+/// What the loader passes to the program.
 #[derive(Clone, Copy)]
-pub struct Launch {
-    pub size: u64,
-    pub align: u64,
+pub enum Launch {
+    /// A value of a type with this size and this alignment, by its address and its size, in `rdi` and
+    /// `rsi`. The alignment is at most a page's, which is all that a loader keeps to.
+    Copied { size: u64, align: u64 },
+    /// Two words, in `rcx` and `rdx`, where a function finds its first arguments by Microsoft's
+    /// convention for x86-64. UEFI's firmware calls an application so.
+    Words,
+}
+
+impl Launch {
+    /// The block that the start code puts it in. It has at least a word, so that it has an address.
+    fn block(self) -> Contents {
+        match self {
+            Launch::Copied { size, align } => Contents::Zeroed(size.max(8), align.max(8)),
+            Launch::Words => Contents::Zeroed(16, 8),
+        }
+    }
 }
 
 /// The read-only static that the program sees that value in, which no crate defines. A pass takes what
@@ -258,10 +271,10 @@ pub fn object(
     }
     if let Some(launch) = launch {
         let declaration = Declaration::new(launch_symbol(), Name::new("_launch_value"), Vec::new());
-        // At least a word, so that the symbol has an address.
-        let block = Contents::Zeroed(launch.size.max(8), launch.align.max(8));
-        definitions.push(Definition::new(declaration, block));
-        definitions.push(own(REFUSE_LAUNCH, stop_for(WRONG_LAUNCH)));
+        definitions.push(Definition::new(declaration, launch.block()));
+        if let Launch::Copied { .. } = launch {
+            definitions.push(own(REFUSE_LAUNCH, stop_for(WRONG_LAUNCH)));
+        }
     }
     if is_metal {
         definitions.push(own(RESET_FLOATS_NAME, plain(&RESET_FLOATS)));
@@ -442,8 +455,10 @@ fn start(
     asm.refer(Call, own_symbol(INTERRUPTS_OFF));
     clear_zeros(&mut asm, zeros_start, memory_end);
     record_entry(&mut asm, if switches_first { LOADER_STACK } else { Rsp });
-    if let Some(launch) = launch {
-        take_launch(&mut asm, launch.size);
+    match launch {
+        Some(Launch::Copied { size, .. }) => copy_launch(&mut asm, size),
+        Some(Launch::Words) => keep_words(&mut asm),
+        None => {}
     }
 
     // A loader that called has left the stack pointer 8 short of a multiple of 16.
@@ -495,10 +510,19 @@ fn take_own_stack(asm: &mut Assembler)
     asm.emit(Alu(And, Rsp, Imm(-16)));
 }
 
+/// Puts `rcx` and `rdx` in the program's static, after the zeros are cleared. It changes `rax`.
+fn keep_words(asm: &mut Assembler)
+    ensures settles { SettlesWithin asm.old asm.new 64 }
+{
+    asm.refer(LoadAddress(Rax), launch_symbol());
+    asm.emit(Store(Width::Bits64, at(Rax, 0), Rcx));
+    asm.emit(Store(Width::Bits64, at(Rax, 8), Rdx));
+}
+
 /// Copies the value at `rdi` into the program's static if `rsi` is its size, and otherwise ends the
 /// program. The loader's memory may be any that the program claims later, so this comes before `main`,
 /// and after the zeros are cleared, which the static is among. It changes `rax`, `r10`, `rdi` and `rsi`.
-fn take_launch(asm: &mut Assembler, size: u64)
+fn copy_launch(asm: &mut Assembler, size: u64)
     ensures settles { SettlesWithin asm.old asm.new 256 }
 {
     let done = asm.new_label();
