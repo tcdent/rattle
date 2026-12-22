@@ -9,7 +9,7 @@ use crate::names::{Library, Named, logic, name_of, quote_bool, quote_id};
 use crate::stating::{Stated, Written};
 use crate::{Error, Summary};
 use antt::{Level, Term};
-use targets::Cite;
+use targets::{Cite, Terms};
 use types::{FunctionRef, Head, IntTy, Item, ItemKind, Scalar};
 
 /// The least lock limit that `main`'s proof assumes. `main` starts with no lock held, so any number will do.
@@ -22,12 +22,17 @@ pub fn is_main(item: &Item) -> bool {
 }
 
 /// The program's claim is about no particular call or run, so `main`'s `this-call` has only `inputs`.
-pub(crate) fn with_its_call(item: &Item, names: Named, call: Term) -> Named {
+pub(crate) fn with_its_call(
+    platform: &Terms,
+    item: &Item,
+    names: Named,
+    call: Term,
+) -> Named {
     if !is_main(item) {
         return names;
     }
     let ends = Term::project(call, "ends");
-    names.with("this-call", logic("only_inputs").apply(ends))
+    names.with("this-call", cited(platform.call).apply(ends))
 }
 
 /// Nothing calls `main`, so it may only promise things.
@@ -207,9 +212,10 @@ fn may_panic(written: &Written<'_>, summary: &Summary) -> Term {
 }
 
 fn define_io_clauses(written: &Written<'_>, stated: &mut Stated, promised: Term) {
+    let platform = stated.platform;
     let started = || Named::new().with("_", logic("Started"));
     let during = logic("io_during").apply(logic("nil")).apply(Term::Local(1));
-    let always = with_log(written, "always", during);
+    let always = with_log(platform, written, "always", during);
     written.define(
         stated,
         Library::Contracts,
@@ -222,7 +228,7 @@ fn define_io_clauses(written: &Written<'_>, stated: &mut Stated, promised: Term)
     let at_exit = logic("io_at_exit").apply(Term::Local(2));
     let both = logic("Both")
         .apply(promised.apply(Term::Local(1)))
-        .apply(with_log(written, "ensures", at_exit));
+        .apply(with_log(platform, written, "ensures", at_exit));
     let binders = started().with("result", logic("ℕ")).with("_", logic("Log"));
     written.define(
         stated,
@@ -234,14 +240,14 @@ fn define_io_clauses(written: &Written<'_>, stated: &mut Stated, promised: Term)
     );
 }
 
-fn with_log(written: &Written<'_>, keyword: &str, io: Term) -> Term {
+fn with_log(platform: &Terms, written: &Written<'_>, keyword: &str, io: Term) -> Term {
     match named_clause(written.syntax, keyword, "io") {
         Some(text) => Term::let_in(
             "io",
             io,
             Term::let_in(
                 "this-call",
-                logic("seen_by_main").apply(Term::Local(0)),
+                cited(platform.read).apply(Term::Local(0)),
                 written.snippet(text),
             ),
         ),

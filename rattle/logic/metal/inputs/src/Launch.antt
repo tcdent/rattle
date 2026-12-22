@@ -2,6 +2,7 @@
 
 -- A program's launch value: one read-only static, of the type that the program's `main` names.
 
+from Prim.Native.Nat use ℕ
 from RattleDenotation.Context use Context, concrete, has_type
 from RattleDenotation.Expressions use scalar_value
 from RattleGuarantees.Verified use Loader
@@ -80,22 +81,43 @@ lays_out declarations launch value =
       | none ↦ false
     ]
 
+-- A loader that gives a program one read-only static, whose first value is some reading of its input. It
+-- gives each input whose value holds no pointer and can be laid out at the type by MIR's start.
+--
+-- It adds just this static. The statement about an image promises the encoding of the first static that a
+-- loader adds, in `compiler/backend/refinement/metal`, so a second one with data of its own would change it.
+abbrev pub one_static : {Input : Type 0}
+    → Declarations
+    → (launch : Ty) (value_of : Input → Constant) (usable_of : Input → List Range) → Loader Input
+one_static declarations launch value_of usable_of = record {
+  may_give =
+      λ input. holds_no_pointer (value_of input) && lays_out declarations launch (value_of input);
+  statics = λ input. [ launch_static launch (value_of input) ];
+  exports = [ launch_value_id ];
+  usable = usable_of;
+}
+
 -- Metal's loader gives a program one read-only static. Its type is the launch type that the program's
 -- `main` names. Its first value may be any constant that holds no pointer, that MIR's start can lay out
 -- at that type, and that keeps the type's invariant. The program's claim is stated for each such value.
 -- The memory that the program may claim is what the launch type says of that value.
 --
 -- `Keeps` is that invariant, and `usable_of` says which memory. Both are read from the type.
---
--- It adds just this static. The statement about an image promises the encoding of the first static that a
--- loader adds, in `compiler/backend/refinement/metal`, so a second one with data of its own would change it.
 abbrev pub typed_loader :
     Declarations
     → (launch : Ty) (Keeps : Constant → Type 0) (usable_of : Constant → List Range)
     → Loader ((value : Constant) × Keeps value)
-typed_loader declarations launch Keeps usable_of = record {
-  may_give = λ input. holds_no_pointer input.0 && lays_out declarations launch input.0;
-  statics = λ input. [ launch_static launch input.0 ];
-  exports = [ launch_value_id ];
-  usable = λ input. usable_of input.0;
-}
+typed_loader declarations launch _ usable_of =
+    one_static declarations launch (λ input. input.0) λ input. usable_of input.0
+
+abbrev pub words_type : Ty
+words_type = Ty.array Ty.usize 2
+
+abbrev pub words_value : ℕ × ℕ → Constant
+words_value words = aggregate_constant words_type 0 (
+    next_constant (scalar_constant Ty.usize words.0)
+      (next_constant (scalar_constant Ty.usize words.1) no_constants))
+
+-- For a program that is entered with two words, of which nothing is known but that each fits a `usize`.
+abbrev pub entry_words : Declarations → Loader (ℕ × ℕ)
+entry_words declarations = one_static declarations words_type words_value λ _. []
