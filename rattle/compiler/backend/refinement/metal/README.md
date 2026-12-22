@@ -23,8 +23,8 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 
 ## What is assumed
 
-- **The model of x86-64 is right.** That takes the conditions of its `CLAIM.md`: it is tested and not proved, and it covers Intel's processors from Haswell and AMD's from Zen, bare or in a virtual machine. It doesn't cover an emulator.
-- **The processor is x86-64-v3 with an x2APIC**, which is the only interrupt controller. A machine without one isn't covered.
+- **The model of x86-64 is right.** That takes the conditions of its `CLAIM.md`: it is tested and not proved, and it covers Intel's processors from Haswell and AMD's from Zen, bare or in a virtual machine. It doesn't cover an emulator. It follows FRED, the newer way to deliver interrupts, on Intel's processors only. So FRED has to be off on AMD's when the image begins. No processor is ruled out for having it.
+- **The processor is x86-64-v3 with an x2APIC**, which is the only interrupt controller. A machine without one isn't covered. CPUID has to say so too: it reports XSAVE, and lists the state of x87, SSE and AVX. That is no further limit on hardware, since x86-64-v3 has AVX and so XSAVE. A virtual machine that hides them from its guest isn't one.
 - **No device writes memory or sends an interrupt,** which is what the model calls a closed machine. A port may give any value.
 - **Every device answers a port access,** as [the table of calls](../../../../logic/metal/README.md) says. In the model, a system with one that never answers has no fair run.
 - **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0, with no breakpoint, single step or other setting that makes an instruction trap or fault; the image lies below 2^47; every table that the loader's tables lead to is in ordinary memory; and nothing can interrupt the processor before its first instruction.
