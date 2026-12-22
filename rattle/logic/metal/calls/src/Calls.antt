@@ -7,7 +7,7 @@
 -- A row takes at most six operands, since a backend passes no more. `../host/tests` holds each call to
 -- that.
 
-from Prim.Native.Nat use Ordering, ℕ
+from Prim.Native.Nat use Ordering, ℕ, ◌%◌
 from Prim.Native.String use String, compare
 from RattleDenotation.Platform use Buffer, Exchange, Footprint, SystemCall
 from RattleIntegers.Integer use negsuc, pos, ℤ
@@ -15,7 +15,7 @@ from RattleLanguage.Syntax use u32, u8
 from RattleLanguage.Value use Value, int, no_provenance, ptr
 from native.Bool use eqb, leb, ltb
 from native.List use get_or, length
-from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl
@@ -64,6 +64,45 @@ port_out8 = record {
   allows = λ _ call. is_below 1 call.result;
   can_answer = λ _ _. (pos 0, refl, refl);
 }
+
+-- Of 2 or 4 bytes at once. A port that isn't a multiple of that is refused: the processor may make several
+-- accesses of one there, in any order, and a trace would then show other calls than the program made.
+abbrev pub is_aligned_port : (size port : ℕ) → Bool
+is_aligned_port size port = is_port port && eqb (port % size) 0
+
+abbrev pub wide_read_operands : (size : ℕ) → List Value → Option Footprint
+wide_read_operands size [ int u32 (pos port) ] =
+    cond (is_aligned_port size port)
+      (some (record { arguments = [ port ]; sent = []; filled = [] })) none
+wide_read_operands _ _ = none
+
+-- The value is passed in 32 bits, and has to fit the access.
+abbrev pub wide_write_operands : (size limit : ℕ) → List Value → Option Footprint
+wide_write_operands size limit [ int u32 (pos port), int u32 (pos value) ] =
+    cond (is_aligned_port size port && ltb value limit)
+      (some (record { arguments = [ port, value ]; sent = []; filled = [] })) none
+wide_write_operands _ _ _ = none
+
+-- `in` and `out` at those widths. They answer as the ones of a byte do.
+abbrev pub port_in16 : SystemCall
+port_in16 = record port_in8 {
+  footprint = λ _ _. wide_read_operands 2;
+  allows = λ _ call. is_below 0x1_0000 call.result;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub port_in32 : SystemCall
+port_in32 = record port_in8 {
+  footprint = λ _ _. wide_read_operands 4;
+  allows = λ _ call. is_below 0x1_0000_0000 call.result;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub port_out16 : SystemCall
+port_out16 = record port_out8 { footprint = λ _ _. wide_write_operands 2 0x1_0000 }
+
+abbrev pub port_out32 : SystemCall
+port_out32 = record port_out8 { footprint = λ _ _. wide_write_operands 4 0x1_0000_0000 }
 
 abbrev pub no_operands : List Value → Option Footprint
 no_operands [] = some (record { arguments = []; sent = []; filled = [] })
@@ -147,6 +186,10 @@ abbrev pub rows : List (String × SystemCall)
 rows = [
   ("port_in8", port_in8),
   ("port_out8", port_out8),
+  ("port_in16", port_in16),
+  ("port_in32", port_in32),
+  ("port_out16", port_out16),
+  ("port_out32", port_out32),
   ("read_tsc", read_tsc),
   ("halt", halt),
   ("report", report),
@@ -174,5 +217,9 @@ abbrev pub returns : (name : String) (arguments : List ℕ) → Bool
 returns name _ =
     same_name "port_in8" name
     || same_name "port_out8" name
+    || same_name "port_in16" name
+    || same_name "port_in32" name
+    || same_name "port_out16" name
+    || same_name "port_out32" name
     || same_name "read_tsc" name
     || same_name "stop_others" name
