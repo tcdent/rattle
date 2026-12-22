@@ -35,6 +35,7 @@ The image is position independent, and fills in its own pointers.
 | 8 | `RATTLEFL` |
 | 16 | The size of the file, as a `u64` |
 | 24 | The size of the image in memory, as a `u64` |
+| 32 | Where [the block](#why-it-ended) is that says why the program ended, from the load address, as a `u64` |
 
 `--table-space` is part of that memory, and is 64 KiB by default. All of it counts, where Linux gives a page only once it is used.
 
@@ -42,7 +43,21 @@ The image is position independent, and fills in its own pointers.
 
 It turns interrupts off, clears the memory after the file, keeps the loader's registers for the routine `entry_register`, turns on SSE and AVX, fills in the pointers in statics, and calls `main`. The processor needs AVX2, as every Rattle program does, and nothing checks for it.
 
-When `main` returns, the processor halts. A panic and a stack overflow do the same. Neither says why, since what a panic shows and where is the program's business.
+When `main` returns, the processor halts. A panic and a stack overflow do the same. Neither shows anything, since what a panic shows and where is the program's business. They leave [why](#why-it-ended) in memory.
+
+## Why it ended
+
+A debugger can read why a halted program stopped. The first page says where the block is that has it:
+
+| Offset | In the block |
+|---|---|
+| 0 | The length of a panic's message, as a `u64` |
+| 8 | The message, in 1,024 bytes, which is the most that `core` sends |
+| 1,032 | As a `u32`: 1 for a panic, 2 if the program ran out of something, such as stack, and otherwise 0 |
+
+`rax` holds a 1 or a 2 then too. If `main` returned or the program halted itself, the block has a 0, and `rax` may hold anything.
+
+The block lies in the memory after the file, which the start code clears. So an image that starts again loses it, and nothing here says that memory survives a reset. The runtime writes it, which no theorem covers.
 
 ## The stack
 
@@ -68,6 +83,7 @@ Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that a
 
 - **Firmware can count on `--foreign-stack` bytes,** `foreign_stack` in a rule. It runs on the program's stack and checks no limit, so the link keeps that much room below the limit that compiled code checks. The room comes out of `--stack-size`. There is no default: the link refuses a program that has such an import and names no size. UEFI promises an application 128 KiB, which is a fair measure of what its functions may use.
 - **The routine `call_win64` does the same for up to five words,** and is older. It has no place for a float, a struct or a sixth argument, and nothing asks for a `--foreign-stack` on its account, so leave the callee room.
+- **[Why it ended](#why-it-ended) is found in the same way.** The first page is a PE header there, and its bytes 8 to 39 hold what they do in a flat image, in a part that no loader reads. Firmware picks the load address, so a debugger has to ask it for that.
 - **`main` can't return to firmware.** The processor halts if it does.
 - **The routine `jump` leaves for other code,** such as a kernel that the program has put in memory, with a new stack and one argument.
 - **The file's one section is writable and executable,** and firmware that forbids that won't load it. It has been run only on OVMF, in [`tests/bare/firmware`](../tests/bare/firmware).
@@ -119,8 +135,8 @@ A program can also use `core`, and crates that need no more. There are no pages 
 
 ## What is missing
 
-- A theorem about the image. The verdict stops at MIR, as it does for a program that calls C, and the start code, the routines and the two link steps are trusted.
+- A theorem about the image. The verdict stops at MIR, as it does for a program that calls C, and the start code, the routines, the code that keeps why a program ended, and the two link steps are trusted.
 - Interrupt handlers, control registers and model-specific registers.
 - A way to return to firmware, and an ELF file.
-- A way for a program to show a panic's message. `core` gives it to the call `report`, which shows nothing here.
+- A way for a program to show a panic's message. `core` gives it to the call `report`, which only keeps it for a debugger here.
 - Formatting. `fmt` and `derive(Debug)` are in `std`.

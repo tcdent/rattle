@@ -18,5 +18,5 @@ check() {
 
 check hello 2783
 check kernel 2786
-check panics 2779
-check overflows 2779
+check panics 2780
+check overflows 2780
