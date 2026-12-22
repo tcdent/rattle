@@ -1,23 +1,25 @@
 # Programs with nothing under them
 
-`rattle link --bare` writes a flat image for x86-64 that runs with no operating system, such as a kernel. What such a program assumes of the machine, it imports as [routines](#routines), each with a contract. Its verdict is conditional, like that of a program that calls C: it is about the program's MIR, and it lists each contract as an axiom. No theorem covers the image, its start code or the routines.
+A program for the target `x86_64-metal` runs on the processor itself, with no operating system, such as a kernel. The link writes it as a flat image. What such a program assumes of the machine, it imports as [routines](#routines), each with a contract. Its verdict is conditional, like that of a program that calls C: it is about the program's MIR, and it lists each contract as an axiom. No theorem covers the image, its start code or the routines.
 
 ```starlark
-rattle_binary(name = "kernel", bare = True, axioms = ["bare"], own_stack = True, stack_size = 1 << 20, deps = ["@rattle//library/bare"])
+rattle_binary(name = "kernel", target = "x86_64-metal", axioms = ["bare"], own_stack = True, stack_size = 1 << 20, deps = ["@rattle//library/bare"])
 ```
 
 ```rattle
+#![targets("x86_64-metal")]
+
 fn main() -> u8 {
     bare::port_out8(0x3f8, b'!');
     bare::halt()
 }
 ```
 
-Building it prints the axioms, and writes them to `kernel.verdict.axioms` beside the image. So the target has two files, and a rule that wants the image has to pick it. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --bare --axiom bare`, or `rattle build --unproved --bare`, or `rattle link --unproved --bare` over the crates' objects. `build --bare` takes no `-O3` yet. [`tests/bare`](../tests/bare) boots three such programs under QEMU.
+Each crate of the program has to list the target in `#![targets(..)]`, down to `core`. One that also runs on Linux lists both.
 
-With `pe = True` too, or `--pe` by hand, the same program is [a PE32+ image](#a-pe-image).
+Building it prints the axioms, and writes them to `kernel.verdict.axioms` beside the image. So the target has two files, and a rule that wants the image has to pick it. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --target x86_64-metal --axiom bare`, or `rattle build --unproved --target x86_64-metal`, or `rattle link --unproved --target x86_64-metal` over the crates' objects. `build` takes no `-O3` for this target yet. [`tests/bare`](../tests/bare) boots such programs under QEMU.
 
-A crate that is written for such a machine says so, with `#![targets("x86_64-metal")]` in its root, or with both targets if it also runs on Linux. A program of such crates is built with `target = "x86_64-metal"` in its rule, or `--target x86_64-metal` by hand, in place of `bare = True` and `--bare`. Each of its crates then has to list that target, down to `core`. The image is the same either way, but the verdict isn't: with the target, it is stated of a machine with nothing under the program, and not of Linux.
+With `format = "pe"`, or `--format pe` by hand, the same program is [a PE32+ image](#a-pe-image).
 
 ## What the loader does
 
@@ -69,7 +71,7 @@ Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that a
 
 ## A PE image
 
-`--pe` writes the same contents as a PE32+ image. Its loader may put it anywhere, and calls it by Microsoft's convention for x86-64, so its first two arguments are in `rcx` and `rdx`, which `entry_register` gives. The program runs on its caller's stack, and takes the `--stack-size` bytes below. With `--own-stack`, the program and what it calls run on the image's block instead.
+`--format pe` writes the same contents as a PE32+ image. Its loader may put it anywhere, and calls it by Microsoft's convention for x86-64, so its first two arguments are in `rcx` and `rdx`, which `entry_register` gives. The program runs on its caller's stack, and takes the `--stack-size` bytes below. With `--own-stack`, the program and what it calls run on the image's block instead.
 
 - **An `extern "win64"` block declares functions that follow that convention.** Each is called by its address, which is its first parameter, a `usize`, and then come the function's own. The link writes [an adapter](../compiler/backend/abi/ffi/README.md#microsofts-convention) for each, as it does for an `extern "C"` block. The callee may turn interrupts on while it runs, and they are off again when the call returns.
 
@@ -101,7 +103,6 @@ A routine is machine code in [the runtime](../compiler/backend/runtime/src/bare.
 | `entry_register` | `fn(index: usize) -> usize` | What the loader left in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` or `rsp`, for 0 to 6 |
 | `identity` | `fn(first: usize, second: usize) -> (usize, usize)` | Returns its arguments, in `rax` and `rdx` |
 | `copy_from` | `fn(address: usize, into: *mut u8, count: usize)` | Copies bytes from an address |
-| `scratch` | `fn(size: usize) -> *mut u8` | The image's own block of `--scratch-space` zeroed bytes, the same each time. It halts if `size` is more |
 | `call_win64` | `fn(function: usize, ..) -> usize` | Calls an address with up to five words, by Microsoft's convention |
 | `jump` | `fn(entry: usize, stack: usize, argument: usize, size: usize) -> !` | Leaves for other code, with a new `rsp`, and with `argument` in `rdi` and `size` in `rsi` |
 

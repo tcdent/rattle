@@ -29,5 +29,5 @@ check "$1" metal 14 "" 3
 # In two registers it has no size to be wrong.
 check "$1" metal 12 "launch value!..." 0 words
 check "$1" bare 13 "launch value!!dr" 0 words
-# The start code of `--bare` sets none of this, which shows that the last three are real tests.
+# The other start code sets none of this, which shows that the last three are real tests.
 check "$1" bare 13 "launch value!!dr" 0

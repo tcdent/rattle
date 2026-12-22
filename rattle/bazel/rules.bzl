@@ -24,7 +24,7 @@ load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "fore
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
 load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
-load(":targets.bzl", "TARGET_ATTRIBUTES")
+load(":targets.bzl", "TARGET_ATTRIBUTES", "UNCOVERED_TARGETS")
 
 CrateInfo = provider(
     doc = "A compiled crate.",
@@ -156,8 +156,7 @@ def _runtime_options(ctx):
 
 def _link(ctx, step, extension, objects, images = []):
     arguments = ctx.actions.args().add_all(images, before_each = "--image").add_all(objects)
-    if getattr(ctx.attr, "bare", False):
-        arguments.add_all(_bare_options(ctx))
+    arguments.add_all(_image_options(ctx))
     arguments.add_all(_runtime_options(ctx))
     return _run_step(ctx, step, extension, arguments, depset(images, transitive = [objects]))
 
@@ -247,7 +246,7 @@ def _binary_impl(ctx):
         if ctx.attr.axioms and not is_io_harness(ctx):
             listed.append(ctx.actions.declare_file(ctx.label.name + ".verdict.axioms"))
         executable = _verdict(ctx, _level_options(ctx) + _runtime_options(ctx), _hints(ctx, crate), listed)
-    elif ctx.attr.o3 and not ctx.attr.bare:
+    elif ctx.attr.o3 and ctx.attr.target not in UNCOVERED_TARGETS:
         executable = _build_whole(ctx, crate)
     else:
         executable = _link(ctx, "link", "unproved", _unproved_objects(ctx, crate))
@@ -277,10 +276,9 @@ def _hosted_binary_impl(ctx):
     executable = _link(ctx, "link", "unproved", _unproved_objects(ctx, crate), [ctx.executable.image])
     return [crate, DefaultInfo(executable = _publish(ctx, executable))]
 
-_BARE_OPTION = {False: "--bare", True: "--pe"}
-
-def _bare_options(ctx):
-    return [_BARE_OPTION[ctx.attr.pe]] + (["--own-stack"] if ctx.attr.own_stack else [])
+def _image_options(ctx):
+    format = getattr(ctx.attr, "format", "")
+    return (["--format", format] if format else []) + (["--own-stack"] if getattr(ctx.attr, "own_stack", False) else [])
 
 def _check_axioms(ctx):
     """Foreign code can run with no import, as a constructor does."""
@@ -292,11 +290,11 @@ def _check_axioms(ctx):
 def _conditional_binary_impl(ctx):
     _check_axioms(ctx)
     crate, proof, image = ctx.attr.crate[CrateInfo], ctx.attr.crate[ProofInfo], ctx.executable.image
-    if (image != None) == ctx.attr.bare:
-        fail("a conditional verdict is for an `image` or for a `bare` program")
+    if (image != None) == (ctx.attr.target in UNCOVERED_TARGETS):
+        fail("a conditional verdict is for an `image`, or for a target with nothing under the program")
 
     # A program with nothing under it has the runtime's routines in place of an image.
-    foreign = ["--image", image.path] if image else _bare_options(ctx)
+    foreign = ["--image", image.path] if image else _image_options(ctx)
     options = foreign + _level_options(ctx) + _runtime_options(ctx)
 
     listed = ctx.actions.declare_file(ctx.label.name + ".verdict.axioms")
@@ -351,20 +349,20 @@ _ATTRIBUTES = _STEP_ATTRIBUTES | _FUEL | FOREIGN_ATTRIBUTES | PROOF_ATTRIBUTES |
 _RUNTIME_CONFIG = {
     "foreign_stack": attr.string(doc = "How much stack foreign code can count on."),
     "stack_size": attr.string(doc = "The stack size to use when `ulimit -s` is too large."),
-    "scratch_space": attr.string(doc = "With `bare`, how much zeroed memory the routine `scratch` hands out."),
     "table_space": attr.string(doc = "Room for the tables that generic code builds."),
 }
 
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
-_BARE = {
-    "bare": attr.bool(doc = "Whether it is a flat image for x86-64 with nothing under it, which no theorem covers."),
-    "pe": attr.bool(doc = "Whether such a program is a PE32+ image."),
-    "own_stack": attr.bool(doc = "Whether such a program's stack is a block of its own memory, of `stack_size` bytes."),
+
+# For a program with nothing under it.
+_IMAGE = {
+    "format": attr.string(doc = "The image's format, if not flat.", values = ["", "flat", "pe"]),
+    "own_stack": attr.bool(doc = "Whether the stack is a block of the image's own memory, of `stack_size` bytes."),
 }
 
 _binary = rule(
     implementation = _binary_impl,
-    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | _BARE,
+    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | _IMAGE,
     executable = True,
 )
 _crate_test = rule(
@@ -388,7 +386,7 @@ _hosted_binary = rule(
 )
 _conditional_binary = rule(
     implementation = _conditional_binary_impl,
-    attrs = _LINK_ATTRIBUTES | _FALLBACK | _RUNTIME_CONFIG | PROOF_ATTRIBUTES | _BARE | {"image": attr.label(executable = True, cfg = "target")},
+    attrs = _LINK_ATTRIBUTES | _FALLBACK | _RUNTIME_CONFIG | PROOF_ATTRIBUTES | _IMAGE | {"image": attr.label(executable = True, cfg = "target")},
     executable = True,
 )
 
@@ -461,10 +459,9 @@ def _with_shims(name, cc_deps, rust_deps, attributes):
     compile_shims(shims, name + ".shims", cc_deps, rust_deps)
     return attributes | {"shims": shims}
 
-def _sizes(stack_size, table_space, foreign_stack, scratch_space = 0):
+def _sizes(stack_size, table_space, foreign_stack):
     return {
         "foreign_stack": str(foreign_stack) if foreign_stack else None,
-        "scratch_space": str(scratch_space) if scratch_space else None,
         "stack_size": str(stack_size) if stack_size else None,
         "table_space": str(table_space) if table_space else None,
     }
@@ -482,7 +479,7 @@ def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core 
     _add_dev(name, attributes)
     _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
 
-def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, scratch_space = 0, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], **kwargs):
     """A crate with a `main`, linked into a Linux executable.
 
     The sizes are in bytes, and 0 means the compiler's default.
@@ -491,33 +488,29 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     modules, as `app::ffi::*`, whose foreign contracts that may assume, and NAME.verdict.axioms lists each one.
     Any program's `axioms` may also have the logic's, like `Prim.Axiom.lem`, which that file lists too.
 
-    With `target = "x86_64-metal"` it is instead a flat image for x86-64 with nothing under it (docs/BARE.md), whose
-    crates each list that target, and with `pe = True` too, a PE32+ image. `bare = True`
-    makes the same image of crates that list only Linux. Its `stack_size` is what it takes below its loader's stack pointer, and
-    `scratch_space` is what the routine `scratch` hands out. With `own_stack = True` the stack is a block of the image's
-    own memory instead. A program with an
-    `extern "win64"` import names the `foreign_stack` that its callee can count on, which comes out of `stack_size`. Its imports are routines
-    of the runtime, so it has no `cc_deps`, and its verdict is conditional on the `axioms` for those.
+    With `target = "x86_64-metal"` it is instead an image for x86-64 with nothing under it (docs/BARE.md), whose
+    crates each list that target. It is a flat one, or with `format = "pe"` a PE32+ image. Its `stack_size` is what it
+    takes below its loader's stack pointer, or with `own_stack = True` the size of a block of the image's own memory.
+    A program with an `extern "win64"` import names the `foreign_stack` that its callee can count on, which comes out
+    of `stack_size`. Its imports are routines of the runtime, so it has no `cc_deps`, and its verdict is conditional on
+    the `axioms` for those.
     """
     _export_files(name)
     of_logic, foreign = [it for it in axioms if "." in it], [it for it in axioms if "." not in it]
     attributes = _defaults(_root("src/main", kwargs), deps, True) | kwargs | {"axioms": of_logic}
-    bare = {key: attributes.pop(key) for key in _BARE if key in attributes}
-    if attributes.get("target", "") == "x86_64-metal":
-        bare["bare"] = True
-    if bare.get("pe", False) and not bare.get("bare", False):
-        fail("%s is for `pe`, so it needs `target = \"x86_64-metal\"` or `bare = True`" % name)
-    if bare and (cc_deps != None or rust_deps != None):
-        fail("%s is `bare`, so it has no `cc_deps` or `rust_deps`" % name)
-    if scratch_space and not bare:
-        fail("%s isn't `bare`, so it has no use for `scratch_space`" % name)
+    image_options = {key: attributes.pop(key) for key in _IMAGE if key in attributes}
+    is_uncovered = attributes.get("target", "") in UNCOVERED_TARGETS
+    if image_options and not is_uncovered:
+        fail("%s has a system under it, so it has no use for `format` or `own_stack`" % name)
+    if is_uncovered and (cc_deps != None or rust_deps != None):
+        fail("%s has nothing under it, so it has no `cc_deps` or `rust_deps`" % name)
     _add_dev(name, attributes)
-    config = _sizes(stack_size, table_space, foreign_stack, scratch_space)
-    is_conditional = bare.get("bare", False) and attributes.get("proved", True)
+    config = _sizes(stack_size, table_space, foreign_stack)
+    is_conditional = is_uncovered and attributes.get("proved", True)
     if cc_deps == None and rust_deps == None and not is_conditional:
-        if (foreign_stack and not bare) or foreign:
+        if (foreign_stack and not is_uncovered) or foreign:
             fail("%s calls no foreign code, so it has no use for `foreign_stack` or foreign `axioms`" % name)
-        _binary(name = name, **(_with_tests(name, test_deps, unproved_tests, attributes) | config | bare))
+        _binary(name = name, **(_with_tests(name, test_deps, unproved_tests, attributes) | config | image_options))
         return
 
     if not is_conditional and attributes.get("proved", True) != bool(foreign):
@@ -535,7 +528,7 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     _library(name = crate, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
     proving = _among(attributes, ["large", "logic", "proof_megabytes"])
     if is_conditional:
-        _conditional_binary(name = name, axioms = axioms, crate = crate, fallback = fallback, profile = profile, **(common | level | config | proving | bare))
+        _conditional_binary(name = name, axioms = axioms, crate = crate, fallback = fallback, profile = profile, **(common | level | config | proving | image_options))
         return
 
     # A verdict does its own optimizing.
