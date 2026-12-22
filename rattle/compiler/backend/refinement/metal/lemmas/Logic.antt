@@ -60,9 +60,10 @@ abbrev pub operand : {size : Size} → Source size → RegMemImm size
 operand (Source.constant value) = RegMemImm.imm value
 operand (Source.register it) = RegMemImm.reg (Reg.low it)
 
-abbrev pub value_in : {size : Size} → Regs → Source size → Bits (bits size)
+-- What it is, with these general registers.
+abbrev pub value_in : {size : Size} → Table.Table Gpr (Bits 64) → Source size → Bits (bits size)
 value_in _ (Source.constant value) = value
-value_in {size} regs (Source.register it) = Bits.zext (bits size) (Table.get regs.gpr it)
+value_in {size} gpr (Source.register it) = Bits.zext (bits size) (Table.get gpr it)
 
 -- A write of 32 bits clears the upper half.
 abbrev pub wide : Bool → Size
@@ -73,6 +74,12 @@ abbrev pub logic : Logical → (size : Size) → Gpr → Source size → Instr
 logic op size target source = Instr.arithmetic (
     Arithmetic.alu (operation op) size
       (Ndd.inPlace (RmwOperands.reg (Reg.low target) (operand source))) FlagEffect.set)
+
+abbrev pub result_of :
+    Table.Table Gpr (Bits 64) → Logical → (size : Size) → Gpr → Source size → Bits (bits size)
+result_of gpr op size target source =
+    Changes.AluOp-apply
+      (Bits.zext (bits size) (Table.get gpr target)) (value_in gpr source) (operation op)
 
 mod _ {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} {Then : End}
     {saved : Regs} {seen : Contents} {told : Story} (context : Sem.Env) (regs : Regs)
@@ -105,19 +112,14 @@ mod _ {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} 
     user.flags = record (Changes.resultFlags result regs.flags) { cf = false; of = false };
   }
 
-  abbrev result_of : Logical → (size : Size) → Gpr → Source size → Bits (bits size)
-  result_of op size target source =
-      Changes.AluOp-apply (Bits.zext (bits size) (Table.get regs.gpr target)) (value_in regs source)
-        (operation op)
-
   unfolds : (op : Logical) (is_wide : Bool) (target : Gpr) (source : Source (wide is_wide))
       → Whole (logic op (wide is_wide) target source)
         ≡ Prog.bind
             (Registers.undefine ChipResult.logic
-              [ result_of op (wide is_wide) target source ]
+              [ result_of regs.gpr op (wide is_wide) target source ]
               [ Flag.af ]
               context
-              (after_logic (wide is_wide) target (result_of op (wide is_wide) target source)))
+              (after_logic (wide is_wide) target (result_of regs.gpr op (wide is_wide) target source)))
             λ clobbered.
               Prog.bind
                 (singleStep
@@ -153,7 +155,7 @@ mod _ {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} 
                 (record regs {
                   user.gpr =
                       Table.set regs.gpr target
-                        (Bits.zext 64 (result_of op (wide is_wide) target source));
+                        (Bits.zext 64 (result_of regs.gpr op (wide is_wide) target source));
                 })
                 flags)))
       → AsksThis (Whole (logic op (wide is_wide) target source))

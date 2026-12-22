@@ -1,0 +1,493 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One instruction of the start code in a row, before compiled code's rules hold: from its bytes, and
+-- from what it asks once it is fetched, to the instructions after it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Controls use
+    IsUsualCr0, IsUsualCr4, from_control, reads_control, shows_cr0, shows_cr4, to_control, to_cr0,
+    to_cr4, with_cr0, with_vector_bits
+from Rattle.metal_image.specs.Lemmas.DefaultFloats use awaits_none
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode
+from Rattle.metal_image.specs.Lemmas.Kept use
+    Keeps, keeps_after, keeps_fetched, keeps_fixed, keeps_flags
+from Rattle.metal_image.specs.Lemmas.Logic use
+    Logical, Source, logic, logic_asks, result_of, value_in, wide
+from Rattle.metal_image.specs.Lemmas.LookedUp use LooksUpAlike
+from Rattle.metal_image.specs.Lemmas.Moves use moves, moves_so
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.Special use cycle_to
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_of_tree
+from Rattle.metal_image.specs.Lemmas.Story use End, Goal, Goes, Story
+from Rattle.metal_image.specs.Lemmas.Supervisor use
+    IsSupervisorState-after_fetch, IsSupervisorState-inUserMode
+from Rattle.metal_image.specs.Lemmas.VectorState use
+    low_word, with_vector_state, xgetbv, xgetbv_asks, xsetbv, xsetbv_asks
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.User use fixed_part, with_flags
+from RattleX86Instructions.Cycle use after_fetch
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, subsetOf, toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Cycle use singleStep
+from X86.Init use Bool, List, false, true, ◌#◌, ◌+++◌, ◌≡◌
+from X86.Insn.Instr use run
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Msr.XsaveOffsets use CpuModel-reportedComponents, CpuModel-userComponents
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>◌
+from X86.State.Control use
+    Cr0-ofBits, Cr0-toBits, Cr4-toBits, Flags, SystemFlags, Xcr0-consistent, Xcr0-toBits
+from X86.State.Mode use Regs-awaitsEndbranch, Regs-paging
+from X86.State.Regs use Gpr, Regs, SystemRegs, eqGpr
+from X86.Std.Fin use Fin
+from X86.Std.List use length
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use ControlReg
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌
+
+-- ## Between two of them
+
+abbrev pub Registers : Type 0
+Registers = Table.Table Gpr (Bits 64)
+
+-- The processor is at `pc`, with these system registers and these general ones. The rest is as in
+-- `first`, but for the arithmetic flags, which may be anything.
+pub record IsThere (first : Regs) (system : SystemRegs) (gpr : Registers) (pc : ℕ) (now : Regs)
+    : Type 0 where
+  pub is_supervisor : IsSupervisorState now
+  pub is_at : toNat now.rip ≡ pc
+  pub same_system : now.system ≡ system
+  pub same_gpr : now.gpr ≡ gpr
+  pub same_code : now.cs ≡ first.cs
+  pub same_flags : now.systemFlags ≡ record first.systemFlags { rf = false }
+  pub same_hidden : now.hidden ≡ first.hidden
+  pub same_direction : now.flags.df ≡ first.flags.df
+  pub same_floats : now.mxcsr ≡ first.mxcsr
+
+-- An instruction that writes only general registers, and flags.
+abbrev pub wrote : Regs → (next : Bits 64) → Registers → Flags → Regs
+wrote now next gpr flags = with_flags (record (after_fetch now next) { user.gpr = gpr }) flags
+
+pub goes_there : {first now : Regs} {system : SystemRegs} {gpr : Registers} {pc : ℕ}
+    → IsThere first system gpr pc now
+    → (next : Bits 64) {to : ℕ} → toNat next ≡ to
+    → (after : Registers) (flags : Flags) → flags.df ≡ now.flags.df
+    → Keeps now (wrote now next after flags)
+      × IsThere first system after to (wrote now next after flags)
+unfolding fixed_part
+goes_there {first} {now} there next ends after flags same_direction =
+    let fetched = keeps_fetched next there.is_supervisor in
+    let kept : Keeps now (wrote now next after flags) = keeps_after fetched (
+      keeps_flags {regs = record (after_fetch now next) { user.gpr = after }} flags
+        (keeps_fixed fetched.is_supervisor refl)) in
+    (
+      kept,
+      record {
+        is_supervisor = kept.is_supervisor;
+        is_at = ends;
+        same_system = there.same_system;
+        same_gpr = refl;
+        same_code = there.same_code;
+        same_flags = ap (λ (it : SystemFlags). record it { rf = false }) there.same_flags;
+        -- No interrupt was held back, as after any instruction that ends.
+        same_hidden =
+            (λ i. record now.hidden {
+              interruptShadow = sym there.is_supervisor.no_interrupt_shadow i;
+            })
+            ∙ there.same_hidden;
+        same_direction = same_direction ∙ there.same_direction;
+        same_floats = there.same_floats;
+      },
+    )
+
+-- A word in `rdx` and `rax`, as two halves.
+abbrev pub halves_in : Registers → Bits 64 → Registers
+halves_in gpr word =
+    Table.set (Table.set gpr Gpr.rax (Bits.zext 64 (Bits.slice word 0 32))) Gpr.rdx
+      (Bits.zext 64 (Bits.slice word 32 32))
+
+-- ## Other system registers
+
+abbrev pub with_system : Regs → SystemRegs → Regs
+with_system regs system = record regs { system = system }
+
+-- From these system registers to those, the processor stays fit for the start code, and looks
+-- addresses up as before.
+pub record Switches (old new : SystemRegs) : Type 0 where
+  pub stays_fit :
+      (at : Regs) → at.system ≡ old → IsSupervisorState at → IsSupervisorState (with_system at new)
+  pub looks_alike : (at : Regs)
+      → at.system ≡ old
+      → LooksUpAlike (Regs-paging (with_system at new)) (Regs-paging at)
+  pub same_virt : new.virt ≡ old.virt
+  pub same_clock : new.tscAdjust ≡ old.tscAdjust
+
+-- An instruction that writes system registers, and may leave any arithmetic flags.
+abbrev pub switched : Regs → (next : Bits 64) → SystemRegs → Flags → Regs
+switched now next system flags = with_flags (with_system (after_fetch now next) system) flags
+
+pub switches_there : {first now : Regs} {old new : SystemRegs} {gpr : Registers} {pc : ℕ}
+    → IsThere first old gpr pc now
+    → Switches old new
+    → (next : Bits 64) {to : ℕ} → toNat next ≡ to
+    → (flags : Flags) → flags.df ≡ now.flags.df
+    → Keeps now (switched now next new flags)
+      × IsThere first new gpr to (switched now next new flags)
+switches_there {first} {now} {old} {new} there switches next ends flags same_direction =
+    let fetched = keeps_fetched next there.is_supervisor in
+    let changed : Keeps (after_fetch now next) (with_system (after_fetch now next) new) = record {
+      is_supervisor =
+          switches.stays_fit (after_fetch now next) there.same_system fetched.is_supervisor;
+      same_paging = switches.looks_alike (after_fetch now next) there.same_system;
+      same_virt = switches.same_virt ∙ ap (λ it. it.virt) (sym there.same_system);
+      same_flag = refl;
+      same_clock = switches.same_clock ∙ ap (λ it. it.tscAdjust) (sym there.same_system);
+    } in
+    let kept = keeps_after fetched (keeps_flags flags changed) in
+    let moved = (goes_there there next ends now.gpr flags same_direction).1 in
+    (kept,
+      record {
+        is_supervisor = kept.is_supervisor;
+        is_at = ends;
+        same_system = refl;
+        same_gpr = there.same_gpr;
+        same_code = moved.same_code;
+        same_flags = moved.same_flags;
+        same_hidden = moved.same_hidden;
+        same_direction = moved.same_direction;
+        same_floats = moved.same_floats;
+      })
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0)
+    (is_low : (place : PAddr) → Code place → place + 1 < 2 ^ 47) where
+  abbrev RowTo : Goal → Regs → Contents → Story → Type 1
+  RowTo = Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+
+  -- `Ended` says how the instruction may have left the registers and memory.
+  pub then_early :
+      {Aim : Goal} {told : Story} {regs : Regs} {seen : Contents} {instr : Instr}
+      {bytes : List Byte} (Ended : Regs → Contents → Type 0)
+      → IsSupervisorState regs
+      → Decodes (cfg.cpu boot) bytes instr
+      → IsCode Code seen (toNat regs.rip) bytes
+      → ((next : Bits 64)
+          → toNat next ≡ toNat regs.rip + length bytes
+          → Asks cfg.profile regs Code Own Data (Goes told Ended) regs seen told (
+              Prog.bind
+                ((do run instr; singleStep instr regs)
+                  (record { cpu = cfg.cpu boot; start = regs })
+                  (after_fetch regs next))
+                λ result. Prog.ret result.1))
+      → ((last : Regs) (final : Contents)
+          → Ended last final
+          → Keeps regs last × RowTo Aim last final told)
+      → RowTo Aim regs seen told
+  then_early {Aim} {told} Ended is decodes is_code asks goes_on =
+      let (next, ends, leads) = cycle_to is_low code_is_own (cfg.cpu boot) is decodes is_code in
+      Row.then (Goes told Ended) (asks_of_tree (asks next ends) leads)
+        (λ last final _ ended. (goes_on last final ended.0).0)
+        (λ last final _ ended.
+          subst (RowTo Aim last final) (sym ended.1) (goes_on last final ended.0).1)
+        λ _ _ _ never. absurd never.0
+
+  -- ## The families
+
+  mod _ {Aim : Goal} {told : Story} {first now : Regs} {system : SystemRegs} {gpr : Registers}
+      {pc : ℕ} {seen : Contents} (there : IsThere first system gpr pc now) where
+    -- What the step has to show of the state that it leaves.
+    abbrev pub GoesOn : (after : Registers) (to : ℕ) → Type 1
+    GoesOn after to = (last : Regs) → IsThere first system after to last → RowTo Aim last seen told
+
+    awaits : Regs-awaitsEndbranch now ≡ false
+    awaits = awaits_none there.is_supervisor
+
+    -- One that writes general registers and flags, and asks for nothing.
+    then_writes :
+        {instr : Instr} {bytes : List Byte} (after : Registers) (value_of : Regs → Registers)
+        → value_of now ≡ after
+        → ((next : Bits 64) (Then : End)
+            → ((flags : Flags)
+                → flags.df ≡ now.flags.df
+                → Asks cfg.profile now Code Own Data Then now seen told
+                    (Prog.ret (wrote now next (value_of now) flags)))
+            → Asks cfg.profile now Code Own Data Then now seen told (
+                Prog.bind
+                  ((do run instr; singleStep instr now)
+                    (record { cpu = cfg.cpu boot; start = now })
+                    (after_fetch now next))
+                  λ result. Prog.ret result.1))
+        → Decodes (cfg.cpu boot) bytes instr
+        → IsCode Code seen pc bytes
+        → GoesOn after (pc + length bytes)
+        → RowTo Aim now seen told
+    then_writes {bytes} after value_of same asks decodes is_code goes_on =
+        then_early
+          (λ last final.
+            (next : Bits 64) × (flags : Flags) × (toNat next ≡ pc + length bytes)
+            × (flags.df ≡ now.flags.df)
+            × (last ≡ wrote now next (value_of now) flags)
+            × (final ≡ seen))
+          there.is_supervisor decodes
+          (subst⁻¹ (λ at. IsCode Code seen at bytes) there.is_at is_code)
+          (λ next ends. asks next _ λ flags same_direction. Asks.returns ((next, flags,
+              ends ∙ ap (λ at. at + length bytes) there.is_at, same_direction, refl, refl),
+            refl))
+          λ last final (next, flags, ends, same_direction, is_last, is_final).
+            let (kept, then_there) =
+              goes_there there next ends (value_of now) flags same_direction in
+            (subst⁻¹ (Keeps now) is_last kept,
+              subst⁻¹ (λ it. RowTo Aim last it told) is_final
+                (goes_on last (
+                  subst⁻¹ (IsThere first system after (pc + length bytes)) is_last (
+                    subst
+                      (λ it.
+                        IsThere first system it (pc + length bytes)
+                          (wrote now next (value_of now) flags))
+                      same then_there))))
+
+    abbrev context : Sem.Env
+    context = record { cpu = cfg.cpu boot; start = now }
+
+    fetched : (next : Bits 64) → IsSupervisorState (after_fetch now next)
+    fetched = IsSupervisorState-after_fetch there.is_supervisor
+
+    pub then_logic :
+        {bytes : List Byte} (op : Logical) (is_wide : Bool) (target : Gpr)
+        (source : Source (wide is_wide))
+        → Decodes (cfg.cpu boot) bytes (logic op (wide is_wide) target source)
+        → IsCode Code seen pc bytes
+        → GoesOn
+            (Table.set gpr target (Bits.zext 64 (result_of gpr op (wide is_wide) target source)))
+            (pc + length bytes)
+        → RowTo Aim now seen told
+    then_logic op is_wide target source =
+        then_writes _
+          (λ (it : Regs).
+            Table.set it.gpr target
+              (Bits.zext 64 (result_of it.gpr op (wide is_wide) target source)))
+          (ap
+            (λ it.
+              Table.set it target (Bits.zext 64 (result_of it op (wide is_wide) target source)))
+            there.same_gpr)
+          λ next _ goes.
+            logic_asks context (after_fetch now next) (fetched next) awaits
+              there.is_supervisor.no_single_step op is_wide target source goes
+
+    pub then_move :
+        {bytes : List Byte} (is_wide : Bool) (target : Gpr) (source : Source (wide is_wide))
+        → Decodes (cfg.cpu boot) bytes (moves (wide is_wide) target source)
+        → IsCode Code seen pc bytes
+        → GoesOn (Table.set gpr target (Bits.zext 64 (value_in gpr source))) (pc + length bytes)
+        → RowTo Aim now seen told
+    then_move is_wide target source =
+        then_writes _
+          (λ (it : Regs). Table.set it.gpr target (Bits.zext 64 (value_in it.gpr source)))
+          (ap (λ it. Table.set it target (Bits.zext 64 (value_in it source))) there.same_gpr)
+          λ next _ goes.
+            subst⁻¹ (Asks cfg.profile now Code Own Data _ now seen told)
+              (moves_so context (after_fetch now next) (fetched next) awaits
+                there.is_supervisor.no_single_step is_wide target source)
+              (goes now.flags refl)
+
+    -- `rax` gets the control register.
+    pub then_reads_cr0 : {bytes : List Byte}
+        → Decodes (cfg.cpu boot) bytes (from_control ControlReg.cr0)
+        → IsCode Code seen pc bytes
+        → GoesOn (Table.set gpr Gpr.rax (Cr0-toBits system.cr0)) (pc + length bytes)
+        → RowTo Aim now seen told
+    then_reads_cr0 =
+        then_writes _ (λ (it : Regs). Table.set it.gpr Gpr.rax (Cr0-toBits it.cr0))
+          (λ i. Table.set (there.same_gpr i) Gpr.rax (Cr0-toBits (there.same_system i).cr0))
+          λ next _ goes.
+            reads_control context (after_fetch now next) (fetched next) awaits
+              there.is_supervisor.no_single_step ControlReg.cr0 _
+              (shows_cr0 context (after_fetch now next) (fetched next) awaits
+                there.is_supervisor.no_single_step)
+              goes
+
+    pub then_reads_cr4 : {bytes : List Byte}
+        → Decodes (cfg.cpu boot) bytes (from_control ControlReg.cr4)
+        → IsCode Code seen pc bytes
+        → GoesOn (Table.set gpr Gpr.rax (Cr4-toBits system.cr4)) (pc + length bytes)
+        → RowTo Aim now seen told
+    then_reads_cr4 =
+        then_writes _ (λ (it : Regs). Table.set it.gpr Gpr.rax (Cr4-toBits it.cr4))
+          (λ i. Table.set (there.same_gpr i) Gpr.rax (Cr4-toBits (there.same_system i).cr4))
+          λ next _ goes.
+            reads_control context (after_fetch now next) (fetched next) awaits
+              there.is_supervisor.no_single_step ControlReg.cr4 _
+              (shows_cr4 context (after_fetch now next) (fetched next) awaits
+                there.is_supervisor.no_single_step)
+              goes
+
+    -- What a step has to show of the state that it leaves, with other system registers.
+    abbrev pub GoesOnWith : (after : SystemRegs) (to : ℕ) → Type 1
+    GoesOnWith after to = (last : Regs) → IsThere first after gpr to last → RowTo Aim last seen told
+
+    -- One that writes system registers. It may save them before it is done.
+    then_switches : {instr : Instr} {bytes : List Byte} (change : SystemRegs → SystemRegs)
+        → Switches system (change system)
+        → ((next : Bits 64) (Then : End)
+            → ((saved : Regs) (flags : Flags)
+                → flags.df ≡ now.flags.df
+                → Asks cfg.profile now Code Own Data Then saved seen told
+                    (Prog.ret (switched now next (change now.system) flags)))
+            → Asks cfg.profile now Code Own Data Then now seen told (
+                Prog.bind
+                  ((do run instr; singleStep instr now)
+                    (record { cpu = cfg.cpu boot; start = now })
+                    (after_fetch now next))
+                  λ result. Prog.ret result.1))
+        → Decodes (cfg.cpu boot) bytes instr
+        → IsCode Code seen pc bytes
+        → GoesOnWith (change system) (pc + length bytes)
+        → RowTo Aim now seen told
+    then_switches {bytes} change switches asks decodes is_code goes_on =
+        then_early
+          (λ last final.
+            (next : Bits 64) × (flags : Flags) × (toNat next ≡ pc + length bytes)
+            × (flags.df ≡ now.flags.df)
+            × (last ≡ switched now next (change now.system) flags)
+            × (final ≡ seen))
+          there.is_supervisor decodes
+          (subst⁻¹ (λ at. IsCode Code seen at bytes) there.is_at is_code)
+          (λ next ends. asks next _ λ _ flags same_direction. Asks.returns ((next, flags,
+              ends ∙ ap (λ at. at + length bytes) there.is_at, same_direction, refl, refl),
+            refl))
+          λ last final (next, flags, ends, same_direction, is_last, is_final).
+            let to_new : last ≡ switched now next (change system) flags =
+              is_last ∙ ap (λ it. switched now next (change it) flags) there.same_system in
+            let (kept, then_there) = switches_there there switches next ends flags same_direction in
+            (subst⁻¹ (Keeps now) to_new kept,
+              subst⁻¹ (λ it. RowTo Aim last it told) is_final
+                (goes_on last (
+                  subst⁻¹ (IsThere first (change system) gpr (pc + length bytes)) to_new
+                    then_there)))
+
+    -- CR0 gets `rax`, which has to be a word for it.
+    pub then_writes_cr0 : {bytes : List Byte}
+        → let word = Table.get gpr Gpr.rax in
+          let change =
+            λ (it : SystemRegs). record it { cr0 = record (Cr0-ofBits word) { spare = 0 # 64 } } in
+          ((at : Regs) → at.system ≡ system → IsUsualCr0 word at)
+          → Switches system (change system)
+          → Decodes (cfg.cpu boot) bytes (to_control ControlReg.cr0)
+          → IsCode Code seen pc bytes
+          → GoesOnWith (change system) (pc + length bytes)
+          → RowTo Aim now seen told
+    then_writes_cr0 usual switches =
+        let word = Table.get gpr Gpr.rax in
+        let same : Table.get now.gpr Gpr.rax ≡ word =
+          ap (λ it. Table.get it Gpr.rax) there.same_gpr in
+        then_switches (λ it. record it { cr0 = record (Cr0-ofBits word) { spare = 0 # 64 } })
+          switches
+          λ next Then goes.
+            to_cr0 context (after_fetch now next) (fetched next) awaits
+              there.is_supervisor.no_single_step (IsSupervisorState-inUserMode there.is_supervisor)
+              (subst⁻¹ (λ it. IsUsualCr0 it (after_fetch now next)) same
+                (usual (after_fetch now next) there.same_system))
+              λ flags same_direction.
+                subst⁻¹
+                  (λ it.
+                    Asks cfg.profile now Code Own Data Then now seen told
+                      (Prog.ret (with_flags (with_cr0 (after_fetch now next) it) flags)))
+                  same (goes now flags same_direction)
+
+    -- CR4 gets the bits that `rax` turns on. The change is saved before the instruction is done.
+    pub then_writes_cr4 : {bytes : List Byte}
+        → let change = λ (it : SystemRegs). record it { cr4 = with_vector_bits it.cr4 } in
+          ((at : Regs) → at.system ≡ system → IsUsualCr4 (cfg.cpu boot) (Table.get gpr Gpr.rax) at)
+          → Switches system (change system)
+          → Decodes (cfg.cpu boot) bytes (to_control ControlReg.cr4)
+          → IsCode Code seen pc bytes
+          → GoesOnWith (change system) (pc + length bytes)
+          → RowTo Aim now seen told
+    then_writes_cr4 usual switches =
+        let change = λ (it : SystemRegs). record it { cr4 = with_vector_bits it.cr4 } in
+        let same : Table.get now.gpr Gpr.rax ≡ Table.get gpr Gpr.rax =
+          ap (λ it. Table.get it Gpr.rax) there.same_gpr in
+        let saves : Keeps now (with_system now (change now.system)) =
+          subst⁻¹ (λ it. Keeps now (with_system now (change it))) there.same_system
+            (record {
+              is_supervisor = switches.stays_fit now there.same_system there.is_supervisor;
+              same_paging = switches.looks_alike now there.same_system;
+              same_virt = switches.same_virt ∙ ap (λ it. it.virt) (sym there.same_system);
+              same_flag = refl;
+              same_clock = switches.same_clock ∙ ap (λ it. it.tscAdjust) (sym there.same_system);
+            }) in
+        then_switches change switches λ next Then goes.
+          to_cr4 context (after_fetch now next) (fetched next) awaits
+            there.is_supervisor.no_single_step (IsSupervisorState-inUserMode there.is_supervisor)
+            (subst⁻¹ (λ it. IsUsualCr4 (cfg.cpu boot) it (after_fetch now next)) same
+              (usual (after_fetch now next) there.same_system))
+            saves λ flags same_direction. goes _ flags same_direction
+
+    -- `rcx` is 0, which stands for XCR0.
+    pub then_reads_states : {bytes : List Byte}
+        → system.cr4.osxsave ≡ true
+        → low_word (Table.get gpr Gpr.rcx) ≡ 0 # 32
+        → Decodes (cfg.cpu boot) bytes xgetbv
+        → IsCode Code seen pc bytes
+        → GoesOn (halves_in gpr (Xcr0-toBits system.xcr0)) (pc + length bytes)
+        → RowTo Aim now seen told
+    unfolding Prog.bind
+    then_reads_states is_on first_one =
+        then_writes _ (λ (it : Regs). halves_in it.gpr (Xcr0-toBits it.xcr0))
+          (λ i. halves_in (there.same_gpr i) (Xcr0-toBits (there.same_system i).xcr0))
+          λ next Then goes.
+            subst⁻¹
+              (λ tree.
+                Asks cfg.profile now Code Own Data Then now seen told
+                  (Prog.bind tree λ result. Prog.ret result.1))
+              (xgetbv_asks context (after_fetch now next) (fetched next) awaits
+                there.is_supervisor.no_single_step
+                (ap (λ it. it.cr4.osxsave) there.same_system ∙ is_on)
+                (ap (λ it. low_word (Table.get it Gpr.rcx)) there.same_gpr ∙ first_one))
+              (goes now.flags refl)
+
+    pub then_writes_states : {bytes : List Byte}
+        → let change = λ (it : SystemRegs). record it { xcr0 = with_vector_state it.xcr0 } in
+          let word = Xcr0-toBits (with_vector_state system.xcr0) in
+          system.cr4.osxsave ≡ true
+          → low_word (Table.get gpr Gpr.rcx) ≡ 0 # 32
+          → low_word (Table.get gpr Gpr.rdx) +++ low_word (Table.get gpr Gpr.rax) ≡ word
+          → (Xcr0-consistent (with_vector_state system.xcr0) ≡ true)
+            × (subsetOf word (CpuModel-reportedComponents (cfg.cpu boot)) ≡ true)
+            × (subsetOf word (CpuModel-userComponents (cfg.cpu boot)) ≡ true)
+          → Switches system (change system)
+          → Decodes (cfg.cpu boot) bytes xsetbv
+          → IsCode Code seen pc bytes
+          → GoesOnWith (change system) (pc + length bytes)
+          → RowTo Aim now seen told
+    unfolding Prog.bind
+    then_writes_states is_on first_one halves usual switches =
+        let states = with_vector_state system.xcr0 in
+        then_switches (λ it. record it { xcr0 = states }) switches
+          λ next Then goes.
+            subst⁻¹
+              (λ tree.
+                Asks cfg.profile now Code Own Data Then now seen told
+                  (Prog.bind tree λ result. Prog.ret result.1))
+              (xsetbv_asks context (after_fetch now next) (fetched next) awaits
+                there.is_supervisor.no_single_step
+                (ap (λ it. it.cr4.osxsave) there.same_system ∙ is_on)
+                (ap (λ it. low_word (Table.get it Gpr.rcx)) there.same_gpr ∙ first_one) states
+                (ap (λ it. low_word (Table.get it Gpr.rdx) +++ low_word (Table.get it Gpr.rax))
+                    there.same_gpr
+                  ∙ halves)
+                (ap (λ it. it.xcr0.zmmHi256) (sym there.same_system)) usual.0 usual.1 usual.2)
+              (goes now now.flags refl)
