@@ -67,7 +67,7 @@ A frame that doesn't fit below the stack's limit ends the program, so the size m
 
 ## Interrupts
 
-Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that arrives on the same stack overwrites them. So interrupts are off while a program runs. One that turns them on has to give every vector a stack of its own first, by a nonzero index into the interrupt stack table in each gate of its IDT. No routine turns them on.
+Compiled code keeps nothing below `rsp`, so an interrupt that arrives on the program's stack overwrites nothing of the program's. But the link leaves no room for one, which could run past the stack's limit. So interrupts are off while a program runs, and no routine turns them on. A program that turns them on by other means has to give every vector a stack of its own first, by a nonzero index into the interrupt stack table in each gate of its IDT.
 
 ## A PE image
 
