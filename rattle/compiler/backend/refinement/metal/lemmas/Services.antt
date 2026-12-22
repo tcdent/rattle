@@ -1,0 +1,159 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a program on Metal asks of what is under it, for the theorem about processes in
+-- `refinement/threads`. There is no kernel. A service begins at an instruction that no compiled code
+-- contains, and its bytes say which it is. For a port and the clock, it is that one instruction. A
+-- panic, an overflow and a panic's message begin with a `cli`, which changes nothing, since interrupts
+-- are off. There the service is all that follows, up to the `hlt` or the `ret`. A process doesn't see
+-- what that writes, so the proof about the machine has to show it.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.String use String
+from Rattle.metal_image.specs.Lemmas.Special use in_rax
+from Rattle.metal_image.specs.Observe use in_name, out_name, status_of
+from Rattle.x86_processor.specs.Instruction use Registers, has_byte
+from RattleBehavior.Behavior use overflowed, panicked
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Kernel use Service, ends_process, finds_transfer
+use X86.Base.Bits
+from X86.Base.Bits use Bits, ofNat, toNat
+from X86.Base.Size use Size32Down, Size32Down-size, bits
+use X86.Base.Table
+use X86.Insn.General.PortInstr as Ports
+from X86.Machine.Outcome use Outcome
+from X86.Machine.Request use Port
+from X86.State.Regs use Gpr, eqGpr
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Which instruction it is
+
+pub data Asked : Type 0 where
+  reads_port writes_port : Size32Down → Asked
+  reads_clock : Asked
+  -- `cli` and `hlt`.
+  ends : Asked
+  -- `cli` and `mov eax, 1`, or 2: why the program ends.
+  panics overflows : Asked
+  -- Any other `cli`.
+  reports : Asked
+
+abbrev pub has_bytes : Image → (address : ℕ) → List ℕ → Bool
+has_bytes _ _ [] = true
+has_bytes image address (first ∷ rest) =
+    has_byte image address first && has_bytes image (address + 1) rest
+
+abbrev pub asked_at : Image → (address : ℕ) → Option Asked
+asked_at image address =
+    let first = has_byte image address in
+    let second = has_byte image (address + 1) in
+    let next = has_bytes image (address + 1) in
+    cond (first 0xFA)
+      (cond (next [ 0xF4 ]) (some Asked.ends) (
+        cond (next [ 0xB8, 1, 0, 0, 0 ]) (some Asked.panics)
+          (cond (next [ 0xB8, 2, 0, 0, 0 ]) (some Asked.overflows) (some Asked.reports))))
+      (cond (first 0xEC) (some (Asked.reads_port Size32Down.b8)) (
+        cond (first 0xED) (some (Asked.reads_port Size32Down.b32)) (
+          cond (first 0xEE) (some (Asked.writes_port Size32Down.b8)) (
+            cond (first 0xEF) (some (Asked.writes_port Size32Down.b32)) (
+              cond (first 0x66 && second 0xED) (some (Asked.reads_port Size32Down.b16)) (
+                cond (first 0x66 && second 0xEF) (some (Asked.writes_port Size32Down.b16))
+                  (only_if (first 0x0F && second 0x31) Asked.reads_clock)))))))
+
+-- ## What it asks for
+
+abbrev register : Registers → Gpr → ℕ
+register registers name = toNat (Table.get registers.gpr name)
+
+-- The registers alone say which transfer it is.
+abbrev shows : String → List ℕ → (sent : List Range) → Service
+shows name arguments sent = finds_transfer λ _. some (record {
+  name = name;
+  arguments = arguments;
+  sent = sent;
+  unshown = 0;
+  filled = [];
+  lent = none;
+})
+
+abbrev pub port_of : Size32Down → Registers → Port
+port_of width registers = record { number = ofNat 16 (register registers Gpr.rdx); width = width }
+
+-- A port that is no multiple of the width is none, as in Metal's table of calls.
+abbrev pub asks : Asked → Registers → Option Service
+asks (Asked.reads_port width) registers =
+    let port = port_of width registers in
+    only_if (Ports.Port-aligned port) (shows (in_name width) [ toNat port.number ] [])
+asks (Asked.writes_port width) registers =
+    let port = port_of width registers in
+    let value = ofNat (bits (Size32Down-size width)) (register registers Gpr.rax) in
+    only_if (Ports.Port-aligned port) (shows (out_name width) [ toNat port.number, toNat value ] [])
+asks Asked.reads_clock _ = some (shows "read_tsc" [] [])
+asks Asked.ends registers = some (ends_process
+      (status_of Outcome.halted (register registers Gpr.rax) (register registers Gpr.rdx)))
+asks Asked.panics _ = some (ends_process panicked)
+asks Asked.overflows _ = some (ends_process overflowed)
+asks Asked.reports registers =
+    let size = register registers Gpr.rsi in
+    some (shows "report" [ size ] [ range (register registers Gpr.rdi) size ])
+
+unfoldable pub service_at : Image → Registers → Option Service
+service_at image registers = bind (asked_at image (toNat registers.rip)) λ it. asks it registers
+
+-- ## What it leaves
+
+abbrev size_of : Asked → ℕ
+size_of (Asked.reads_port Size32Down.b16) = 2
+size_of (Asked.writes_port Size32Down.b16) = 2
+size_of Asked.reads_clock = 2
+size_of _ = 1
+
+-- The next instruction, with these general registers and all else as it was.
+abbrev past : Asked → Registers → (gpr : Table.Table Gpr (Bits 64)) → Registers
+past it before gpr = record before {
+  rip = ofNat 64 (toNat before.rip + size_of it);
+  gpr = gpr;
+  resumes = false;
+}
+
+-- After a panic's message, at the routine's `ret`, which is `report_end` bytes from its `cli`.
+pub record HasReported (report_end : ℕ) (before after : Registers) : Type 0 where
+  pub is_at_ret : toNat after.rip ≡ toNat before.rip + report_end
+  pub answers_zero : toNat (Table.get after.gpr Gpr.rax) ≡ 0
+  pub keeps_others :
+      map (Table.get after.gpr) [ Gpr.rsp, Gpr.rbx, Gpr.rbp, Gpr.r12, Gpr.r13, Gpr.r14, Gpr.r15 ]
+      ≡ map (Table.get before.gpr) [ Gpr.rsp, Gpr.rbx, Gpr.rbp, Gpr.r12, Gpr.r13, Gpr.r14, Gpr.r15 ]
+  pub keeps_vectors : (after.vec ≡ before.vec) × (after.mask ≡ before.mask)
+  pub keeps_direction : after.flags.df ≡ before.flags.df
+  pub resumes : after.resumes ≡ false
+
+mod _ (report_end : ℕ) where
+  abbrev pub Leaves : Asked → (before : Registers) (result : ℤ) (after : Registers) → Type 0
+  Leaves (Asked.reads_port width) before result after =
+      (value : Bits (bits (Size32Down-size width))) × (result ≡ pos (toNat value))
+      × (after ≡ past (Asked.reads_port width) before
+            (Table.set before.gpr Gpr.rax (in_rax width (Table.get before.gpr Gpr.rax) value)))
+  Leaves (Asked.writes_port width) before result after =
+      (result ≡ pos 0) × (after ≡ past (Asked.writes_port width) before before.gpr)
+  Leaves Asked.reads_clock before result after =
+      (stamp : Bits 64) × (result ≡ from_bits i64 (toNat stamp))
+      × (after ≡ past Asked.reads_clock before (
+            Table.set (Table.set before.gpr Gpr.rax (Bits.zext 64 (Bits.slice stamp 0 32))) Gpr.rdx
+              (Bits.zext 64 (Bits.slice stamp 32 32))))
+  Leaves Asked.reports before result after = (result ≡ pos 0) × HasReported report_end before after
+  Leaves _ _ _ _ = ⊥
+
+  abbrev pub Resumes : Image → (before : Registers) (result : ℤ) (after : Registers) → Type 0
+  Resumes image before result after =
+      (it : Asked) × (asked_at image (toNat before.rip) ≡ some it) × Leaves it before result after
+
+-- The kernel of `linux_kernel`'s form is these three. No thread is ever started.
+abbrev pub Forks : (parent child : Registers) → Type 0
+Forks _ _ = ⊥
