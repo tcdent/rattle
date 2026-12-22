@@ -24,7 +24,8 @@ use crate::worker::Made;
 use base::ItemId;
 use codegen::define::define;
 use codegen::{
-    BuildError, Named, Wanted, covers_signature, define_body, define_pointee as define_extras,
+    BuildError, Named, Stack, Wanted, covers_signature, define_body,
+    define_pointee as define_extras,
 };
 use layout::Layouts;
 use mir::{Function, List, PackedFunction, Ty};
@@ -91,6 +92,7 @@ pub(crate) struct Placed {
 pub(crate) fn place_all(
     all: &[Settled],
     library: &Library<'_, '_>,
+    stack: Stack,
     pool: &Pool,
 ) -> Result<Placed, BuildError>
     ensures { IfOk result λ it. IsLibrary library.now → HasPlaced library.now.limits all.now it }
@@ -100,7 +102,7 @@ pub(crate) fn place_all(
         &runs,
         |run: &&[Settled]|
             ensures { IfOk result λ it. IsLibrary library.now → HasPlaced library.now.limits run.now.now it }
-        { place_run(*run, library) },
+        { place_run(*run, library, stack) },
     ))?;
     Ok(join(placed))
 }
@@ -151,11 +153,11 @@ fn runs_of(all: &[Settled]) -> Vec<&[Settled]>
     runs
 }
 
-fn place_run(run: &[Settled], library: &Library<'_, '_>) -> Result<Placed, BuildError>
+fn place_run(run: &[Settled], library: &Library<'_, '_>, stack: Stack) -> Result<Placed, BuildError>
     ensures { IfOk result λ it. IsLibrary library.now → HasPlaced library.now.limits run.now it }
 {
     let (mut lender, mut code) = (Lender::new(library), Vec::new());
-    define_run(run, &mut lender, &mut code)?;
+    define_run(run, &mut lender, stack.keeps_above(), &mut code)?;
     let declarations = lending::lent_by(&lender);
     Ok(Placed { code, declarations })
 }
@@ -163,6 +165,7 @@ fn place_run(run: &[Settled], library: &Library<'_, '_>) -> Result<Placed, Build
 fn define_run<'s>(
     run: &[Settled],
     lender: &mut Lender<'_, 's, '_>,
+    keeps_above: bool,
     out: &mut Vec<Definition>,
 ) -> Result<(), BuildError>
     ensures lends { LendsMore lender.old lender.new }
@@ -174,7 +177,7 @@ fn define_run<'s>(
     let mut layouts: Layouts<'s> = Layouts::with_capacity(0);
     let mut scratch = Scratch::new();
     for it in run {
-        place(it, lender, &mut layouts, &mut scratch, out)?;
+        place(it, lender, &mut layouts, keeps_above, &mut scratch, out)?;
     }
     Ok(())
 }
@@ -183,6 +186,7 @@ fn place<'s>(
     it: &Settled,
     lender: &mut Lender<'_, 's, '_>,
     layouts: &mut Layouts<'s>,
+    keeps_above: bool,
     scratch: &mut Scratch,
     out: &mut Vec<Definition>,
 ) -> Result<(), BuildError>
@@ -198,7 +202,7 @@ fn place<'s>(
     };
     let (shown, code) = (it.version.shown(), code.clone());
     if it.version.has_thunk() {
-        define_pointee(shown, code, lender, layouts, scratch, out)?;
+        define_pointee(shown, code, lender, layouts, keeps_above, scratch, out)?;
         return Ok(());
     }
     let symbol = Symbol::Function(shown.id());
@@ -207,13 +211,18 @@ fn place<'s>(
 }
 
 /// Whether it can be given one.
-pub(crate) fn has_thunk(shown: &Named<PackedFunction>, library: &Library<'_, '_>) -> bool {
+pub(crate) fn has_thunk(
+    shown: &Named<PackedFunction>,
+    library: &Library<'_, '_>,
+    stack: Stack,
+) -> bool {
     let (header, mut lender) = (shown.item().get(), Lender::new(library));
     let Ok(layouts) = Layouts::new(&header.generics, &mut lender) else {
         return false;
     };
     let (slots, mut scratch) = (Slots::new(), Scratch::new());
-    thunk_for(shown.id(), &header, &layouts, &slots, &mut scratch).is_ok()
+    let above = stack.keeps_above();
+    thunk_for(shown.id(), &header, &layouts, &slots, above, &mut scratch).is_ok()
 }
 
 fn define_pointee<'s>(
@@ -221,6 +230,7 @@ fn define_pointee<'s>(
     code: Code,
     lender: &mut Lender<'_, 's, '_>,
     layouts: &mut Layouts<'s>,
+    keeps_above: bool,
     scratch: &mut Scratch,
     out: &mut Vec<Definition>,
 ) -> Result<(), BuildError>
@@ -238,7 +248,7 @@ fn define_pointee<'s>(
         return Err(BuildError::Missing(missing.0));
     }
     let slots = Slots::new();
-    let thunk = match thunk_for(id, &header, layouts, &slots, scratch) {
+    let thunk = match thunk_for(id, &header, layouts, &slots, keeps_above, scratch) {
         Ok(thunk) => thunk,
         Err(refusal) => return Err(BuildError::refused(shown.name(), refusal)),
     };
@@ -257,9 +267,10 @@ fn thunk_for(
     header: &Function<'_>,
     layouts: &Layouts<'_>,
     slots: &Slots,
+    keeps_above: bool,
     scratch: &mut Scratch,
 ) -> Result<Option<(Code, bool)>, Refusal>
-    ensures fits { IfOk result (FitsHeader id header.now layouts.now slots.now false) }
+    ensures fits { IfOk result (FitsHeader id header.now layouts.now slots.now keeps_above) }
     ensures has_bytes { IfOk result (λ thunk. IfSome thunk (λ it. 0 < length it.0.bytes)) }
 {
     if layouts.shape(header.result).is_none()
@@ -268,7 +279,7 @@ fn thunk_for(
     {
         return Err(Refusal::Unproved);
     }
-    match x64_backend::thunk(id, header, layouts, slots, false, scratch)? {
+    match x64_backend::thunk(id, header, layouts, slots, keeps_above, scratch)? {
         Some((_, true)) => Err(Refusal::Unproved),
         thunk => Ok(thunk),
     }
