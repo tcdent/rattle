@@ -16,6 +16,7 @@ rsp 0000000000400000
 zeroed
 relocated
 frame 000000000000005a
+rsi 0000000000000088
 halting'
 
 found=$(tests/bare/boot.sh tests/bare/hello/hello)
