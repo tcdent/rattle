@@ -6,13 +6,14 @@
 //! This catches accidents, and not forgery.
 
 use crate::sources::Sources;
-use base::{IdVec, Name};
+use base::{IdVec, ItemId, Name};
 use cli::arguments::Arguments;
 use cli::disk::Summed;
 use cli::steps;
 use driver::Session;
 use encoding::stored_checksum;
 use pool::Pool;
+use resolve::BuildTarget;
 use std::collections::HashMap;
 
 type Checksums = IdVec<(), (Name, u64)>;
@@ -66,9 +67,12 @@ impl Inputs {
         }
 
         let krate = arguments.crate_name;
+        // `main` is proved for one target, and any other item for all that its crate lists.
+        let main = ItemId::root(krate).child("main");
+        let target = session.items().find(main).map(|_| arguments.target);
         inputs
             .options
-            .push((Name::new(krate), options_of(arguments, krate)));
+            .push((Name::new(krate), options_of(arguments, krate, target)));
 
         inputs.add_session(session, interfaces)?;
         for (path, text) in sources.antt_files() {
@@ -198,9 +202,10 @@ impl Inputs {
 
         for (krate, recorded) in self.options.as_slice() {
             let krate = krate.as_str();
-            if options_of(arguments, krate) != *recorded {
+            let of_target = options_of(arguments, krate, Some(arguments.target));
+            if of_target != *recorded && options_of(arguments, krate, None) != *recorded {
                 return Err(format!(
-                    "error: {proof} was made with another `--feature`, `--no-debug-assertions`, `--edition` or `--env` for `{krate}` than this step has"
+                    "error: {proof} was made with another `--target`, `--feature`, `--no-debug-assertions`, `--edition` or `--env` for `{krate}` than this step has"
                 ));
             }
         }
@@ -265,9 +270,10 @@ fn has(all: &Checksums, name: &Name, sum: u64) -> bool {
     all.as_slice().iter().any(|it| it.1 == sum && it.0 == *name)
 }
 
-/// The checksum of the options that change what a crate's source means, in whichever order they come.
+/// The checksum of the options that change what a crate's source means, in whichever order they come, and
+/// of the target if its proof is for only that.
 #[never_panics]
-fn options_of(arguments: &Arguments<'_>, krate: &str) -> u64 {
+fn options_of(arguments: &Arguments<'_>, krate: &str, target: Option<BuildTarget>) -> u64 {
     let (mut features, mut variables) = (
         arguments.features_of(krate),
         arguments.variables_of(krate),
@@ -285,6 +291,9 @@ fn options_of(arguments: &Arguments<'_>, krate: &str) -> u64 {
     }
     for (name, value) in &variables {
         words.push_str(&format!("\0--env {name}={value}"));
+    }
+    if let Some(target) = target {
+        words.push_str(&format!("\0--target {}", target.name()));
     }
     checksum(words.as_bytes())
 }
