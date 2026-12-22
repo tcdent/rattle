@@ -146,7 +146,7 @@ pub struct HostTerms {
     pub unfolded: Option<Cite>,
 }
 
-/// Only this and `launching_on` tell targets apart.
+/// Only this and `variants_of` tell targets apart.
 pub fn platform_of(target: BuildTarget) -> &'static Platform {
     match target {
         BuildTarget::X64Linux => &linux::PLATFORM,
@@ -154,23 +154,51 @@ pub fn platform_of(target: BuildTarget) -> &'static Platform {
     }
 }
 
-/// The library's crate that a program has if it starts another image, and the description of such a
-/// program. A platform can't hold this itself: a proof couldn't compute one that holds another.
-fn launching_on(target: BuildTarget) -> Option<(&'static str, &'static Platform)> {
+/// How a platform is described for the programs that it treats apart. It can't hold these itself: a proof
+/// couldn't compute a description that holds another.
+#[derive(Clone, Copy)]
+struct Variants {
+    /// The library's crate that a program has if it starts another image.
+    launcher: &'static str,
+    launching: &'static Platform,
+    /// With an `extern "win64" fn main`.
+    entered: &'static Platform,
+    launching_entered: &'static Platform,
+}
+
+fn variants_of(target: BuildTarget) -> Option<Variants> {
     match target {
         BuildTarget::X64Linux => None,
-        BuildTarget::X64Metal => Some((metal::LAUNCHER, &metal::LAUNCHING)),
+        BuildTarget::X64Metal => Some(Variants {
+            launcher: metal::LAUNCHER,
+            launching: &metal::LAUNCHING,
+            entered: &metal::ENTERED,
+            launching_entered: &metal::LAUNCHING_ENTERED,
+        }),
+    }
+}
+
+/// What the proof of a `main` needs. `is_entered` says whether it is `extern "win64"`.
+pub fn terms_for(target: BuildTarget, is_entered: bool) -> &'static Terms {
+    match variants_of(target) {
+        Some(it) if is_entered => &it.entered.terms,
+        _ => &platform_of(target).terms,
     }
 }
 
 /// The description of a program that is made of these crates.
-pub fn platform_for(target: BuildTarget, crates: &[&str]) -> &'static Platform {
-    if let Some((launcher, launching)) = launching_on(target) {
-        for name in crates {
-            if *name == launcher {
-                return launching;
-            }
-        }
+pub fn platform_for(target: BuildTarget, crates: &[&str], is_entered: bool) -> &'static Platform {
+    let Some(variants) = variants_of(target) else {
+        return platform_of(target);
+    };
+    let mut launches = false;
+    for name in crates {
+        launches = launches || *name == variants.launcher;
     }
-    platform_of(target)
+    match (launches, is_entered) {
+        (true, true) => variants.launching_entered,
+        (true, false) => variants.launching,
+        (false, true) => variants.entered,
+        (false, false) => platform_of(target),
+    }
 }

@@ -16,7 +16,7 @@ use cli::{disk, messages};
 use codegen::{Unit, Unlinked};
 use hosted::{Boundary, Image};
 use layout::{ItemMap, Types};
-use mir::{AllStatements, Rvalue, Statement};
+use mir::{AllStatements, FunctionRef, Statement};
 use object::{Definition, Object, Rope, foreign_id};
 use pool::Pool;
 use prover::ConditionalVerdict;
@@ -109,11 +109,15 @@ fn bare_image(
     let routines = runtime::bare_routines(&imported);
     let launch = cli::steps::launch_of(
         arguments,
-        verdict.crates().iter().any(|it| reads_launch_value(it)),
+        verdict.crates().iter().any(|it| is_entered(it, verdict.main())),
     )?;
     // The proved build links for Linux first, whose runtime lacks this machine's calls.
     let calls = runtime::bare_calls(&codegen::system_calls_in(verdict.crates()));
-    compile(arguments, verdict, &[routines, calls], pool)?
+    let mut stubs = vec![routines, calls];
+    if let Some(value) = launch {
+        stubs.push(runtime::launch_object(value));
+    }
+    compile(arguments, verdict, &stubs, pool)?
         .link_bare(
             cli::steps::flat_format(arguments),
             verdict.limits(),
@@ -156,11 +160,19 @@ fn compile(
     Ok(proved::build(arguments, program, config, pool)?.unlinked)
 }
 
+/// Whether the program's `main` is `extern "win64"`. The body of such a one starts with a call that gives it
+/// the two words, and nothing else of a program tells: any crate may have that function below it.
 #[never_panics]
-fn reads_launch_value(unit: &Unit) -> bool {
+pub fn is_entered(unit: &Unit, main: ItemId) -> bool {
+    let entry_words = ItemId::root("metal").child("entry_words");
     for function in unit.functions() {
+        if function.id() != main {
+            continue;
+        }
         'statements: for statement in AllStatements::new(function.item().get().body) {
-            if matches!(statement, Statement::Assign(_, Rvalue::StaticPointer(id)) if id == ItemId::launch_value()) {
+            if let Statement::Call(_, FunctionRef::Function(id, _), _) = statement
+                && id == entry_words
+            {
                 return true;
             }
         }
