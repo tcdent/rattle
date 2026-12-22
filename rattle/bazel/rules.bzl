@@ -24,7 +24,7 @@ load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "fore
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
 load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
-load(":targets.bzl", "TARGET_ATTRIBUTES", "UNCOVERED_TARGETS")
+load(":targets.bzl", "DEFAULT_TARGET", "PLATFORM_LOGIC", "TARGET_ATTRIBUTES", "UNCOVERED_TARGETS")
 
 CrateInfo = provider(
     doc = "A compiled crate.",
@@ -32,6 +32,7 @@ CrateInfo = provider(
         "interface": "The File of its signatures and types, which its dependents are checked against.",
         "codegen_interface": "The File of its layouts and inline functions, for its dependents' code.",
         "mir": "A depset of the File of its MIR and those of all the crates below it, for the interpreter.",
+        "code": "For each target, a struct of the next five fields. Those are this crate's own target's.",
         "objects": "A depset of its baseline object File and those of all the crates below it. The library's are at O3.",
         "unoptimized_objects": "The same, with the library's baseline objects too.",
         "bodies": "A depset of the File of its bodies, and those of all the crates below it.",
@@ -107,6 +108,31 @@ def _check_names(named_interfaces):
         if first != interface.owner:
             fail("%s and %s are both crates named `%s`, so rename one" % (first, interface.owner, name))
 
+def _code(ctx, target, below, bodies, bodies_below, exports_below):
+    """The crate's objects for a target, and those of the crates below it."""
+    deps = [dep[CrateInfo].code[target] for dep in ctx.attr.deps]
+
+    # `rattle build` links the .rts that lies beside a crate's interface, or with `--baseline` the .rto. At O3 it reads the .rtb.
+    # Those are Linux's.
+    prefix, words = ("", []) if target == DEFAULT_TARGET else (target + ".", ["--target", target])
+    ships_optimized = is_library(ctx) and not ctx.attr.keeps_tests
+    plain, optimized, threads = ("baseline.rto", "rto", _LIBRARY_THREADS) if ships_optimized else ("rto", "crates.rts", 1)
+    baseline = _run_source_step(ctx, "object", prefix + plain, below, options = ["--baseline"] + words)
+    at_o3 = _optimize(ctx, prefix + optimized, ["-O3"] + words, bodies, bodies_below, threads)
+    if ships_optimized:
+        dev = ctx.actions.declare_file("%s.%srts" % (ctx.label.name, prefix))
+        ctx.actions.symlink(output = dev, target_file = at_o3)
+    else:
+        dev = _optimize(ctx, prefix + "rts", _fuel_options(ctx) + words, bodies, exports_below)
+
+    return struct(
+        objects = _above(at_o3 if ships_optimized else baseline, [dep.objects for dep in deps]),
+        unoptimized_objects = _above(baseline, [dep.unoptimized_objects for dep in deps]),
+        dev_objects = _above(dev, [dep.dev_objects for dep in deps]),
+        o3_objects = _above(at_o3, [dep.o3_objects for dep in deps]),
+        whole_program_object = _optimize(ctx, prefix + "program.rts", ["-O3", "--whole-program"] + words, bodies, bodies_below),
+    )
+
 def _compile(ctx):
     deps = [dep[CrateInfo] for dep in ctx.attr.deps]
     below = [dep.codegen_interface for dep in deps]
@@ -117,16 +143,9 @@ def _compile(ctx):
     exports_below = depset(transitive = [dep.exports for dep in deps])
     bodies_below = depset(transitive = [dep.bodies for dep in deps])
 
-    # `rattle build` links the .rts that lies beside a crate's interface, or with `--baseline` the .rto. At O3 it reads the .rtb.
-    ships_optimized = is_library(ctx) and not ctx.attr.keeps_tests
-    plain, optimized, threads = ("baseline.rto", "rto", _LIBRARY_THREADS) if ships_optimized else ("rto", "crates.rts", 1)
-    baseline = _run_source_step(ctx, "object", plain, below, options = ["--baseline"])
-    at_o3 = _optimize(ctx, optimized, ["-O3"], bodies, bodies_below, threads)
-    if ships_optimized:
-        dev = ctx.actions.declare_file(ctx.label.name + ".rts")
-        ctx.actions.symlink(output = dev, target_file = at_o3)
-    else:
-        dev = _optimize(ctx, "rts", _fuel_options(ctx), bodies, exports_below)
+    # Nothing runs the steps for a target that no program asks for.
+    code = {target: _code(ctx, target, below, bodies, bodies_below, exports_below) for target in PLATFORM_LOGIC}
+    own = code[ctx.attr.target or DEFAULT_TARGET]
 
     interface = _run_source_step(ctx, "interface", "rti", below, {"--codegen-output": layouts})
     named_interfaces = depset([(crate_name(ctx), interface)], transitive = [dep.named_interfaces for dep in deps])
@@ -136,14 +155,15 @@ def _compile(ctx):
         interface = interface,
         codegen_interface = layouts,
         mir = depset([_run_source_step(ctx, "mir", "rtm", _for_constants(ctx))], transitive = [dep.mir for dep in deps]),
-        objects = _above(at_o3 if ships_optimized else baseline, [dep.objects for dep in deps]),
-        unoptimized_objects = _above(baseline, [dep.unoptimized_objects for dep in deps]),
+        code = code,
+        objects = own.objects,
+        unoptimized_objects = own.unoptimized_objects,
         bodies = depset([bodies], transitive = [bodies_below]),
         named_interfaces = named_interfaces,
         exports = depset([export], transitive = [exports_below]),
-        dev_objects = _above(dev, [dep.dev_objects for dep in deps]),
-        o3_objects = _above(at_o3, [dep.o3_objects for dep in deps]),
-        whole_program_object = _optimize(ctx, "program.rts", ["-O3", "--whole-program"], bodies, bodies_below),
+        dev_objects = own.dev_objects,
+        o3_objects = own.o3_objects,
+        whole_program_object = own.whole_program_object,
         test_list = _run_source_step(ctx, "test-list", "test-list", below),
     )
 

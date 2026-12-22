@@ -67,7 +67,7 @@ A frame that doesn't fit below the stack's limit ends the program, so the size m
 
 ## Interrupts
 
-Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that arrives on the same stack overwrites them. So interrupts are off while a program runs. One that turns them on has to give every vector a stack of its own first, by a nonzero index into the interrupt stack table in each gate of its IDT. No routine turns them on.
+Compiled code keeps nothing below `rsp`, so an interrupt that arrives on the program's stack overwrites nothing of the program's. But the link leaves no room for one, which could run past the stack's limit. So interrupts are off while a program runs, and no routine turns them on. A program that turns them on by other means has to give every vector a stack of its own first, by a nonzero index into the interrupt stack table in each gate of its IDT.
 
 ## A PE image
 
@@ -98,15 +98,17 @@ A routine is machine code in [the runtime](../compiler/backend/runtime/src/bare.
 |---|---|---|
 | `port_in8`, `port_in16`, `port_in32` | `fn(port: u16) -> u8` | Reads an I/O port |
 | `port_out8`, `port_out16`, `port_out32` | `fn(port: u16, value: u8)` | Writes one |
+| `read_tsc` | `fn() -> u64` | Reads the processor's time-stamp counter. It has no unit, and nothing says how a read is ordered with other accesses |
 | `halt` | `fn() -> !` | Stops the processor for good |
 | `interrupts_off` | `fn()` | `cli` |
 | `entry_register` | `fn(index: usize) -> usize` | What the loader left in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` or `rsp`, for 0 to 6 |
 | `identity` | `fn(first: usize, second: usize) -> (usize, usize)` | Returns its arguments, in `rax` and `rdx` |
 | `copy_from` | `fn(address: usize, into: *mut u8, count: usize)` | Copies bytes from an address |
 | `call_win64` | `fn(function: usize, ..) -> usize` | Calls an address with up to five words, by Microsoft's convention |
+| `stop_others` | `fn() -> usize` | Sends an INIT to every other processor, and gives 1. It gives 0 and changes nothing without an x2APIC, or on another processor than the one that the machine started with. [`launch`](../library/launch/src/lib.rt) imports it |
 | `jump` | `fn(entry: usize, stack: usize, argument: usize, size: usize) -> !` | Leaves for other code, with a new `rsp`, and with `argument` in `rdi` and `size` in `rsi` |
 
-[`bare`](../library/bare/src/lib.rt) imports the first four rows and `entry_register` as safe functions, with contracts that say nothing of a device. For the rest, a contract depends on the program, so write the import yourself. Any crate can, under any name, with the types and the clauses that fit one use:
+[`bare`](../library/bare/src/lib.rt) imports the first five rows and `entry_register` as safe functions, with contracts that say nothing of a device. For the rest, a contract depends on the program, so write the import yourself. Any crate can, under any name, with the types and the clauses that fit one use:
 
 ```rattle
 #[repr(C)]

@@ -618,24 +618,23 @@ impl<'a> Arguments<'a> {
         self.named_foreign_stack.or(self.platform().sizes.foreign_stack)
     }
 
-    /// What may lie below the stack's limit in a program with nothing under it: the room that
-    /// `--foreign-stack` gives foreign code, or that of the runtime's own routines if that is more. The
-    /// code is compiled as for Linux, and keeps values below `rsp`.
-    pub fn bare_stack(&self) -> Result<tables::Stack, String> {
-        let foreign = u32::try_from(self.foreign_stack().unwrap_or(0)).ok();
-        match foreign.and_then(|it| tables::Stack::metal(it, 0)) {
-            // The stack's size is known here, where on Linux such a program traps as it starts.
-            Some(with_room) if with_room.reserve as u64 >= self.runtime().stack_size() => Err(
-                String::from(
-                    "error: `--foreign-stack` leaves the program no stack; it comes out of `--stack-size`",
-                ),
-            ),
-            Some(with_room) => Ok(tables::Stack {
-                reserve: with_room.reserve,
-                ..tables::Stack::linux()
-            }),
-            None => Err(String::from("error: `--foreign-stack` has to be less than 2 GiB")),
+    /// What may arrive on the program's stack, and the room that has to be left for it. Only a step that
+    /// links needs the room. The others compile for what the stack spares, which no option changes.
+    pub fn stack(&self) -> Result<tables::Stack, String> {
+        if self.platform().format.runtime != Runtime::Metal {
+            return Ok(tables::Stack::linux());
         }
+        let foreign = u32::try_from(self.foreign_stack().unwrap_or(0)).ok();
+        let Some(stack) = foreign.and_then(|it| tables::Stack::metal(it, 0)) else {
+            return Err(String::from("error: `--foreign-stack` has to be less than 2 GiB"));
+        };
+        // The stack's size is known here, where on Linux such a program traps as it starts.
+        if stack.reserve as u64 >= self.runtime().stack_size() {
+            return Err(String::from(
+                "error: `--foreign-stack` leaves the program no stack; it comes out of `--stack-size`",
+            ));
+        }
+        Ok(stack)
     }
 
     /// What a program with nothing under it is linked with.
