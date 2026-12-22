@@ -1,0 +1,408 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Fair runs exist. Once every processor has stopped and nothing is on its way, the machine can go on
+-- for ever with nothing but its clocks and timers, each again and again, and that is fair. So a run
+-- that has halted is the beginning of a fair one. Without this, a theorem about every fair run could
+-- be one about none.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.metal_image.specs.Executable use metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, IsPast, image_runs
+from Rattle.metal_image.specs.Lemmas.Parked use IsStopped, parked_accepts_nothing
+from Rattle.metal_image.specs.Lemmas.Quiet use accepts_nothing
+from Rattle.metal_image.specs.Lemmas.Rows use After, halt_lasts
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, first, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story, Way, status_after
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from RattleLemmas.Proofs.Tests use lt_of_ltb
+from RattleX86Words.Proofs.Equality use beq_of_eq
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Config.Config use Config
+use X86.Config.Profile
+from X86.Init use Bool, List, [], eqFin, ◌==◌
+from X86.Machine.Accept use Accept, Accepted
+from X86.Machine.Fair use Fair, Memory-ordered, Often, Status-atRest, Status-runnable
+from X86.Machine.Label use Label, closed
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Memory use Agent, eqAgent
+use X86.Machine.Processor
+from X86.Machine.Processor use Processor, Status, Status-accepts
+from X86.Machine.Prog use Stop
+from X86.Machine.Step use Machine-Step
+from X86.Machine.Timers use Machine-timerStep
+from X86.Machine.Wake use Processor-wakeDue, Status-isWaiting
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from X86.Proofs.Schedule use Reach, exists_run
+from X86.State.Apic use Apic, TimerKind
+from X86.State.Regs use Regs
+use X86.Std.Fin
+from X86.Std.Fin use Fin
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from native.Bool use ltb
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## At rest
+
+not_in_none : {A : Type 0} {item : A} {items : List A} → items ≡ [] → item ∈ items → ⊥
+not_in_none {item} none here = elim (subst (λ it. item ∈ it) none here) [ ]
+
+mod _ {n : ℕ} where
+  pub record IsAtRest (machine : X86Machine n) : Type 0 where
+    pub stopped : (which : Fin n) → IsStopped (Table.get machine.processors which).status
+    -- No interrupt can be taken now, so fairness asks for none.
+    pub lets_none_in : (which : Fin n) (event : Accepted) (after : Apic)
+        → Accept Profile.strict
+            (Table.get machine.processors which).regs
+            (Table.get machine.processors which).apic
+            event after
+        → Status-accepts (Table.get machine.processors which).status event ≡ true
+        → ⊥
+    pub no_store : (agent : Agent (Fin n)) → Memory-ordered machine.mem agent ≡ []
+    pub no_signal : machine.platform.inFlight ≡ []
+    pub no_shootdown : machine.platform.shootdowns ≡ []
+
+  is_idle : {status : Status}
+      → IsStopped status
+      → (Status-runnable status ≡ false)
+        × (Status-isWaiting status ≡ false)
+        × (Status-atRest status ≡ true)
+  unfolding Status-runnable Status-isWaiting Status-atRest
+  is_idle (IsStopped.halted same) = rw same (refl, refl, refl)
+  is_idle (IsStopped.unstarted same) = rw same (refl, refl, refl)
+
+  not_due :
+      (processor : Processor) → IsStopped processor.status → Processor-wakeDue processor ≡ false
+  unfolding Processor-wakeDue
+  not_due processor (IsStopped.halted same) = rw same refl
+  not_due processor (IsStopped.unstarted same) = rw same refl
+
+  -- What happens to one processor while it is stopped: its clock advances, or one of its two timers.
+  abbrev pub passing : Fin n → (kind : ℕ) → Label n
+  passing which zero = Label.tick which
+  passing which (suc zero) = Label.timer which TimerKind.apic
+  passing which _ = Label.timer which TimerKind.preemption
+
+  -- Again and again each of these happens, at rest before and after.
+  abbrev pub Idles : (state : ℕ → X86Machine n) (label : ℕ → Label n) → Type 0
+  Idles state label =
+      (which : Fin n) (kind : ℕ)
+      → kind < 3
+      → Often λ time.
+        (label time ≡ passing which kind) × IsAtRest (state time) × IsAtRest (state (time + 1))
+
+  pub idling_is_fair : {state : ℕ → X86Machine n} {label : ℕ → Label n}
+      → Fin n
+      → Idles state label
+      → Fair state label
+  idling_is_fair {state} {label} some_one idles =
+      let at_rest : Often λ time. IsAtRest (state time) × IsAtRest (state (time + 1)) = λ from.
+        let (time, later, (_, rests, still)) = idles some_one 0 omega from in
+        (time, later, (rests, still)) in
+      record {
+        executes = λ which from.
+            let (time, later, (rests, _)) = at_rest from in
+            (time, later, inl (is_idle (rests.stopped which)).0);
+        drains = λ agent from.
+            let (time, later, (rests, still)) = at_rest from in
+            (time, later, still.no_store agent ∙ sym (ap (List.drop 1) (rests.no_store agent)));
+        receives = λ which signal from.
+            let (time, later, (rests, _)) = at_rest from in
+            (time, later, inl λ here. not_in_none rests.no_signal here);
+        shootdowns = λ asked from.
+            let (time, later, (rests, _)) = at_rest from in
+            (time, later, inl λ here. not_in_none rests.no_shootdown here);
+        ticks = λ which from.
+            let (time, later, (same, _, _)) = idles which 0 omega from in (time, later, same);
+        timers = λ which kind.
+            elim kind as (λ it. Often λ time. label time ≡ Label.timer which it) [
+              | TimerKind.apic ↦ λ from.
+                  let (time, later, (same, _, _)) = idles which 1 omega from in (time, later, same)
+              | TimerKind.preemption ↦ λ from.
+                  let (time, later, (same, _, _)) = idles which 2 omega from in (time, later, same)
+            ];
+        wakesOnStore = λ from which _.
+            let (time, later, (rests, _)) = at_rest from in
+            (time, later, (is_idle (rests.stopped which)).1);
+        wakesOnInterrupt = λ which from.
+            let (time, later, (rests, _)) = at_rest from in
+            (time, later, not_due (Table.get (state time).processors which) (rests.stopped which));
+        interrupts = λ which kind from.
+            let (time, later, (rests, _)) = at_rest from in
+            (time, later,
+              inl ((is_idle (rests.stopped which)).2,
+                λ urgent.
+                  let (event, most) = urgent.0 in
+                  let (admitted, _, after, accepted) = most.0 in
+                  rests.lets_none_in which event after accepted admitted));
+      }
+
+-- ## Going on for ever
+
+mod _ {n : ℕ} (cfg : Config n) where
+  passes : (machine : X86Machine n) (which : Fin n) (kind : ℕ)
+      → (after : X86Machine n) × metal cfg sends_none machine (passing which kind) after
+        × (after.mem ≡ machine.mem)
+  unfolding closed Machine-timerStep
+  passes _ _ zero = (_, (Machine-Step.tick, refl), refl)
+  passes _ _ (suc zero) = (_, (Machine-Step.timer, refl), refl)
+  passes _ _ (suc (suc _)) = (_, (Machine-Step.timer, refl), refl)
+
+  -- `Rests` is whatever is known of the machine, as long as its clocks and timers keep it.
+  mod _ (some_one : Fin n) (Rests : X86Machine n → Type 0)
+      (is_at_rest : (machine : X86Machine n) → Rests machine → IsAtRest machine)
+      (stays : (machine after : X86Machine n) (label : Label n)
+        → Rests machine
+        → metal cfg sends_none machine label after
+        → after.mem ≡ machine.mem
+        → Rests after) where
+    abbrev Resting : Type 0
+    Resting = (machine : X86Machine n) × Rests machine
+
+    abbrev Goes : Resting → Label n → Resting → Type 0
+    Goes before label after = metal cfg sends_none before.0 label after.0
+
+    -- Each number stands for one processor and what happens to it. Most stand for none.
+    abbrev Owes : ℕ → Resting → Label n → Resting → Type 0
+    Owes number _ label _ =
+        (which : Fin n) (kind : ℕ)
+        → kind < 3
+        → 3 * which.val + kind ≡ number
+        → label ≡ passing which kind
+
+    goes : (number : ℕ) (which : Fin n) (kind : ℕ) (now : Resting)
+        → ((later : Resting) → Owes number now (passing which kind) later)
+        → Reach Goes (Owes number) now
+    goes _ which kind (machine, rests) owed =
+        let (after, step, same) = passes machine which kind in
+        let later : Resting = (after, stays machine after _ rests step same) in
+        Reach.now _ later step (owed later)
+
+    meets : (number : ℕ) (now : Resting) → Reach Goes (Owes number) now
+    meets number now = by_place (ltb (number / 3) n) refl
+      where
+        by_place : (test : Bool) → ltb (number / 3) n ≡ test → Reach Goes (Owes number) now
+        by_place true there =
+            let which : Fin n = record { val = number / 3; isLt = lt_of_ltb _ _ there } in
+            goes number which (number % 3) now λ _ other kind small same.
+              let same_one : which ≡ other = Fin.ext which other (omega only (small, same)) in
+              let same_kind : number % 3 ≡ kind = omega only (small, same) in
+              λ i. passing (same_one i) (same_kind i)
+        by_place false nowhere =
+            goes number some_one 0 now
+              λ _ other kind small same. absurd (grind_qf only (nowhere, other.isLt, small, same))
+
+    pub idles_for_ever : (now : X86Machine n)
+        → Rests now
+        → (run : Lts.Run (metal cfg sends_none)) × (run.state 0 ≡ now) × Idles run.state run.label
+    idles_for_ever now rests =
+        let (state, label, first, step, often) = exists_run Goes Owes meets (now, rests) in
+        (record { state = λ time. (state time).0; label = label; step = step },
+          ap (λ it. it.0) first,
+          λ which kind small from.
+            let (time, later, owed) = often (3 * which.val + kind) from in
+            (time, later, (owed which kind small refl, is_at_rest (state time).0 (state time).1,
+              is_at_rest (state (time + 1)).0 (state (time + 1)).1)))
+
+  -- ## A finite run before it
+
+  abbrev before : {A : Type 0} → A → (ℕ → A) → ℕ → A
+  before one _ zero = one
+  before _ rest (suc time) = rest time
+
+  one_more : (time : ℕ) → suc time + 1 ≡ suc (time + 1)
+  one_more time = omega
+
+  mod _ {start next : X86Machine n} {label : Label n} (step : metal cfg sends_none start label next)
+      (run : Lts.Run (metal cfg sends_none)) (same : run.state 0 ≡ next) where
+    steps : (time : ℕ)
+        → metal cfg sends_none
+            (before start run.state time)
+            (before label run.label time)
+            (before start run.state (time + 1))
+    steps zero = subst (metal cfg sends_none start label) (sym same) step
+    steps (suc time) =
+        subst
+          (λ at. metal cfg sends_none (run.state time) (run.label time) (before start run.state at))
+          (sym (one_more time)) (run.step time)
+
+    abbrev put_before : Lts.Run (metal cfg sends_none)
+    put_before = record {
+      state = before start run.state;
+      label = before label run.label;
+      step = steps;
+    }
+
+  -- A run that gets to where such a run begins is the beginning of one.
+  pub idles_after : {start now : X86Machine n} {labels : List (Label n)}
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → (run : Lts.Run (metal cfg sends_none)) → run.state 0 ≡ now
+      → Idles run.state run.label
+      → (whole : Lts.Run (metal cfg sends_none)) × (whole.state 0 ≡ start)
+        × (whole.state (List.length labels) ≡ now)
+        × Idles whole.state whole.label
+  idles_after Lts.Steps.nil run same idles = (run, same, same, idles)
+  idles_after (Lts.Steps.cons {s = start} {l = label} step rest) run same idles =
+      let (later, first, last, idling) = idles_after rest run same idles in
+      (put_before step later first, refl, last,
+        λ which kind small from.
+          let (time, after, (is_that, rests, still)) = idling which kind small from in
+          (suc time, omega after, (is_that, rests,
+            subst (λ at. IsAtRest (before start later.state at)) (sym (one_more time)) still)))
+
+-- ## An image that has halted
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0) {regs : Regs} {seen : Contents} where
+  -- The processor that ran it has written all its stores to memory, too.
+  abbrev HasHalted : X86Machine n → Type 0
+  HasHalted machine =
+      After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+        Way.halts regs seen machine
+      × (Memory-ordered machine.mem (Agent.processor boot) ≡ [])
+
+  halted_is_at_rest : (machine : X86Machine n) → HasHalted machine → IsAtRest machine
+  unfolding Memory-ordered Status-accepts Processor.Stop-accepts
+  halted_is_at_rest machine (halted, written) = record {
+    stopped = λ which.
+        by_cases (which == boot)
+          (λ here.
+            subst (λ it. IsStopped (Table.get machine.processors it).status)
+              (sym (eq_of_beq which boot here)) (IsStopped.halted halted.status))
+          λ elsewhere. (halted.others which (differs which elsewhere)).stopped;
+    lets_none_in = λ which event after accepted admitted.
+        by_cases (which == boot)
+          (λ here.
+            let same = eq_of_beq which boot here in
+            accepts_nothing halted.calm.setting.is_supervisor halted.calm.setting.is_bare
+              halted.calm.undisturbed (Status.stopped Stop.halted) (λ _. refl)
+              (subst
+                (λ it.
+                  Accept Profile.strict (Table.get machine.processors it).regs
+                    (Table.get machine.processors it).apic event after)
+                same accepted)
+              (subst (λ it. Status-accepts it event ≡ true) halted.status
+                (subst (λ it. Status-accepts (Table.get machine.processors it).status event ≡ true)
+                  same admitted)))
+          λ elsewhere.
+            parked_accepts_nothing (halted.others which (differs which elsewhere)) accepted
+              admitted;
+    no_store = λ agent.
+        by_cases (agent == Agent.processor boot)
+          (λ here.
+            subst (λ it. Memory-ordered machine.mem it ≡ [])
+              (sym (eq_of_beq agent (Agent.processor boot) here)) written)
+          λ elsewhere. rw (halted.still.drained agent elsewhere) refl;
+    no_signal = halted.still.no_signal;
+    no_shootdown = halted.still.no_shootdown;
+  }
+    where
+      differs : (which : Fin n) → (which == boot) ≡ false → which ≢ boot
+      differs which elsewhere same = absurd (cc (elsewhere, beq_of_eq which boot same))
+
+  halted_stays : (machine after : X86Machine n) (label : Label n)
+      → HasHalted machine
+      → metal cfg sends_none machine label after
+      → after.mem ≡ machine.mem
+      → HasHalted after
+  halted_stays machine after label (halted, written) step same =
+      ((halt_lasts cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned halted (Lts.Steps.cons step Lts.Steps.nil)).0,
+        ap (λ it. Memory-ordered it (Agent.processor boot)) same ∙ written)
+
+  -- So a run that has halted there is the beginning of a fair one, which has every processor's clock
+  -- and timers go on for ever.
+  pub halted_run_is_fair : {start now : X86Machine n} {labels : List (Label n)}
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          Way.halts regs seen now
+      → Memory-ordered now.mem (Agent.processor boot) ≡ []
+      → (run : Lts.Run (metal cfg sends_none)) × (run.state 0 ≡ start)
+        × (run.state (List.length labels) ≡ now)
+        × Fair run.state run.label
+  halted_run_is_fair {now} steps halted written =
+      let (rest, begins, idles) =
+        idles_for_ever cfg boot HasHalted halted_is_at_rest halted_stays now (halted, written) in
+      let (run, first, there, idling) = idles_after cfg steps rest begins idles in
+      (run, first, there, idling_is_fair boot idling)
+
+-- ## A loaded image
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) where
+  -- One run of it that halts and leaves no store waiting is enough. It is given from the first step
+  -- on, and the fair run begins with it.
+  pub image_has_fair_run :
+      {Aim : Goal} {told : Story} {now : X86Machine n} {labels : List (Label n)}
+      → Instructions cfg boot image launch start loaded code_fits Aim
+          (first cfg boot image launch start loaded code_fits).regs
+          start.mem.contents told
+      → ((last : Regs) (final : Contents) → Aim Way.goes_on last final → ⊥)
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → (Table.get now.processors boot).status ≡ Status.stopped Stop.halted
+      → Memory-ordered now.mem (Agent.processor boot) ≡ []
+      → (run : Lts.Run (metal cfg sends_none)) × (run.state 0 ≡ start)
+        × (run.state (List.length labels) ≡ now)
+        × Fair run.state run.label
+  image_has_fair_run {Aim} {told} {now} {labels} row ends steps halted written =
+      elim (image_runs cfg boot image launch start loaded code_fits row steps) [
+        | inl inside ↦ elim inside.is_going [
+          | inl ready ↦ absurd (cc (ready, halted))
+          | inr (_, running) ↦ absurd (cc (running, halted))
+        ]
+        | inr past ↦ by_way past past.way refl
+      ]
+    where
+      by_way :
+          (past : IsPast cfg boot image launch start loaded code_fits Aim told start labels now)
+          (way : Way)
+          → past.way ≡ way
+          → (run : Lts.Run (metal cfg sends_none)) × (run.state 0 ≡ start)
+            × (run.state (List.length labels) ≡ now)
+            × Fair run.state run.label
+      by_way past Way.goes_on same =
+          absurd
+            (ends past.last past.final (subst (λ it. Aim it past.last past.final) same past.ended))
+      by_way past Way.halts same =
+          let (there, _) =
+            halt_lasts cfg boot start.mem.contents
+              (Code cfg boot image launch start loaded code_fits)
+              (Own cfg boot image launch start loaded code_fits)
+              (Data cfg boot image launch start loaded code_fits)
+              (IsEntry cfg boot image launch start loaded code_fits)
+              (code_is_own cfg boot image launch start loaded code_fits)
+              (data_is_own cfg boot image launch start loaded code_fits)
+              (not_data cfg boot image launch start loaded code_fits)
+              (apart cfg boot image launch start loaded code_fits)
+              (aligned cfg boot image launch start loaded code_fits)
+              (record {
+                calm = past.stands.calm;
+                still = past.stands.still;
+                same_regs = past.stands.same_regs;
+                status = past.stands.status ∙ ap status_after same;
+                others = past.stands.others;
+              })
+              past.goes_on in
+          halted_run_is_fair cfg boot start.mem.contents
+            (Code cfg boot image launch start loaded code_fits)
+            (Own cfg boot image launch start loaded code_fits)
+            (Data cfg boot image launch start loaded code_fits)
+            (IsEntry cfg boot image launch start loaded code_fits)
+            (code_is_own cfg boot image launch start loaded code_fits)
+            (data_is_own cfg boot image launch start loaded code_fits)
+            (not_data cfg boot image launch start loaded code_fits)
+            (apart cfg boot image launch start loaded code_fits)
+            (aligned cfg boot image launch start loaded code_fits) steps there written

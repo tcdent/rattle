@@ -133,6 +133,24 @@ mod _ {profile : Profile} {regs : Regs} {apic : Apic} (is_bare : regs.virt ≡ V
   stays_unstarted (Accept.diverted which diverts) _ =
       absurd (cc (diverts, diverts_bare regs (rw is_bare) apic which))
 
+-- So nothing that may come is let in.
+pub parked_accepts_nothing :
+    {profile : Profile} {cpu : CpuModel} {is_ram : PAddr → Bool} {contents : Contents}
+    {IsEntry : PAddr → Type 0} {processor : Processor} {event : Accepted} {after : Apic}
+    → IsParked cpu is_ram contents IsEntry processor
+    → Accept profile processor.regs processor.apic event after
+    → Status-accepts processor.status event ≡ true
+    → ⊥
+unfolding Status-accepts
+parked_accepts_nothing {event} parked accepted admitted = elim parked.stopped [
+  | IsStopped.halted same ↦
+      stays_halted parked.is_bare parked.no_init parked.not_started (parked.is_held same) accepted
+        (subst (λ status. Status-accepts status event ≡ true) same admitted)
+  | IsStopped.unstarted same ↦
+      stays_unstarted parked.is_bare parked.no_init parked.not_started accepted
+        (subst (λ status. Status-accepts status event ≡ true) same admitted)
+]
+
 -- ## Its steps
 
 -- What memory shows it, and that no signal arrives.
@@ -267,14 +285,8 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
     parked_steps (Processor-Step.resume resuming) _ = absurd (not_running resuming)
     parked_steps (Processor-Step.wake waiting) _ = absurd (not_waiting waiting)
     parked_steps (Processor-Step.raise raised) _ = absurd (not_running raised)
-    parked_steps (Processor-Step.interrupt {e = event} admitted accepted) _ = elim parked.stopped [
-      | IsStopped.halted same ↦ absurd (
-          stays_halted parked.is_bare parked.no_init parked.not_started (parked.is_held same)
-            accepted (subst (λ status. Status-accepts status event ≡ true) same admitted))
-      | IsStopped.unstarted same ↦ absurd (
-          stays_unstarted parked.is_bare parked.no_init parked.not_started accepted
-            (subst (λ status. Status-accepts status event ≡ true) same admitted))
-    ]
+    parked_steps (Processor-Step.interrupt admitted accepted) _ =
+        absurd (parked_accepts_nothing parked accepted admitted)
     parked_steps Processor-Step.receive served = absurd served
     parked_steps (Processor-Step.lose _ _) served = absurd served
     parked_steps (Processor-Step.walk fill) served =
