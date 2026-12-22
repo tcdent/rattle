@@ -55,7 +55,8 @@ from RattleLinuxInputs.Inputs use
     pointers_to, terminated
 from RattleMachine.Statics use
     Placement, add_static, add_statics, initial_memory, position_of, value_of_constant
-from RattleMemory.Memory use Block, Memory, holds_static, is_clear_of, pointer_into, static
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, holds_static, is_clear_of, is_usable, pointer_into, set_aside, static
 from RattleMemory.Result use Result, done, undefined, ◌>>=◌
 from native.Bool use eqb, leb, ltb
 from native.List use length, length-append, length-map
@@ -482,7 +483,13 @@ mod _ (mapped : Mapped) where
               is_at encodes)
 
       abbrev loaded : Program
-      loaded = holding program (program.statics ++ input_statics (inputs_of mapped.launch))
+      loaded = holding program (program.statics ++ input_statics (inputs_of mapped.launch)) []
+
+      abbrev HasStatic : Block → Type 0
+      HasStatic block = (id : StaticId) × (block.kind ≡ static id)
+
+      own_is_static : (fill : Bytes → Bytes) (block : Block) → IsOwn fill block → HasStatic block
+      own_is_static _ _ own = (own.item.id, λ i. (own.is_block i).kind)
 
       mod _ (contents : Filling) where
         -- The block was there before this array, or is the array's.
@@ -491,6 +498,13 @@ mod _ (mapped : Mapped) where
             (Was block × (not (holds_static it.id block) ≡ true))
             ⊎ ((bytes : Bytes) × (bytes_of program contents it ≡ some bytes)
                 × (block_with it bytes ≡ block))
+
+        still_static : (it : Array) (Was : Block → Type 0)
+            → ((block : Block) → Was block → HasStatic block)
+            → (block : Block) → UpTo it Was block → HasStatic block
+        still_static _ _ each block (inl older) = each block older.0
+        still_static it _ _ _ (inr (_, _, same)) =
+            (it.id, ap (λ (own : Block). own.kind) (sym same))
 
         earlier_is_resident : (fill : Bytes → Bytes) (block : Block)
             → UpTo lists (UpTo strings (IsOwn fill)) block
@@ -539,16 +553,24 @@ mod _ (mapped : Mapped) where
             → ((block : Block)
                 → Was block × (not (holds_static it.id block) ≡ true)
                 → is_clear_of (range_of it) block ≡ true)
+            → ((block : Block) → Was block → HasStatic block)
             → UnlessFaulty
                 (λ (after : Memory).
                   Each (UpTo contents it Was) after × (length after ≡ length memory + 1))
                 (add_static program placement contents (static_of it) memory)
-        one_more contents it Was memory each is_at is_clear =
+        one_more contents it Was memory each is_at is_clear are_static =
             let Older = λ (block : Block). Was block × (not (holds_static it.id block) ≡ true) in
             let are_older = with_test Was (λ block. not (holds_static it.id block)) memory each in
             weakened
               (adds_array it program placement contents memory is_for_x86 is_at
-                λ is_new. each_passes Older _ is_clear memory (are_older is_new))
+                (λ is_new. each_passes Older _ is_clear memory (are_older is_new))
+                (each_passes Was _
+                  (λ block was.
+                    ap
+                      (λ (kind : BlockKind).
+                        not (is_usable kind && overlap block.addresses (range_of it)))
+                      (are_static block was).1)
+                  memory each))
               λ _ (bytes, has_bytes, is_all, is_new).
                 (subst (Each (UpTo contents it Was)) is_all (
                     each_with_last (UpTo contents it Was) memory (block_with it bytes)
@@ -572,17 +594,21 @@ mod _ (mapped : Mapped) where
               adds_statics mapped program placement Describes late HasTables is_placed is_for_x86
                 contents fill has_contents program.statics emitted distinct [] tt in
             let WithStrings = UpTo contents strings (IsOwn fill) in
+            let are_own_static = own_is_static fill in
+            let with_strings = still_static contents strings _ are_own_static in
             subst⁻¹ (UnlessFaulty (IsFilled contents fill))
               (own_come_first program placement more contents program.statics [] ∙ λ i.
                 is_done i >>= add more)
               (and_then (add [ static_of lists, static_of bounds ])
-                (one_more contents strings (IsOwn fill) own are_own strings_are_at λ block it.
-                  is_clear_of_stack (range_of strings) (omega only text_fits.0) block
-                    (own_is_in_item block it.0))
+                (one_more contents strings (IsOwn fill) own are_own strings_are_at
+                  (λ block it.
+                    is_clear_of_stack (range_of strings) (omega only text_fits.0) block
+                      (own_is_in_item block it.0))
+                  are_own_static)
                 λ first a.
                   and_then (add [ static_of bounds ])
-                    (one_more contents lists WithStrings first a.0 lists_are_at λ block it.
-                      elim it.0 [
+                    (one_more contents lists WithStrings first a.0 lists_are_at
+                      (λ block it. elim it.0 [
                         | inl older ↦
                             is_clear_of_stack (range_of lists) (omega only) block
                               (own_is_in_item block older.0)
@@ -590,13 +616,15 @@ mod _ (mapped : Mapped) where
                             omega only (lists_are_below mapped.is_valid,
                               ap (λ (one : Block). one.addresses.start) same))
                       ])
+                      with_strings)
                     λ second b.
                       and_then done
                         (one_more contents bounds (UpTo contents lists WithStrings) second b.0
                           (is_placed input_bounds_id)
-                          λ block it.
+                          (λ block it.
                             is_clear_of_bounds block
                               (earlier_is_resident contents fill block it.0, it.1))
+                          (still_static contents lists _ with_strings))
                         λ _ c. gives (c.0, omega only (has_count, a.1, b.1, c.1)))
 
         is_first_memory : (memory : Memory)
@@ -659,7 +687,8 @@ mod _ (mapped : Mapped) where
             let contents = initial_bytes loaded placement in
             let (memory, is_done, filled) =
               when_sound
-                (and_then (λ _. add_statics loaded placement contents loaded.statics [])
+                (and_then (set_aside program.declarations.target [])
+                  (and_then (λ _. add_statics loaded placement contents loaded.statics [])
                   (one_pass (λ _ _ _. some λ _. uninit) (λ _ _. uninit) λ _ _. refl)
                   λ _ _.
                     one_pass contents (λ bytes. bytes)
@@ -675,5 +704,6 @@ mod _ (mapped : Mapped) where
                               item.id it.context item.initial value has_value i)
                             encode)
                         ∙ has_bytes)
+                  λ _ filled. gives filled)
                 is_sound in
             (memory, is_done, is_first_memory memory filled)

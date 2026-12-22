@@ -1,0 +1,51 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the bytes that a loader passes say to the program. MIR states a launch value as a constant,
+-- the first of the statics that the logic's loader adds. In memory it is that constant's encoding.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Types use instantiate
+from RattleLanguage.Value use Provenance, byte
+from RattleMachine.Statics use Placement, value_of_constant
+from native.List use get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- The size of a static's first value and its bytes, as MIR's start lays them out.
+abbrev pub laid_out : (program : Program)
+    → Placement program.declarations.target
+    → (nans : ℕ) → Static
+    → Option (ℕ × Bytes)
+laid_out program placement nans item =
+    bind (instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) [])
+      λ environment.
+        let context : Context = record {
+          declarations = program.declarations;
+          environment = environment;
+        } in
+        bind (type_layout context item.type) λ layout.
+          bind (value_of_constant program placement item.id context item.initial)
+            λ value. bind (layout.encode nans value) λ bytes. some (layout.size, bytes)
+
+-- These bytes are that value. Those that its type leaves open, as padding is, may be anything.
+pub record IsEncoded (program : Program) (item : Static) (passed : List ℕ) : Type 0 where
+  -- A launch value holds no pointer, so it is the same wherever things are placed.
+  pub placement : Placement program.declarations.target
+  pub nans : ℕ
+  pub bytes : Bytes
+  pub is_laid_out : laid_out program placement nans item ≡ some (length passed, bytes)
+  pub agrees : (offset number : ℕ) (origin : Provenance)
+      → offset < length passed
+      → bytes offset ≡ byte number origin
+      → get_elem? passed offset ≡ some number
+
+-- Any further static of the loader's points into the first, and the image makes it itself.
+abbrev pub ArePassed : Program → (added : List Static) (passed : List ℕ) → Type 0
+ArePassed _ [] passed = passed ≡ []
+ArePassed program (first ∷ _) passed = IsEncoded program first passed

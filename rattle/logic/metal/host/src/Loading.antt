@@ -1,0 +1,215 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value that the loader may give never makes the start fault.
+
+mod Loading {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleGuarantees.Guarantee use main_call
+from RattleLanguage.Types use Declarations
+from RattleMachine.Machine use Starts, State
+from RattleMetalInputs.Launch use typed_loader
+from RattleStatements.Linking.Launching {𝓁} use
+    LoadsWithInputs, as_loaded, loads_alone, starts_somewhere
+from RattleStatements.Linking.Loading {𝓁} use has_no_position, load_if_defined, loads_if_started
+from RattleContracts.Proofs.Loading {𝓁} use placed_never_fails, is_other
+from RattleContracts.Proofs.Program {𝓁} use both_true
+from RattleGuarantees.Verified use with_statics
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Syntax use Static
+from RattleMachine.Statics use initial_memory
+from RattleMemory.Result use undefined
+from RattleStatements.Linking.Launching {𝓁} use load_before
+from RattleStatements.Linking.Loading {𝓁} use
+    HaveOwnIds, all_encode, all_laid_out, blank, both_added, have_room, have_values, is_other_both
+from native.Bool use eqb
+from std.Bool use not, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from RattleContracts.Proofs.Loading {𝓁} use bytes_for
+from RattleDenotation.Context use concrete, has_type, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use Constant, Ty
+from RattleLanguage.Types use Environment
+from RattleLanguage.Value use Value
+from RattleMachine.Statics use Placement, value_of_constant
+from RattleMetalInputs.Launch use
+    holds_no_pointer, launch_static, launch_value_id, lays_out, plain_value
+from RattleMetalInputs.Proofs use same_value
+from RattleSep.Places.Typing use has_layout_if, layout_found, stored_with, typed_by
+from RattleSep.State.Initial {𝓁} use initial_bytes
+from RattleOwnership.Values use HasLayout, HasType, layout_for
+from RattleSpecs.Loading {𝓁} use context_with, terms_of
+from RattleStatements.Linking.Statics {𝓁} use bound_in, has_bytes, is_there_with, there_with
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+something_in : {A : Type 0} (o : Option A) → is_some o ≡ true → (a : A) × (o ≡ some a)
+something_in (some a) _ = (a, refl)
+something_in none never = let clash : false ≡ true = never in absurd (cc only clash)
+
+as_there : {A : Type 0} (o : Option A) (test : A → Bool)
+    → elim o as (λ _. Bool) [ some a ↦ test a | none ↦ false ] ≡ true
+    → is_there_with o test ≡ true
+as_there (some _) _ e = e
+as_there none _ e = e
+
+mod _ (P : Program) (placement : Placement P.declarations.target) where
+  -- The loader tries one choice of a NaN's bits, and the start may make any.
+  pub launch_encodes : (launch : Ty) (value : Constant)
+      → holds_no_pointer value ≡ true
+      → lays_out P.declarations launch value ≡ true
+      → has_bytes P placement (launch_static launch value) ≡ true
+  launch_encodes launch value plain fits =
+      let D = P.declarations in
+      let s = launch_static launch value in
+      let fits_at = λ (e : Environment).
+        elim (plain_value (context_with P placement e) value) as (λ _. Bool) [
+          | some it ↦ has_type (context_with P placement e) it launch
+          | none ↦ false
+        ] in
+      let e =
+        there_with (terms_of P placement s) fits_at
+          (as_there (terms_of P placement s) fits_at fits) in
+      let C = context_with P placement e.0 in
+      let has_one = λ (it : Value). has_type C it launch in
+      let v =
+        there_with (plain_value C value) has_one (as_there (plain_value C value) has_one e.2) in
+      let at_zero = something_in (bind (type_layout C launch) λ l. l.encode 0 v.0) v.2 in
+      let l = bound_in (type_layout C launch) (λ l. l.encode 0 v.0) at_zero.0 at_zero.1 in
+      let c = bound_in (concrete C launch) (layout_of D) l.0 l.1 in
+      let laid_out : HasLayout ⦃D = D⦄ c.0 = has_layout_if ⦃D = D⦄ c.0 l.0 c.2 in
+      let same : l.0 ≡ layout_for ⦃D = D⦄ c.0 =
+        some-injective _ _ (sym c.2 ∙ layout_found ⦃D = D⦄ laid_out) in
+      let typed : HasType ⦃D = D⦄ c.0 v.0 =
+        typed_by ⦃D = D⦄ 0 laid_out
+          (subst (λ (it : Layout). it.encode 0 v.0 ≡ some at_zero.0) same l.2) in
+      let nans = placement.of_nans launch_value_id in
+      let valued : value_of_constant P placement launch_value_id C value ≡ some v.0 =
+        sym (same_value P placement launch_value_id C value plain) ∙ v.1 in
+      ap (λ o. is_some (bind o (bytes_for P placement (initial_bytes P placement) s))) e.1
+      ∙ (λ i.
+          is_some
+            (bind ((l.1 ∙ ap some same) i) λ it. bind (bind (valued i) (it.encode nans)) some))
+      ∙ ap (λ (o : Option Bytes). is_some (bind o some)) (stored_with ⦃D = D⦄ nans typed).encodes
+
+-- ---- A program starts with any value that the loader gives
+
+-- The room for the static depends on its type alone, so any value of the type shows it.
+abbrev pub launch_fits : (launch : Ty) (example : Constant) → Program → Bool
+launch_fits launch example P =
+    is_other launch_value_id P.statics
+    && have_room P.declarations (P.statics ++ [ launch_static launch example ])
+
+own_ids_with : (s : Static) (items : List Static)
+    → HaveOwnIds items
+    → is_other s.id items ≡ true
+    → HaveOwnIds (items ++ [ s ])
+own_ids_with _ [] _ _ = (refl, tt)
+own_ids_with s (one ∷ rest) ids free =
+    let it = both_true (not (eqb s.id one.id)) (is_other s.id rest) free in
+    let differs : (not (eqb one.id s.id) && true) ≡ true = grind only it.0 in
+    (is_other_both one.id rest [ s ] ids.0 differs, own_ids_with s rest ids.1 it.1)
+
+-- A static that has bytes has a layout, which is all that the first pass asks.
+blank_too : (P : Program) (placement : Placement P.declarations.target) (s : Static)
+    → has_bytes P placement s ≡ true
+    → is_some (bind (terms_of P placement s) (bytes_for P placement (blank P placement) s)) ≡ true
+blank_too P placement s encodes =
+    let some_bytes = something_in _ encodes in
+    let e =
+      bound_in (terms_of P placement s) (bytes_for P placement (initial_bytes P placement) s)
+        some_bytes.0 some_bytes.1 in
+    let C = context_with P placement e.0 in
+    let l =
+      bound_in (type_layout C s.type) (λ l. bind (initial_bytes P placement s C l) some)
+        some_bytes.0 e.2 in
+    ap (λ o. is_some (bind o (bytes_for P placement (blank P placement) s))) e.1
+    ∙ ap (λ o. is_some (bind {B = Bytes} o λ l. bind (blank P placement s C l) some)) l.1
+
+mod _ (launch : Ty) (Keeps : Constant → Type 0) (usable_of : Constant → List Range)
+    (none_usable : (value : Constant) → usable_of value ≡ [])
+    (example : (value : Constant) × Keeps value) where
+  never_faults : (P : Program)
+      → P.usable ≡ []
+      → HaveOwnIds P.statics
+      → launch_fits launch example.0 P ≡ true
+      → ((more : List Static) (placement : Placement P.declarations.target)
+          → load_before P more placement ≡ true)
+      → (value : Constant) → holds_no_pointer value ≡ true
+      → lays_out P.declarations launch value ≡ true
+      → let Q = with_statics [ launch_static launch value ] P in
+        (placement : Placement P.declarations.target) → ¬ (initial_memory Q placement ≡ undefined)
+  never_faults P none_named ids fit loads value plain lays placement =
+      let s = launch_static launch value in
+      let Q = with_statics [ s ] P in
+      let own = λ (more : List Static).
+        both_true (have_room P.declarations P.statics)
+          (have_values (with_statics more P) placement P.statics) (loads more placement) in
+      let free =
+        (both_true (is_other launch_value_id P.statics)
+          (have_room P.declarations (P.statics ++ [ launch_static launch example.0 ])) fit).0 in
+      let all_ids = own_ids_with s P.statics ids free in
+      let encodes = launch_encodes Q placement launch value plain lays in
+      placed_never_fails Q placement
+        (both_added Q placement (blank Q placement) P.statics [ s ] all_ids
+          (all_laid_out Q placement 1 P.statics ids (own []).0)
+          λ i. (blank_too Q placement s encodes i && true) && true)
+        λ addresses _ _.
+          both_added Q placement (initial_bytes Q placement) P.statics [ s ] all_ids
+            (all_encode Q placement addresses P.statics ids (own [ s ]).1)
+            λ i. (encodes i && true) && true
+
+  -- `gives` is `refl`, since the example is known.
+  pub load_with_launch : (declarations : Declarations)
+      → let loader = typed_loader declarations launch Keeps usable_of in
+        (gives : loader.may_give example ≡ true) (P : Program)
+        → P.usable ≡ []
+        → HaveOwnIds P.statics
+        → ◌≡◌ {A = Bool × Declarations}
+            (launch_fits launch example.0 P, declarations)
+            (true, P.declarations)
+        → ((more : List Static) (placement : Placement P.declarations.target)
+            → load_before P more placement ≡ true)
+        → LoadsWithInputs loader P
+  load_with_launch declarations gives P none_named ids fits loads =
+      let loader = typed_loader declarations launch Keeps usable_of in
+      let with_value = λ (value : Constant). with_statics [ launch_static launch value ] P in
+      let fit : launch_fits launch example.0 P ≡ true = λ i. (fits i).0 in
+      let room =
+        both_true (is_other launch_value_id P.statics)
+          (have_room P.declarations (P.statics ++ [ launch_static launch example.0 ])) fit in
+      let never =
+        λ (input : (value : Constant) × Keeps value) (given : loader.may_give input ≡ true).
+          let is_plain = holds_no_pointer input.0 in
+          let it = both_true is_plain (lays_out declarations launch input.0) given in
+          never_faults P none_named ids fit loads input.0 it.0 (
+            subst (λ (D : Declarations). lays_out D launch input.0 ≡ true) (λ i. (fits i).1)
+              it.1) in
+      let named = λ (main : ℕ) (input : (value : Constant) × Keeps value).
+        as_loaded loader P main input none_named (none_usable input.0) in
+      record {
+        are_free = (has_no_position launch_value_id P.statics room.0, tt);
+        alone = (loads_alone P none_named ids (loads [])).somewhere;
+        starts = λ main.
+            let Q = with_value example.0 in
+            let it =
+              load_if_defined Q none_named
+                (own_ids_with (launch_static launch example.0) P.statics ids room.0) room.1
+                (never example gives) in
+            (example,
+              record {
+                is_given = gives;
+                starts =
+                    subst (λ (Q : Program). (first : State) × Starts Q (main_call main) first)
+                      (named main example) (starts_somewhere Q (main_call main) it);
+              });
+        given = λ main input it.
+            let starts =
+              subst (λ (Q : Program). (first : State) × Starts Q (main_call main) first)
+                (sym (named main input)) it.starts in
+            loads_if_started (with_value input.0) (main_call main) starts.0
+              (never input it.is_given) starts.1;
+      }

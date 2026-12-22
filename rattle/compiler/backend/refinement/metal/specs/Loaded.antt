@@ -3,8 +3,9 @@
 -- What a loader leaves of a flat image, as a state of the model's machine. `docs/BARE.md` has the
 -- same five steps in words.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleLanguage.Bytes use Range, in_range
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use Range, in_range, overlap
+from RattleLanguage.Options use all
 from X86.Base.Address use ByteUpdate, Bytes, Contents, Contents-read, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte
@@ -32,9 +33,10 @@ from X86.State.Translation use Access, Access-isFetch, Access-isShadow, Access-i
 use X86.State.Virt
 from X86.Std.Fin use Fin
 from X86.Std.List use ◌∈◌
+from native.Bool use ltb
 from native.List use get_elem?, length
-from std.Bool use Bool, false, true
-from std.List use List, []
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
 from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -74,6 +76,16 @@ IsInput launch address =
 
 abbrev pub IsUsable : Launch → PAddr → Type 0
 IsUsable launch address = (part : Range) × (part ∈ launch.usable) × (in_range part address ≡ true)
+
+-- Each range is some memory that isn't at address 0, and overlaps no other. MIR has no start with any
+-- other list, so there an image has nothing to agree with.
+abbrev pub are_apart : List Range → Bool
+are_apart [] = true
+are_apart (first ∷ rest) =
+    ltb 0 first.start
+    && ltb 0 first.size
+    && all (λ other. not (overlap first other)) rest
+    && are_apart rest
 
 -- ## What the page tables say
 
@@ -259,6 +271,8 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
   pub holds_file : (offset : ℕ) (byte : Byte)
       → get_elem? image.file offset ≡ some byte
       → Table.get machine.mem.contents (launch.base + offset) ≡ byte
+  -- The link aligns each static by its distance from the first byte.
+  pub is_aligned : launch.base % 4096 ≡ 0
   pub is_memory : (address : PAddr) → IsOwn image launch address → Config.isRam cfg address ≡ true
   -- 64-bit code in ring 0, where no setting makes an instruction trap or fault. Caches are on.
   pub is_supervisor : IsSupervisorState (Table.get machine.processors boot).regs
@@ -304,7 +318,8 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
   pub is_ready : (Table.get machine.processors boot).status ≡ Status.ready
   pub is_at_start : (Table.get machine.processors boot).regs.rip ≡ Bits.ofNat 64 launch.base
   pub has_stack : Table.get (Table.get machine.processors boot).regs.gpr Gpr.rsp ≡ launch.stack_top
-  -- The input is in memory that isn't the program's own, mapped where it is, to read. Its address
+  -- The input is in memory that isn't the program's own, mapped where it is, to read. The start code
+  -- copies it into the image before `main`, so nothing needs that memory afterwards. Its address
   -- and its length are where a C function finds its first two arguments, among the registers that
   -- the start code keeps. The other registers may hold anything.
   pub holds_input : (offset n : ℕ)
@@ -329,15 +344,13 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
         ≡ Bits.ofNat 64 launch.input_start)
       × (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rsi
           ≡ Bits.ofNat 64 (length launch.input))
-  -- Usable memory is ordinary, is neither the image's nor the input's, and is mapped where it is,
-  -- to read and write. So it can't be all that the loader's memory map calls free: what the loader
-  -- didn't map isn't usable.
+  -- Usable memory is ordinary, isn't the image's, and is mapped where it is, to read and write. The
+  -- input may lie in it, since the program can claim none before `main`. So it can't be all that
+  -- the loader's memory map calls free: what the loader didn't map isn't usable.
   pub usable_is_memory : (address : PAddr)
       → IsUsable launch address
-      → (Config.isRam cfg address ≡ true)
-        × (address + 1 < 2 ^ 47)
-        × ¬ (IsOwn image launch address)
-        × ¬ (IsInput launch address)
+      → (Config.isRam cfg address ≡ true) × (address + 1 < 2 ^ 47) × ¬ (IsOwn image launch address)
+  pub usable_is_apart : are_apart launch.usable ≡ true
   pub usable_is_mapped : (address : Bits 64) (access : Access)
       → IsUsable launch (Bits.toNat address)
       → Access-isUser access ≡ false
@@ -372,3 +385,6 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
       → StaysStopped cfg image launch machine.mem.contents other
           (Table.get machine.processors other)
   pub starts_clean : StartsClean cfg boot (IsOwn image launch) machine
+  -- The start code reads the input, so what the processor read of it early has to be right too.
+  pub input_reads :
+      Trusts (IsInput launch) machine.mem.contents (Table.get machine.processors boot).readAhead

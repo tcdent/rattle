@@ -5,6 +5,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
 from Rattle.metal.specs.Loaded use Image, IsCode, IsLoaded, Launch
 from Rattle.metal.specs.Observe use observe
+from Rattle.metal.specs.Passed use ArePassed
 from Rattle.metal.specs.Subset use KeepsToSubset
 from RattleBehavior.Behavior use
     Behavior, Explains, Explanation, HangingCalls, IsSafe, Snapshot, Source, StartsIn
@@ -12,14 +13,13 @@ from RattleBehavior.Budget use RuntimeConfig
 from RattleDenotation.Operations use call
 from RattleDenotation.Program use Program
 from RattleGuarantees.Calls use is_of_report
-from RattleGuarantees.Verified use loaded
+from RattleGuarantees.Verified use Loader, loaded
 from RattleLanguage.Options use without
-from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Syntax use Function, FunctionId, Static, Ty, u8
 from RattleLanguage.Types use scalar
 use RattleMachine.Fairness as Mir
 from RattleMetal.Calls use metal_calls
 from RattleMetal.Target use x86_64_metal
-from RattleMetalInputs.Inputs use metal_loader
 from X86.Base.Address use Bytes-loc, PAddr
 from X86.Base.Bits use Byte
 use X86.Base.Lts
@@ -139,7 +139,8 @@ pub record RunsAs {n : ℕ} (source : Source) (cfg : Config n) (boot : Fin n)
       → AllowsApart source may_hang
           λ time. observe boot (labels_until run.label time) (run.state time)
 
-pub record IsExecutableOf (source : Source) (image : Image) (input : List ℕ) : Type 0 where
+-- `added` are the statics that the logic's loader adds for what was passed.
+pub record IsExecutableOf (source : Source) (image : Image) (added : List Static) : Type 0 where
   -- The code is a part of the file, and the file of the image's memory. So `IsCode` is within
   -- `IsOwn`, and the loader has put its bytes there.
   pub code_is_in_file : image.code_end ≤ List.length image.file
@@ -147,15 +148,18 @@ pub record IsExecutableOf (source : Source) (image : Image) (input : List ℕ) :
   pub runs :
       {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch) (may_hang : HangingCalls)
       (start : X86Machine n)
-      → launch.input ≡ input
+      → ArePassed source.program added launch.input
+      -- Claiming any other memory is a fault in MIR.
+      → launch.usable ≡ source.program.usable
       → IsSafe source
       → IsHost cfg
       → IsLoaded cfg boot image launch start
       → RunsAs source cfg boot (IsCode image launch) sends_none may_hang start
 
--- What the compiler proves. One image does for every input that a loader may pass.
-pub record IsCompiledFrom (defaults : RuntimeConfig) (program : Program) (main : FunctionId)
-    (image : Image) : Type 0 where
+-- What the compiler proves. One image does for every input that a loader may pass. The loader is the
+-- one that the program's verdict names, since what it may give is of the type that `main` takes.
+pub record IsCompiledFrom {Input : Type 0} (loader : Loader Input) (defaults : RuntimeConfig)
+    (program : Program) (main : FunctionId) (image : Image) : Type 0 where
   -- Otherwise `IsSafe` could fail with no fault, and then any image would do.
   pub is_for_metal :
       (program.declarations.target ≡ x86_64_metal) × (program.system_calls ≡ metal_calls)
@@ -163,12 +167,13 @@ pub record IsCompiledFrom (defaults : RuntimeConfig) (program : Program) (main :
       → program.functions main ≡ some f
       → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
   -- `inputs` are those of a Linux launch. Here the logic's own loader adds what was passed.
-  pub is_executable : (input : List ℕ)
-      → metal_loader.may_give input ≡ true
+  pub is_executable : (input : Input)
+      → loader.may_give input ≡ true
       → IsExecutableOf
           (record {
-            program = loaded metal_loader program main input;
+            program = loaded loader program main input;
             main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8));
             config = record defaults { inputs = none };
           })
-          image input
+          image
+          (loader.statics input)
