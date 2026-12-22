@@ -2,20 +2,31 @@
 
 -- What a read of the time-stamp counter shows: the processor's clock and its constant, in 64 bits,
 -- as a signed number. MIR's reply has to fit that type.
+-- `read_tsc`'s row in Metal's table takes every one.
 
 from Prim.Native.Nat use ℕ
 from Rattle.metal.specs.Observe use call, trace_of
 from Rattle.metal_example.specs.Lemmas.OneImage use boot
+from RattleDenotation.Platform use Event, Exchange, SystemCall, replied, requested
 from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Proofs.Value use fits-from_bits
 from RattleLanguage.Syntax use i64
+from RattleLanguage.Target use signed_word
 from RattleLanguage.Value use fits, from_bits
+from RattleMetal.Calls use metal_calls, read_tsc
+from RattleMetal.Target use x86_64_metal
+use X86.Base.Bits
+from X86.Base.Bits use Bits
 from X86.Init use ◌#◌
 from X86.Machine.Label use Label
 from X86.Machine.Processor use ProcessorEvent
 from X86.Machine.Request use PlatformReq
 use X86.Std.BitVec
+from X86.Std.BitVec use add, toNat_lt
 from std.Bool use true
-from std.List use [], ◌∷◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
 from std.Path use refl, ◌≡◌
 
 abbrev pub reading : (time : ℕ) → Label 1
@@ -35,3 +46,29 @@ high_counts_are_negative = (refl, refl)
 pub wraps : trace_of (1 # 64) [ reading 0xffff_ffff_ffff_ffff ] ≡ call "read_tsc" [] (pos 0)
 unfolding BitVec.toNat BitVec.add BitVec.ofNat
 wraps = refl
+
+-- ## The row of the table
+
+-- MIR takes a reply only if it fits the word and the row allows it.
+mod _ (adjust : Bits 64) (time : ℕ) where
+  abbrev count : ℕ
+  count = Bits.toNat (add (Bits.ofNat 64 time) adjust)
+
+  abbrev pub shown : Exchange
+  shown = record {
+    request = record { name = "read_tsc"; arguments = []; sent = [] };
+    received = [];
+    result = from_bits i64 count;
+  }
+
+  pub shows_it : trace_of adjust [ reading time ] ≡ [ requested 0 shown.request, replied 0 shown ]
+  shows_it = refl
+
+  pub is_allowed : (header list : Bytes) (trace : List Event)
+      → (row : SystemCall) × (metal_calls "read_tsc" ≡ some row)
+        × (row.footprint header list [] ≡ some (record { arguments = []; sent = []; filled = [] }))
+        × (row.allows trace shown ≡ true)
+  is_allowed _ _ _ = (read_tsc, refl, refl, refl)
+
+  pub fits_the_word : fits (signed_word x86_64_metal) shown.result ≡ true
+  fits_the_word = fits-from_bits i64 count (toNat_lt (add (Bits.ofNat 64 time) adjust))
