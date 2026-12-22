@@ -22,6 +22,7 @@ use pool::Pool;
 use resolve::Interface;
 use std::collections::HashMap;
 use std::sync::Arc;
+use targets::{File, Runtime};
 
 #[unconfined]
 pub fn interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
@@ -207,11 +208,14 @@ pub fn link_inputs(
     inputs: Vec<Input>,
     pool: &Pool,
 ) -> Result<(), String> {
-    if let Some(path) = arguments.image {
-        return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
-    }
-    if arguments.is_bare {
-        return link_bare(arguments, stored::load_whole(inputs, pool)?, pool);
+    match (arguments.format().runtime, arguments.image) {
+        (Runtime::Metal, _) => {
+            return link_bare(arguments, stored::load_whole(inputs, pool)?, pool);
+        }
+        (Runtime::Libc, Some(path)) => {
+            return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
+        }
+        (Runtime::Libc, None) | (Runtime::Linux, _) => {}
     }
     check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
 
@@ -229,9 +233,9 @@ pub fn link_inputs(
     outcome
 }
 
-/// The format that `--bare` or `--efi` asks for.
+/// Which of the two images of a program with nothing under it.
 pub fn flat_format(arguments: &Arguments<'_>) -> link::Flat {
-    if arguments.is_efi {
+    if arguments.format().file == File::Efi {
         link::Flat::Efi
     } else {
         link::Flat::Image
@@ -269,7 +273,7 @@ fn link_bare(arguments: &Arguments<'_>, objects: Vec<Object>, pool: &Pool) -> Re
 /// `call` names a function that calls firmware, if the program has one.
 pub fn check_firmware_has_room(arguments: &Arguments<'_>, call: Option<Name>) -> Result<(), String> {
     match call {
-        Some(it) if arguments.named_foreign_stack.is_none() => {
+        Some(it) if arguments.foreign_stack().is_none() => {
             Err(format!("error: {}", messages::needs_foreign_stack(it.as_str())))
         }
         _ => Ok(()),
@@ -313,7 +317,7 @@ fn link_hosted(
         main_crate,
         limits,
         config,
-        arguments.foreign_stack(),
+        arguments.foreign_stack().unwrap_or(0),
         pool,
     )
     .map_err(|error| link_error(arguments, &error))?;
