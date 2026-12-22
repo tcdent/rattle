@@ -72,7 +72,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
       → IsSupervisorState one
       → one.systemFlags.ie ≡ false
       → Represents view (environment_at one is_program) core pc last final
-      → Keeps one last × Stands core pc last final
+      → Keeps one last × Stands core pc last final × (fixed_part last ≡ fixed_part one)
   unfolding fixed_part
   stands_on {one} is_program {last} is_supervisor is_off represents =
       let keeps = keeps_fixed is_supervisor represents.same_fixed in
@@ -97,7 +97,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
             mem = record { out = represents.mem.out };
             perm = represents.perm;
           };
-        })
+        },
+        represents.same_fixed)
 
   -- Any state of a program stands for the core that is read off it.
   abbrev pub core_of : (flags : view.isa.Flags) → Regs → Contents → Core view.isa
@@ -171,7 +172,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
 
     pub core_asks : {told : Story}
         → Asks cfg.profile regs IsCode IsOwn IsData
-            (Goes told λ last final. Keeps regs last × Stands after.core after.pc last final)
+            (Goes told λ last final.
+              Keeps regs last
+              × Stands after.core after.pc last final
+              × (fixed_part last ≡ fixed_part regs))
             regs seen told
             (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
     core_asks =
@@ -209,7 +213,31 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
         Row cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own not_data apart
           aligned Aim regs seen told
 
-    -- The row goes on from any registers and contents that stand for the core after it.
+    -- The row goes on from any registers and contents that stand for the core after it. The registers
+    -- differ from the last only where compiled code writes.
+    pub then_core_fixed :
+        {Aim : Goal} {told : Story} {encoding : Encoding} {meaning : Meaning view.isa}
+        {instruction : Instr} (executes : ExecutesRestartably view encoding meaning instruction)
+        → enables_unit encoding (Instr-unit instruction) ≡ true
+        → {core : Core view.isa} {pc : ℕ} {regs : Regs} {seen : Contents} → Stands core pc regs seen
+        → IsEnabled regs encoding
+        → (bytes : List Byte) → Decodes (cfg.cpu boot) bytes instruction
+        → HasCode core pc bytes
+        → {after : State view.isa} → meaning (pc + List.length bytes) core ≡ some after
+        → after.pc < 2 ^ 47
+        → ((last : Regs) (final : Contents)
+            → Stands after.core after.pc last final
+            → fixed_part last ≡ fixed_part regs
+            → RowTo Aim last final told)
+        → RowTo Aim regs seen told
+    then_core_fixed {Aim} executes has_unit stands is_enabled bytes decodes has_code {after} ran
+          is_low rest =
+        Row.then _ (core_asks executes has_unit stands is_enabled bytes decodes has_code ran is_low)
+          (λ _ _ _ ended. ended.0.0)
+          (λ last final _ ended.
+            subst (RowTo Aim last final) (sym ended.1) (rest last final ended.0.1 ended.0.2))
+          λ _ _ _ never. absurd never.0
+
     pub then_core :
         {Aim : Goal} {told : Story} {encoding : Encoding} {meaning : Meaning view.isa}
         {instruction : Instr} (executes : ExecutesRestartably view encoding meaning instruction)
@@ -224,10 +252,6 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
             → Stands after.core after.pc last final
             → RowTo Aim last final told)
         → RowTo Aim regs seen told
-    then_core {Aim} executes has_unit stands is_enabled bytes decodes has_code {after} ran is_low
-          rest =
-        Row.then _ (core_asks executes has_unit stands is_enabled bytes decodes has_code ran is_low)
-          (λ _ _ _ ended. ended.0.0)
-          (λ last final _ ended.
-            subst (RowTo Aim last final) (sym ended.1) (rest last final ended.0.1))
-          λ _ _ _ never. absurd never.0
+    then_core executes has_unit stands is_enabled bytes decodes has_code ran is_low rest =
+        then_core_fixed executes has_unit stands is_enabled bytes decodes has_code ran is_low
+          λ last final here _. rest last final here

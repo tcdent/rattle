@@ -1,0 +1,126 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A panic's message, for a process and for the machine at once. The machine runs a whole stretch of
+-- code from the `cli` to the `ret`, and shows nothing. For the process that stretch is the kernel's:
+-- it asks, it is answered 0, and it goes on at the `ret`. What the stretch writes is no byte of the
+-- process.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, StandsFor
+from Rattle.metal_image.specs.Lemmas.Hosted use
+    IsBlock, is_loaded_at, metal_host, on_metal, process_keeps, report_may_copy
+from Rattle.metal_image.specs.Lemmas.Layout use permission_at
+from Rattle.metal_image.specs.Lemmas.Reporting use IsReport, MayCopy, is_served, report_runs
+from Rattle.metal_image.specs.Lemmas.Requests use answered_once, shown_by, transfer_of
+from Rattle.metal_image.specs.Lemmas.Services use Asked, asked_at, asks, service_at
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story
+from Rattle.metal_image.specs.Lemmas.Walked use Reaches, Stands
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, IsSupervisorState, Launch
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Chip, control_state, registers_of
+from Rattle.x86_processor.specs.Lemmas.Attempt use control_is_kernel
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleDenotation.Platform use Event
+use RattleFunction.Processor as Compiler
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind
+from RattleLemmas.Memory use can_read
+from RattleMetal.Calls use report
+from RattleThreads.Kernel use transfers
+from RattleThreads.Machine use Host as Executable, Phase, Process, Task, in_kernel, with_task
+from RattleThreads.Runs use IsSound
+from RattleX86Execution.Environment use to_physical
+from RattleX86Instructions.Operands use IsRegister
+from RattleX86Instructions.Proofs.Registers use Represents-IsRegister
+from X86.Base.Address use Contents
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Proofs.Encode.Address use ofNumber_number
+from X86.State.Regs use Gpr, Gpr-number, Regs, eqGpr
+from X86.Std.BitVec use toNat_lt
+from X86.Std.Fin use Fin
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+is_rdi : IsRegister 7 Gpr.rdi
+unfolding Gpr-number
+is_rdi = record { exists = omega; same = sym (ofNumber_number Gpr.rdi) }
+
+is_rsi : IsRegister 6 Gpr.rsi
+unfolding Gpr-number
+is_rsi = record { exists = omega; same = sym (ofNumber_number Gpr.rsi) }
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (block : ℕ) (code : Compiler.Image)
+    (chip : Chip) (abi : Abi) (report_end : ℕ) where
+  abbrev its_host : Executable (x86 (on_metal chip) abi)
+  its_host = metal_host image launch block chip abi report_end code
+
+  abbrev register : Regs → Gpr → ℕ
+  register regs name = toNat (Table.get regs.gpr name)
+
+  -- The process once it has asked.
+  abbrev pub has_asked :
+      Process (x86 (on_metal chip) abi) → Regs → Process (x86 (on_metal chip) abi)
+  has_asked now regs = with_task now 0 (
+      in_kernel (registers_of regs.user)
+        (transfers (
+          transfer_of "report" [ register regs Gpr.rsi ]
+            [ range (register regs Gpr.rdi) (register regs Gpr.rsi) ]))
+        Phase.entered)
+
+  pub reports :
+      {Aim : Goal} {told : Story} {trace : List Event} {now : Process (x86 (on_metal chip) abi)}
+      {core : Core} {pc loop out ret : ℕ} {regs : Regs} {seen : Contents}
+      → IsBlock image launch block
+      → Stands its_host seen trace now (Task.ready (registers_of regs.user))
+      → asked_at code (toNat regs.rip) ≡ some Asked.reports
+      → IsSound its_host (has_asked now regs) 0
+      → StandsFor cfg boot image launch start loaded code_fits core pc regs seen
+      → IsReport cfg boot image launch start loaded code_fits core pc loop out ret block
+      → ret ≡ pc + report_end
+      → ((last : Regs) (final : Contents)
+          → IsSupervisorState last
+          → control_state last ≡ control_state regs
+          → Reaches its_host now final
+              (trace
+                ++ shown_by its_host now "report"
+                    [ register regs Gpr.rsi ]
+                    [ range (register regs Gpr.rdi) (register regs Gpr.rsi) ]
+                    (pos 0))
+              (Task.ready (registers_of last.user))
+          → Instructions cfg boot image launch start loaded code_fits Aim last final told)
+      → Instructions cfg boot image launch start loaded code_fits Aim regs seen told
+  unfolding service_at to_physical
+  reports {trace} {now} {core} {regs} {seen} is_block stands asked sound here is far goes_on =
+      let text = register regs Gpr.rdi in
+      let size = register regs Gpr.rsi in
+      let may =
+        report_may_copy image launch block cfg boot start loaded code_fits text size is_block sound
+          stands.none_mapped refl refl (toNat_lt (Table.get regs.gpr Gpr.rdi)) in
+      report_runs cfg boot image launch start loaded code_fits here is
+        (subst (λ at. MayCopy cfg boot image launch start loaded code_fits block at (core.gpr 6))
+          (Represents-IsRegister here.represents is_rdi)
+          (subst (MayCopy cfg boot image launch start loaded code_fits block text)
+            (Represents-IsRegister here.represents is_rsi) may))
+        λ last final done.
+          goes_on last final done.stands.is_supervisor
+            (control_is_kernel last ∙ done.same_fixed ∙ sym (control_is_kernel regs))
+            (answered_once its_host "report" [ size ] [ range text size ] (pos 0) report stands
+              (ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked) refl (λ _ _. refl)
+              refl (_, asked,
+                is_served cfg boot image launch start loaded code_fits report_end here far done)
+              λ address present.
+                let is_loaded : is_loaded_at image launch block address ≡ true =
+                  grind_qf only present in
+                let may : can_read (permission_at image launch address) ≡ true =
+                  grind_qf only is_loaded in
+                done.stands.represents.mem.out address may
+                ∙ process_keeps image launch block done.keeps.mem address is_loaded
+                ∙ sym (here.represents.mem.out address may))

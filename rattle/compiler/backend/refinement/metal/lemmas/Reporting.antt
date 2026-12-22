@@ -10,12 +10,12 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.machine.types use Size, Width
-from Rattle.metal_image.specs.Lemmas.Compiled use then_compiled
+from Rattle.metal_image.specs.Lemmas.Compiled use then_compiled_fixed
 from Rattle.metal_image.specs.Lemmas.Endings use
     KeepsOutside, block_size, part_allowed, runs_or_writes
 from Rattle.metal_image.specs.Lemmas.Layout use permission_at
 from Rattle.metal_image.specs.Lemmas.Routines use
-    Holds, Row, Stand, reg, turns_off, with_flags, with_gprs
+    Holds, Row, Stand, reg, turns_off_fixed, with_flags, with_gprs
 from Rattle.metal_image.specs.Lemmas.Services use Asked, Leaves
 from Rattle.metal_image.specs.Lemmas.Story use Goal, Story
 from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
@@ -39,7 +39,7 @@ from RattleLemmas.Widths use w64
 from RattleLemmas.Words use displace, truncate, wrapping_sub
 from RattleX86Decoding.Decoding use Decodes
 from RattleX86Execution.Proofs.Places use allowed_within
-from RattleX86Execution.User use IsEnabled
+from RattleX86Execution.User use IsEnabled, fixed_part
 from RattleX86Instructions.Operands use IsRegister
 from RattleX86Instructions.Proofs.Registers use IsRegister-rax, Represents-IsRegister
 from X86.Base.Address use Contents
@@ -248,6 +248,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   abbrev Stands : Core → ℕ → Regs → Contents → Type 0
   Stands = Stand cfg boot image launch start loaded code_fits
 
+  -- And the registers differ from these only where compiled code writes.
+  abbrev StandsAs : (base : Regs) → Core → ℕ → Regs → Contents → Type 0
+  StandsAs base core pc regs seen = Stands core pc regs seen × (fixed_part regs ≡ fixed_part base)
+
   abbrev RowTo : Goal → Regs → Contents → Story → Type 1
   RowTo = Row cfg boot image launch start loaded code_fits
 
@@ -357,7 +361,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
 
   -- One instruction, wherever the core has got to.
   goes :
-      {Aim : Goal} {told : Story} {first now after : Core} {pc next to block : ℕ} {regs : Regs}
+      {Aim : Goal} {told : Story} {first now after : Core} {pc next to block : ℕ} {base regs : Regs}
       {seen : Contents} {it : Inst}
       → allowed can_write (permission_at image launch) block_size block ≡ true
       → KeepsOutside block first.mem now.mem
@@ -365,14 +369,17 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → IsEnabled regs (state it)
       → Goes it now next after to
       → to < 2 ^ 47
-      → Stands now pc regs seen
-      → ((last : Regs) (final : Contents) → Stands after to last final → RowTo Aim last final told)
+      → StandsAs base now pc regs seen
+      → ((last : Regs) (final : Contents)
+          → StandsAs base after to last final
+          → RowTo Aim last final told)
       → RowTo Aim regs seen told
   goes {first} {now} {after} {to} {it} may_write keeps is is_enabled ran is_low stands goes_on =
-      then_compiled cfg boot image launch start loaded code_fits is.spelled stands is_enabled
-        is.bytes is.reads (code_stays {first = first} {now = now} may_write keeps is.has_code)
+      then_compiled_fixed cfg boot image launch start loaded code_fits is.spelled stands.0
+        is_enabled is.bytes is.reads
+        (code_stays {first = first} {now = now} may_write keeps is.has_code)
         (subst (λ at. exec it at now ≡ some (record { core = after; pc = to })) (sym is.ends) ran)
-        is_low goes_on
+        is_low λ last final here fixed. goes_on last final (here, fixed ∙ stands.1)
 
   store_within : {old mem : ℕ → ℕ} (block size address value : ℕ)
       → (block ≤ address) × (address + size ≤ block + block_size)
@@ -394,16 +401,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   copies : {Aim : Goal} {told : Story} {core : Core} {pc loop out ret block text size : ℕ}
       → IsReport core pc loop out ret block
       → MayCopy block text size
-      → (left done : ℕ) {now : Core} {regs : Regs} {seen : Contents}
+      → (left done : ℕ) {now : Core} {base regs : Regs} {seen : Contents}
       → IsCopying core block text size done left now
-      → Stands now loop regs seen
+      → StandsAs base now loop regs seen
       → ((then : Core) (last : Regs) (final : Contents)
           → KeepsMost block core then
-          → Stands then out last final
+          → StandsAs base then out last final
           → RowTo Aim last final told)
       → RowTo Aim regs seen told
   unfolding update
-  copies {core} {block} is may zero done {now} copying stands goes_on =
+  copies {core} {block} is may zero done {now} {base} copying stands goes_on =
       let keeps = copying.keeps in
       goes may.may_write keeps.mem is.at_test tt (tests_it now _) is.at_test.is_low stands
         λ _ _ here.
@@ -421,8 +428,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                   perm = keeps.perm;
                   vectors = keeps.vectors;
                 })
-                (subst (λ at. Stands (tested now) at last final) is.leads_to_done here)
-  copies {core} {block} {text} {size} is may (suc left) done {now} copying stands goes_on =
+                (subst (λ at. StandsAs base (tested now) at last final) is.leads_to_done here)
+  copies {core} {block} {text} {size} is may (suc left) done {now} {base} copying stands goes_on =
       let keeps = copying.keeps in
       let block_low = may.is_low in
       let text_low = may.is_low_text in
@@ -448,7 +455,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
               goes may.may_write keeps.mem is.at_load tt
                 (loads_it _ _ omega (
                   subst (λ permissions. allowed can_read permissions 1 (now.gpr 7) ≡ true)
-                    (sym here.represents.perm)
+                    (sym here.0.represents.perm)
                     (subst (λ at. allowed can_read (permission_at image launch) 1 at ≡ true)
                       (sym from) (may.may_read done omega))))
                 is.at_load.is_low here
@@ -456,7 +463,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                   goes may.may_write keeps.mem is.at_store tt
                     (stores_it _ _ omega (
                       subst (λ permissions. allowed can_write permissions 1 (now.gpr 0 + 8) ≡ true)
-                        (sym here.represents.perm)
+                        (sym here.0.represents.perm)
                         (within_block block 1 (now.gpr 0 + 8) may.may_write here_fits)))
                     is.at_store.is_low here
                     λ _ _ here.
@@ -487,16 +494,17 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                                           from = omega;
                                           fits = (omega, omega);
                                         })
-                                        (subst (λ at. Stands (round now) at last final)
+                                        (subst (λ at. StandsAs base (round now) at last final)
                                           is.leads_to_loop here)
                                         goes_on
 
   -- ## All of it
 
   -- At the `ret`: 0 in `rax`, and the rest as `KeepsMost` says.
-  pub record IsReported (block ret : ℕ) (first : Core) (last : Regs) (final : Contents)
+  pub record IsReported (block ret : ℕ) (first : Core) (regs last : Regs) (final : Contents)
       : Type 0 where
     pub left : Core
+    pub same_fixed : fixed_part last ≡ fixed_part regs
     pub stands : Stands left ret last final
     pub answers_zero : left.gpr 0 ≡ 0
     pub keeps : KeepsMost block first left
@@ -509,7 +517,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → IsReport core pc loop out ret block
       → MayCopy block (core.gpr 7) (core.gpr 6)
       → ((last : Regs) (final : Contents)
-          → IsReported block ret core last final
+          → IsReported block ret core regs last final
           → RowTo Aim last final told)
       → RowTo Aim regs seen told
   unfolding update
@@ -524,58 +532,61 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       let at_front : (block ≤ block) × (block + 8 ≤ block + block_size) = omega in
       let kept : KeepsOutside block core.mem (store_bytes core.mem 8 block count) =
         store_within block 8 block count at_front unchanged in
-      turns_off cfg boot image launch start loaded code_fits stands is.turns_off λ _ _ here.
-        goes may.may_write unchanged is.at_block tt
-          (points_it core is.there _
-            ∙ ap (λ at. some (record { core = with_gprs core (update core.gpr 0 at); pc = is.a1 }))
-                is.leads_to_block)
-          is.at_block.is_low here
-          λ _ _ here.
-            goes may.may_write unchanged is.at_most tt (gives_it _ 1 1024 _ omega) is.at_most.is_low
-              here
-              λ _ _ here.
-                goes may.may_write unchanged is.at_compare tt (compares_it _ _) is.at_compare.is_low
-                  here
-                  λ _ _ here.
-                    goes may.may_write unchanged is.at_less tt
-                      (takes_it _ _ less (is_less size 1024 omega omega)) is.at_less.is_low here
-                      λ _ _ here.
-                        goes may.may_write unchanged is.at_length tt
-                          (stores_length _ _ omega (
-                            subst (λ permissions. allowed can_write permissions 8 block ≡ true)
-                              (sym here.represents.perm)
-                              (within_block block 8 block may.may_write at_front)))
-                          is.at_length.is_low here
-                          λ _ _ here.
-                            copies is may count 0
-                              (record {
-                                keeps = record {
-                                  gpr = λ key a b c d. grind_qf only (a, b, c, d);
-                                  mem = kept;
-                                  perm = refl;
-                                  vectors = (refl, refl, refl);
-                                };
-                                place = omega;
-                                count = refl;
-                                from = omega;
-                                fits = (omega count_fits, omega count_fits);
-                              })
-                              here
-                              λ then _ _ keeps here.
-                                goes may.may_write keeps.mem is.at_zero tt
-                                  (gives_it then 0 0 _ omega) is.at_zero.is_low here
-                                  λ last final here. goes_on last final (record {
-                                    left = with_gprs then (update then.gpr 0 0);
-                                    stands = here;
-                                    answers_zero = refl;
-                                    keeps = record {
-                                      gpr = λ key a b c d.
-                                          grind_qf only (a, b, c, d, keeps.gpr key a b c d);
-                                      mem = keeps.mem;
-                                      perm = keeps.perm;
-                                      vectors = keeps.vectors;
-                                    };
-                                  })
+      turns_off_fixed cfg boot image launch start loaded code_fits stands is.turns_off
+        λ _ _ off fixed.
+          goes may.may_write unchanged is.at_block tt
+            (points_it core is.there _
+              ∙ ap
+                  (λ at. some (record { core = with_gprs core (update core.gpr 0 at); pc = is.a1 }))
+                  is.leads_to_block)
+            is.at_block.is_low (off, fixed)
+            λ _ _ here.
+              goes may.may_write unchanged is.at_most tt (gives_it _ 1 1024 _ omega)
+                is.at_most.is_low here
+                λ _ _ here.
+                  goes may.may_write unchanged is.at_compare tt (compares_it _ _)
+                    is.at_compare.is_low here
+                    λ _ _ here.
+                      goes may.may_write unchanged is.at_less tt
+                        (takes_it _ _ less (is_less size 1024 omega omega)) is.at_less.is_low here
+                        λ _ _ here.
+                          goes may.may_write unchanged is.at_length tt
+                            (stores_length _ _ omega (
+                              subst (λ permissions. allowed can_write permissions 8 block ≡ true)
+                                (sym here.0.represents.perm)
+                                (within_block block 8 block may.may_write at_front)))
+                            is.at_length.is_low here
+                            λ _ _ here.
+                              copies is may count 0
+                                (record {
+                                  keeps = record {
+                                    gpr = λ key a b c d. grind_qf only (a, b, c, d);
+                                    mem = kept;
+                                    perm = refl;
+                                    vectors = (refl, refl, refl);
+                                  };
+                                  place = omega;
+                                  count = refl;
+                                  from = omega;
+                                  fits = (omega count_fits, omega count_fits);
+                                })
+                                here
+                                λ then _ _ keeps here.
+                                  goes may.may_write keeps.mem is.at_zero tt
+                                    (gives_it then 0 0 _ omega) is.at_zero.is_low here
+                                    λ last final here. goes_on last final (record {
+                                      left = with_gprs then (update then.gpr 0 0);
+                                      same_fixed = here.1;
+                                      stands = here.0;
+                                      answers_zero = refl;
+                                      keeps = record {
+                                        gpr = λ key a b c d.
+                                            grind_qf only (a, b, c, d, keeps.gpr key a b c d);
+                                        mem = keeps.mem;
+                                        perm = keeps.perm;
+                                        vectors = keeps.vectors;
+                                      };
+                                    })
 
   -- ## As a service
 
@@ -597,7 +608,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       {core : Core} {pc ret block : ℕ} {regs last : Regs} {seen final : Contents} (report_end : ℕ)
       → Stands core pc regs seen
       → ret ≡ pc + report_end
-      → IsReported block ret core last final
+      → IsReported block ret core regs last final
       → Leaves report_end Asked.reports (registers_of regs.user) (pos 0) (registers_of last.user)
   unfolding Gpr-number
   is_served {core} {regs} {last} report_end before far it =

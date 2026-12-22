@@ -1,0 +1,171 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where `Services` finds a service, the image has the bytes of its instruction.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode as HasBytesAt
+from Rattle.metal_image.specs.Lemmas.Hosted use on_metal
+from Rattle.metal_image.specs.Lemmas.Services use Asked, asked_at, has_bytes
+from Rattle.metal_image.specs.Lemmas.Walked use IsHeld, Stands, TaskOf, own_pages
+from Rattle.x86_processor.specs.Instruction use Chip, has_byte
+from Rattle.x86_processor.specs.Lemmas.User.Matches use place_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleDenotation.Platform use Event
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+from RattleThreads.Machine use Host as Executable, Process, code_bytes
+from RattleX86Words.Proofs.Words use ofNat-toNat
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use ofNat, toNat
+from X86.Base.Size use Size32Down
+use X86.Base.Table
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List as Several, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub bytes_of : Asked → Several ℕ
+bytes_of (Asked.reads_port Size32Down.b8) = [ 0xEC ]
+bytes_of (Asked.reads_port Size32Down.b16) = [ 0x66, 0xED ]
+bytes_of (Asked.reads_port Size32Down.b32) = [ 0xED ]
+bytes_of (Asked.writes_port Size32Down.b8) = [ 0xEE ]
+bytes_of (Asked.writes_port Size32Down.b16) = [ 0x66, 0xEF ]
+bytes_of (Asked.writes_port Size32Down.b32) = [ 0xEF ]
+bytes_of Asked.reads_clock = [ 0x0F, 0x31 ]
+bytes_of Asked.ends = [ 0xFA, 0xF4 ]
+bytes_of Asked.panics = [ 0xFA, 0xB8, 1, 0, 0, 0 ]
+bytes_of Asked.overflows = [ 0xFA, 0xB8, 2, 0, 0, 0 ]
+bytes_of Asked.reports = [ 0xFA ]
+
+chosen : {A : Type 0} (test : Bool) {yes no it : A}
+    → cond test yes no ≡ it
+    → ((test ≡ true) × (yes ≡ it)) ⊎ ((test ≡ false) × (no ≡ it))
+chosen true same = inl (refl, same)
+chosen false same = inr (refl, same)
+
+one_byte : (image : Image) (address byte : ℕ)
+    → has_byte image address byte ≡ true
+    → has_bytes image address [ byte ] ≡ true
+one_byte _ _ _ same = rw same refl
+
+pub has_its_bytes : (image : Image) (address : ℕ) {it : Asked}
+    → asked_at image address ≡ some it
+    → has_bytes image address (bytes_of it) ≡ true
+has_its_bytes image address {it} asked = elim (chosen (has_byte image address 0xFA) asked) [
+  | inl (first, asked) ↦ elim (chosen (has_bytes image (address + 1) [ 0xF4 ]) asked) [
+    | inl (next, same) ↦ given same (rw (first, next) refl)
+    | inr (_, asked) ↦ elim (chosen (has_bytes image (address + 1) [ 0xB8, 1, 0, 0, 0 ]) asked) [
+      | inl (next, same) ↦ given same (rw (first, next) refl)
+      | inr (_, asked) ↦ elim (chosen (has_bytes image (address + 1) [ 0xB8, 2, 0, 0, 0 ]) asked) [
+        | inl (next, same) ↦ given same (rw (first, next) refl)
+        | inr (_, same) ↦ given same (one_byte image address 0xFA first)
+      ]
+    ]
+  ]
+  | inr (_, asked) ↦ elim (chosen (has_byte image address 0xEC) asked) [
+    | inl (first, same) ↦ given same (one_byte image address 0xEC first)
+    | inr (_, asked) ↦ elim (chosen (has_byte image address 0xED) asked) [
+      | inl (first, same) ↦ given same (one_byte image address 0xED first)
+      | inr (_, asked) ↦ elim (chosen (has_byte image address 0xEE) asked) [
+        | inl (first, same) ↦ given same (one_byte image address 0xEE first)
+        | inr (_, asked) ↦ elim (chosen (has_byte image address 0xEF) asked) [
+          | inl (first, same) ↦ given same (one_byte image address 0xEF first)
+          | inr (_, asked) ↦
+              elim (chosen (has_byte image address 0x66 && has_byte image (address + 1) 0xED)
+                asked) [
+                  | inl (both, same) ↦ given same (two_bytes 0x66 0xED both)
+                  | inr (_, asked) ↦
+                      elim (chosen
+                        (has_byte image address 0x66 && has_byte image (address + 1) 0xEF) asked) [
+                          | inl (both, same) ↦ given same (two_bytes 0x66 0xEF both)
+                          | inr (_, asked) ↦
+                              elim (chosen
+                                (has_byte image address 0x0F && has_byte image (address + 1) 0x31)
+                                asked) [
+                                  | inl (both, same) ↦ given same (two_bytes 0x0F 0x31 both)
+                                  | inr (_, never) ↦ absurd (cc never)
+                                ]
+                        ]
+                ]
+        ]
+      ]
+    ]
+  ]
+]
+  where
+    given : {one : Asked}
+        → some one ≡ some it
+        → has_bytes image address (bytes_of one) ≡ true
+        → has_bytes image address (bytes_of it) ≡ true
+    given {one} same has =
+        let is_it : one ≡ it = cc same in
+        subst (λ asked. has_bytes image address (bytes_of asked) ≡ true) is_it has
+
+    two_bytes : (first second : ℕ)
+        → has_byte image address first && has_byte image (address + 1) second ≡ true
+        → has_bytes image address [ first, second ] ≡ true
+    two_bytes first second both = grind_qf only both
+
+left : (one two : Bool) → one && two ≡ true → one ≡ true
+left true _ _ = refl
+left false _ never = absurd (cc never)
+
+right : (one two : Bool) → one && two ≡ true → two ≡ true
+right true _ same = same
+right false _ never = absurd (cc never)
+
+abbrev Found : Bool → Option ℕ → ℕ → Bool
+Found inside held byte = inside && elim held [ some n ↦ eqb n byte | none ↦ false ]
+
+-- ## On the machine
+
+mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi))
+    {Code Own Data : PAddr → Type 0} (is_held : IsHeld host Code Own Data) {seen : Contents}
+    {trace : Several Event} {now : Process (x86 (on_metal chip) abi)} {task : TaskOf host}
+    (stands : Stands host seen trace now task) where
+  byte_there : (address byte : ℕ)
+      → has_byte host.image address byte ≡ true
+      → Code address × (Table.get seen address ≡ ofNat 8 byte)
+  byte_there address byte has =
+      let held_there : code_bytes host.image address ≡ some byte =
+        byte_of (in_range host.image.code address) (host.image.bytes address) byte has in
+      let constant = is_held.valid.image_is_constant address (ap is_some held_there) in
+      let is_place : place_of (own_pages host) address ≡ address = omega in
+      (is_held.may_fetch address (code_of _ _ byte has),
+        sym (ofNat-toNat (Table.get seen address))
+          ∙ ap (ofNat 8) (
+              ap (λ at. toNat (Table.get seen at)) (sym is_place)
+              ∙ stands.agrees address constant.0
+              ∙ stands.has_image address byte held_there))
+    where
+      byte_of : (inside : Bool) (held : Option ℕ) (byte : ℕ)
+          → Found inside held byte ≡ true
+          → cond inside held none ≡ some byte
+      byte_of true (some n) byte same = ap some (eq_of_eqb n byte same)
+      byte_of true none _ never = absurd (cc never)
+      byte_of false _ _ never = absurd (cc never)
+
+      code_of : (inside : Bool) (held : Option ℕ) (byte : ℕ)
+          → Found inside held byte ≡ true
+          → is_some held && inside ≡ true
+      code_of true (some _) _ _ = refl
+      code_of true none _ never = absurd (cc never)
+      code_of false _ _ never = absurd (cc never)
+
+  -- What the image has there, the machine runs.
+  pub bytes_there : (bytes : Several ℕ) (address : ℕ)
+      → has_bytes host.image address bytes ≡ true
+      → HasBytesAt Code seen address (map (ofNat 8) bytes)
+  bytes_there [] _ _ _ _ found = absurd (cc found)
+  bytes_there (first ∷ rest) address has zero byte found =
+      let (is_code, held) = byte_there address first (left _ _ has) in
+      let here : address + 0 ≡ address = omega in
+      (subst Code (sym here) is_code, ap (Table.get seen) here ∙ held ∙ cc found)
+  bytes_there (first ∷ rest) address has (suc index) byte found =
+      let there : address + suc index ≡ address + 1 + index = omega in
+      let (is_code, held) = bytes_there rest (address + 1) (right _ _ has) index byte found in
+      (subst Code (sym there) is_code, ap (Table.get seen) there ∙ held)

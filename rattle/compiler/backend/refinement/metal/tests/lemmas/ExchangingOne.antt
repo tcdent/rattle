@@ -1,0 +1,173 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The routines of `Whole` that use a port and the clock, by a process and by the machine at once. The
+-- processor is at the instruction itself, with port 0x3f8 in `dx`. So all that `Exchanged` assumes is
+-- met by the real bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.metal_example.specs.Lemmas.AskingToReport use is_block
+from Rattle.metal_example.specs.Lemmas.InRingZero use are_services, code, here, host
+from Rattle.metal_example.specs.Lemmas.OnMachine use core, is_supervisor
+from Rattle.metal_example.specs.Lemmas.OneImage use contents
+use Rattle.metal_example.specs.Lemmas.WalkingOne
+from Rattle.metal_example.specs.Lemmas.WalkingOne use has_code
+from Rattle.metal_example.specs.Lemmas.Whole use image, launch
+from Rattle.metal_example.specs.Lemmas.WholeRuns use block, code_fits
+from Rattle.metal_image.specs.Lemmas.Exchanged use Exchanged, reads_clock, reads_port, writes_port
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use is_held
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.Kept use keeps_fixed
+from Rattle.metal_image.specs.Lemmas.Services use Asked, asked_at
+from Rattle.metal_image.specs.Lemmas.Special use IsAlignedIn, port_in_dx
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use End, Story
+from Rattle.metal_image.specs.Lemmas.Walked use IsHeld, Stands
+from Rattle.metal_image.specs.Loaded use IsCode, IsOwn, IsSupervisorState
+from Rattle.x86_processor.specs.Instruction use registers_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Machine use Host as Executable, Process, Task, absent
+from RattleX86Execution.User use fixed_part
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, ofNat, toNat
+from X86.Base.Size use Size32Down
+use X86.Base.Table
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.Std.BitVec use add, toNat_ofNat
+from native.Bool use eqb
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- At one of the instructions.
+abbrev regs_at : (address : ℕ) → Regs
+regs_at address = record here {
+  user.rip = ofNat 64 address;
+  user.gpr = Table.set here.gpr Gpr.rdx (ofNat 64 0x3F8);
+}
+
+is_there : (address : ℕ) → IsSupervisorState (regs_at address)
+unfolding fixed_part
+is_there address = (keeps_fixed is_supervisor refl).is_supervisor
+
+-- The port is a multiple of any width.
+is_aligned : (address : ℕ) → IsAlignedIn Size32Down.b8 (regs_at address)
+unfolding X86.Proofs.Unfold.all
+is_aligned _ = refl
+
+at_its_place : (address : ℕ) → address < 2 ^ 64 → toNat (regs_at address).rip ≡ address
+at_its_place address small =
+    toNat_ofNat 64 address ∙ let same : address % 2 ^ 64 ≡ address = omega in same
+
+asked_in : asked_at code (toNat (regs_at 0xE03A).rip) ≡ some (Asked.reads_port Size32Down.b8)
+asked_in = ap (asked_at code) (at_its_place 0xE03A omega) ∙ are_services.0
+
+asked_out : asked_at code (toNat (regs_at 0xE044).rip) ≡ some (Asked.writes_port Size32Down.b8)
+asked_out = ap (asked_at code) (at_its_place 0xE044 omega) ∙ are_services.3
+
+asked_time : asked_at code (toNat (regs_at 0xE048).rip) ≡ some Asked.reads_clock
+asked_time = ap (asked_at code) (at_its_place 0xE048 omega) ∙ are_services.6
+
+mod _ (abi : Abi) where
+  abbrev its_host : Executable (x86 host abi)
+  its_host = metal_host image launch block host.toChip abi 63 code
+
+  abbrev tasks : ℕ → ℕ → Task (x86 host abi)
+  tasks address zero = Task.ready (registers_of (regs_at address).user)
+  tasks _ (suc _) = absent
+
+  abbrev now : (address : ℕ) → Process (x86 host abi)
+  now address = record (WalkingOne.now abi) { tasks = tasks address }
+
+  elsewhere : (address other : ℕ) → eqb other 0 ≡ false → tasks address other ≡ absent
+  elsewhere _ zero never = absurd (cc never)
+  elsewhere _ (suc _) _ = refl
+
+  stands : (address : ℕ)
+      → Stands its_host contents [] (now address) (Task.ready (registers_of (regs_at address).user))
+  stands address =
+      let first = WalkingOne.stands abi in
+      record {
+        is_task = refl;
+        no_others = elsewhere address;
+        none_waits = refl;
+        none_mapped = λ _. refl;
+        goes_on = refl;
+        same_trace = refl;
+        agrees = first.agrees;
+        has_image = first.has_image;
+      }
+
+  abbrev own_code : PAddr → Type 0
+  own_code = IsCode image launch
+
+  low : (address : PAddr) → own_code address → address + 1 < 2 ^ 47
+  low address inside = omega (inside.0, inside.1)
+
+  own : (address : PAddr) → own_code address → IsOwn image launch address
+  own address inside = inl (inside.0, omega (inside.1, code_fits))
+
+  mod _ (address : ℕ) where
+    abbrev AsksThere : End → Story → Type 0
+    AsksThere Then told =
+        Asks host.config.cfg.profile (regs_at address) own_code (IsOwn image launch)
+          (λ place. IsOwn image launch place × (own_code place → ⊥)) Then (regs_at address) contents
+          told (x86Isa (host.config.cfg.cpu core) (regs_at address) EntryPoint.instruction)
+
+    abbrev After :
+        {A : Type 0} (later : A → Story) (name : String) (arguments : List ℕ) (result : A → ℤ) → End
+    After = Exchanged image launch block code host.toChip abi 63 (regs_at address) [] (now address)
+
+    held_there :
+        IsHeld its_host own_code
+          (IsOwn image launch)
+          λ place. IsOwn image launch place × (own_code place → ⊥)
+    held_there =
+        is_held image launch block code (has_code abi) is_block code_fits host.toChip abi 63
+
+  -- `in al, dx`, in the routine at 0xE038.
+  pub asks_port : {later : Bits 8 → Story}
+      → AsksThere 0xE03A
+          (After 0xE03A later "port_in8"
+            [ toNat (port_in_dx Size32Down.b8 (regs_at 0xE03A)).number ]
+            λ answer. pos (toNat answer))
+          (Story.receives (port_in_dx Size32Down.b8 (regs_at 0xE03A)) later)
+  asks_port =
+      reads_port image launch block code host.toChip abi 63 (held_there 0xE03A) low own _
+        (is_there 0xE03A) (stands 0xE03A) Size32Down.b8 asked_in (is_aligned 0xE03A)
+
+  -- `out dx, al`, in the one at 0xE040.
+  pub writes_back : {told : Story}
+      → AsksThere 0xE044
+          (After 0xE044
+            (λ (_ : Unit {0}). told)
+            "port_out8"
+            [ toNat (port_in_dx Size32Down.b8 (regs_at 0xE044)).number,
+              toNat (Bits.zext 8 (Table.get (regs_at 0xE044).gpr Gpr.rax)) ]
+            λ _. pos 0)
+          (Story.sends
+            (port_in_dx Size32Down.b8 (regs_at 0xE044))
+            (Bits.zext 8 (Table.get (regs_at 0xE044).gpr Gpr.rax))
+            told)
+  writes_back =
+      writes_port image launch block code host.toChip abi 63 (held_there 0xE044) low own _
+        (is_there 0xE044) (stands 0xE044) Size32Down.b8 asked_out (is_aligned 0xE044)
+
+  -- `rdtsc`, in the one at 0xE048.
+  pub asks_time : {later : ℕ → Story}
+      → AsksThere 0xE048
+          (After 0xE048 later "read_tsc" []
+            λ time. from_bits i64 (toNat (add (ofNat 64 time) (regs_at 0xE048).tscAdjust)))
+          (Story.reads_clock later)
+  asks_time =
+      reads_clock image launch block code host.toChip abi 63 (held_there 0xE048) low own _
+        (is_there 0xE048) (stands 0xE048) asked_time

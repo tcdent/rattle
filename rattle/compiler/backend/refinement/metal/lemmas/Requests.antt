@@ -1,0 +1,105 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A request of a process on Metal, from its first instruction to the answer. Between the two the
+-- process only waits, so its steps are the same for a port, the clock and a report: it enters the
+-- service, the request shows, the reply shows, and it goes on after it.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.metal_image.specs.Lemmas.Hosted use on_metal
+from Rattle.metal_image.specs.Lemmas.Walked use Processes, Reaches, Stands, own_pages
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from Rattle.x86_processor.specs.Lemmas.User.Matches use place_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleDenotation.Platform use Event, SystemCall, SystemRequest, replied, requested
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits
+from RattleThreads.Buffers use seen_by
+from RattleThreads.Kernel use Transfer, finds_transfer, sent_from
+from RattleThreads.Machine use
+    Host as Executable, KernelStep, Task, UserStep, advancing, by_kernel, by_user, other_step
+from RattleThreads.Runs use stays, then_steps
+from X86.Base.Address use Contents
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from std.Bool use true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Nothing is filled, and no stack is lent.
+abbrev pub transfer_of : (name : String) (arguments : List ℕ) (sent : List Range) → Transfer
+transfer_of name arguments sent = record {
+  name = name;
+  arguments = arguments;
+  sent = sent;
+  unshown = 0;
+  filled = [];
+  lent = none;
+}
+
+mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) where
+  -- What shows: the request with the bytes that the process has there, and the reply.
+  abbrev pub shown_by :
+      (now : Processes host) (name : String) (arguments : List ℕ) (sent : List Range) (result : ℤ)
+      → List Event
+  shown_by now name arguments sent result =
+      let request : SystemRequest = record {
+        name = name;
+        arguments = arguments;
+        sent = sent_from (seen_by now.memory 0) (transfer_of name arguments sent);
+      } in
+      [ requested 0 request,
+        replied 0 (record { request = request; received = []; result = result }) ]
+
+  pub answered_once :
+      {seen new_seen : Contents} {trace : List Event} {now : Processes host}
+      {before after : Registers} (name : String) (arguments : List ℕ) (sent : List Range)
+      (result : ℤ) (row : SystemCall)
+      → Stands host seen trace now (Task.ready before)
+      → host.kernel.service_at before
+        ≡ some (finds_transfer λ _. some (transfer_of name arguments sent))
+      → host.system_calls name ≡ some row
+      → ((shown : List Event) (request : SystemRequest)
+          → row.allows shown (record { request = request; received = []; result = result }) ≡ true)
+      → fits i64 result ≡ true
+      → host.kernel.Resumes before result after
+      -- The kernel may have written where the process has nothing.
+      → ((address : ℕ)
+          → (own_pages host).is_present address ≡ true
+          → toNat (Table.get new_seen (place_of (own_pages host) address))
+            ≡ toNat (Table.get seen (place_of (own_pages host) address)))
+      → Reaches host now new_seen
+          (trace ++ shown_by now name arguments sent result)
+          (Task.ready after)
+  answered_once {now} name arguments sent result row begin asks has_row allows fitting resumes
+        same =
+      record {
+        labels = [ advancing 0, other_step, other_step, other_step, other_step, other_step ];
+        after = _;
+        steps = then_steps 0 begin.goes_on (by_user begin.is_task (UserStep.enters asks)) (
+            then_steps 0 begin.goes_on (by_kernel refl KernelStep.gathers) (
+              then_steps 0 begin.goes_on (by_kernel refl KernelStep.sends) (
+                then_steps 0 begin.goes_on
+                  (by_kernel refl
+                    (KernelStep.replies row [] result _ refl has_row (allows _ _) fitting refl))
+                  (then_steps 0 begin.goes_on
+                    (by_kernel refl (KernelStep.has_copied λ _ never. absurd (cc never)))
+                    (then_steps 0 begin.goes_on (by_user refl (UserStep.resumes resumes))
+                      stays)))));
+        has_advanced = refl;
+        stands = record {
+          is_task = refl;
+          no_others = λ other elsewhere. rw elsewhere (begin.no_others other elsewhere);
+          none_waits = begin.none_waits;
+          none_mapped = begin.none_mapped;
+          goes_on = begin.goes_on;
+          same_trace =
+              append_assoc now.trace _ _
+              ∙ ap (λ it. it ++ shown_by now name arguments sent result) begin.same_trace;
+          agrees = λ address present. same address present ∙ begin.agrees address present;
+          has_image = begin.has_image;
+        };
+      }

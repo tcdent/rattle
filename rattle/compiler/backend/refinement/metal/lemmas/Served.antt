@@ -15,7 +15,7 @@ from Rattle.metal_image.specs.Lemmas.SpecialCores use Answered, asks_in, asks_ou
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_of_tree
 from Rattle.metal_image.specs.Lemmas.Story use Story
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
-from Rattle.x86_processor.specs.Instruction use registers_of
+from Rattle.x86_processor.specs.Instruction use control_state, registers_of
 from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
@@ -47,6 +47,7 @@ Serves report_end it regs seen result answer last final =
     Keeps regs last
     × (final ≡ seen)
     × Leaves report_end it (registers_of regs.user) (result answer) (registers_of last.user)
+    × (control_state last ≡ control_state regs)
 
 mod _ (report_end : ℕ) {profile : Profile} {IsFetched IsOwn IsData : PAddr → Type 0}
     (is_low : (address : PAddr) → IsFetched address → address + 1 < 2 ^ 47)
@@ -64,6 +65,14 @@ mod _ (report_end : ℕ) {profile : Profile} {IsFetched IsOwn IsData : PAddr →
   keeps_written next gpr =
       let kept = keeps_fetched next is_supervisor in
       keeps_after kept (keeps_fixed kept.is_supervisor refl)
+
+  same_control : (next : Bits 64) (gpr : Table.Table Gpr (Bits 64))
+      → control_state (record (after_fetch regs next) { user.gpr = gpr }) ≡ control_state regs
+  unfolding control_state
+  same_control next gpr = λ i. control_state (record (after_fetch regs next) {
+    user.gpr = gpr;
+    hidden.interruptShadow = sym is_supervisor.no_interrupt_shadow i;
+  })
 
   -- The registers after it, as a process has them.
   lands : (next : Bits 64) (size : ℕ) (gpr : Table.Table Gpr (Bits 64))
@@ -115,8 +124,8 @@ mod _ (report_end : ℕ) {profile : Profile} {IsFetched IsOwn IsData : PAddr →
         cycle_of is_low fetched_is_own cpu is_supervisor (in_decodes cpu width) (in_asks width)
           (λ _. is_aligned) has_code in
       asks_of_tree
-        (asks_in _ (after_fetch regs next) width _ refl
-          λ answer. (answer, refl, (keeps_written next _, refl, leaves_in width next answer ends)))
+        (asks_in _ (after_fetch regs next) width _ refl λ answer. (answer, refl,
+          (keeps_written next _, refl, leaves_in width next answer ends, same_control next _)))
         leads
 
   pub out_is_served : (width : Size32Down) {told : Story}
@@ -134,8 +143,9 @@ mod _ (report_end : ℕ) {profile : Profile} {IsFetched IsOwn IsData : PAddr →
         cycle_of is_low fetched_is_own cpu is_supervisor (out_decodes cpu width) (out_asks width)
           (λ _. is_aligned) has_code in
       asks_of_tree
-        (asks_out _ (after_fetch regs next) width _ _ refl refl
-          (tt, refl, (keeps_fetched next is_supervisor, refl, leaves_out width next ends)))
+        (asks_out _ (after_fetch regs next) width _ _ refl refl (tt, refl,
+          (keeps_fetched next is_supervisor, refl, leaves_out width next ends,
+          same_control next _)))
         leads
 
   -- The answer is the machine's time and this processor's adjustment, as `Observe` shows it.
@@ -155,5 +165,5 @@ mod _ (report_end : ℕ) {profile : Profile} {IsFetched IsOwn IsData : PAddr →
           has_code in
       asks_of_tree
         (asks_rdtsc _ (after_fetch regs next) λ time. (time, refl, (keeps_written next _, refl,
-          (Regs.timeStamp regs time, refl, lands next 2 _ ends))))
+          (Regs.timeStamp regs time, refl, lands next 2 _ ends), same_control next _)))
         leads

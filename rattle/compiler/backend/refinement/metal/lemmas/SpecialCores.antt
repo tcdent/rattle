@@ -228,7 +228,27 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
           (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
 
     abbrev NextAt : Core view.isa → ℕ → Regs → Contents → Type 0
-    NextAt core pc last final = Keeps regs last × StandsAt core pc last final
+    NextAt core pc last final =
+        Keeps regs last × StandsAt core pc last final × (fixed_part last ≡ fixed_part regs)
+
+    row_of_fixed :
+        {Aim : Goal} {told : Story} {A : Type 0} {later : A → Story} {after : A → Core view.isa}
+        {pc : ℕ}
+        → Asks cfg.profile regs IsCode IsOwn IsData
+            (Answered later λ answer. NextAt (after answer) pc)
+            regs seen told
+            (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+        → ((answer : A) (last : Regs) (final : Contents)
+            → StandsAt (after answer) pc last final
+            → fixed_part last ≡ fixed_part regs
+            → RowTo Aim last final (later answer))
+        → RowTo Aim regs seen told
+    row_of_fixed {Aim} asks rest =
+        Row.then _ asks (λ _ _ _ ended. ended.2.0)
+          (λ last final _ ended.
+            subst (RowTo Aim last final) (sym ended.1)
+              (rest ended.0 last final ended.2.1 ended.2.2))
+          λ _ _ _ never. absurd never
 
     row_of :
         {Aim : Goal} {told : Story} {A : Type 0} {later : A → Story} {after : A → Core view.isa}
@@ -241,11 +261,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
             → StandsAt (after answer) pc last final
             → RowTo Aim last final (later answer))
         → RowTo Aim regs seen told
-    row_of {Aim} asks rest =
-        Row.then _ asks (λ _ _ _ ended. ended.2.0)
-          (λ last final _ ended.
-            subst (RowTo Aim last final) (sym ended.1) (rest ended.0 last final ended.2.1))
-          λ _ _ _ never. absurd never
+    row_of asks rest = row_of_fixed asks λ answer last final here _. rest answer last final here
 
     next_at : {core : Core view.isa} {at : ℕ} {last : Regs}
         → IsStanding core at last
@@ -367,15 +383,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
                     IsRegister-rdx _ (high_half _ ∙ ap (λ it. it / 2 ^ 32) same))))
           rest
 
-    pub then_cli : {Aim : Goal} {told : Story}
+    pub then_cli_fixed : {Aim : Goal} {told : Story}
         → HasCodeAt core pc [ 0xFA # 8 ]
         → ((last : Regs) (final : Contents)
             → StandsAt core (pc + 1) last final
+            → fixed_part last ≡ fixed_part regs
             → RowTo Aim last final told)
         → RowTo Aim regs seen told
     unfolding Prog.bind
-    then_cli {told} has_code rest =
-        row_of {later = λ (_ : Unit {0}). told}
+    then_cli_fixed {told} has_code rest =
+        row_of_fixed {later = λ (_ : Unit {0}). told}
           (asks_all (cli_decodes (cfg.cpu boot)) cli_asks (λ _. tt) has_code
             λ next here. Asks.returns (tt, refl,
               next_at (
@@ -385,6 +402,14 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
                   })
                   here)))
           λ _. rest
+
+    pub then_cli : {Aim : Goal} {told : Story}
+        → HasCodeAt core pc [ 0xFA # 8 ]
+        → ((last : Regs) (final : Contents)
+            → StandsAt core (pc + 1) last final
+            → RowTo Aim last final told)
+        → RowTo Aim regs seen told
+    then_cli has_code rest = then_cli_fixed has_code λ last final here _. rest last final here
 
     -- The processor stops, and its registers stand for the core still.
     pub then_hlt : {Aim : Goal}
@@ -397,7 +422,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
           (λ way last final left. (way ≡ Way.halts) × Aim way last final × (left ≡ Story.done))
           (asks_all (hlt_decodes (cfg.cpu boot)) hlt_asks (λ _. tt) has_code
             λ next here.
-              let (keeps, there) = next_at here in
+              let (keeps, there, _) = next_at here in
               Asks.persists keeps (Asks.halts (refl, ended (after_fetch regs next) there, refl)))
           (λ _ _ _ never. absurd (cc never.0)) (λ _ _ _ never. absurd (cc never.0))
           λ _ _ _ it. (it.1, it.2)
