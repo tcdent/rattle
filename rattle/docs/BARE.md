@@ -85,7 +85,7 @@ Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that a
 - **The routine `call_win64` does the same for up to five words,** and is older. It has no place for a float, a struct or a sixth argument, and nothing asks for a `--foreign-stack` on its account, so leave the callee room.
 - **[Why it ended](#why-it-ended) is found in the same way.** The first page is a PE header there, and its bytes 8 to 39 hold what they do in a flat image, in a part that no loader reads. Firmware picks the load address, so a debugger has to ask it for that.
 - **`main` can't return to firmware.** The processor halts if it does.
-- **The routine `jump` leaves for other code,** such as a kernel that the program has put in memory, with a new stack and one argument.
+- **The routine `jump` leaves for other code,** such as a kernel that the program has put in memory, with a new stack and two arguments, such as the address and the size of what it hands over.
 - **The file's one section is writable and executable,** and firmware that forbids that won't load it. It has been run only on OVMF, in [`tests/bare/firmware`](../tests/bare/firmware).
 
 ## Routines
@@ -103,7 +103,7 @@ A routine is machine code in [the runtime](../compiler/backend/runtime/src/bare.
 | `copy_from` | `fn(address: usize, into: *mut u8, count: usize)` | Copies bytes from an address |
 | `scratch` | `fn(size: usize) -> *mut u8` | The image's own block of `--scratch-space` zeroed bytes, the same each time. It halts if `size` is more |
 | `call_win64` | `fn(function: usize, ..) -> usize` | Calls an address with up to five words, by Microsoft's convention |
-| `jump` | `fn(entry: usize, stack: usize, argument: usize) -> !` | Leaves for other code, with a new `rsp` and with `rdi` |
+| `jump` | `fn(entry: usize, stack: usize, argument: usize, size: usize) -> !` | Leaves for other code, with a new `rsp`, and with `argument` in `rdi` and `size` in `rsi` |
 
 [`bare`](../library/bare/src/lib.rt) imports the first four rows and `entry_register` as safe functions, with contracts that say nothing of a device. For the rest, a contract depends on the program, so write the import yourself. Any crate can, under any name, with the types and the clauses that fit one use:
 
