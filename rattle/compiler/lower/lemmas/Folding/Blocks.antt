@@ -7,7 +7,8 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.lower.specs.Lemmas.Folding.Ending use done_first, same_done
 from RattleDenotation.Context use Context, type_layout
 from RattleDenotation.Program use Program
-from RattleLanguage.Bytes use Bytes, end_of, from_offset, is_inside, overlap, overwrite, range
+from RattleLanguage.Bytes use
+    Bytes, Range, end_of, from_offset, is_inside, overlap, overwrite, range
 from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use all, any, bind
 from RattleLanguage.Proofs.Bytes use Agree, overwrite_inside
@@ -18,10 +19,12 @@ from RattleLanguage.Value use BlockId, Pointer, uninit
 from RattleLists.Cases use by_test, not_none, same_found, same_some
 from RattleLists.Elements use at_front, front_or_back, front_or_end, is_below, same_or_set
 from RattleMachine.Statics use
-    Placement, add_static, add_statics, initial_memory, position_of, value_of_constant
+    Placement, add_static, add_statics, initial_memory, initial_statics, position_of,
+    value_of_constant
 from RattleMemory.Memory use
     Block, BlockKind, Memory, access, allocate, block_id, deallocate, find_block, holds_static,
-    is_clear_of, load_bytes, new_block, pointer_into, stack, static, store_bytes, write_block
+    is_clear_of, is_memory, is_outside, load_bytes, new_block, pointer_into, set_aside, stack,
+    static, store_bytes, usable, write_block
 from RattleMemory.Result use Result, assume, done, require, required, ◌>>=◌, ◌>>◌
 from RattleMemory.ThreadLocals use cleanup
 from native.Bool use eqb, ltb
@@ -151,9 +154,10 @@ pub after_allocate :
     → allocate target new align memory ≡ done made
     → (pointer_into (length memory) new.addresses.start, memory ++ [ new ]) ≡ made
 after_allocate target new align memory _ is = same_done (
-    after_assume (all (is_clear_of new.addresses) memory) _ (
-      after_assume (ltb (end_of new.addresses) (address_space target)) _
-        (after_assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0) _ is)))
+    after_assume (all (is_outside new.addresses) memory) _ (
+      after_assume (all (is_clear_of new.addresses) memory) _ (
+        after_assume (ltb (end_of new.addresses) (address_space target)) _
+          (after_assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0) _ is))))
 
 mod _ {memory later : Memory} {pointer : Pointer} {size : ℕ} where
   pub stores_written : (bytes : Bytes)
@@ -247,8 +251,10 @@ mod _ (first : Memory) where
       ]
 
 mod _ (program : Program) (placement : Placement program.declarations.target) where
+  -- After the statics comes any memory that the platform calls usable.
   abbrev pub AreLoaded : List Static → List Block → Type 0
   AreLoaded [] [] = Unit
+  AreLoaded [] (block ∷ blocks) = (block.kind ≡ usable) × AreLoaded [] blocks
   AreLoaded (item ∷ items) (block ∷ blocks) =
       (block.kind ≡ static item.id)
       × (block.addresses.start ≡ placement.of_static item.id)
@@ -296,20 +302,44 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
           sym (append_assoc memory [ block ] blocks) ∙ ap (λ it. it ++ blocks) grown ∙ all_grown,
           (loaded.0, loaded.1, all_loaded))
 
+  one_aside : (items : List Static) (blocks : List Block) (new : Block)
+      → new.kind ≡ usable
+      → AreLoaded items blocks
+      → AreLoaded items (blocks ++ [ new ])
+  one_aside [] [] _ is _ = (is, tt)
+  one_aside [] (_ ∷ blocks) new is loaded = (loaded.0, one_aside [] blocks new is loaded.1)
+  one_aside (_ ∷ items) (_ ∷ blocks) new is loaded =
+      (loaded.0, loaded.1, one_aside items blocks new is loaded.2)
+  one_aside (_ ∷ _) [] _ _ never = absurd never
+
+  all_aside : (items : List Static) (ranges : List Range) (memory later : Memory)
+      → set_aside program.declarations.target ranges memory ≡ done later
+      → AreLoaded items memory
+      → AreLoaded items later
+  all_aside items [] _ _ is loaded = subst (AreLoaded items) (same_done is) loaded
+  all_aside items (r ∷ rest) memory later is loaded =
+      let set =
+        after_assume (all (is_clear_of r) memory) _ (
+          after_assume (is_memory program.declarations.target r && all (is_outside r) memory) _
+            is) in
+      all_aside items rest _ later set (one_aside items memory _ refl loaded)
+
   pub are_loaded : (first : Memory)
       → initial_memory program placement ≡ done first
       → AreLoaded program.statics first
   are_loaded first is =
+      let (placed, are_placed, aside) = done_first (initial_statics program placement) _ is in
       let (_, _, second) =
         done_first (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics []) _
-          is in
+          are_placed in
       let (blocks, same, loaded) =
         adds_all
           (λ item context layout.
             bind (value_of_constant program placement item.id context item.initial)
               (layout.encode (placement.of_nans item.id)))
-          program.statics [] first second in
-      subst (AreLoaded program.statics) same loaded
+          program.statics [] placed second in
+      all_aside program.statics program.usable placed first aside
+        (subst (AreLoaded program.statics) same loaded)
 
   none_on_stack : (id : StaticId) (start : ℕ) (blocks : List Block)
       → AreOnStack blocks
@@ -330,6 +360,11 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
         × (found.1.addresses.start ≡ placement.of_static id)
   found_among id [] [] more start _ _ on_stack is =
       absurd (not_none (sym (none_on_stack id start more on_stack) ∙ is))
+  found_among id [] (block ∷ blocks) more start found loaded on_stack is =
+      let fails : holds_static id block ≡ false = rw loaded.0 refl in
+      let (_, never, _, _) =
+        found_among id [] blocks more (start + 1) found loaded.1 on_stack (rw fails at is) in
+      absurd (not_none never)
   found_among id (item ∷ items) (block ∷ blocks) more start found loaded on_stack is =
       let later = found_among id items blocks more (start + 1) found loaded.2 on_stack in
       let tests : holds_static id block ≡ eqb item.id id = rw loaded.0 refl in
@@ -361,6 +396,10 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
       → get_elem? blocks index ≡ some block
       → cleanup 0 own block ≡ none
   is_static _ [] [] _ _ _ never = absurd (not_none never)
+  is_static own [] (_ ∷ _) zero _ loaded found =
+      subst (λ (it : Block). cleanup 0 own it ≡ none) (same_some found) (rw loaded.0 refl)
+  is_static own [] (_ ∷ blocks) (suc index) block loaded found =
+      is_static own [] blocks index block loaded.1 found
   is_static own (_ ∷ _) (_ ∷ _) zero _ loaded found =
       subst (λ (it : Block). cleanup 0 own it ≡ none) (same_some found) (rw loaded.0 refl)
   is_static own (_ ∷ items) (_ ∷ blocks) (suc index) block loaded found =

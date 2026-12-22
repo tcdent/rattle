@@ -28,11 +28,12 @@ from Rattle.o3_tracking.specs.Shared.Wrapper use
     borrowed, buffers_size, can_save, chain_start, descriptor_depth, has_storage, list_size
 from Rattle.x64_refinement.specs.Convention use callee_saved
 from Rattle.x64_refinement.specs.Instructions use
-    R10, R11, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx, Ret, Rsi, Rsp
+    R10, R11, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx, Register, Ret, Rsi, Rsp
 from Rattle.x64_refinement.specs.Internal.Frame use Plan, above
 from Rattle.x64_refinement.specs.Internal.TableRuntime use HasOwnRecipe
 from Rattle.x64_refinement.specs.Lemmas.Activation use
-    Activation, Aim, At, Heap, IsWhole, at_address, entry_core, frame_base, frame_overflows, go,
+    Activation, Aim, At, Heap, IsWhole, at_address, at_core, entry_core, frame_base,
+    frame_overflows, go,
     stack_limit, the_context
 from Rattle.x64_refinement.specs.Lemmas.Calls.Uncallable use counts_agree
 from Rattle.x64_refinement.specs.Lemmas.Invariant use arguments_top, bounds, depth_after-zero, kept
@@ -162,11 +163,30 @@ mod _ {linked : Linked} (this : Activation linked) (it : Wrapper) where
       by_place (in_xmm _) _ same = same
       by_place _ never _ = absurd (false≢true never)
 
+pub closing_is_low : (keeps_above : Bool) (at : Placement) (from to : ℕ)
+    → CloseFrame keeps_above at from to
+    → IsUserAddress from
+closing_is_low false _ _ _ code = omega only code.first.has_text.in_user_space
+closing_is_low true _ _ _ code = omega only code.first.has_text.in_user_space
+
+-- `rsp` goes past the saved word in two steps, or in one.
+raised_past : (base rbp back : ℕ) (s : Core)
+    → set_register Rbp rbp (set_register Rsp back s)
+      ≡ set_register Rsp back (set_register Rbp rbp (set_register Rsp base s))
+raised_past base rbp back s = λ i. record s { register = λ r. same r i }
+  where
+    same : (r : Register)
+        → (set_register Rbp rbp (set_register Rsp back s)).register r
+          ≡ (set_register Rsp back (set_register Rbp rbp (set_register Rsp base s))).register r
+    same Rbp = refl
+    same Rsp = refl
+    same _ = refl
+
 mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
     {h : Heap} where
   -- All that this needs of the frame is that the caller's registers are where they were put.
-  pub run_close_frame : (from to : ℕ) (s : Core)
-      → CloseFrame at from to
+  pub run_close_frame : (keeps_above : Bool) (from to : ℕ) (s : Core)
+      → CloseFrame keeps_above at from to
       → ((a : ℕ)
           → (frame_base this ≤ a) × (a < frame_base this + 8)
           → is_private this.host.setting h.shared.memory a ≡ true)
@@ -179,7 +199,7 @@ mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Com
               ≡ map (entry_core this).register (Rsp ∷ callee_saved)
             → At aim tree h to t)
       → At aim tree h from s
-  run_close_frame _ _ s code is_hidden rbp others saved rest =
+  run_close_frame false _ _ s code is_hidden rbp others saved rest =
       let entry = entry_core this in
       let limits = rbp & bounds this in
       let lifted = set_register Rsp (effective (above Rbp 8) s) s in
@@ -191,12 +211,27 @@ mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Com
           (rest _ _ λ i. [ is_back i, get_or (others i) 0 0, entry.register Rbp,
             get_or (others i) 1 0, get_or (others i) 2 0, get_or (others i) 3 0,
             get_or (others i) 4 0 ]))
+  run_close_frame true _ _ s code is_hidden rbp others saved rest =
+      let entry = entry_core this in
+      let limits = rbp & bounds this in
+      let based = set_register Rsp (effective (above Rbp 0) s) s in
+      let loaded = set_register Rbp (entry.register Rbp) based in
+      let is_back : effective (above Rsp 8) loaded ≡ entry.register Rsp = omega only limits in
+      go code.first tt tt refl (
+        run_load_known based (entry.register Rbp) code.rest.first
+          (reads_at this h based _ (frame_base this) _ (omega only limits)
+            (read_private this h _ 8 is_hidden) saved)
+          (go code.rest.rest tt tt refl (
+            at_core (raised_past _ _ _ s)
+              (rest _ _ λ i. [ is_back i, get_or (others i) 0 0, entry.register Rbp,
+                get_or (others i) 1 0, get_or (others i) 2 0, get_or (others i) 3 0,
+                get_or (others i) 4 0 ]))))
 
 mod _ (at : Placement) {this : Activation at.image} {it : Wrapper} {aim : Aim this}
     {tree : Computation} (serves : Serves this it) (same_frames : aim.frames ≡ this.start.frames)
     (from to : ℕ) (code : WrapperCode it at from to)
     (enters : (back middle end : ℕ) (tables : Tables) (s : Core)
-      → CloseFrame at back middle × Is Ret at middle end
+      → CloseFrame it.keeps_above at back middle × Is Ret at middle end
       → IsEntered this it back tables s
       → At aim tree (heap this it tables) to s) where
   is_running : IsRunning this aim.frames
@@ -426,6 +461,7 @@ mod _ (at : Placement) {this : Activation at.image} {it : Wrapper} {aim : Aim th
       f.variables = [];
       spare = [];
       greatest_depth = descriptor_depth it + 8 + 8 * length it.saved;
+      keeps_above = it.keeps_above;
     }
 
     pub run_wrapper : At aim tree (first_heap this) from (entry_core this)

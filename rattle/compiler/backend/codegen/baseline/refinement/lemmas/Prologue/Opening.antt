@@ -7,7 +7,7 @@
 -- only of words, and of the code's own plan instead of the activation's.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Assembler use ForEach, Placement, When
+from Rattle.assembler.specs.Assembler use ForEach, Is, Placement, When, ◌▹◌
 from Rattle.assembler.specs.Lemmas.Bytes use
     Writes, load-stored, load_cong, load_unchanged, stored_writes
 from Rattle.assembler.specs.Lemmas.Running use
@@ -20,13 +20,14 @@ from Rattle.x64_refinement.specs.Convention use
     float_slot, in_two_words, in_word, next_slot, next_word, none_taken, not_passed, slot_word,
     stack_slot, take_next, word_register, word_slot
 from Rattle.x64_refinement.specs.Instructions use
-    Address, R10, R11, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx, Register, Rsi, Rsp, Xmm
-from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord
+    Address, Lea, R10, R11, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx, Register, Rsi, Rsp, Xmm
+from Rattle.x64_refinement.specs.Internal.Codegen use CheckStack, LowerStack, StoreWord
 from Rattle.x64_refinement.specs.Internal.Frame use
     Plan, Repr, above, all_types, below, depth_after, home, home_size, local_repr, locals_depth,
     own_signature, plus, result_home, scalar_repr
 from Rattle.x64_refinement.specs.Internal.Prologue use
-    ExtendIfScalar, Fetch, OpenAnyFrame, OpenFrame, Receive, ReceiveAs, ReceiveFirst, SaveRegisters,
+    ExtendIfScalar, Fetch, OpenAnyFrame, OpenFrame, Receive, ReceiveAs, ReceiveFirst, SaveBase,
+    SaveRegisters,
     fixed_size, is_by_address, local_passing, taken_by
 from Rattle.x64_refinement.specs.Lemmas.Activation use
     Activation, Aim, At, CanRead, CanWrite, DescribedIn, Heap, MayBuild, Reserves, at_address,
@@ -36,7 +37,7 @@ from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use is_hidden
 from Rattle.x64_refinement.specs.Lemmas.Invariant use
     Kept, arguments_top, bounds, depth_after-suc, kept, own_exists, the_start
 from Rattle.x64_refinement.specs.Lemmas.Operands use
-    effective-below, run_check_stack, run_extend, run_lower_stack
+    effective-above, effective-below, run_check_stack, run_extend, run_lower_stack
 from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use
     IsWithin, depth_grows, next_is_within, parameter_exists, take_next-stack, taken_by_all,
     taken_grows, word_count, words_fit_home, ◌&◌
@@ -60,7 +61,7 @@ from RattleTrees.Node use fault
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use node
 from native.List use length
-from std.Bool use true
+from std.Bool use Bool, false, true
 from std.List use List, [], map, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
@@ -300,6 +301,14 @@ mod _ {linked : Linked} (this : Activation linked) (plan : Plan) where
       set_register Rbp new_base
         (set_bytes 8 new_base ((entry_core this).register Rbp) (entry_core this))
 
+  -- The entry's core once `rsp` has gone down to that word, for code that keeps nothing below it.
+  abbrev lowered : Core
+  lowered = set_register Rsp new_base (entry_core this)
+
+  abbrev with_base_above : Core
+  with_base_above =
+      set_register Rbp new_base (set_bytes 8 new_base ((entry_core this).register Rbp) lowered)
+
   abbrev new_bottom : ℕ
   new_bottom = effective (below Rbp (fixed_size plan)) with_base
 
@@ -334,47 +343,120 @@ mod _ {linked : Linked} (this : Activation linked) (plan : Plan) where
                 (stored_or_same 8 new_base (entry.register Rbp) entry.bytes a, is_base, has_rsp);
         }
 
+    is_now_open_above :
+        stack_limit this + fixed_size plan ≤ frame_base this
+        → IsOpen this plan (kept (set_register Rsp new_bottom with_base_above))
+            (incoming with_base_above)
+    is_now_open_above has_room =
+        let entry = entry_core this in
+        let is_base : new_base ≡ frame_base this = omega only (bounds this) in
+        let has_rsp : new_bottom + fixed_size plan ≡ frame_base this =
+          omega only (has_room, may_lower) in
+        record {
+          fits_stack = (fits.0, fits.1, has_room);
+          has_registers = (has_rsp, is_base);
+          keeps_others = refl;
+          keeps_incoming = refl;
+          saves_rbp =
+              subst (λ a. load 8 a with_base_above.bytes ≡ entry.register Rbp) is_base
+                (omega only (load-stored 8 new_base (entry.register Rbp) entry.bytes,
+                  this.host.follows.are_words this.start.cpu.registers Rbp));
+          writes = λ a.
+              omega only
+                (stored_or_same 8 new_base (entry.register Rbp) entry.bytes a, is_base, has_rsp);
+        }
+
 mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
     (plan : Plan) {from : ℕ} (to : ℕ) where
   pub run_open_frame :
       OpenFrame plan at from to
       → ((s : Core) → IsOpen this plan (kept s) (incoming s) → At aim tree (first_heap this) to s)
       → At aim tree (first_heap this) from (entry_core this)
-  run_open_frame given rest =
-      let code = given.code in
-      let may = may_lower this plan given.fact in
-      go code.first tt
-        (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
-          is_free this a
-            (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
-        refl
-        (go code.rest.first tt tt refl (
-          go code.rest.rest.first tt tt refl (
-            run_check_stack at to
-              {s = set_register Rsp (new_bottom this plan) (with_base this plan)} (frame_base this)
-              (fixed_size plan) code.rest.rest.rest (refl, may.0, may.1, may.2)
-              (λ _. frame_overflows refl)
-              λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
+  run_open_frame given rest = opens plan.keeps_above given.code
+    where
+      opens : (keeps_above : Bool)
+          → (SaveBase keeps_above ▹ Is (Lea Rsp (below Rbp (fixed_size plan))) ▹ CheckStack) at from
+              to
+          → At aim tree (first_heap this) from (entry_core this)
+      opens false code =
+          let may = may_lower this plan given.fact in
+          go code.first.first tt
+            (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
+              is_free this a
+                (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
+            refl
+            (go code.first.rest tt tt refl (
+              go code.rest.first tt tt refl (
+                run_check_stack at to
+                  {s = set_register Rsp (new_bottom this plan) (with_base this plan)}
+                  (frame_base this) (fixed_size plan) code.rest.rest (refl, may.0, may.1, may.2)
+                  (λ _. frame_overflows refl)
+                  λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
+      opens true code =
+          let may = may_lower this plan given.fact in
+          let limits = bounds this & this.is_entry.is_call.passes.is_above_limit in
+          let is_address : effective (above Rsp 0) (lowered this plan) ≡ new_base this plan =
+            effective-above Rsp 0 (lowered this plan) (omega only limits) ∙ omega only in
+          go code.first.first tt tt refl (
+            go code.first.rest.first tt
+              (write_private this (first_heap this) _ 8 λ a inside.
+                is_free this a (omega only (limits, inside, is_address)))
+              refl
+              (at_core
+                (ap (λ a. set_bytes 8 a ((entry_core this).register Rbp) (lowered this plan))
+                  (sym is_address))
+                (go code.first.rest.rest tt tt refl (
+                  go code.rest.first tt tt refl (
+                    run_check_stack at to
+                      {s = set_register Rsp (new_bottom this plan) (with_base_above this plan)}
+                      (frame_base this) (fixed_size plan) code.rest.rest
+                      (refl, may.0, may.1, may.2) (λ _. frame_overflows refl)
+                      λ _ has_room. rest _ (is_now_open_above this plan given.fact has_room))))))
 
   pub run_open_any_frame :
       OpenAnyFrame plan at from to
       → ((s : Core) → IsOpen this plan (kept s) (incoming s) → At aim tree (first_heap this) to s)
       → At aim tree (first_heap this) from (entry_core this)
-  run_open_any_frame given rest =
-      let code = given.code in
-      let may = may_lower this plan given.fact in
-      go code.first tt
-        (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
-          is_free this a
-            (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
-        refl
-        (go code.rest.first tt tt refl (
-          go code.rest.rest.first tt tt refl (
-            run_lower_stack at to
-              {s = set_register Rax (new_bottom this plan) (with_base this plan)} Rax
-              (frame_base this) (fixed_size plan) code.rest.rest.rest (refl, may.0, may.1, may.2)
-              (λ _. frame_overflows refl)
-              λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
+  run_open_any_frame given rest = opens plan.keeps_above given.code
+    where
+      opens : (keeps_above : Bool)
+          → (SaveBase keeps_above ▹ Is (Lea Rax (below Rbp (fixed_size plan))) ▹ LowerStack Rax) at
+              from to
+          → At aim tree (first_heap this) from (entry_core this)
+      opens false code =
+          let may = may_lower this plan given.fact in
+          go code.first.first tt
+            (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
+              is_free this a
+                (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
+            refl
+            (go code.first.rest tt tt refl (
+              go code.rest.first tt tt refl (
+                run_lower_stack at to
+                  {s = set_register Rax (new_bottom this plan) (with_base this plan)} Rax
+                  (frame_base this) (fixed_size plan) code.rest.rest (refl, may.0, may.1, may.2)
+                  (λ _. frame_overflows refl)
+                  λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
+      opens true code =
+          let may = may_lower this plan given.fact in
+          let limits = bounds this & this.is_entry.is_call.passes.is_above_limit in
+          let is_address : effective (above Rsp 0) (lowered this plan) ≡ new_base this plan =
+            effective-above Rsp 0 (lowered this plan) (omega only limits) ∙ omega only in
+          go code.first.first tt tt refl (
+            go code.first.rest.first tt
+              (write_private this (first_heap this) _ 8 λ a inside.
+                is_free this a (omega only (limits, inside, is_address)))
+              refl
+              (at_core
+                (ap (λ a. set_bytes 8 a ((entry_core this).register Rbp) (lowered this plan))
+                  (sym is_address))
+                (go code.first.rest.rest tt tt refl (
+                  go code.rest.first tt tt refl (
+                    run_lower_stack at to
+                      {s = set_register Rax (new_bottom this plan) (with_base_above this plan)}
+                      Rax (frame_base this) (fixed_size plan) code.rest.rest
+                      (refl, may.0, may.1, may.2) (λ _. frame_overflows refl)
+                      λ _ has_room. rest _ (is_now_open_above this plan given.fact has_room))))))
 
   mod _ {s : Core} (is_opened : IsOpen this plan (kept s) (incoming s)) where
     pub run_save : (target : Address) (r : Register) (address : ℕ)
