@@ -1,0 +1,306 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `MayRun` says of an instruction holds on Metal's machine. `MayRun` is about every attempt
+-- that the model leaves open. One where each address is its own place and nothing is paged out is
+-- what the machine offers in ring 0. So whatever such an instruction asks, the machine answers as
+-- the attempt would, and it ends as an attempt that retires does.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Hosted use on_metal
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_fixed
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_weaken
+from Rattle.metal_image.specs.Lemmas.Story use Goes, Story, Way
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Inst
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, Chip, GetsTo, IsGranted, IsRingZero, IsSafe, KeepsControl, MayRun, Progress, ReadsGate,
+    Registers, Step, at_first, begins, chooses, continues, fences, fetches, flushes, grants,
+    grants_write, left_by, loads, modifies, physical, picks, registers_of, registers_with, retires,
+    saves, stores, translates
+from Rattle.x86_processor.specs.Lemmas.Attempt use control_is_kernel, permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, executes_as_program
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Bytes use in_range
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Policy-admits
+from X86.Init use List
+from X86.Isa use x86Isa
+from X86.Machine.Memory use RmwKind, StoreKind
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Bare use x86Isa_plain
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, Access-isUser, AccessKind, Privilege, TlbOp, Translation
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from X86User.Machine.Entry use readsBreakpointGate
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt (on_metal chip) image rights cpu) where
+  -- The attempt that the machine makes.
+  pub record IsOnMachine (Code Own Data : PAddr → Type 0) : Type 0 where
+    pub in_place : (address : ℕ) → physical attempt.frame_of address ≡ address
+    -- Nothing is paged out.
+    pub none_out : attempt.may_page ≡ false
+    pub is_supervisor : IsSupervisorState attempt.start
+    pub lets_run :
+        (address : ℕ) → grants image rights AccessKind.execute address ≡ true → Code address
+    pub lets_read : (address : ℕ) → grants image rights AccessKind.read address ≡ true → Own address
+    pub lets_write :
+        (address : ℕ) → grants image rights AccessKind.write address ≡ true → Data address
+
+  -- It doesn't ask for the table of interrupts, as `int3` does. In ring 0 nothing takes over there.
+  abbrev pub NeverReadsGate : Type 0
+  NeverReadsGate =
+      (address : Bits 64) (access : Access) (next : Translation → Prog Regs) (now : Progress)
+      → GetsTo attempt now
+      → now.rest ≡ Prog.ask (Req.translate address access) next
+      → ¬ (ReadsGate address access)
+
+  -- It ended as an attempt does that retires.
+  pub record Retired (last : Regs) (final : Contents) : Type 0 where
+    pub now : Progress
+    pub gets_there : GetsTo attempt now
+    pub is_over : now.rest ≡ Prog.ret last
+    pub same_contents : now.contents ≡ final
+    pub keeps : Keeps attempt.start last
+
+  mod _ {Code Own Data : PAddr → Type 0} (on_machine : IsOnMachine Code Own Data)
+      (safe : (now : Progress) → GetsTo attempt now → IsSafe attempt now) (no_gate : NeverReadsGate)
+      (told : Story) where
+    abbrev AsksOf : Regs → Contents → Prog Regs → Type 0
+    AsksOf saved contents =
+        Asks chip.config.cfg.profile attempt.start Code Own Data (Goes told Retired) saved contents
+          told
+
+    keeps_of : (last : Regs) → KeepsControl attempt last → Keeps attempt.start last
+    keeps_of last kept =
+        keeps_fixed on_machine.is_supervisor
+          (sym (control_is_kernel last) ∙ kept ∙ control_is_kernel attempt.start)
+
+    its_place : {Has : PAddr → Type 0} {kind : AccessKind} {places : List PAddr}
+        → ((address : ℕ) → grants image rights kind address ≡ true → Has address)
+        → IsGranted attempt kind places
+        → (place : PAddr) → place ∈ places
+        → Has place
+    its_place {Has} lets granted place listed =
+        let (address, same, may) = granted place listed in
+        subst Has (sym (on_machine.in_place address) ∙ same) (lets address may)
+
+    own_of :
+        (kind : AccessKind) (address : ℕ) → grants image rights kind address ≡ true → Own address
+    own_of AccessKind.read address may = on_machine.lets_read address may
+    own_of AccessKind.write address may =
+        let reads : grants image rights AccessKind.read address ≡ true = rw may refl in
+        on_machine.lets_read address reads
+    own_of AccessKind.execute address may =
+        let reads : grants image rights AccessKind.read address ≡ true = grind_qf only may in
+        on_machine.lets_read address reads
+    own_of _ _ never = absurd (cc never)
+
+    not_a_user : {access : Access}
+        → access.privilege ≡ Privilege.supervisor attempt.start.systemFlags.ac
+        → Access-isUser access ≡ false
+    unfolding Access-isUser
+    not_a_user same = rw same refl
+
+    pub asks_from : (tree : Prog Regs) (saved : Regs) (contents : Contents) (has_accessed : Bool)
+        → GetsTo attempt (record {
+          rest = tree;
+          saved = saved;
+          contents = contents;
+          has_accessed = has_accessed;
+        })
+        → AsksOf saved contents tree
+    asks_from (Prog.ret last) saved contents has gets =
+        Asks.returns
+          (record {
+            now = _;
+            gets_there = gets;
+            is_over = refl;
+            same_contents = refl;
+            keeps = keeps_of last (safe _ gets).1;
+          },
+            refl)
+    asks_from (Prog.exit (Exit.raise (Exception.pageFault _ _ _))) _ _ _ gets =
+        absurd (cc (on_machine.none_out, (safe _ gets).1.1))
+    asks_from (Prog.exit _) _ _ _ gets = absurd (safe _ gets).1
+    asks_from (Prog.ask (Req.any bound) next) saved contents has gets =
+        Asks.picks bound
+          λ number within. asks_from (next number) saved contents _ (continues gets (picks within))
+    asks_from (Prog.ask (Req.choice which) next) saved contents has gets =
+        Asks.chooses which λ taken admits. asks_from (next taken) saved contents _ (
+          continues gets (
+            chooses λ yes.
+              subst (λ it. Policy-admits (chip.config.cfg.profile which) it ≡ true) yes admits))
+    asks_from (Prog.ask (Req.translate address access) next) saved contents has gets =
+        elim (safe _ gets).1 [
+          | inl (is_own, is_plain, (_, may)) ↦
+              Asks.translates (own_of access.kind (toNat address) may) (not_a_user is_own) is_plain
+                (asks_from (next (Translation.ok (toNat address))) saved contents _ (
+                  continues gets (
+                    translates (λ _. sym (on_machine.in_place (toNat address)),
+                      no_gate address access next _ gets refl))))
+          | inr reads ↦ absurd (no_gate address access next _ gets refl reads)
+        ]
+    asks_from (Prog.ask (Req.fetch places) next) saved contents has gets =
+        Asks.fetches (its_place {kind = AccessKind.execute} on_machine.lets_run (safe _ gets).1)
+          (asks_from (next _) saved contents _ (continues gets fetches))
+    asks_from (Prog.ask (Req.load places) next) saved contents has gets =
+        Asks.loads (its_place {kind = AccessKind.read} on_machine.lets_read (safe _ gets).1)
+          (asks_from (next _) saved contents _ (continues gets loads))
+    asks_from (Prog.ask (Req.store StoreKind.nonTemporal _) _) _ _ _ gets = absurd (safe _ gets).1
+    asks_from (Prog.ask (Req.store StoreKind.plain bytes) next) saved contents has gets =
+        Asks.stores (its_place {kind = AccessKind.write} on_machine.lets_write (safe _ gets).1)
+          (asks_from (next tt) saved _ _ (continues gets stores))
+    asks_from (Prog.ask (Req.store StoreKind.string bytes) next) saved contents has gets =
+        Asks.stores (its_place {kind = AccessKind.write} on_machine.lets_write (safe _ gets).1)
+          (asks_from (next tt) saved _ _ (continues gets stores))
+    asks_from (Prog.ask (Req.rmw RmwKind.lock places change) next) saved contents has gets =
+        let to_data = its_place {kind = AccessKind.write} on_machine.lets_write (safe _ gets).1 in
+        Asks.swaps
+          (λ place listed.
+            (its_place {kind = AccessKind.write}
+                (λ address may. own_of AccessKind.write address may) (safe _ gets).1 place listed,
+              to_data place listed))
+          (asks_from (next _) saved _ _ (continues gets modifies))
+    asks_from (Prog.ask (Req.fence which) next) saved contents has gets =
+        Asks.fences which (asks_from (next tt) saved contents _ (continues gets fences))
+    asks_from (Prog.ask (Req.persist change) next) saved contents has gets =
+        let later = continues gets saves in
+        Asks.persists (keeps_of (change saved) (safe _ later).0)
+          (asks_from (next tt) (change saved) contents _ later)
+    asks_from (Prog.ask (Req.changeTlb TlbOp.dropFailedWalks) next) saved contents has gets =
+        Asks.drops (asks_from (next tt) saved contents _ (continues gets flushes))
+    asks_from (Prog.ask (Req.changeTlb op) next) saved contents has gets =
+        absurd (cc (safe _ gets).1)
+    asks_from (Prog.ask _ _) _ _ _ gets = absurd (safe _ gets).1
+
+  -- An instruction that may run does on the machine what a step of it does.
+  pub asks_step : {Code Own Data : PAddr → Type 0} {model : CpuModel} (told : Story)
+      → IsOnMachine Code Own Data
+      → MayRun (on_metal chip) image rights cpu
+      → NeverReadsGate
+      → chip.config.cfg.cpu attempt.core ≡ model
+      → Asks chip.config.cfg.profile attempt.start Code Own Data
+          (Goes told λ last final.
+            Keeps attempt.start last
+            × Step (on_metal chip) image rights cpu (left_by attempt last final))
+          attempt.start attempt.contents told
+          (x86Isa model attempt.start EntryPoint.instruction)
+  unfolding MayRun
+  asks_step {Code} {Own} {Data} told on_machine may_run no_gate same_model =
+      let asks =
+        asks_from on_machine (λ now gets. may_run.1 cpu attempt now at_first gets) no_gate told _ _
+          _ _ begins in
+      let whole =
+        x86Isa_plain attempt.start on_machine.is_supervisor.runs_plainly
+          (chip.config.cfg.cpu attempt.core) in
+      let ended = asks_weaken (λ way last final left ends. steps way last final left ends) asks in
+      subst
+        (λ it.
+          Asks chip.config.cfg.profile attempt.start Code Own Data _ attempt.start attempt.contents
+            told (x86Isa it attempt.start EntryPoint.instruction))
+        same_model
+        (subst⁻¹
+          (Asks chip.config.cfg.profile attempt.start Code Own Data _ attempt.start attempt.contents
+            told)
+          whole ended)
+    where
+      steps : (way : Way) (last : Regs) (final : Contents) (left : Story)
+          → Goes told Retired way last final left
+          → Goes told
+              (λ last final.
+                Keeps attempt.start last
+                × Step (on_metal chip) image rights cpu (left_by attempt last final))
+              way last final left
+      steps Way.goes_on last final left (retired, same) = ((retired.keeps,
+            subst (λ it. Step (on_metal chip) image rights cpu (left_by attempt last it))
+              retired.same_contents
+              (retires attempt retired.now last at_first retired.gets_there retired.is_over)),
+          same)
+      steps Way.halts _ _ _ never = absurd never.0
+
+-- ## The attempt that a state of the machine makes
+
+-- The program's registers and bytes are those of the machine, at the same addresses.
+pub record StandsOn (chip : Chip) (image : Image) (rights : Rights) (cpu : Cpu Registers)
+    (regs : Regs) (seen : Contents) : Type 0 where
+  pub suits : IsRingZero chip.config regs
+  pub is_supervisor : IsSupervisorState regs
+  pub has_registers : registers_of regs.user ≡ cpu.registers
+  pub has_bytes : (address : ℕ)
+      → grants image rights AccessKind.read address ≡ true
+      → (toNat (Table.get seen address) ≡ cpu.bytes address) × 64 ≤ address × address + 64 < 2 ^ 47
+  pub has_image : (address n : ℕ)
+      → image.bytes address ≡ some n
+      → in_range image.code address ≡ true
+      → (cpu.bytes address ≡ n) × (grants_write rights address ≡ false)
+
+mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers} {regs : Regs}
+    {seen : Contents} (core : Fin (suc chip.config.lastCore))
+    (stands : StandsOn chip image rights cpu regs seen) where
+  pub same_place : (address : ℕ) → physical (λ page. page) address ≡ address
+  same_place address = omega
+
+  abbrev pub attempt_of : Attempt (on_metal chip) image rights cpu
+  attempt_of = record {
+    core = core;
+    start = regs;
+    has_registers =
+        ap (λ (it : Registers). registers_with it.resumes regs.user) (sym stands.has_registers)
+        ∙ stands.has_registers;
+    resumes = λ set. ap (λ it. it.resumes) stands.has_registers ∙ set;
+    may_page = false;
+    is_ordinary = (stands.suits, refl);
+    frame_of = λ page. page;
+    contents = seen;
+    has_bytes = λ address may.
+        let it = stands.has_bytes address may in
+        (ap (λ at. toNat (Table.get seen at)) (same_place address) ∙ it.0, it.1, it.2);
+    has_image = stands.has_image;
+    has_no_aliases = λ a b _ _ same. sym (same_place a) ∙ same ∙ same_place b;
+  }
+
+  pub is_on_machine : {Code Own Data : PAddr → Type 0}
+      → ((address : ℕ) → grants image rights AccessKind.execute address ≡ true → Code address)
+      → ((address : ℕ) → grants image rights AccessKind.read address ≡ true → Own address)
+      → ((address : ℕ) → grants image rights AccessKind.write address ≡ true → Data address)
+      → IsOnMachine attempt_of Code Own Data
+  is_on_machine lets_run lets_read lets_write = record {
+    in_place = same_place;
+    none_out = refl;
+    is_supervisor = stands.is_supervisor;
+    lets_run = lets_run;
+    lets_read = lets_read;
+    lets_write = lets_write;
+  }
+
+-- ## The compiler's own instructions
+
+-- None that the compiler's table has reads the gate.
+pub table_reads_no_gate :
+    {chip : Chip} {image : Image} {pc next : ℕ} {i : Inst} {core : Core} {after : State}
+    {cpu : Cpu Registers} (rights : Rights)
+    → HasInst (on_metal chip) image pc i next
+    → Shows (on_metal chip) view core pc cpu
+    → exec i next (record core { perm = permissions image rights }) ≡ some after
+    → (attempt : Attempt (on_metal chip) image rights cpu) → NeverReadsGate attempt
+unfolding readsBreakpointGate
+table_reads_no_gate rights code shown ran attempt address access next now gets same reads =
+    let as_program =
+      executes_as_program rights code shown ran attempt now gets address access next same in
+    absurd (cc (rw as_program at reads.0))
