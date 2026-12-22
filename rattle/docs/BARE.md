@@ -17,7 +17,7 @@ Building it prints the axioms, and writes them to `kernel.verdict.axioms` beside
 
 With `efi = True` too, or `--efi` by hand, the same program is [an application for UEFI](#under-uefi).
 
-A crate that is written for such a machine says so, with `#![targets("x86_64-metal")]` in its root, or with both targets if it also runs on Linux. A program of such crates is built with `target = "x86_64-metal"` in its rule, or `--target x86_64-metal` by hand, in place of `bare = True` and `--bare`. Each of its crates then has to list that target, down to `core`, which doesn't yet. So far the image and the verdict are the same either way.
+A crate that is written for such a machine says so, with `#![targets("x86_64-metal")]` in its root, or with both targets if it also runs on Linux. A program of such crates is built with `target = "x86_64-metal"` in its rule, or `--target x86_64-metal` by hand, in place of `bare = True` and `--bare`. Each of its crates then has to list that target, down to `core`. The image is the same either way, but the verdict isn't: with the target, it is stated of a machine with nothing under the program, and not of Linux.
 
 ## What the loader does
 
