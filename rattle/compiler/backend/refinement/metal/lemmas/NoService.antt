@@ -1,0 +1,201 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No instruction that a process may run asks for a service: each service begins at one that is out of
+-- the subset. And only the bytes of the code say where a service is.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Rattle.metal_image.specs.Lemmas.Services use
+    Asked, Leaves, Resumes, asked_at, asks, has_bytes, service_at
+from Rattle.metal_image.specs.Lemmas.Special use cli, in_instr, out_instr, rdtsc
+from Rattle.x86_processor.specs.Instruction use
+    Host, IsAtSubset, MayRun, Registers, at_first, decode_code, has_byte
+from Rattle.x86_processor.specs.Lemmas.SameCode use same_byte
+from Rattle.x86_processor.specs.Subset use IsInSubset
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use bind
+from RattleThreads.Machine use code_bytes
+from RattleX86Decoding.Decoding use user_dialect
+from X86.Base.Bits use toNat
+from X86.Base.Size use Size32Down
+from X86.Config.Config use CpuModel
+from X86.Decode.Decoder use decode
+use X86.Proofs.Unfold
+from X86.Std.Fin use Fin
+from X86.Syntax.Instr use Instr
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+abbrev Reads : Image → (address : ℕ) → CpuModel → Instr → Type 0
+Reads image address cpu it = decode_code image (decode (user_dialect cpu false)) address ≡ some it
+
+is_there : (image : Image) (address byte : ℕ)
+    → has_byte image address byte ≡ true
+    → (in_range image.code address ≡ true) × (image.bytes address ≡ some byte)
+is_there image address byte has = grind_qf only has
+
+mod _ (image : Image) (address : ℕ) (cpu : CpuModel) where
+  unfolding X86.Proofs.Unfold.all
+
+  reads_cli : has_byte image address 0xFA ≡ true → Reads image address cpu cli
+  reads_cli has = let (inside, found) = is_there image address 0xFA has in rw (inside, found) refl
+
+  reads_in8 : has_byte image address 0xEC ≡ true → Reads image address cpu (in_instr Size32Down.b8)
+  reads_in8 has = let (inside, found) = is_there image address 0xEC has in rw (inside, found) refl
+
+  reads_in32 :
+      has_byte image address 0xED ≡ true → Reads image address cpu (in_instr Size32Down.b32)
+  reads_in32 has = let (inside, found) = is_there image address 0xED has in rw (inside, found) refl
+
+  reads_out8 :
+      has_byte image address 0xEE ≡ true → Reads image address cpu (out_instr Size32Down.b8)
+  reads_out8 has = let (inside, found) = is_there image address 0xEE has in rw (inside, found) refl
+
+  reads_out32 :
+      has_byte image address 0xEF ≡ true → Reads image address cpu (out_instr Size32Down.b32)
+  reads_out32 has = let (inside, found) = is_there image address 0xEF has in rw (inside, found) refl
+
+  -- Of two bytes. The decoder counts one up from the address.
+  reads_two : (first second : ℕ) (it : Instr)
+      → ((in_range image.code address ≡ true)
+          → (image.bytes address ≡ some first)
+          → (in_range image.code (suc address) ≡ true)
+          → (image.bytes (suc address) ≡ some second)
+          → Reads image address cpu it)
+      → has_byte image address first ≡ true
+      → has_byte image (address + 1) second ≡ true
+      → Reads image address cpu it
+  reads_two first second it then has has_next =
+      let one = is_there image address first has in
+      let same : address + 1 ≡ suc address = omega in
+      let two = is_there image (suc address) second (rw same at has_next) in
+      then one.0 one.1 two.0 two.1
+
+  reads_in16 :
+      has_byte image address 0x66 ≡ true
+      → has_byte image (address + 1) 0xED ≡ true
+      → Reads image address cpu (in_instr Size32Down.b16)
+  reads_in16 =
+      reads_two 0x66 0xED _
+        λ inside found next_inside next_found. rw (inside, found, next_inside, next_found) refl
+
+  reads_out16 :
+      has_byte image address 0x66 ≡ true
+      → has_byte image (address + 1) 0xEF ≡ true
+      → Reads image address cpu (out_instr Size32Down.b16)
+  reads_out16 =
+      reads_two 0x66 0xEF _
+        λ inside found next_inside next_found. rw (inside, found, next_inside, next_found) refl
+
+  reads_rdtsc :
+      has_byte image address 0x0F ≡ true
+      → has_byte image (address + 1) 0x31 ≡ true
+      → Reads image address cpu rdtsc
+  reads_rdtsc =
+      reads_two 0x0F 0x31 _
+        λ inside found next_inside next_found. rw (inside, found, next_inside, next_found) refl
+
+-- ## None of them is for a process to run
+
+abbrev IsBarred : Instr → Type 0
+IsBarred it = (uses_avx512 : Bool) → IsInSubset uses_avx512 it → ⊥
+
+in_is_barred : (width : Size32Down) → IsBarred (in_instr width)
+in_is_barred _ _ (inl ordinary) = cc ordinary.0
+in_is_barred _ _ (inr plain) = cc plain.1
+
+out_is_barred : (width : Size32Down) → IsBarred (out_instr width)
+out_is_barred _ _ (inl ordinary) = cc ordinary.0
+out_is_barred _ _ (inr plain) = cc plain.1
+
+rdtsc_is_barred : IsBarred rdtsc
+rdtsc_is_barred _ (inl ordinary) = cc ordinary.0
+rdtsc_is_barred _ (inr plain) = cc plain.1
+
+cli_is_barred : IsBarred cli
+cli_is_barred _ (inl ordinary) = cc ordinary.0
+cli_is_barred _ (inr plain) = cc plain.1
+
+never : (test : Bool) → (test ≡ true → ⊥) → test ≡ false
+never true is_not = absurd (is_not refl)
+never false _ = refl
+
+both : (one two : Bool) → one && two ≡ true → (one ≡ true) × (two ≡ true)
+both one two holds = (grind_qf only holds, grind_qf only holds)
+
+mod _ {host : Host} (image : Image) (address : ℕ) (in_subset : IsAtSubset host image address) where
+  -- What runs there is just one instruction, on whichever processor.
+  is_not : (it : Instr) → IsBarred it → ((cpu : CpuModel) → Reads image address cpu it) → ⊥
+  is_not it barred reads =
+      let (found, is_in, decodes) = in_subset in
+      let first : Fin (suc host.config.lastCore) = record { val = 0; isLt = omega } in
+      let same : found ≡ it = cc (decodes first false, reads (host.config.cfg.cpu first)) in
+      barred host.uses_avx512 (subst (IsInSubset host.uses_avx512) same is_in)
+
+  no_first : (byte : ℕ) (it : Instr)
+      → IsBarred it
+      → ((cpu : CpuModel) → has_byte image address byte ≡ true → Reads image address cpu it)
+      → has_byte image address byte ≡ false
+  no_first byte it barred reads =
+      never (has_byte image address byte) λ has. is_not it barred λ cpu. reads cpu has
+
+  no_pair : (first second : ℕ) (it : Instr)
+      → IsBarred it
+      → ((cpu : CpuModel)
+          → has_byte image address first ≡ true
+          → has_byte image (address + 1) second ≡ true
+          → Reads image address cpu it)
+      → has_byte image address first && has_byte image (address + 1) second ≡ false
+  no_pair first second it barred reads =
+      never _ λ has. let (one, two) = both _ _ has in is_not it barred λ cpu. reads cpu one two
+
+  asks_nothing : asked_at image address ≡ none
+  asks_nothing =
+      rw (no_first 0xFA cli cli_is_barred (reads_cli image address),
+          no_first 0xEC _ (in_is_barred Size32Down.b8) (reads_in8 image address),
+          no_first 0xED _ (in_is_barred Size32Down.b32) (reads_in32 image address),
+          no_first 0xEE _ (out_is_barred Size32Down.b8) (reads_out8 image address),
+          no_first 0xEF _ (out_is_barred Size32Down.b32) (reads_out32 image address),
+          no_pair 0x66 0xED _ (in_is_barred Size32Down.b16) (reads_in16 image address),
+          no_pair 0x66 0xEF _ (out_is_barred Size32Down.b16) (reads_out16 image address),
+          no_pair 0x0F 0x31 rdtsc rdtsc_is_barred (reads_rdtsc image address))
+        refl
+
+pub no_service : (host : Host) (image : Image) (rights : Rights) (cpu : Cpu Registers)
+    → MayRun host image rights cpu
+    → service_at image cpu.registers ≡ none
+unfolding MayRun service_at
+no_service host image _ cpu may_run =
+    ap (λ asked. bind asked λ it. asks it cpu.registers)
+      (asks_nothing {host = host} image (toNat cpu.registers.rip) (may_run.2 cpu at_first))
+
+-- ## Only the code's bytes count
+
+mod _ (old new : Image) (same : code_bytes new ≡ code_bytes old) where
+  same_bytes :
+      (address : ℕ) (bytes : List ℕ) → has_bytes new address bytes ≡ has_bytes old address bytes
+  same_bytes _ [] = refl
+  same_bytes address (first ∷ rest) =
+      rw (same_byte old new same address first, same_bytes (address + 1) rest) refl
+
+  same_asked : (address : ℕ) → asked_at new address ≡ asked_at old address
+  same_asked address =
+      let first = same_byte old new same address in
+      let second = same_byte old new same (address + 1) in
+      let next = same_bytes (address + 1) in
+      rw (first 0xFA, next [ 0xF4 ], next [ 0xB8, 1, 0, 0, 0 ], next [ 0xB8, 2, 0, 0, 0 ],
+          first 0xEC, first 0xED, first 0xEE, first 0xEF, first 0x66, second 0xED, second 0xEF,
+          first 0x0F, second 0x31)
+        refl
+
+  pub same_services : service_at new ≡ service_at old
+  unfolding service_at
+  same_services = λ i registers. bind (same_asked (toNat registers.rip) i) λ it. asks it registers
+
+  pub same_resuming : (report_end : ℕ) → Resumes report_end new ≡ Resumes report_end old
+  same_resuming report_end = λ i before result after.
+      (it : Asked) × (same_asked (toNat before.rip) i ≡ some it)
+      × Leaves report_end it before result after
