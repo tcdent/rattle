@@ -9,6 +9,7 @@ from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_fixed, keeps_flags, k
 from Rattle.metal_image.specs.Lemmas.Rows use Row
 from Rattle.metal_image.specs.Lemmas.Shared use cycle_asks, in_place, metal_environment
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_weaken
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Goes, Story, Way
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
 from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
 from RattleLemmas.Processor use Core, State
@@ -25,7 +26,7 @@ from X86.Base.Address use Contents, PAddr
 from X86.Base.Bits use Byte, ofNat, toNat
 use X86.Base.Table
 from X86.Config.Config use Config
-from X86.Init use List, [], some, true, ◌≡◌
+from X86.Init use List, some, true, ◌≡◌
 from X86.Insn.ExecUnit use Instr-unit
 from X86.Isa use x86Isa
 from X86.Machine.Processor use EntryPoint
@@ -163,14 +164,18 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
       is_code = subst (λ at. HasCode core at bytes) (sym stands.represents.rip) has_code;
     }
 
-    pub core_asks :
-        Asks cfg.profile regs IsCode IsOwn IsData
-          (λ last final. Keeps regs last × Stands after.core after.pc last final)
-          seen []
-          (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+    pub core_asks : {told : Story}
+        → Asks cfg.profile regs IsCode IsOwn IsData
+            (Goes told λ last final. Keeps regs last × Stands after.core after.pc last final)
+            regs seen told
+            (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
     core_asks =
         asks_weaken
-          (λ last final represents. stands_on stands.is_program stands.is_supervisor represents)
+          (elim [
+            | Way.goes_on ↦
+                λ _ _ _ ended. (stands_on stands.is_program stands.is_supervisor ended.0, ended.1)
+            | Way.halts ↦ λ _ _ _ never. absurd never.0
+          ])
           (cycle_asks cfg.profile regs IsCode IsOwn IsData (cfg.cpu boot) stands.is_program
             permissions in_user_space is_own is_data is_code stands.is_supervisor
             (Wp-instructionCycle {env = here} executes has_unit is_enabled stands.represents
@@ -193,14 +198,14 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
         → (start : PAddr) → IsEntry start
         → (place < start) ⊎ (start + 8 ≤ place))
       (aligned : (start : PAddr) → IsEntry start → start % 8 ≡ 0) where
-    abbrev RowTo : (Regs → Contents → Type 0) → Regs → Contents → Type 1
-    RowTo Goal regs seen =
+    abbrev RowTo : Goal → Regs → Contents → Story → Type 1
+    RowTo Aim regs seen told =
         Row cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own not_data apart
-          aligned Goal regs seen []
+          aligned Aim regs seen told
 
     -- The row goes on from any registers and contents that stand for the core after it.
     pub then_core :
-        {Goal : Regs → Contents → Type 0} {encoding : Encoding} {meaning : Meaning view.isa}
+        {Aim : Goal} {told : Story} {encoding : Encoding} {meaning : Meaning view.isa}
         {instruction : Instr} (executes : ExecutesRestartably view encoding meaning instruction)
         → enables_unit encoding (Instr-unit instruction) ≡ true
         → {core : Core view.isa} {pc : ℕ} {regs : Regs} {seen : Contents} → Stands core pc regs seen
@@ -211,8 +216,12 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
         → after.pc < 2 ^ 47
         → ((last : Regs) (final : Contents)
             → Stands after.core after.pc last final
-            → RowTo Goal last final)
-        → RowTo Goal regs seen
-    then_core executes has_unit stands is_enabled bytes decodes has_code {after} ran is_low rest =
+            → RowTo Aim last final told)
+        → RowTo Aim regs seen told
+    then_core {Aim} executes has_unit stands is_enabled bytes decodes has_code {after} ran is_low
+          rest =
         Row.then _ (core_asks executes has_unit stands is_enabled bytes decodes has_code ran is_low)
-          (λ _ _ ended. ended.0) λ last final ended. rest last final ended.1
+          (λ _ _ _ ended. ended.0.0)
+          (λ last final _ ended.
+            subst (RowTo Aim last final) (sym ended.1) (rest last final ended.0.1))
+          λ _ _ _ never. absurd never.0

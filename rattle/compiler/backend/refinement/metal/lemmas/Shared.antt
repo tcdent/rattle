@@ -6,8 +6,9 @@
 -- holds on every run of the machine.
 
 from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_itself
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use Goes, Story
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
 from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
 from RattleX86Execution.Environment use
@@ -20,7 +21,7 @@ from X86.Base.Bits use toNat
 from X86.Config.Config use CpuModel
 from X86.Config.Profile use Policy, Policy-admits, Profile
 from X86.Cycle use instructionCycle
-from X86.Init use Bool, [], false, true, ◌≡◌
+from X86.Init use Bool, false, true, ◌≡◌
 from X86.Isa use x86Isa
 from X86.Machine.Memory use RmwKind
 from X86.Machine.Processor use EntryPoint
@@ -60,42 +61,45 @@ mod _ (profile : Profile) (one : Regs) (IsCode IsOwn IsData : PAddr → Type 0) 
   unfolding Access-isUser
   not_user access same = rw same
 
-  -- What the shared rules show of a tree is what the machine's steps rely on.
+  -- What the shared rules show of a tree is what the machine's steps rely on. Such a tree asks the
+  -- platform for nothing, so it leaves the story as it was.
   pub asks_of_wp :
       {Faults : Exception → Contents → Type 0} {Then : Regs → Contents → Type 0} (tree : Prog Regs)
-      {seen : Contents}
+      {saved : Regs} {seen : Contents} {told : Story}
+      → Keeps one saved
       → ((fault : Exception) (memory : Contents) → Faults fault memory → ⊥)
       → tree_wp metal_space Faults Then tree seen
-      → Asks profile one IsCode IsOwn IsData Then seen [] tree
-  asks_of_wp (Prog.ret _) _ ended = Asks.returns ended
-  asks_of_wp (Prog.exit (Exit.raise fault)) never faults = absurd (never fault _ faults)
-  asks_of_wp (Prog.exit (Exit.stop _)) _ ended = absurd ended
-  asks_of_wp (Prog.exit (Exit.stuck _)) _ ended = absurd ended
-  asks_of_wp (Prog.exit Exit.resume) _ ended = absurd ended
-  asks_of_wp (Prog.ask (Req.any bound) next) never (_, rest) =
-      Asks.picks bound λ number within. asks_of_wp (next number) never (rest number within)
-  asks_of_wp (Prog.ask (Req.choice which) next) never (_, rest) = Asks.chooses which λ taken admits.
-      asks_of_wp (next taken) never (rest taken (admitted (profile which) taken admits))
-  asks_of_wp (Prog.ask (Req.fence which) next) never (_, rest) =
-      Asks.fences which (asks_of_wp (next tt) never (rest tt tt))
-  asks_of_wp (Prog.ask (Req.translate address access) next) never (allowed, rest) =
+      → Asks profile one IsCode IsOwn IsData (Goes told Then) saved seen told tree
+  asks_of_wp (Prog.ret _) _ _ ended = Asks.returns (ended, refl)
+  asks_of_wp (Prog.exit (Exit.raise fault)) _ never faults = absurd (never fault _ faults)
+  asks_of_wp (Prog.exit (Exit.stop _)) _ _ ended = absurd ended
+  asks_of_wp (Prog.exit (Exit.stuck _)) _ _ ended = absurd ended
+  asks_of_wp (Prog.exit Exit.resume) _ _ ended = absurd ended
+  asks_of_wp (Prog.ask (Req.any bound) next) kept never (_, rest) =
+      Asks.picks bound λ number within. asks_of_wp (next number) kept never (rest number within)
+  asks_of_wp (Prog.ask (Req.choice which) next) kept never (_, rest) =
+      Asks.chooses which λ taken admits.
+        asks_of_wp (next taken) kept never (rest taken (admitted (profile which) taken admits))
+  asks_of_wp (Prog.ask (Req.fence which) next) kept never (_, rest) =
+      Asks.fences which (asks_of_wp (next tt) kept never (rest tt tt))
+  asks_of_wp (Prog.ask (Req.translate address access) next) kept never (allowed, rest) =
       Asks.translates allowed.2 (not_user access allowed.0) allowed.1
-        (asks_of_wp (next (Translation.ok (toNat address))) never (rest _ refl))
-  asks_of_wp (Prog.ask (Req.fetch places) next) never (are_code, rest) =
-      Asks.fetches are_code (asks_of_wp (next _) never (rest _ refl))
-  asks_of_wp (Prog.ask (Req.load places) next) never (are_own, rest) =
-      Asks.loads are_own (asks_of_wp (next _) never (rest _ refl))
-  asks_of_wp (Prog.ask (Req.store _ _) next) never (allowed, rest) =
-      Asks.stores allowed.1 (asks_of_wp (next tt) never (rest tt tt))
-  asks_of_wp (Prog.ask (Req.rmw RmwKind.lock places change) next) never (allowed, rest) =
-      Asks.swaps allowed.1 (asks_of_wp (next _) never (rest _ refl))
-  asks_of_wp (Prog.ask (Req.rmw RmwKind.implicit _ _) _) _ (allowed, _) = absurd (cc allowed.0)
-  asks_of_wp (Prog.ask (Req.persist change) next) never (keeps, rest) =
-      Asks.persists keeps (asks_of_wp (next tt) never (rest tt tt))
-  asks_of_wp (Prog.ask (Req.changeTlb TlbOp.dropFailedWalks) next) never (_, rest) =
-      Asks.drops (asks_of_wp (next tt) never (rest tt tt))
-  asks_of_wp (Prog.ask (Req.changeTlb _) _) _ (allowed, _) = absurd (cc allowed)
-  asks_of_wp (Prog.ask _ _) _ (allowed, _) = absurd allowed
+        (asks_of_wp (next (Translation.ok (toNat address))) kept never (rest _ refl))
+  asks_of_wp (Prog.ask (Req.fetch places) next) kept never (are_code, rest) =
+      Asks.fetches are_code (asks_of_wp (next _) kept never (rest _ refl))
+  asks_of_wp (Prog.ask (Req.load places) next) kept never (are_own, rest) =
+      Asks.loads are_own (asks_of_wp (next _) kept never (rest _ refl))
+  asks_of_wp (Prog.ask (Req.store _ _) next) kept never (allowed, rest) =
+      Asks.stores allowed.1 (asks_of_wp (next tt) kept never (rest tt tt))
+  asks_of_wp (Prog.ask (Req.rmw RmwKind.lock places change) next) kept never (allowed, rest) =
+      Asks.swaps allowed.1 (asks_of_wp (next _) kept never (rest _ refl))
+  asks_of_wp (Prog.ask (Req.rmw RmwKind.implicit _ _) _) _ _ (allowed, _) = absurd (cc allowed.0)
+  asks_of_wp (Prog.ask (Req.persist change) next) kept never (keeps, rest) =
+      Asks.persists (keeps _ kept) (asks_of_wp (next tt) (keeps _ kept) never (rest tt tt))
+  asks_of_wp (Prog.ask (Req.changeTlb TlbOp.dropFailedWalks) next) kept never (_, rest) =
+      Asks.drops (asks_of_wp (next tt) kept never (rest tt tt))
+  asks_of_wp (Prog.ask (Req.changeTlb _) _) _ _ (allowed, _) = absurd (cc allowed)
+  asks_of_wp (Prog.ask _ _) _ _ (allowed, _) = absurd allowed
 
   -- ## The environment
 
@@ -150,11 +154,15 @@ mod _ (profile : Profile) (one : Regs) (IsCode IsOwn IsData : PAddr → Type 0) 
     never_out _ _ (IsPaging.paged_out _ out) = out
 
     -- A whole instruction, from its fetch to its end.
-    pub cycle_asks : {Then : Regs → Contents → Type 0} {seen : Contents}
+    pub cycle_asks : {Then : Regs → Contents → Type 0} {seen : Contents} {told : Story}
         → IsSupervisorState one
         → Wp metal_environment instructionCycle one seen (λ _. Then)
-        → Asks profile one IsCode IsOwn IsData Then seen [] (x86Isa cpu one EntryPoint.instruction)
-    cycle_asks {Then} {seen} is_supervisor holds =
-        subst⁻¹ (Asks profile one IsCode IsOwn IsData Then seen [])
+        → Asks profile one IsCode IsOwn IsData
+            (Goes told Then)
+            one seen told
+            (x86Isa cpu one EntryPoint.instruction)
+    cycle_asks {Then} {seen} {told} is_supervisor holds =
+        subst⁻¹ (Asks profile one IsCode IsOwn IsData (Goes told Then) one seen told)
           (x86Isa_plain one is_supervisor.runs_plainly cpu)
-          (asks_of_wp _ never_out (TreeWp-run {env = metal_environment} holds).out)
+          (asks_of_wp _ (keeps_itself is_supervisor) never_out
+            (TreeWp-run {env = metal_environment} holds).out)

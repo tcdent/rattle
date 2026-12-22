@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What instructions show, in turn. Nobody knows beforehand what a port or the clock answers, so what
+-- comes after an answer depends on it.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal_image.specs.Observe use call, events_of, out_name
+from RattleDenotation.Platform use Event
+from RattleIntegers.Integer use pos
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use List, [], ◌++◌, ◌∷◌
+from X86.Machine.Label use Label
+from X86.Machine.Processor use ProcessorEvent, Status
+from X86.Machine.Prog use Stop
+from X86.Machine.Request use PlatformReq, Port, Port-Value
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+from std.List use append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+pub data Story : Type 0 where
+  done : Story
+  sends : (port : Port) → Port-Value port → Story → Story
+  receives : (port : Port) → (Port-Value port → Story) → Story
+  reads_clock : (ℕ → Story) → Story
+
+-- One event of the processor tells this much of the story.
+pub data Says : (all left : Story) → ProcessorEvent → Type 0 where
+  sent : {port : Port} {value : Port-Value port} {left : Story}
+      → Says
+          (Story.sends port value left)
+          left
+          (ProcessorEvent.platform (PlatformReq.portOut port value) tt)
+  received : {port : Port} {later : Port-Value port → Story} (answer : Port-Value port)
+      → Says
+          (Story.receives port later)
+          (later answer)
+          (ProcessorEvent.platform (PlatformReq.portIn port) answer)
+  read : {later : ℕ → Story} (time : ℕ)
+      → Says (Story.reads_clock later) (later time) (ProcessorEvent.platform PlatformReq.clock time)
+
+-- These events tell the story up to what is left of it.
+pub data Tells (adjust : Bits 64) (left : Story) : Story → List Event → Type 0 where
+  nothing : {all : Story} → all ≡ left → Tells adjust left all []
+  says : {all next : Story} {event : ProcessorEvent} {n : ℕ} (i : Fin n) {rest : List Event}
+      → Says all next event
+      → Tells adjust left next rest
+      → Tells adjust left all (events_of adjust (Label.processor i event) ++ rest)
+
+pub told_on : {adjust : Bits 64} {middle left all : Story} {one two : List Event}
+    → Tells adjust middle all one
+    → Tells adjust left middle two
+    → Tells adjust left all (one ++ two)
+told_on {adjust} {left = left} {two = two} (Tells.nothing same) after =
+    subst (λ it. Tells adjust left it two) (sym same) after
+told_on {adjust} {left = left} {all = all} {two = two} (Tells.says i {rest} here later) after =
+    subst (Tells adjust left all) (sym (append_assoc _ rest two))
+      (Tells.says i here (told_on later after))
+
+pub told_nothing : {adjust : Bits 64} {left : Story} {events : List Event}
+    → Tells adjust left Story.done events
+    → (events ≡ []) × (left ≡ Story.done)
+told_nothing (Tells.nothing same) = (refl, sym same)
+told_nothing (Tells.says _ here _) = elim here [ ]
+
+abbrev pub port_write : (port : Port) → Port-Value port → List Event
+port_write port value =
+    call (out_name port.width) [ Bits.toNat port.number, Bits.toNat value ] (pos 0)
+
+abbrev pub just : (port : Port) → Port-Value port → Story
+just port value = Story.sends port value Story.done
+
+-- Just one write is to be told: nothing has shown yet, or that has.
+pub told_one :
+    {port : Port} {value : Port-Value port} {adjust : Bits 64} {left : Story} {events : List Event}
+    → Tells adjust left (just port value) events
+    → ((events ≡ []) × (left ≡ just port value))
+      ⊎ ((events ≡ port_write port value) × (left ≡ Story.done))
+told_one (Tells.nothing same) = inl (refl, sym same)
+told_one {port} {value} (Tells.says _ Says.sent later) =
+    let (nothing_more, is_done) = told_nothing later in
+    inr (ap (λ it. port_write port value ++ it) nothing_more, is_done)
+
+-- ## How an instruction ends
+
+-- The next one begins, or the processor halts.
+pub data Way : Type 0 where
+  goes_on halts : Way
+
+abbrev pub status_after : Way → Status
+status_after Way.goes_on = Status.ready
+status_after Way.halts = Status.stopped Stop.halted
+
+-- A condition on how it ended, the registers, and what the processor sees.
+abbrev pub Goal : Type 1
+Goal = Way → Regs → Contents → Type 0
+
+-- And on what is left to be told.
+abbrev pub End : Type 1
+End = Way → Regs → Contents → Story → Type 0
+
+-- It goes on, with registers and contents that meet this.
+abbrev pub Reaches : (Regs → Contents → Type 0) → Goal
+Reaches Then Way.goes_on last final = Then last final
+Reaches _ Way.halts _ _ = ⊥
+
+-- And with this left to be told.
+abbrev pub Goes : (left : Story) → (Regs → Contents → Type 0) → End
+Goes left Then way last final told = Reaches Then way last final × (told ≡ left)

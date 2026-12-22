@@ -6,13 +6,14 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
 from Rattle.metal_image.specs.Executable use metal, sends_none
 from Rattle.metal_image.specs.Lemmas.Fetching use TreeLeadsTo
-from Rattle.metal_image.specs.Lemmas.PortWrite use out_cycle, out_tree
-from Rattle.metal_image.specs.Lemmas.Running use AlwaysShows, shown
+from Rattle.metal_image.specs.Lemmas.PortWrite use out_cycle, out_tree, port_of
+from Rattle.metal_image.specs.Lemmas.Running use AlwaysShows, TellsBy
 from Rattle.metal_image.specs.Lemmas.Starting use
     Code, Own, code_is_own, first_instruction, is_at_code, low_code, starts_at
-from Rattle.metal_image.specs.Lemmas.Stepping use Written, asks_of_tree, asks_out, out_write
+from Rattle.metal_image.specs.Lemmas.Stepping use asks_of_tree, asks_out, out_value
+from Rattle.metal_image.specs.Lemmas.Story use Story, just, port_write, told_one
 from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
-from Rattle.metal_image.specs.Observe use call, trace_of
+from Rattle.metal_image.specs.Observe use call
 from RattleDenotation.Platform use Event
 from RattleIntegers.Integer use pos
 from RattleX86Instructions.Cycle use after_fetch
@@ -22,20 +23,20 @@ from X86.Base.Bits use Bits, Byte, toNat
 use X86.Base.Lts
 use X86.Base.Table
 from X86.Config.Config use Config
-from X86.Init use List, [], eqFin, refl, some, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Init use List, [], eqFin, some, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
 from X86.Isa use x86Isa
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 from X86.Machine.Outcome use Machine-NotStuck
 from X86.Machine.Processor use EntryPoint, Processor, Status
 from X86.Machine.Prog use Prog
+from X86.Machine.Request use Port, Port-Value
 from X86.State.Regs use Gpr, Regs
 from X86.Std.Fin use Fin
 use X86.Std.List
 from native.List use get_elem?
-from std.List use append-nil
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, sym, ◌∙◌
+from std.Path use ap, ◌∙◌
 
 -- ## What the theorem says of a run
 
@@ -68,20 +69,30 @@ pub record IsPast {n : ℕ} (cfg : Config n) (boot : Fin n) (start : X86Machine 
   pub regs : (Table.get between.processors boot).regs ≡ regs_then
   pub goes_on : Lts.Steps (metal cfg sends_none) between after now
 
-nothing_yet : {one two : Event} (trace : List Event) (next : Written) (left : List Written)
-    → trace ++ shown (next ∷ left) ≡ [ one, two ]
-    → trace ≡ []
-nothing_yet [] _ _ _ = refl
-nothing_yet [ _ ] _ _ all = absurd (cc all)
-nothing_yet [ _, _ ] _ _ all = absurd (cc all)
-nothing_yet (_ ∷ _ ∷ _ ∷ _) _ _ all = absurd (cc all)
+-- One write is to be told. By what is left of it, nothing has shown yet or the write has, and that
+-- doesn't depend on the clock's constant.
+pub nothing_or_all :
+    {n : ℕ} {port : Port} {value : Port-Value port} {labels : List (Label n)} {left : Story}
+    → TellsBy labels (just port value) left
+    → AlwaysShows labels [] ⊎ AlwaysShows labels (port_write port value)
+nothing_or_all {port} {value} {labels} {left} told = elim (told_one (told (0 # 64))) [
+  | inl (_, none_told) ↦ inl λ adjust. elim (told_one (told adjust)) [
+    | inl (nothing, _) ↦ nothing
+    | inr (_, all_told) ↦ absurd (cc (none_told, all_told))
+  ]
+  | inr (_, all_told) ↦ inr λ adjust. elim (told_one (told adjust)) [
+    | inl (_, none_told) ↦ absurd (cc (none_told, all_told))
+    | inr (all, _) ↦ all
+  ]
+]
 
-pub nothing_or_all : {n : ℕ} {one two : Event} (labels : List (Label n)) (left : List Written)
-    → ((adjust : Bits 64) → trace_of adjust labels ++ shown left ≡ [ one, two ])
-    → AlwaysShows labels [] ⊎ AlwaysShows labels [ one, two ]
-nothing_or_all labels [] all = inr λ adjust. sym (append-nil (trace_of adjust labels)) ∙ all adjust
-nothing_or_all labels (next ∷ left) all =
-    inl λ adjust. nothing_yet (trace_of adjust labels) next left (all adjust)
+pub all_of_it : {n : ℕ} {port : Port} {value : Port-Value port} {labels : List (Label n)}
+    → TellsBy labels (just port value) Story.done
+    → AlwaysShows labels (port_write port value)
+all_of_it told adjust = elim (told_one (told adjust)) [
+  | inl (_, none_told) ↦ absurd (cc none_told)
+  | inr (all, _) ↦ all
+]
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
@@ -130,10 +141,12 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   unfolding regs_after
   first_port_write {labels} steps =
       elim (first_instruction cfg boot image launch start loaded code_fits cycle.0
-        start.mem.contents [ out_write first.regs ]
+        start.mem.contents
+        (just (port_of (after_fetch first.regs cycle.0))
+          (out_value (after_fetch first.regs cycle.0)))
         (asks_of_tree (asks_out (after_fetch first.regs cycle.0)) cycle.2) steps) [
           | inl stays ↦ inl (record {
-            showed = nothing_or_all labels stays.left stays.showed;
+            showed = nothing_or_all {labels = labels} stays.showed;
             not_stuck = stays.not_stuck;
           })
           | inr passes ↦ inr (record {
@@ -142,7 +155,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             splits = passes.splits;
             between = passes.between;
             gets_there = passes.gets_there;
-            showed = passes.showed;
+            showed = all_of_it {labels = passes.before} passes.showed;
             ready = passes.ready;
             regs = passes.regs;
             goes_on = passes.goes_on;
