@@ -5,7 +5,8 @@
 
 from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.x86_processor.specs.Instruction use
-    Answers, Attempt, GetsTo, Host, IsAllowed, IsOrdinary, KeepsControl, Progress, Registers,
+    Answers, Attempt, GetsTo, Host, IsAllowed, IsOrdinary, IsOwnAccess, IsRingZero, KeepsControl,
+    ProgramMode, Progress, Registers, SuitsMode, as_process, in_ring_0,
     Translates, beginning, begins, chooses, continues, control_state, fences, fetches, flushes,
     grants, grants_read, grants_write, is_code, loads, modifies, physical, picks, saves, stores,
     translates
@@ -18,7 +19,7 @@ from RattleX86Execution.Environment use Environment, IsRightTranslation, permits
 from RattleX86Execution.Proofs.Places use can_read_of_permits
 from RattleX86Execution.Proofs.User use isUser_of_privilege
 from RattleX86Execution.Trees use AfterRequest, Space, saving_wp
-from RattleX86Execution.User use IsProgramState, fixed_part, user_access
+from RattleX86Execution.User use IsProgramState, fixed_part, program_access
 from RattleX86Words.Proofs.Equality use beq_of_eq
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
@@ -36,14 +37,14 @@ from X86.State.Mode use
     CodeSize-mode, Mode, Regs-cetControl, Regs-inUserMode, Regs-mode, Regs-shadowActive,
     Regs-shadowEnabled, Regs-tracking, Regs-trapPending
 from X86.State.Regs use HiddenRegs, HiddenRegs-initial, Regs
-from X86.State.Translation use AccessKind, Privilege, Translation
+from X86.State.Translation use Access as PageAccess, AccessKind, Privilege, Translation
 use X86.Std.BitVec
 from X86.Std.BitVec use eqBits
 from X86User.Machine.Entry use NothingPending
 from X86User.Machine.UserConfig use UserConfig, UserMode
 from std.Bool use Bool, and-false, cond, false, true, ◌&&◌, ◌||◌
 from std.List use []
-from std.Logic use inl
+from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -108,6 +109,59 @@ mod _ {config : UserConfig} (r : Regs) (in_user : UserMode config r.system) wher
         has_sse = grind_qf in_user.sse;
       }
 
+-- ## In either mode
+
+abbrev pub privilege_in : ProgramMode → Regs → Privilege
+privilege_in as_process _ = Privilege.user
+privilege_in in_ring_0 r = Privilege.supervisor r.systemFlags.ac
+
+ring_zero_is_usual : {config : UserConfig} (r : Regs)
+    → IsRingZero config r
+    → IsProgramState (Privilege.supervisor r.systemFlags.ac) r
+unfolding Regs-inUserMode BitVec.toNat BitVec.ofNat
+ring_zero_is_usual r it =
+    let not_user : Regs-inUserMode r ≡ false = rw it.is_in_ring_0 in
+    record {
+      is_long_mode = it.is_long_mode;
+      has_privilege = rw not_user;
+      no_address_split = inr it.no_extensions.1;
+      no_single_step = it.has_no_traps.0;
+      no_alignment_check = rw (not_user, and-false);
+      copies_forward = it.copies_forward;
+      no_breakpoints = it.has_no_traps.1;
+      no_pending_trap = it.has_no_traps.2;
+      no_interrupt_shadow = it.has_no_traps.3;
+      no_pointer_masking = it.no_extensions.0;
+      no_virtual_interrupts = rw (not_user, and-false);
+      no_shadow_stack = it.no_extensions.2;
+      no_branch_tracking = it.no_extensions.3;
+      has_default_floats = it.has_default_floats;
+      no_emulation = it.sse.1;
+      no_task_switch = it.sse.2;
+      has_sse = it.sse.0;
+    }
+
+pub is_usual_in :
+    (mode : ProgramMode) {config : UserConfig} (r : Regs) {may_page : Bool}
+    → SuitsMode mode config r may_page
+    → IsProgramState (privilege_in mode r) r
+is_usual_in as_process r suits = is_usual r suits.1 suits.0 suits.2
+is_usual_in in_ring_0 r suits = ring_zero_is_usual r suits.0
+
+-- What the program has turned on is what the host says.
+pub has_its_registers :
+    (mode : ProgramMode) {config : UserConfig} {r : Regs} {may_page : Bool}
+    → SuitsMode mode config r may_page
+    → (r.xcr0 ≡ config.xcr0) × (r.cr4.osxsave ≡ config.osxsave)
+has_its_registers as_process suits = (suits.1.xcr0.0, suits.1.osxsave)
+has_its_registers in_ring_0 suits = (suits.0.xcr0, suits.0.osxsave)
+
+pub is_own_access : (mode : ProgramMode) (r : Regs) (access : PageAccess)
+    → access.privilege ≡ privilege_in mode r
+    → IsOwnAccess mode r access
+is_own_access as_process _ access same = isUser_of_privilege access same
+is_own_access in_ring_0 _ _ same = same
+
 pub control_is_kernel : (r : Regs) → control_state r ≡ fixed_part r
 unfolding control_state fixed_part
 control_is_kernel r = refl
@@ -167,7 +221,7 @@ mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
   abbrev pub space_of : (Spoils : (Regs → Regs) → Type 0) → Space
   space_of Spoils = record {
     profile = host.config.cfg.profile;
-    privilege = Privilege.user;
+    privilege = privilege_in host.mode attempt.start;
     Translates = Translates attempt;
     MayTranslate = λ address kind.
         (canonical attempt.start address ≡ true)
@@ -185,7 +239,9 @@ mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
   is_placed kind address may = (address, sym (place_is_physical _ _), granted kind address may)
 
   pub translation_fits : (address : Bits 64) (kind : AccessKind) (found : Translation)
-      → Translates attempt address (user_access kind) found
+      → Translates attempt address
+          (program_access (privilege_in host.mode attempt.start) kind)
+          found
       → IsRightTranslation
           (to_physical attempt.frame_of (Bits.toNat address))
           (permits kind (permissions image rights (Bits.toNat address)) ≡ true)
@@ -222,8 +278,7 @@ mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
     space = space_of Spoils;
     permissions = permissions image rights;
     frame_of = attempt.frame_of;
-    is_program =
-        is_usual attempt.start attempt.is_ordinary.1 attempt.is_ordinary.0 attempt.is_ordinary.2;
+    is_program = is_usual_in host.mode attempt.start attempt.is_ordinary;
     start = attempt.start;
     MayPage = attempt.may_page ≡ true;
     AtFault = Again;
@@ -284,7 +339,7 @@ mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
       on_track_is_allowed paging _ (Prog.exit (Exit.raise fault)) saved contents holds =
           paging fault saved contents holds
       on_track_is_allowed _ _ (Prog.ask (Req.translate _ access) _) _ _ holds =
-          inl (isUser_of_privilege access holds.0.0, holds.0.1, holds.0.2)
+          inl (is_own_access host.mode attempt.start access holds.0.0, holds.0.1, holds.0.2)
       on_track_is_allowed _ _ (Prog.ask (Req.fetch _) _) _ _ holds = holds.0
       on_track_is_allowed _ _ (Prog.ask (Req.load _) _) _ _ holds = holds.0
       on_track_is_allowed _ _ (Prog.ask (Req.store StoreKind.nonTemporal _) _) _ _ holds = holds.0.0

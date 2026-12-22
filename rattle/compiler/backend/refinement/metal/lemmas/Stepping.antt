@@ -4,14 +4,15 @@
 -- copies of code and its answers leave everything that the instruction relies on as it was, a store
 -- changes what the program sees, and only the answer to a port write shows.
 
-from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.metal_image.specs.Lemmas.EarlyReads use
     IsTrusty, Trusts, answers_right, loads_right_early, trusty_load, trusty_pop, trusty_step,
-    trusty_store, trusty_translate
+    trusty_store, trusty_swap, trusty_translate
 from Rattle.metal_image.specs.Lemmas.Fetching use TreeLeadsTo
 from Rattle.metal_image.specs.Lemmas.Flags use SameButFlags
 from Rattle.metal_image.specs.Lemmas.Held use
     Fills, MayMark, dirty_alike, fill_alike, own_answer_alike
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_between
 from Rattle.metal_image.specs.Lemmas.Lists use mem_of_parts
 from Rattle.metal_image.specs.Lemmas.Marks use MarkedFrom, entry_at, is_listed
 from Rattle.metal_image.specs.Lemmas.OwnCode use values_of
@@ -26,12 +27,13 @@ from X86.Base.Address use
 use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte, toNat
 use X86.Base.Table
+from X86.Config.Choice use Choice
 from X86.Config.Config use CpuModel
-from X86.Config.Profile use Profile
+from X86.Config.Profile use Policy-admits, Profile
 from X86.Init use
     Bool, List, Option, [], eqNat, false, mulNat, none, refl, some, true, if◌then◌else◌, ◌&&◌, ◌*◌,
     ◌==◌, ◌||◌, ◌∷◌, ◌≡◌
-from X86.Machine.Memory use Fence, MemEvent, StoreKind
+from X86.Machine.Memory use BufferedFence, Fence, MemEvent, RmwKind, StoreKind
 use X86.Machine.Mmu
 from X86.Machine.Mmu use Mmu
 from X86.Machine.PageEntry use PageEntry
@@ -49,13 +51,14 @@ from X86.Machine.Tlb use Tlb
 use X86.Machine.Walk
 from X86.Machine.Walk use PhysFrame, Walk, WalkResult
 from X86.Proofs.Bare use leases_plain, useLease_none
-from X86.Proofs.Basics use any_mem, beq_self, map_mem
+from X86.Proofs.Basics use any_mem, beq_self, map_mem, mem_of_filter
 from X86.Proofs.Bytes use Loc-newBytes_change, Loc-place_loc
 from X86.State.Mode use Regs-paging
+use X86.State.Paging
 from X86.State.Paging use Paging
 from X86.State.Regs use Gpr, Regs
 from X86.State.Translation use
-    Access, Access-isShadow, Access-isUser, Lookup, Lookup-linear?, Translation
+    Access, Access-isShadow, Access-isUser, Lookup, Lookup-linear?, TlbOp, Translation
 use X86.State.Virt
 use X86.Std.List
 from X86.Std.List use ◌∈◌
@@ -70,72 +73,146 @@ from std.Path use ap, subst, sym, ◌∙◌
 abbrev pub Written : Type 0
 Written = (port : Port) × Port-Value port
 
+abbrev value_at : Contents → (places : Loc) → Loc-Value places
+value_at seen places = Contents-read seen (8 * List.length places) places
+
 -- `seen` is what the program sees at the addresses that it knows, `IsOwn`, and `IsCode` and
 -- `IsData` are parts of those. The rest of the instruction looks up such addresses, fetches code,
--- loads, stores to data, waits for older stores, makes these writes in this order, and ends with
--- the registers `last` and with `final` as what the program sees.
-pub data Asks (IsCode IsOwn IsData : PAddr → Type 0) (last : Regs) (final : Contents)
-    : (seen : Contents) → List Written → Prog Regs → Type 0 where
-  returns :
-      {seen : Contents} → final ≡ seen → Asks IsCode IsOwn IsData last final seen [] (Prog.ret last)
+-- loads, stores to data, waits at fences, makes these writes in this order, and ends with
+-- registers and contents that meet `Then`. It began with the registers `one`.
+pub data Asks (profile : Profile) (one : Regs) (IsCode IsOwn IsData : PAddr → Type 0)
+    (Then : Regs → Contents → Type 0) : (seen : Contents) → List Written → Prog Regs → Type 0 where
+  returns : {seen : Contents} {last : Regs}
+      → Then last seen
+      → Asks profile one IsCode IsOwn IsData Then seen [] (Prog.ret last)
+  -- Whatever the processor chooses, of what it may.
+  chooses : {seen : Contents} {writes : List Written} (which : Choice) {next : Bool → Prog Regs}
+      → ((taken : Bool)
+          → Policy-admits (profile which) taken ≡ true
+          → Asks profile one IsCode IsOwn IsData Then seen writes (next taken))
+      → Asks profile one IsCode IsOwn IsData Then seen writes (Prog.ask (Req.choice which) next)
+  picks : {seen : Contents} {writes : List Written} (bound : ℕ) {next : ℕ → Prog Regs}
+      → ((number : ℕ)
+          → number ≤ bound
+          → Asks profile one IsCode IsOwn IsData Then seen writes (next number))
+      → Asks profile one IsCode IsOwn IsData Then seen writes (Prog.ask (Req.any bound) next)
   translates :
       {seen : Contents} {writes : List Written} {address : Bits 64} {access : Access}
       {next : Translation → Prog Regs}
       → IsOwn (toNat address)
       → Access-isUser access ≡ false
       → Access-isShadow access ≡ false
-      → Asks IsCode IsOwn IsData last final seen writes (next (Translation.ok (toNat address)))
-      → Asks IsCode IsOwn IsData last final seen writes
+      → Asks profile one IsCode IsOwn IsData Then seen writes
+          (next (Translation.ok (toNat address)))
+      → Asks profile one IsCode IsOwn IsData Then seen writes
           (Prog.ask (Req.translate address access) next)
   fetches :
       {seen : Contents} {writes : List Written} {places : Loc}
       {next : Option (List Byte) → Prog Regs}
       → ((place : PAddr) → place ∈ places → IsCode place)
-      → Asks IsCode IsOwn IsData last final seen writes
+      → Asks profile one IsCode IsOwn IsData Then seen writes
           (next (some (List.map (Table.get seen) places)))
-      → Asks IsCode IsOwn IsData last final seen writes (Prog.ask (Req.fetch places) next)
+      → Asks profile one IsCode IsOwn IsData Then seen writes (Prog.ask (Req.fetch places) next)
   loads :
       {seen : Contents} {writes : List Written} {places : Loc} {next : Loc-Value places → Prog Regs}
       → ((place : PAddr) → place ∈ places → IsOwn place)
-      → Asks IsCode IsOwn IsData last final seen writes
+      → Asks profile one IsCode IsOwn IsData Then seen writes
           (next (Contents-read seen (8 * List.length places) places))
-      → Asks IsCode IsOwn IsData last final seen writes (Prog.ask (Req.load places) next)
-  stores : {seen : Contents} {writes : List Written} {bytes : Bytes} {next : Unit → Prog Regs}
+      → Asks profile one IsCode IsOwn IsData Then seen writes (Prog.ask (Req.load places) next)
+  stores :
+      {seen : Contents} {writes : List Written} {kind : StoreKind} {bytes : Bytes}
+      {next : Unit → Prog Regs}
       → ((place : PAddr) → place ∈ Bytes-loc bytes → IsData place)
-      → Asks IsCode IsOwn IsData last final (Contents-write seen bytes) writes (next tt)
-      → Asks IsCode IsOwn IsData last final seen writes
-          (Prog.ask (Req.store StoreKind.plain bytes) next)
-  drains : {seen : Contents} {writes : List Written} {next : Unit → Prog Regs}
-      → Asks IsCode IsOwn IsData last final seen writes (next tt)
-      → Asks IsCode IsOwn IsData last final seen writes (Prog.ask (Req.fence Fence.drain) next)
+      → Asks profile one IsCode IsOwn IsData Then (Contents-write seen bytes) writes (next tt)
+      → Asks profile one IsCode IsOwn IsData Then seen writes (Prog.ask (Req.store kind bytes) next)
+  -- A locked exchange.
+  swaps :
+      {seen : Contents} {writes : List Written} {places : Loc}
+      {change : Loc-Value places → Loc-Value places} {next : Loc-Value places → Prog Regs}
+      → ((place : PAddr) → place ∈ places → IsOwn place × IsData place)
+      → Asks profile one IsCode IsOwn IsData Then
+          (Contents-write seen (Loc-place places (change (value_at seen places))))
+          writes
+          (next (value_at seen places))
+      → Asks profile one IsCode IsOwn IsData Then seen writes
+          (Prog.ask (Req.rmw RmwKind.lock places change) next)
+  fences : {seen : Contents} {writes : List Written} (which : Fence) {next : Unit → Prog Regs}
+      → Asks profile one IsCode IsOwn IsData Then seen writes (next tt)
+      → Asks profile one IsCode IsOwn IsData Then seen writes (Prog.ask (Req.fence which) next)
+  -- It drops some cached look-ups.
+  drops : {seen : Contents} {writes : List Written} {next : Unit → Prog Regs}
+      → Asks profile one IsCode IsOwn IsData Then seen writes (next tt)
+      → Asks profile one IsCode IsOwn IsData Then seen writes
+          (Prog.ask (Req.changeTlb TlbOp.dropFailedWalks) next)
+  -- It changes registers before it ends.
+  persists :
+      {seen : Contents} {writes : List Written} {change : Regs → Regs} {next : Unit → Prog Regs}
+      → ((regs : Regs) → Keeps one regs → Keeps one (change regs))
+      → Asks profile one IsCode IsOwn IsData Then seen writes (next tt)
+      → Asks profile one IsCode IsOwn IsData Then seen writes (Prog.ask (Req.persist change) next)
   sends :
       {seen : Contents} {writes : List Written} (port : Port) (value : Port-Value port)
       {next : Unit → Prog Regs}
-      → Asks IsCode IsOwn IsData last final seen writes (next tt)
-      → Asks IsCode IsOwn IsData last final seen
+      → Asks profile one IsCode IsOwn IsData Then seen writes (next tt)
+      → Asks profile one IsCode IsOwn IsData Then seen
           ((port, value) ∷ writes)
           (Prog.ask (Req.platform (PlatformReq.portOut port value)) next)
 
 pub asks_of_tree :
-    {IsCode IsOwn IsData : PAddr → Type 0} {last : Regs} {final seen : Contents}
-    {writes : List Written} {rest tree : Prog Regs}
-    → Asks IsCode IsOwn IsData last final seen writes rest
+    {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0}
+    {Then : Regs → Contents → Type 0} {seen : Contents} {writes : List Written}
+    {rest tree : Prog Regs}
+    → Asks profile one IsCode IsOwn IsData Then seen writes rest
     → TreeLeadsTo IsCode IsOwn seen rest tree
-    → Asks IsCode IsOwn IsData last final seen writes tree
-asks_of_tree {IsCode} {IsOwn} {IsData} {last} {final} {seen} {writes} asks
+    → Asks profile one IsCode IsOwn IsData Then seen writes tree
+asks_of_tree {profile} {one} {IsCode} {IsOwn} {IsData} {Then} {seen} {writes} asks
       (TreeLeadsTo.arrives same) =
-    subst (Asks IsCode IsOwn IsData last final seen writes) (sym same) asks
+    subst (Asks profile one IsCode IsOwn IsData Then seen writes) (sym same) asks
 asks_of_tree asks (TreeLeadsTo.translates is_own is_kernel is_plain later) =
     Asks.translates is_own is_kernel is_plain (asks_of_tree asks later)
 asks_of_tree asks (TreeLeadsTo.fetches are_code later) =
     Asks.fetches are_code (asks_of_tree asks later)
 
+pub asks_weaken :
+    {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0}
+    {Then After : Regs → Contents → Type 0} {seen : Contents} {writes : List Written}
+    {tree : Prog Regs}
+    → ((last : Regs) (final : Contents) → Then last final → After last final)
+    → Asks profile one IsCode IsOwn IsData Then seen writes tree
+    → Asks profile one IsCode IsOwn IsData After seen writes tree
+asks_weaken goes (Asks.returns ended) = Asks.returns (goes _ _ ended)
+asks_weaken goes (Asks.chooses which later) =
+    Asks.chooses which λ taken admits. asks_weaken goes (later taken admits)
+asks_weaken goes (Asks.picks bound later) =
+    Asks.picks bound λ number within. asks_weaken goes (later number within)
+asks_weaken goes (Asks.translates is_own is_kernel is_plain later) =
+    Asks.translates is_own is_kernel is_plain (asks_weaken goes later)
+asks_weaken goes (Asks.fetches are_code later) = Asks.fetches are_code (asks_weaken goes later)
+asks_weaken goes (Asks.loads are_own later) = Asks.loads are_own (asks_weaken goes later)
+asks_weaken goes (Asks.stores to_data later) = Asks.stores to_data (asks_weaken goes later)
+asks_weaken goes (Asks.swaps are_data later) = Asks.swaps are_data (asks_weaken goes later)
+asks_weaken goes (Asks.fences which later) = Asks.fences which (asks_weaken goes later)
+asks_weaken goes (Asks.drops later) = Asks.drops (asks_weaken goes later)
+asks_weaken goes (Asks.persists keep later) = Asks.persists keep (asks_weaken goes later)
+asks_weaken goes (Asks.sends port value later) = Asks.sends port value (asks_weaken goes later)
+
+-- The rest ends with just these.
+abbrev pub Exactly : Regs → Contents → Regs → Contents → Type 0
+Exactly last final regs seen = (regs ≡ last) × (seen ≡ final)
+
 abbrev pub out_write : Regs → Written
 out_write regs = (port_of regs, Bits.zext 8 (Table.get regs.gpr Gpr.rax))
 
-pub asks_out : {IsCode IsOwn IsData : PAddr → Type 0} {seen : Contents} (regs : Regs)
-    → Asks IsCode IsOwn IsData regs seen seen [ out_write regs ] (out_tree regs (Prog.ret regs))
-asks_out regs = Asks.drains (Asks.sends _ _ (Asks.drains (Asks.returns refl)))
+pub asks_out :
+    {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} {seen : Contents}
+    (regs : Regs)
+    → Asks profile one IsCode IsOwn IsData
+        (Exactly regs seen)
+        seen
+        [ out_write regs ]
+        (out_tree regs (Prog.ret regs))
+asks_out regs =
+    Asks.fences Fence.drain (Asks.sends _ _ (Asks.fences Fence.drain (Asks.returns (refl, refl))))
 
 -- ## What the instruction relies on
 
@@ -170,6 +247,50 @@ pub record IsCalm (cpu : CpuModel) (is_ram : PAddr → Bool) (contents seen : Co
   pub trusts : Trusts IsCode IsOwn seen processor.readAhead
   pub undisturbed : IsUndisturbed processor.regs processor.apic
 
+mod _ {cpu : CpuModel} {is_ram : PAddr → Bool} {contents seen : Contents}
+    {IsCode IsOwn IsEntry : PAddr → Type 0} where
+  setting_moves : {one last : Regs}
+      → Setting cpu is_ram contents IsOwn IsEntry one
+      → Keeps one last
+      → Setting cpu is_ram contents IsOwn IsEntry last
+  setting_moves setting keeps = record {
+    is_supervisor = keeps.is_supervisor;
+    is_bare = keeps.same_virt ∙ setting.is_bare;
+    is_long = ap (λ (it : Paging). it.efer.lma) keeps.same_paging ∙ setting.is_long;
+    is_paging = ap (λ (it : Paging). it.cr0.pg) keeps.same_paging ∙ setting.is_paging;
+    maps_itself = λ address access is_own is_kernel is_plain.
+        subst (λ it. MapsItself cpu it is_ram contents address access) (sym keeps.same_paging)
+          (setting.maps_itself address access is_own is_kernel is_plain);
+    tables_in_memory = λ address walk table gives.
+        setting.tables_in_memory address walk table
+          (subst (λ it. WalksTo cpu it is_ram contents address walk) keeps.same_paging gives);
+    reads_entries = λ address walk table gives.
+        setting.reads_entries address walk table
+          (subst (λ it. WalksTo cpu it is_ram contents address walk) keeps.same_paging gives);
+  }
+
+  -- Other registers that keep what the instruction relies on.
+  pub calm_moves : {processor : Processor} {last : Regs}
+      → IsCalm cpu is_ram contents seen IsCode IsOwn IsEntry processor
+      → Keeps processor.regs last
+      → (status : Status)
+      → IsCalm cpu is_ram contents seen IsCode IsOwn IsEntry
+          (record processor { regs = last; status = status })
+  calm_moves {processor} calm keeps status = record {
+    setting = setting_moves calm.setting keeps;
+    holds_tables =
+        subst (λ it. HeldAlike cpu it is_ram contents processor.tlb) (sym keeps.same_paging)
+          calm.holds_tables;
+    trusts = calm.trusts;
+    undisturbed = record {
+      interrupts_are_off = keeps.same_flag ∙ calm.undisturbed.interrupts_are_off;
+      no_nmi = calm.undisturbed.no_nmi;
+      no_init = calm.undisturbed.no_init;
+      timer_is_silent = calm.undisturbed.timer_is_silent;
+      guest_timer_is_off = calm.undisturbed.guest_timer_is_off;
+    };
+  }
+
 -- ## Steps that the instruction doesn't ask for
 
 -- What memory shows with an event: a look-up sees what memory holds now, a load what the program
@@ -182,6 +303,10 @@ pub record Shown (IsCode IsOwn IsEntry : PAddr → Type 0) (seen now : Contents)
       → event ≡ MemEvent.load (Loc-place places value)
       → ((place : PAddr) → place ∈ places → IsOwn place)
       → value ≡ Contents-read seen (8 * List.length places) places
+  pub swaps_own : (places : Loc) (old new : Loc-Value places)
+      → event ≡ MemEvent.rmw RmwKind.lock (Loc-change places old new)
+      → ((place : PAddr) → place ∈ places → IsOwn place)
+      → old ≡ Contents-read seen (8 * List.length places) places
   pub fetches : (bytes : Bytes)
       → event ≡ MemEvent.fetch (Bytes-loc bytes) (some (values_of bytes))
       → AgreesOnOwn IsCode seen bytes
@@ -234,8 +359,16 @@ harmless_read (MemEvent.fetch _ _) is_read = absurd is_read
 harmless_read (MemEvent.prefetch _) is_read = absurd is_read
 harmless_read (MemEvent.walkUpdate _) is_read = absurd is_read
 
+-- The processor sees these bytes in memory from now on: a store's, a locked exchange's, or none for
+-- a fence that waits its turn.
+pub data Joining : MemEvent → Bytes → Type 0 where
+  store : (kind : StoreKind) (bytes : Bytes) → Joining (MemEvent.store kind bytes) bytes
+  swap :
+      (changes : List ByteUpdate) → Joining (MemEvent.rmw RmwKind.lock changes) (newBytes changes)
+  fence : (which : BufferedFence) → Joining (MemEvent.fence (Fence.buffered which)) []
+
 mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
-    (contents now seen : Contents) (IsCode IsOwn IsData IsEntry : PAddr → Type 0)
+    (contents now seen : Contents) (one : Regs) (IsCode IsOwn IsData IsEntry : PAddr → Type 0)
     (code_is_own : (place : PAddr) → IsCode place → IsOwn place)
     (apart : (place : PAddr)
       → IsOwn place
@@ -248,8 +381,8 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
   abbrev Calm : Processor → Type 0
   Calm = CalmAt seen
 
-  abbrev AsksAt : Regs → Contents → Contents → List Written → Prog Regs → Type 0
-  AsksAt = Asks IsCode IsOwn IsData
+  abbrev AsksAt : (Regs → Contents → Type 0) → Contents → List Written → Prog Regs → Type 0
+  AsksAt = Asks profile one IsCode IsOwn IsData
 
   abbrev Given : Paging → Tlb → Type 0
   Given registers cached = HeldAlike cpu registers is_ram contents cached
@@ -392,35 +525,36 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
 
   -- One step of the instruction: it goes on and nothing shows, or it stores to data, or it makes
   -- its next write to a port, or it ends.
-  pub data Proceeds (last : Regs) (final : Contents) (before : Processor) (event : ProcessorEvent)
+  pub data Proceeds (Then : Regs → Contents → Type 0) (before : Processor) (event : ProcessorEvent)
       (after : Processor) : List Written → Type 0 where
     goes : {writes : List Written} (rest : Prog Regs)
         → Calm after
-        → after.regs ≡ before.regs
+        → Keeps one after.regs
         → after.status ≡ Status.running EntryPoint.instruction rest
-        → AsksAt last final seen writes rest
+        → AsksAt Then seen writes rest
         → Unseen event
-        → Proceeds last final before event after writes
+        → Proceeds Then before event after writes
     writes_port : {writes : List Written} (port : Port) (value : Port-Value port) (rest : Prog Regs)
         → Calm after
-        → after.regs ≡ before.regs
+        → Keeps one after.regs
         → after.status ≡ Status.running EntryPoint.instruction rest
-        → AsksAt last final seen writes rest
+        → AsksAt Then seen writes rest
         → event ≡ ProcessorEvent.platform (PlatformReq.portOut port value) tt
-        → Proceeds last final before event after ((port, value) ∷ writes)
-    writes_memory : {writes : List Written} (bytes : Bytes) (rest : Prog Regs)
+        → Proceeds Then before event after ((port, value) ∷ writes)
+    writes_memory : {writes : List Written} (shown : MemEvent) (bytes : Bytes) (rest : Prog Regs)
+        → Joining shown bytes
         → ((place : PAddr) → place ∈ Bytes-loc bytes → IsData place)
         → CalmAt (Contents-write seen bytes) after
-        → after.regs ≡ before.regs
+        → Keeps one after.regs
         → after.status ≡ Status.running EntryPoint.instruction rest
-        → AsksAt last final (Contents-write seen bytes) writes rest
-        → event ≡ ProcessorEvent.memory (MemEvent.store StoreKind.plain bytes)
-        → Proceeds last final before event after writes
-    ends :
-        final ≡ seen
+        → AsksAt Then (Contents-write seen bytes) writes rest
+        → event ≡ ProcessorEvent.memory shown
+        → Proceeds Then before event after writes
+    ends : {last : Regs}
+        → Then last seen
         → event ≡ ProcessorEvent.commit EntryPoint.instruction last
         → after ≡ record before { regs = last; status = Status.ready }
-        → Proceeds last final before event after []
+        → Proceeds Then before event after []
 
   -- What a processor runs, if it runs these.
   same_run : {entry : EntryPoint} {tree rest : Prog Regs} {status : Status}
@@ -442,7 +576,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
       → ((ahead : ReadAhead) → rest ahead ≡ none)
       → Trusts IsCode IsOwn seen (Option.bind found rest)
   forgets none _ _ = tt
-  forgets (some ahead) rest drops = subst (Trusts IsCode IsOwn seen) (sym (drops ahead)) tt
+  forgets (some ahead) rest none_left = subst (Trusts IsCode IsOwn seen) (sym (none_left ahead)) tt
 
   keeps : (found : Option ReadAhead) (rest : ReadAhead → Option ReadAhead) (after : Contents)
       → Trusts IsCode IsOwn seen found
@@ -453,7 +587,8 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
   keeps none _ _ _ _ = tt
   keeps (some ahead) _ _ trusty keep = keep ahead trusty
 
-  mod _ {processor : Processor} (calm : Calm processor) {last : Regs} {final : Contents} where
+  mod _ {processor : Processor} (calm : Calm processor) (kept : Keeps one processor.regs)
+      {Then : Regs → Contents → Type 0} where
     on_with : (mmu : Mmu) (rest : Prog Regs) (ahead : Option ReadAhead)
         → Given (Regs-paging processor.regs) mmu.tlb
         → Trusts IsCode IsOwn seen ahead
@@ -509,13 +644,40 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
           rw (outside_guest calm) in
         absurd (cc (inside, outside))
 
+    -- A fence keeps what was read early, or drops it.
+    past_fence : (which : Fence)
+        → Trusts IsCode IsOwn seen (
+            Option.bind processor.readAhead
+              λ ahead. ReadAhead.after ahead (Regs-paging processor.regs) false (Req.fence which))
+    unfolding ReadAhead.after
+    past_fence Fence.lfence = keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty
+    past_fence Fence.drain = keeps processor.readAhead _ seen calm.trusts λ _ _. tt
+    past_fence Fence.discardPrefetch =
+        keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty
+    past_fence Fence.discardRewritten =
+        keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty
+    past_fence (Fence.buffered BufferedFence.sfence) =
+        keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty
+    past_fence (Fence.buffered BufferedFence.mfence) =
+        keeps processor.readAhead _ seen calm.trusts λ _ _. tt
+    past_fence (Fence.buffered BufferedFence.endString) =
+        keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty
+
+    fewer_held :
+        Given
+          (Regs-paging processor.regs)
+          (Mmu.change (Regs-paging processor.regs) processor.mmu TlbOp.dropFailedWalks).tlb
+    unfolding Mmu.change Mmu.Tlb-changeHost Paging.space Tlb.change
+    fewer_held walk listed =
+        calm.holds_tables walk (mem_of_filter _ processor.tlb (rw (outside_guest calm) at listed))
+
     answered :
         {writes : List Written} {request : Req} {next : Req-Ans request → Prog Regs}
         {answer : Req-Ans request} {event : ProcessorEvent} {after : Processor}
-        → AsksAt last final seen writes (Prog.ask request next)
+        → AsksAt Then seen writes (Prog.ask request next)
         → Processor-Answer profile cpu is_ram processor request answer event after
         → Served event
-        → Proceeds last final processor event
+        → Proceeds Then processor event
             (record after {
               status = Status.running EntryPoint.instruction (next answer);
               readAhead = Option.bind processor.readAhead λ ahead.
@@ -525,7 +687,8 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
                     request;
             })
             writes
-    unfolding ReadAhead.after ProcessorEvent-ofTranslation
+    unfolding ReadAhead.after ProcessorEvent-ofTranslation Bytes-loc Contents-write
+        ProcessorEvent-isWalkUpdate Processor.changeTlb
     answered {next} (Asks.translates {address} {access} is_own is_kernel is_plain later)
           (Processor-Answer.translate {m = mmu} look) served =
         let (found, held, unseen) = looked_up_own is_own is_kernel is_plain look served in
@@ -533,13 +696,22 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
           (on_with mmu _ _ held (
             trusty_translate IsCode IsOwn code_is_own seen processor.readAhead
               (Regs-paging processor.regs) _ address access calm.trusts))
-          refl refl (subst (λ it. AsksAt last final seen _ (next it)) (sym found) later) unseen
+          kept refl (subst (λ it. AsksAt Then seen _ (next it)) (sym found) later) unseen
     answered {next} (Asks.fetches are_code later) Processor-Answer.fetch served =
         let right = served.fetches_code _ _ refl are_code in
         Proceeds.goes _
           (on_with processor.mmu _ _ calm.holds_tables (forgets processor.readAhead _ λ _. refl))
-          refl refl (subst (λ it. AsksAt last final seen _ (next it)) (sym right) later)
-          (Leaves.all tt)
+          kept refl (subst (λ it. AsksAt Then seen _ (next it)) (sym right) later) (Leaves.all tt)
+    answered (Asks.chooses _ later) (Processor-Answer.choice {b = taken} admitted) _ =
+        Proceeds.goes _
+          (on_with processor.mmu _ _ calm.holds_tables
+            (keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty))
+          kept refl (later taken admitted) tt
+    answered (Asks.picks _ later) (Processor-Answer.any {v = number} within) _ =
+        Proceeds.goes _
+          (on_with processor.mmu _ _ calm.holds_tables
+            (keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty))
+          kept refl (later number within) tt
     answered {next} (Asks.loads {places} are_own later) Processor-Answer.load served =
         let right = served.loads_own places _ refl are_own in
         Proceeds.goes _
@@ -547,28 +719,83 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
             keeps processor.readAhead _ seen calm.trusts λ ahead trusty.
               trusty_load IsCode IsOwn code_is_own trusty (Regs-paging processor.regs) false
                 places))
-          refl refl (subst (λ it. AsksAt last final seen _ (next it)) (sym right) later)
-          (Leaves.all tt)
-    answered (Asks.stores {bytes} to_data later) Processor-Answer.store _ =
-        Proceeds.writes_memory bytes _ to_data
+          kept refl (subst (λ it. AsksAt Then seen _ (next it)) (sym right) later) (Leaves.all tt)
+    answered (Asks.stores {kind} {bytes} to_data later) Processor-Answer.store _ =
+        Proceeds.writes_memory _ bytes _ (Joining.store kind bytes) to_data
           (record {
             setting = calm.setting;
             holds_tables = calm.holds_tables;
             trusts =
                 keeps processor.readAhead _ (Contents-write seen bytes) calm.trusts λ ahead trusty.
                   trusty_store IsCode IsOwn code_is_own trusty bytes (Regs-paging processor.regs)
-                    false StoreKind.plain;
+                    false kind;
             undisturbed = calm.undisturbed;
           })
-          refl refl later refl
-    answered (Asks.drains later) Processor-Answer.fence _ =
+          kept refl later refl
+    answered {writes} {next} (Asks.swaps {places} {change} are_data later)
+          (Processor-Answer.rmw {old = found}) served =
+        let right = served.swaps_own places _ _ refl λ place listed. (are_data place listed).0 in
+        let bytes = newBytes (Loc-change places found (change found)) in
+        let same_bytes : bytes ≡ Loc-place places (change found) =
+          Loc-newBytes_change places found (change found) in
+        Proceeds.writes_memory _ bytes _ (Joining.swap _)
+          (λ place listed.
+            (are_data place (
+              subst (λ all. place ∈ all)
+                (ap Bytes-loc same_bytes ∙ Loc-place_loc places (change found)) listed)).1)
+          (record {
+            setting = calm.setting;
+            holds_tables = calm.holds_tables;
+            trusts = keeps processor.readAhead _ (Contents-write seen bytes) calm.trusts λ _ trusty.
+                trusty_swap IsCode IsOwn code_is_own trusty _ (Regs-paging processor.regs) false
+                  places change;
+            undisturbed = calm.undisturbed;
+          })
+          kept refl
+          (subst (λ all. AsksAt Then (Contents-write seen all) writes (next found)) (sym same_bytes)
+            (subst
+              (λ it.
+                AsksAt Then (Contents-write seen (Loc-place places (change it))) writes (next it))
+              (sym right) later))
+          refl
+    answered (Asks.persists {change} keep later) Processor-Answer.persist _ =
+        let moved = keep processor.regs kept in
+        let now_calm = calm_moves calm (keeps_between kept moved) processor.status in
         Proceeds.goes _
-          (on_with processor.mmu _ _ calm.holds_tables (forgets processor.readAhead _ λ _. refl))
-          refl refl later (Leaves.all tt)
+          (record {
+            setting = now_calm.setting;
+            holds_tables = now_calm.holds_tables;
+            trusts = keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty;
+            undisturbed = now_calm.undisturbed;
+          })
+          moved refl later tt
+    answered (Asks.fences (Fence.buffered which) later) Processor-Answer.fence _ =
+        Proceeds.writes_memory _ [] _ (Joining.fence which) (λ _ among. elim among [ ])
+          (on_with processor.mmu _ _ calm.holds_tables (past_fence (Fence.buffered which))) kept
+          refl later refl
+    answered (Asks.fences Fence.lfence later) Processor-Answer.fence _ =
+        Proceeds.goes _ (on_with processor.mmu _ _ calm.holds_tables (past_fence Fence.lfence)) kept
+          refl later (Leaves.all tt)
+    answered (Asks.fences Fence.drain later) Processor-Answer.fence _ =
+        Proceeds.goes _ (on_with processor.mmu _ _ calm.holds_tables (past_fence Fence.drain)) kept
+          refl later (Leaves.all tt)
+    answered (Asks.fences Fence.discardPrefetch later) Processor-Answer.fence _ =
+        Proceeds.goes _
+          (on_with processor.mmu _ _ calm.holds_tables (past_fence Fence.discardPrefetch)) kept refl
+          later (Leaves.all tt)
+    answered (Asks.fences Fence.discardRewritten later) Processor-Answer.fence _ =
+        Proceeds.goes _
+          (on_with processor.mmu _ _ calm.holds_tables (past_fence Fence.discardRewritten)) kept
+          refl later (Leaves.all tt)
+    answered (Asks.drops later) Processor-Answer.changeTlb _ =
+        Proceeds.goes _
+          (on_with _ _ _ fewer_held
+            (keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty))
+          kept refl later tt
     answered (Asks.sends port value later) Processor-Answer.platform _ =
         Proceeds.writes_port port value _
           (on_with processor.mmu _ _ calm.holds_tables (forgets processor.readAhead _ λ _. refl))
-          refl refl later refl
+          kept refl later refl
 
     not_nested : {nested : Bool} {event : MemEvent} {after : Mmu} {looked : Lookup}
         → Mmu.SetDirty profile cpu
@@ -583,10 +810,10 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
     early_answered :
         {writes : List Written} {request : Req} {next : Req-Ans request → Prog Regs}
         {answer : Req-Ans request} {event : MemEvent} (ahead : ReadAhead)
-        → AsksAt last final seen writes (Prog.ask request next)
+        → AsksAt Then seen writes (Prog.ask request next)
         → IsTrusty IsCode IsOwn seen ahead
         → ReadAhead.answer ahead request ≡ some (answer, event)
-        → Proceeds last final processor
+        → Proceeds Then processor
             (ProcessorEvent.early event)
             (record processor {
               status = Status.running EntryPoint.instruction (next answer);
@@ -599,16 +826,21 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
         Proceeds.goes _
           (on_with processor.mmu _ (some (ReadAhead.pop ahead)) calm.holds_tables
             (trusty_pop IsCode IsOwn code_is_own trusty))
-          refl refl (subst (λ it. AsksAt last final seen _ (next it)) (sym right) later) tt
+          kept refl (subst (λ it. AsksAt Then seen _ (next it)) (sym right) later) tt
     early_answered {next} ahead (Asks.loads {places} are_own later) trusty answered =
         let right = loads_right_early IsCode IsOwn code_is_own trusty places are_own answered in
         Proceeds.goes _
           (on_with processor.mmu _ (some (ReadAhead.pop ahead)) calm.holds_tables
             (trusty_pop IsCode IsOwn code_is_own trusty))
-          refl refl (subst (λ it. AsksAt last final seen _ (next it)) (sym right) later) tt
+          kept refl (subst (λ it. AsksAt Then seen _ (next it)) (sym right) later) tt
+    early_answered _ (Asks.chooses _ _) _ answered = absurd (cc answered)
+    early_answered _ (Asks.picks _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.stores _ _) _ answered = absurd (cc answered)
+    early_answered _ (Asks.swaps _ _) _ answered = absurd (cc answered)
+    early_answered _ (Asks.persists _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.translates _ _ _ _) _ answered = absurd (cc answered)
-    early_answered _ (Asks.drains _) _ answered = absurd (cc answered)
+    early_answered _ (Asks.fences _ _) _ answered = absurd (cc answered)
+    early_answered _ (Asks.drops _) _ answered = absurd (cc answered)
     early_answered _ (Asks.sends _ _ _) _ answered = absurd (cc answered)
 
     -- Reading ahead leaves the cache and memory as any look-up of the processor does.
@@ -628,18 +860,17 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
         (calm.holds_tables, Leaves.all (bytes_harmless (ReadAhead.Bytes-from place values) code))
 
     -- What is left of the instruction neither faults nor stops.
-    ends_well : {writes : List Written} {reason : Exit}
-        → AsksAt last final seen writes (Prog.exit reason)
-        → ⊥
+    ends_well :
+        {writes : List Written} {reason : Exit} → AsksAt Then seen writes (Prog.exit reason) → ⊥
     ends_well asks = elim asks [ ]
 
     finishes : {writes : List Written} {regs : Regs}
-        → AsksAt last final seen writes (Prog.ret regs)
-        → Proceeds last final processor
+        → AsksAt Then seen writes (Prog.ret regs)
+        → Proceeds Then processor
             (ProcessorEvent.commit EntryPoint.instruction regs)
             (record processor { regs = regs; status = Status.ready })
             writes
-    finishes (Asks.returns same) = Proceeds.ends same refl refl
+    finishes (Asks.returns ended) = Proceeds.ends ended refl refl
 
     -- The processor may mark an entry before the store that needs it.
     dirties : {looked : Lookup} {nested : Bool} {event : MemEvent} {after : Mmu}
@@ -663,20 +894,21 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
 
     waits : {writes : List Written} {tree : Prog Regs} {event : ProcessorEvent} {after : Processor}
         → processor.status ≡ Status.running EntryPoint.instruction tree
-        → AsksAt last final seen writes tree
+        → AsksAt Then seen writes tree
         → Idles processor event after
-        → Proceeds last final processor event after writes
+        → Proceeds Then processor event after writes
     waits running asks idle =
-        Proceeds.goes _ idle.calm idle.regs (idle.status ∙ running) asks idle.unseen
+        Proceeds.goes _ idle.calm (subst (Keeps one) (sym idle.regs) kept) (idle.status ∙ running)
+          asks idle.unseen
 
     -- Every step that a processor takes inside the instruction.
     pub from_running :
         {writes : List Written} {tree : Prog Regs} {event : ProcessorEvent} {after : Processor}
         → Processor-Step isa profile cpu is_ram processor event after
         → processor.status ≡ Status.running EntryPoint.instruction tree
-        → AsksAt last final seen writes tree
+        → AsksAt Then seen writes tree
         → Served event
-        → Proceeds last final processor event after writes
+        → Proceeds Then processor event after writes
     unfolding Status-accepts
     from_running (Processor-Step.start ready) running _ _ = absurd (cc (ready, running))
     from_running (Processor-Step.answer {k = next} {a = found} {c' = after} asking answer) running
@@ -684,38 +916,37 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
         let (same_tree, same_entry) = same_run asking running in
         subst
           (λ at.
-            Proceeds last final processor _
+            Proceeds Then processor _
               (record after { status = Status.running at (next found); readAhead = _ }) _)
-          (sym same_entry)
-          (answered (subst (AsksAt last final seen _) same_tree asks) answer served)
+          (sym same_entry) (answered (subst (AsksAt Then seen _) same_tree asks) answer served)
     from_running (Processor-Step.answerEarly {k = next} {a = found} {x = ahead} asking held answer)
           running asks _ =
         let (same_tree, same_entry) = same_run asking running in
         subst
           (λ at.
-            Proceeds last final processor _
+            Proceeds Then processor _
               (record processor {
                 status = Status.running at (next found);
                 readAhead = some (ReadAhead.pop ahead);
               })
               _)
           (sym same_entry)
-          (early_answered ahead (subst (AsksAt last final seen _) same_tree asks)
+          (early_answered ahead (subst (AsksAt Then seen _) same_tree asks)
             (subst (Trusts IsCode IsOwn seen) held calm.trusts) answer)
     from_running (Processor-Step.commit {r = regs} finished) running asks _ =
         let (same_tree, same_entry) = same_run finished running in
         subst
           (λ at.
-            Proceeds last final processor (ProcessorEvent.commit at regs)
+            Proceeds Then processor (ProcessorEvent.commit at regs)
               (record processor { regs = regs; status = Status.ready }) _)
-          (sym same_entry) (finishes (subst (AsksAt last final seen _) same_tree asks))
+          (sym same_entry) (finishes (subst (AsksAt Then seen _) same_tree asks))
     from_running (Processor-Step.stop stopping) running asks _ =
-        absurd (ends_well (subst (AsksAt last final seen _) (same_run stopping running).0 asks))
+        absurd (ends_well (subst (AsksAt Then seen _) (same_run stopping running).0 asks))
     from_running (Processor-Step.resume resuming) running asks _ =
-        absurd (ends_well (subst (AsksAt last final seen _) (same_run resuming running).0 asks))
+        absurd (ends_well (subst (AsksAt Then seen _) (same_run resuming running).0 asks))
     from_running (Processor-Step.wake waiting) running _ _ = absurd (cc (waiting, running))
     from_running (Processor-Step.raise raised) running asks _ =
-        absurd (ends_well (subst (AsksAt last final seen _) (same_run raised running).0 asks))
+        absurd (ends_well (subst (AsksAt Then seen _) (same_run raised running).0 asks))
     from_running (Processor-Step.interrupt {e = event} admitted _) running _ _ =
         let let_in : false ≡ true =
           subst (λ status. Status-accepts status event ≡ true) running admitted in

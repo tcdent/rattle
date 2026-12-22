@@ -1,0 +1,160 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for single instructions, in `model/execution` and `model/instructions`, are about any
+-- space that a program runs in. This is Metal's: ring 0, where every address of the image is
+-- mapped to itself and no page is ever out. Whatever those rules show of an instruction there,
+-- holds on every run of the machine.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
+from RattleX86Execution.Environment use
+    Environment, IsPaging, IsRightTranslation, Wp, permits, to_physical
+from RattleX86Execution.Trees use Space, tree_wp
+from RattleX86Execution.User use IsProgramState
+from RattleX86Instructions.Proofs.Cycle use TreeWp-run
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use toNat
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Policy, Policy-admits, Profile
+from X86.Cycle use instructionCycle
+from X86.Init use Bool, [], false, true, ◌≡◌
+from X86.Isa use x86Isa
+from X86.Machine.Memory use RmwKind
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Bare use x86Isa_plain
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, Access-isUser, AccessKind, Privilege, TlbOp, Translation
+from std.Path use refl, subst, subst⁻¹, sym, ◌∙◌
+
+mod _ (profile : Profile) (one : Regs) (IsCode IsOwn IsData : PAddr → Type 0) where
+  -- The instruction began with the registers `one`.
+  abbrev pub metal_space : Space
+  metal_space = record {
+    profile = profile;
+    privilege = Privilege.supervisor one.systemFlags.ac;
+    Translates = λ address _ found. found ≡ Translation.ok (toNat address);
+    MayTranslate = λ address _. IsOwn (toNat address);
+    IsReadable = IsOwn;
+    IsWritable = IsData;
+    IsExecutable = IsCode;
+    MayBeSaved = Keeps one;
+    IsHarmless = λ change. (regs : Regs) → Keeps one regs → Keeps one (change regs);
+  }
+
+  admitted : (policy : Policy) (taken : Bool)
+      → Policy-admits policy taken ≡ true
+      → taken ≡ true
+      → Policy-admits policy true ≡ true
+  admitted policy taken admits is_taken =
+      subst (λ it. Policy-admits policy it ≡ true) is_taken admits
+
+  not_user : (access : Access)
+      → access.privilege ≡ Privilege.supervisor one.systemFlags.ac
+      → Access-isUser access ≡ false
+  unfolding Access-isUser
+  not_user access same = rw same
+
+  -- What the shared rules show of a tree is what the machine's steps rely on.
+  pub asks_of_wp :
+      {Faults : Exception → Contents → Type 0} {Then : Regs → Contents → Type 0} (tree : Prog Regs)
+      {seen : Contents}
+      → ((fault : Exception) (memory : Contents) → Faults fault memory → ⊥)
+      → tree_wp metal_space Faults Then tree seen
+      → Asks profile one IsCode IsOwn IsData Then seen [] tree
+  asks_of_wp (Prog.ret _) _ ended = Asks.returns ended
+  asks_of_wp (Prog.exit (Exit.raise fault)) never faults = absurd (never fault _ faults)
+  asks_of_wp (Prog.exit (Exit.stop _)) _ ended = absurd ended
+  asks_of_wp (Prog.exit (Exit.stuck _)) _ ended = absurd ended
+  asks_of_wp (Prog.exit Exit.resume) _ ended = absurd ended
+  asks_of_wp (Prog.ask (Req.any bound) next) never (_, rest) =
+      Asks.picks bound λ number within. asks_of_wp (next number) never (rest number within)
+  asks_of_wp (Prog.ask (Req.choice which) next) never (_, rest) = Asks.chooses which λ taken admits.
+      asks_of_wp (next taken) never (rest taken (admitted (profile which) taken admits))
+  asks_of_wp (Prog.ask (Req.fence which) next) never (_, rest) =
+      Asks.fences which (asks_of_wp (next tt) never (rest tt tt))
+  asks_of_wp (Prog.ask (Req.translate address access) next) never (allowed, rest) =
+      Asks.translates allowed.2 (not_user access allowed.0) allowed.1
+        (asks_of_wp (next (Translation.ok (toNat address))) never (rest _ refl))
+  asks_of_wp (Prog.ask (Req.fetch places) next) never (are_code, rest) =
+      Asks.fetches are_code (asks_of_wp (next _) never (rest _ refl))
+  asks_of_wp (Prog.ask (Req.load places) next) never (are_own, rest) =
+      Asks.loads are_own (asks_of_wp (next _) never (rest _ refl))
+  asks_of_wp (Prog.ask (Req.store _ _) next) never (allowed, rest) =
+      Asks.stores allowed.1 (asks_of_wp (next tt) never (rest tt tt))
+  asks_of_wp (Prog.ask (Req.rmw RmwKind.lock places change) next) never (allowed, rest) =
+      Asks.swaps allowed.1 (asks_of_wp (next _) never (rest _ refl))
+  asks_of_wp (Prog.ask (Req.rmw RmwKind.implicit _ _) _) _ (allowed, _) = absurd (cc allowed.0)
+  asks_of_wp (Prog.ask (Req.persist change) next) never (keeps, rest) =
+      Asks.persists keeps (asks_of_wp (next tt) never (rest tt tt))
+  asks_of_wp (Prog.ask (Req.changeTlb TlbOp.dropFailedWalks) next) never (_, rest) =
+      Asks.drops (asks_of_wp (next tt) never (rest tt tt))
+  asks_of_wp (Prog.ask (Req.changeTlb _) _) _ (allowed, _) = absurd (cc allowed)
+  asks_of_wp (Prog.ask _ _) _ (allowed, _) = absurd allowed
+
+  -- ## The environment
+
+  pub in_place : (address : ℕ) → to_physical (λ frame. frame) address ≡ address
+  unfolding to_physical
+  in_place address = omega
+
+  mod _ (cpu : CpuModel) (is_program : IsProgramState (Privilege.supervisor one.systemFlags.ac) one)
+      (permissions : ℕ → Permission)
+      (in_user_space : (address : ℕ)
+        → can_read (permissions address) ≡ true
+        → 64 ≤ address × address < 2 ^ 47 - 64)
+      (is_own : (address : ℕ) → can_read (permissions address) ≡ true → IsOwn address)
+      (is_data : (address : ℕ) → can_write (permissions address) ≡ true → IsData address)
+      (is_code : (address : ℕ) → can_fetch (permissions address) ≡ true → IsCode address) where
+    pub can_be_read : (kind : AccessKind) (permission : Permission)
+        → permits kind permission ≡ true
+        → can_read permission ≡ true
+    can_be_read _ Permission.unmapped permitted = grind
+    can_be_read _ Permission.shared _ = refl
+    can_be_read _ Permission.readable _ = refl
+    can_be_read _ Permission.writable _ = refl
+    can_be_read _ Permission.executable _ = refl
+
+    abbrev pub metal_environment : Environment
+    metal_environment = record {
+      cpu = cpu;
+      start = one;
+      permissions = permissions;
+      frame_of = λ frame. frame;
+      in_user_space = in_user_space;
+      no_aliases = λ written other _ _ same. sym (in_place written) ∙ same ∙ in_place other;
+      -- No page is ever out.
+      MayPage = ⊥;
+      AtFault = λ _. ⊥;
+      space = metal_space;
+      is_program = is_program;
+      translates = λ address kind found answered.
+          subst
+            (IsRightTranslation (to_physical (λ frame. frame) (toNat address))
+              (permits kind (permissions (toNat address)) ≡ true) ⊥)
+            (sym answered) λ _. sym (in_place (toNat address));
+      translatable =
+          λ address kind _ permitted. is_own (toNat address) (can_be_read kind _ permitted);
+      readable = λ address mapped. subst IsOwn (sym (in_place address)) (is_own address mapped);
+      writable = λ address mapped. subst IsData (sym (in_place address)) (is_data address mapped);
+      executable = λ address mapped. subst IsCode (sym (in_place address)) (is_code address mapped);
+    }
+
+    never_out :
+        (fault : Exception) (memory : Contents) → IsPaging metal_environment memory fault → ⊥
+    never_out _ _ (IsPaging.paged_out _ out) = out
+
+    -- A whole instruction, from its fetch to its end.
+    pub cycle_asks : {Then : Regs → Contents → Type 0} {seen : Contents}
+        → IsSupervisorState one
+        → Wp metal_environment instructionCycle one seen (λ _. Then)
+        → Asks profile one IsCode IsOwn IsData Then seen [] (x86Isa cpu one EntryPoint.instruction)
+    cycle_asks {Then} {seen} is_supervisor holds =
+        subst⁻¹ (Asks profile one IsCode IsOwn IsData Then seen [])
+          (x86Isa_plain one is_supervisor.runs_plainly cpu)
+          (asks_of_wp _ never_out (TreeWp-run {env = metal_environment} holds).out)

@@ -1,0 +1,117 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an instruction may not change in the registers, so that the next one runs as it did: how
+-- addresses are looked up, and that nothing interrupts.
+
+from Rattle.metal_image.specs.Lemmas.ClearDirection use IsSupervisorState-upward, upward
+from Rattle.metal_image.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleX86Execution.User use fixed_part, with_flags, with_raised
+from RattleX86Instructions.Cycle use after_fetch
+from X86.Base.Bits use Bits
+from X86.State.Control use Flags
+from X86.State.Mode use
+    Regs-cetControl, Regs-in8086Mode, Regs-inRealMode, Regs-inUserMode, Regs-inV86Mode, Regs-mode,
+    Regs-mutesBreakpoints, Regs-paging, Regs-runsPlainly, Regs-shadowActive, Regs-shadowEnabled,
+    Regs-tracking, Regs-trapPending
+from X86.State.Mxcsr use FloatExceptions
+from X86.State.Regs use Regs
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Keeps (one last : Regs) : Type 0 where
+  pub is_supervisor : IsSupervisorState last
+  pub same_paging : Regs-paging last ≡ Regs-paging one
+  pub same_virt : last.virt ≡ one.virt
+  pub same_flag : last.systemFlags.ie ≡ one.systemFlags.ie
+
+pub keeps_itself : {one : Regs} → IsSupervisorState one → Keeps one one
+keeps_itself is_supervisor = record {
+  is_supervisor = is_supervisor;
+  same_paging = refl;
+  same_virt = refl;
+  same_flag = refl;
+}
+
+-- Of two that keep this, the second keeps it from the first.
+pub keeps_between :
+    {one before after : Regs} → Keeps one before → Keeps one after → Keeps before after
+keeps_between before after = record {
+  is_supervisor = after.is_supervisor;
+  same_paging = after.same_paging ∙ sym before.same_paging;
+  same_virt = after.same_virt ∙ sym before.same_virt;
+  same_flag = after.same_flag ∙ sym before.same_flag;
+}
+
+pub keeps_after :
+    {one before after : Regs} → Keeps one before → Keeps before after → Keeps one after
+keeps_after before after = record {
+  is_supervisor = after.is_supervisor;
+  same_paging = after.same_paging ∙ before.same_paging;
+  same_virt = after.same_virt ∙ before.same_virt;
+  same_flag = after.same_flag ∙ before.same_flag;
+}
+
+pub keeps_fetched :
+    {one : Regs} (next : Bits 64) → IsSupervisorState one → Keeps one (after_fetch one next)
+keeps_fetched next is_supervisor = record {
+  is_supervisor = IsSupervisorState-after_fetch is_supervisor next;
+  same_paging = refl;
+  same_virt = refl;
+  same_flag = refl;
+}
+
+pub keeps_upward : {one : Regs} (next : Bits 64)
+    → IsSupervisorState one
+    → Keeps one (upward (after_fetch one next))
+keeps_upward next is_supervisor = record {
+  is_supervisor = IsSupervisorState-upward (IsSupervisorState-after_fetch is_supervisor next);
+  same_paging = refl;
+  same_virt = refl;
+  same_flag = refl;
+}
+
+-- ## What compiled code changes
+
+mod _ {regs : Regs} where
+  unfolding Regs-mode Regs-trapPending Regs-tracking Regs-runsPlainly Regs-cetControl
+      Regs-in8086Mode Regs-inRealMode Regs-inV86Mode Regs-inUserMode Regs-mutesBreakpoints
+      Regs-shadowActive Regs-shadowEnabled fixed_part
+
+  to_fixed : IsSupervisorState regs → IsSupervisorState (fixed_part regs)
+  to_fixed is_supervisor = assumption
+
+  of_fixed : IsSupervisorState (fixed_part regs) → IsSupervisorState regs
+  of_fixed is_supervisor = assumption
+
+-- Registers that differ only where compiled code writes.
+pub keeps_fixed :
+    {one last : Regs} → IsSupervisorState one → fixed_part last ≡ fixed_part one → Keeps one last
+unfolding fixed_part
+keeps_fixed is_supervisor same = record {
+  is_supervisor = of_fixed (subst IsSupervisorState (sym same) (to_fixed is_supervisor));
+  same_paging = ap Regs-paging same;
+  same_virt = ap (λ (it : Regs). it.virt) same;
+  same_flag = ap (λ (it : Regs). it.systemFlags.ie) same;
+}
+
+pub keeps_raised : {one regs : Regs} (raised : FloatExceptions)
+    → Keeps one regs
+    → Keeps one (with_raised regs raised)
+unfolding fixed_part
+keeps_raised raised kept = keeps_after kept (keeps_fixed kept.is_supervisor refl)
+
+-- The direction flag may change too.
+pub keeps_flags :
+    {one regs : Regs} (flags : Flags) → Keeps one regs → Keeps one (with_flags regs flags)
+unfolding Regs-mode Regs-trapPending Regs-tracking Regs-runsPlainly Regs-cetControl Regs-in8086Mode
+    Regs-inRealMode Regs-inV86Mode Regs-inUserMode Regs-mutesBreakpoints Regs-shadowActive
+    Regs-shadowEnabled
+keeps_flags {regs} flags kept =
+    let is_supervisor = kept.is_supervisor in
+    let still : IsSupervisorState (with_flags regs flags) = assumption in
+    record {
+      is_supervisor = still;
+      same_paging = kept.same_paging;
+      same_virt = kept.same_virt;
+      same_flag = kept.same_flag;
+    }

@@ -5,7 +5,7 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌<◌
 from Rattle.x86_processor.specs.Instruction use
-    Host, IsOrdinary, IsSafe, MayResume, MayRun, Registers, Retries, Step, after_fault, at_first,
+    Chip, process_on, IsOrdinary, IsSafe, MayResume, MayRun, Registers, Retries, Step, after_fault, at_first,
     grants_read, grants_write, is_access, left_by, registers_of, registers_with
 from Rattle.x86_processor.specs.Lemmas.User.Alone use
     Effect, HasRights, action_is_granted, atomic_is_permitted, attempt_continues, fenced,
@@ -66,7 +66,7 @@ permitted_reads (atomic (Access.updates _)) (Action.locks _ _) covered =
 permitted_reads _ _ never = absurd never
 
 pub silent_does_nothing :
-    {machine : Host} {pages : Pages} {may_page : Bool} {saved new_saved : Regs} {request : Req}
+    {machine : Chip} {pages : Pages} {may_page : Bool} {saved new_saved : Regs} {request : Req}
     {answer : Req-Ans request} {action : Action}
     → Effect machine pages may_page saved request answer new_saved action
     → is_access request ≡ false
@@ -77,8 +77,8 @@ silent_does_nothing (updated _ _) never = absurd (false≢true (sym never))
 silent_does_nothing fenced never = absurd (false≢true (sym never))
 silent_does_nothing _ _ = refl
 
-retries_keep_bytes : {machine : Host} {image : Image} {rights : Rights} {cpu last : Cpu Registers}
-    → Retries machine image rights cpu last
+retries_keep_bytes : {machine : Chip} {image : Image} {rights : Rights} {cpu last : Cpu Registers}
+    → Retries (process_on machine) image rights cpu last
     → (address : ℕ) → grants_write rights address ≡ false
     → last.bytes address ≡ cpu.bytes address
 retries_keep_bytes at_first _ _ = refl
@@ -120,12 +120,12 @@ plain_permits : (rights : Rights) (action : Action)
 plain_permits (plain _ _) _ _ reading writing = (reading, writing)
 plain_permits (atomic _) _ never _ _ = absurd never
 
-pub record HasStablePages (machine : Host) (abi : Abi) (host : Executable (x86 machine abi))
+pub record HasStablePages (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) abi))
     (frame_of : ℕ → ℕ) (is_spare mapped stable : ℕ → Bool) : Type 0 where
   pub are_valid : AreValid (pages_of machine abi host frame_of is_spare mapped)
   pub are_mapped : (address : ℕ) → stable address ≡ true → mapped address ≡ true
 
-mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {frame_of : ℕ → ℕ}
+mod _ {machine : Chip} {abi : Abi} {host : Executable (x86 (process_on machine) abi)} {frame_of : ℕ → ℕ}
     {is_spare mapped stable : ℕ → Bool}
     (held : HasStablePages machine abi host frame_of is_spare mapped stable) where
   valid : AreValid (pages_of machine abi host frame_of is_spare mapped)
@@ -163,7 +163,7 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {frame_
     pub starts_executing : (core : Fin (suc machine.config.lastCore)) (r : Regs) {resumes : Bool}
         → IsOrdinary r.user × UserMode machine.config r.system × NothingPending r.hidden
         → MayResume resumes r.user
-        → Retries machine host.image rights
+        → Retries (process_on machine) host.image rights
             (record { registers = start; bytes = bytes })
             (record { registers = registers_with resumes r.user; bytes = replayed log bytes })
         → IsTame rights log bytes
@@ -183,7 +183,7 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {frame_
 
     mod _ {last : Cpu Registers} {current : ℕ → ℕ} {saved : Regs} {may_page has_accessed : Bool}
         {rest : Prog Regs}
-        (retries : Retries machine host.image rights
+        (retries : Retries (process_on machine) host.image rights
           (record { registers = start; bytes = bytes })
           last)
         (inside : InAttempt machine host.image frame_of rights last current saved may_page rest
@@ -220,26 +220,26 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {frame_
 
     pub has_stepped :
         {last : Cpu Registers} {current : ℕ → ℕ} {saved r : Regs} {may_page has_accessed : Bool}
-        → Retries machine host.image rights (record { registers = start; bytes = bytes }) last
+        → Retries (process_on machine) host.image rights (record { registers = start; bytes = bytes }) last
         → InAttempt machine host.image frame_of rights last current saved may_page
             (Prog.ret r)
             has_accessed
         → ((address : ℕ) → grants_write rights address ≡ false → current address ≡ bytes address)
-        → Step machine host.image rights
+        → Step (process_on machine) host.image rights
             (record { registers = start; bytes = bytes })
             (record { registers = registers_of r.user; bytes = current })
     has_stepped {r} retries inside unwritten =
-        subst (Step machine host.image rights _) (leaves_current retries inside unwritten r)
+        subst (Step (process_on machine) host.image rights _) (leaves_current retries inside unwritten r)
           (Step.retires inside.attempt _ r retries inside.gets refl)
 
     pub will_retry : {saved : Regs} {may_page : Bool} {fault : Exception}
         → IsExecuting machine host.image frame_of rights start bytes log saved may_page
             (Prog.exit (Exit.raise fault))
-        → Retries machine host.image rights
+        → Retries (process_on machine) host.image rights
             (record { registers = start; bytes = bytes })
             (record { registers = registers_of saved.user; bytes = replayed log bytes })
     will_retry {saved} under_way =
-        subst (Retries machine host.image rights _)
+        subst (Retries (process_on machine) host.image rights _)
           (leaves_current under_way.retries under_way.inside (λ address. (under_way.tame address).1)
             saved)
           (after_fault under_way.inside.attempt _ under_way.retries under_way.inside.gets refl)

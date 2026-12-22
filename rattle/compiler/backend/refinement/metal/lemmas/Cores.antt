@@ -1,0 +1,218 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction that the tables of `x64_performs` cover, run by the machine: the state stands for
+-- a simple core before it, and over every run it stands after it for the core that the table says.
+-- The machine may still be anywhere inside the instruction, and its stores may still wait.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_fixed, keeps_flags, keeps_raised
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.Shared use cycle_asks, in_place, metal_environment
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_weaken
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
+from RattleLemmas.Processor use Core, State
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.Environment use Environment
+from RattleX86Execution.Proofs.Representation use Represents_is_program
+from RattleX86Execution.Representation use
+    ExecutesRestartably, Meaning, Represents, View, vector_bits
+from RattleX86Execution.User use IsEnabled, IsProgramState, fixed_part
+from RattleX86Instructions.Cycle use IsAt
+from RattleX86Instructions.Proofs.Cycle use Wp-instructionCycle
+from RattleX86Instructions.Vectors use enables_unit
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Byte, ofNat, toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use List, [], some, true, ◌≡◌
+from X86.Insn.ExecUnit use Instr-unit
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+from X86.State.Regs use Gpr-ofNumber, Regs
+from X86.State.Translation use Privilege
+from X86.Std.BitVec use toNat_lt
+from X86.Std.Fin use Fin
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Encoding
+from native.Nat use mod-eq_of_lt
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, sym
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr → Type 0)
+    (permissions : ℕ → Permission)
+    (in_user_space : (address : ℕ)
+      → can_read (permissions address) ≡ true
+      → 64 ≤ address × address < 2 ^ 47 - 64)
+    (is_own : (address : ℕ) → can_read (permissions address) ≡ true → IsOwn address)
+    (is_data : (address : ℕ) → can_write (permissions address) ≡ true → IsData address)
+    (is_code : (address : ℕ) → can_fetch (permissions address) ≡ true → IsCode address)
+    (view : View) where
+  abbrev pub ProgramState : Regs → Type 0
+  ProgramState one = IsProgramState (Privilege.supervisor one.systemFlags.ac) one
+
+  abbrev pub environment_at : (one : Regs) → ProgramState one → Environment
+  environment_at one is_program =
+      metal_environment cfg.profile one IsCode IsOwn IsData (cfg.cpu boot) is_program permissions
+        in_user_space is_own is_data is_code
+
+  -- Between two instructions, the registers and what the processor sees stand for the core at `pc`.
+  pub record Stands (core : Core view.isa) (pc : ℕ) (regs : Regs) (seen : Contents) : Type 0 where
+    pub is_supervisor : IsSupervisorState regs
+    pub is_program : ProgramState regs
+    pub represents : Represents view (environment_at regs is_program) core pc regs seen
+
+  -- The registers that an instruction left are those that the next one begins with.
+  stands_on :
+      {one : Regs} (is_program : ProgramState one) {core : Core view.isa} {pc : ℕ} {last : Regs}
+      {final : Contents}
+      → IsSupervisorState one
+      → Represents view (environment_at one is_program) core pc last final
+      → Keeps one last × Stands core pc last final
+  unfolding fixed_part
+  stands_on {one} is_program {last} is_supervisor represents =
+      let keeps = keeps_fixed is_supervisor represents.same_fixed in
+      let same_ac : last.systemFlags.ac ≡ one.systemFlags.ac =
+        ap (λ (it : Regs). it.systemFlags.ac) represents.same_fixed in
+      let same_width : last.xcr0 ≡ one.xcr0 = ap (λ (it : Regs). it.xcr0) represents.same_fixed in
+      (keeps,
+        record {
+          is_supervisor = keeps.is_supervisor;
+          is_program =
+              subst (λ ac. IsProgramState (Privilege.supervisor ac) last) (sym same_ac)
+                (Represents_is_program represents);
+          represents = record {
+            same_fixed = refl;
+            rip = represents.rip;
+            flags = represents.flags;
+            gpr = represents.gpr;
+            vec = rw same_width represents.vec;
+            vec_fits = represents.vec_fits;
+            mask = represents.mask;
+            mem = record { out = represents.mem.out };
+            perm = represents.perm;
+          };
+        })
+
+  -- Any state of a program stands for the core that is read off it.
+  abbrev pub core_of : (flags : view.isa.Flags) → Regs → Contents → Core view.isa
+  core_of flags regs seen = record {
+    gpr = λ number. toNat (Table.get regs.gpr (Gpr-ofNumber number));
+    vec = λ number. toNat (Table.get regs.vec (ofNat 5 number)) % 2 ^ 128;
+    high = λ number. toNat (Table.get regs.vec (ofNat 5 number)) / 2 ^ 128;
+    mask = λ number. toNat (Table.get regs.mask (record { number = ofNat 3 number }));
+    flags = flags;
+    mem = λ address. toNat (Table.get seen address);
+    perm = permissions;
+  }
+
+  pub stands_for_itself : {regs : Regs} {seen : Contents} {flags : view.isa.Flags}
+      → IsSupervisorState regs
+      → ProgramState regs
+      → view.Known regs.flags flags
+      → Stands (core_of flags regs seen) (toNat regs.rip) regs seen
+  stands_for_itself {regs} {seen} is_supervisor is_program is_known = record {
+    is_supervisor = is_supervisor;
+    is_program = is_program;
+    represents = record {
+      same_fixed = refl;
+      rip = refl;
+      flags = is_known;
+      gpr = λ _ _. refl;
+      vec = λ number _.
+          let all = toNat (Table.get regs.vec (ofNat 5 number)) in
+          let same : all ≡ all % 2 ^ 128 + 2 ^ 128 * (all / 2 ^ 128) = omega in
+          ap (λ it. it % 2 ^ vector_bits (environment_at regs is_program)) same;
+      vec_fits = λ _ _. omega;
+      mask = λ number _. sym (mod-eq_of_lt (toNat_lt _));
+      mem = record {
+        out = λ address _.
+            ap (λ it. toNat (Table.get seen it))
+              (in_place cfg.profile regs IsCode IsOwn IsData address);
+      };
+      perm = refl;
+    };
+  }
+
+  -- The program's memory has this code from `pc` on, and may run it.
+  abbrev pub HasCode : Core view.isa → (pc : ℕ) → List Byte → Type 0
+  HasCode core pc bytes =
+      (index : ℕ) (byte : Byte)
+      → List.get? bytes index ≡ some byte
+      → (can_fetch (permissions (pc + index)) ≡ true) × (toNat byte ≡ core.mem (pc + index))
+
+  mod _ {encoding : Encoding} {meaning : Meaning view.isa} {instruction : Instr}
+      (executes : ExecutesRestartably view encoding meaning instruction)
+      (has_unit : enables_unit encoding (Instr-unit instruction) ≡ true) {core : Core view.isa}
+      {pc : ℕ} {regs : Regs} {seen : Contents} (stands : Stands core pc regs seen)
+      (is_enabled : IsEnabled regs encoding) (bytes : List Byte)
+      (decodes : Decodes (cfg.cpu boot) bytes instruction) (has_code : HasCode core pc bytes)
+      {after : State view.isa} (ran : meaning (pc + List.length bytes) core ≡ some after)
+      (is_low : after.pc < 2 ^ 47) where
+    abbrev here : Environment
+    here = environment_at regs stands.is_program
+
+    is_at : IsAt here regs seen instruction (pc + List.length bytes)
+    is_at = record {
+      bytes = bytes;
+      decodes = decodes;
+      ends = ap (λ at. at + List.length bytes) (sym stands.represents.rip);
+      mem = core.mem;
+      has_bytes = stands.represents.mem;
+      is_code = subst (λ at. HasCode core at bytes) (sym stands.represents.rip) has_code;
+    }
+
+    pub core_asks :
+        Asks cfg.profile regs IsCode IsOwn IsData
+          (λ last final. Keeps regs last × Stands after.core after.pc last final)
+          seen []
+          (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+    core_asks =
+        asks_weaken
+          (λ last final represents. stands_on stands.is_program stands.is_supervisor represents)
+          (cycle_asks cfg.profile regs IsCode IsOwn IsData (cfg.cpu boot) stands.is_program
+            permissions in_user_space is_own is_data is_code stands.is_supervisor
+            (Wp-instructionCycle {env = here} executes has_unit is_enabled stands.represents
+              (record {
+                out = λ _ _. record {
+                  can_page = record { out = λ out. out };
+                  can_raise = λ raised regs kept. keeps_raised (raised regs) kept;
+                };
+              })
+              (record { out = λ flags _ _ regs kept. keeps_flags flags kept }) is_at ran is_low))
+
+  -- ## In a row
+
+  mod _ (contents : Contents) (IsEntry : PAddr → Type 0)
+      (code_is_own : (place : PAddr) → IsCode place → IsOwn place)
+      (data_is_own : (place : PAddr) → IsData place → IsOwn place)
+      (not_data : (place : PAddr) → IsCode place → IsData place → ⊥)
+      (apart : (place : PAddr)
+        → IsOwn place
+        → (start : PAddr) → IsEntry start
+        → (place < start) ⊎ (start + 8 ≤ place))
+      (aligned : (start : PAddr) → IsEntry start → start % 8 ≡ 0) where
+    abbrev RowTo : (Regs → Contents → Type 0) → Regs → Contents → Type 1
+    RowTo Goal regs seen =
+        Row cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own not_data apart
+          aligned Goal regs seen []
+
+    -- The row goes on from any registers and contents that stand for the core after it.
+    pub then_core :
+        {Goal : Regs → Contents → Type 0} {encoding : Encoding} {meaning : Meaning view.isa}
+        {instruction : Instr} (executes : ExecutesRestartably view encoding meaning instruction)
+        → enables_unit encoding (Instr-unit instruction) ≡ true
+        → {core : Core view.isa} {pc : ℕ} {regs : Regs} {seen : Contents} → Stands core pc regs seen
+        → IsEnabled regs encoding
+        → (bytes : List Byte) → Decodes (cfg.cpu boot) bytes instruction
+        → HasCode core pc bytes
+        → {after : State view.isa} → meaning (pc + List.length bytes) core ≡ some after
+        → after.pc < 2 ^ 47
+        → ((last : Regs) (final : Contents)
+            → Stands after.core after.pc last final
+            → RowTo Goal last final)
+        → RowTo Goal regs seen
+    then_core executes has_unit stands is_enabled bytes decodes has_code {after} ran is_low rest =
+        Row.then _ (core_asks executes has_unit stands is_enabled bytes decodes has_code ran is_low)
+          (λ _ _ ended. ended.0) λ last final ended. rest last final ended.1

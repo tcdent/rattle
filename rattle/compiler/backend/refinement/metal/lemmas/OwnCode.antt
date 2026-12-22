@@ -5,13 +5,14 @@
 
 from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
 from Rattle.metal_image.specs.Lemmas.Buffered use
-    AreFor, lands, nothing_waits, stores, view_elsewhere
+    AreFor, fence_joins, lands, nothing_waits, stores, swaps, view_elsewhere
 from Rattle.metal_image.specs.Lemmas.Lists use first_or_later, mem_of_mapped
 from Rattle.metal_image.specs.Lemmas.Marks use is_listed, outside_entry
 from Rattle.metal_image.specs.Lemmas.Settled use IsHarmless, IsWalkRead, Shows
 from Rattle.metal_image.specs.Loaded use AgreesOnOwn
 from X86.Base.Address use
-    Bytes, Bytes-loc, Contents, Contents-holds, Loc, Loc-change, PAddr, newBytes, overlap
+    ByteUpdate, Bytes, Bytes-loc, Contents, Contents-holds, Loc, Loc-change, PAddr, newBytes,
+    overlap
 from X86.Base.Bits use Byte
 use X86.Base.Table
 from X86.Config.Profile use Profile
@@ -20,12 +21,12 @@ from X86.Init use
     if◌then◌else◌, ◌%◌, ◌-◌, ◌==◌, ◌∷◌
 use X86.Machine.Memory
 from X86.Machine.Memory use
-    Agent, BufferEntry-bytes, Fence, MemEvent, Memory, Prefetched, Prefetched-bytes,
-    Prefetched-miss, Prefetched-note, StoreKind, eqAgent
+    Agent, BufferEntry-bytes, BufferedFence, Fence, MemEvent, Memory, Prefetched, Prefetched-bytes,
+    Prefetched-miss, Prefetched-note, RmwKind, StoreKind, eqAgent
 from X86.Machine.PageEntry use PageEntry
 from X86.Proofs.Basics use
     and_left, and_right, any_mem, beq_self, eq_of_beq, get_set_other, get_set_same, map_congr_left,
-    mem_of_take, mem_split
+    mem_of_filter, mem_of_take, mem_split
 from X86.Proofs.Bytes use
     Current, Kept, Unqueued, codeView_free, fetch_fresh, fetch_kept, land_buffer, land_contents,
     land_prefetched
@@ -280,6 +281,13 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
           let (_, _, same) : Kept memory agent _ = fetch_kept memory agent served in
           (ap (λ it. it.contents) same, ap (λ it. it.buffer) same)
 
+      drops_copies : (kept : List Prefetched)
+          → ((copy : Prefetched) → copy ∈ kept → copy ∈ Table.get memory.prefetched agent)
+          → KeepsCode (Memory.setPrefetched memory agent kept)
+      unfolding Memory.setPrefetched
+      drops_copies kept among =
+          (with_own_copies kept λ copy listed. has_code.copies copy (among copy listed), refl, refl)
+
       -- An event that changes nothing leaves the image's code right.
       pub harmless_keeps_code : {profile : Profile} (event : MemEvent) {after : Memory π}
           → Memory.Serve profile memory agent event after
@@ -288,6 +296,11 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
       harmless_keeps_code (MemEvent.walkRead _ _) served _ = nothing_new (only_read served tt)
       harmless_keeps_code (MemEvent.load _) served _ = nothing_new (only_loaded served).0
       harmless_keeps_code (MemEvent.fence Fence.drain) served _ = nothing_new (only_waited served)
+      harmless_keeps_code (MemEvent.fence Fence.lfence) (Memory.Serve.lfence _) _ = nothing_new refl
+      harmless_keeps_code (MemEvent.fence Fence.discardPrefetch) Memory.Serve.discardPrefetch _ =
+          drops_copies [] λ _ listed. elim listed [ ]
+      harmless_keeps_code (MemEvent.fence Fence.discardRewritten) Memory.Serve.discardRewritten _ =
+          drops_copies _ λ copy listed. mem_of_filter _ (Table.get memory.prefetched agent) listed
       harmless_keeps_code (MemEvent.prefetch _) served _ = copies_more served
       harmless_keeps_code (MemEvent.fetch _ _) served _ =
           (fetch_keeps_own served, (fetch_same served).0, (fetch_same served).1)
@@ -382,6 +395,52 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
               has_code.copies was among byte (kept byte inside) is_own;
         }
 
+    -- So does a fence that waits its turn.
+    pub fence_keeps_code :
+        {profile : Profile} {memory : Memory π} {agent : Agent π} {which : BufferedFence}
+        {after : Memory π}
+        → HasOwnCode memory agent
+        → Memory.Serve profile memory agent (MemEvent.fence (Fence.buffered which)) after
+        → HasOwnCode after agent
+    unfolding Memory.enqueue Memory.setBuffer
+    fence_keeps_code {profile} {memory} {agent} has_code (Memory.Serve.buffered which) =
+        let served : Memory.Serve profile memory agent (MemEvent.fence (Fence.buffered which)) _ =
+          Memory.Serve.buffered which in
+        record {
+          buffered = (fence_joins {before = memory} has_code.buffered served).still_for;
+          copies = has_code.copies;
+        }
+
+    -- So does a locked exchange, which waits for the stores before it.
+    pub swap_keeps_code :
+        {profile : Profile} {memory : Memory π} {agent : Agent π} {changes : List ByteUpdate}
+        {after : Memory π}
+        → ((place : PAddr) → IsOwn place → IsData place → ⊥)
+        → HasOwnCode memory agent
+        → ((place : PAddr) → place ∈ Bytes-loc (newBytes changes) → IsData place)
+        → Memory.Serve profile memory agent (MemEvent.rmw RmwKind.lock changes) after
+        → HasOwnCode after agent
+    unfolding Memory.noteWrites Memory.setPrefetched
+    swap_keeps_code {profile} {memory} {agent} not_data has_code to_data
+          (Memory.Serve.rmw who changes ready current) =
+        let served : Memory.Serve profile memory agent (MemEvent.rmw RmwKind.lock changes) _ =
+          Memory.Serve.rmw who changes ready current in
+        let swapped = swaps {before = memory} has_code.buffered to_data served in
+        let bytes = newBytes changes in
+        record {
+          buffered = swapped.still_for;
+          copies = λ copy listed byte inside is_own.
+              let (noted, among, kept) =
+                noted_bytes _ _ _ copy
+                  (subst (λ all. copy ∈ all) (get_set_same _ agent _) listed) in
+              let (was, was_among, same) =
+                missed_bytes _ _ noted
+                  (subst (λ all. noted ∈ all) (land_prefetched memory _ bytes agent) among) in
+              has_code.copies was was_among byte (subst (λ all. byte ∈ all) same (kept byte inside))
+                is_own
+              ∙ sym (swapped.elsewhere byte.0 (not_data byte.0 is_own));
+        }
+
     -- And when the store reaches memory.
     pub landing_keeps_code :
         {profile : Profile} {memory : Memory π} {agent : Agent π} {after : Memory π}
@@ -474,8 +533,8 @@ prefetch_apart {memory} {actor} {agent} apart (Memory.Serve.prefetch _) =
 
 -- An event of one agent that changes nothing leaves another's copies as they were.
 copies_apart :
-    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {profile : Profile} {memory after : Memory π}
-    {actor agent : Agent π} (event : MemEvent)
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {profile : Profile} {memory : Memory π}
+    {actor agent : Agent π} {after : Memory π} (event : MemEvent)
     → Table.get memory.buffer actor ≡ []
     → (agent == actor) ≡ false
     → Memory.Serve profile memory actor event after
@@ -486,6 +545,13 @@ copies_apart (MemEvent.walkRead _ _) _ _ (Memory.Serve.walkRead _ _) _ = refl
 copies_apart (MemEvent.walkRead _ _) _ _ (Memory.Serve.walkReadPastBuffer _ _ _) _ = refl
 copies_apart (MemEvent.load _) _ _ (Memory.Serve.load _ _ _) _ = refl
 copies_apart (MemEvent.fence Fence.drain) _ _ (Memory.Serve.drain _) _ = refl
+copies_apart (MemEvent.fence Fence.lfence) _ _ (Memory.Serve.lfence _) _ = refl
+copies_apart {memory} {actor} {agent} (MemEvent.fence Fence.discardPrefetch) _ apart
+      Memory.Serve.discardPrefetch _ =
+    get_set_other memory.prefetched actor agent _ apart
+copies_apart {memory} {actor} {agent} (MemEvent.fence Fence.discardRewritten) _ apart
+      Memory.Serve.discardRewritten _ =
+    get_set_other memory.prefetched actor agent _ apart
 copies_apart (MemEvent.prefetch _) _ apart served _ = prefetch_apart apart served
 copies_apart {memory} {actor} {agent} (MemEvent.fetch _ _) _ apart served _ =
     let (kept, _, same) : Kept memory actor _ = fetch_kept memory actor served in

@@ -1,0 +1,100 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the program may do with each address of a loaded image: run its code, and read and write
+-- the rest of its own memory and its stack. It may write no code.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Loaded use Image, IsCode, IsOwn, Launch
+from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
+from RattleLists.Cases use by_test
+from X86.Base.Bits use toNat
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use inl
+from std.Path use refl, ◌≡◌
+
+mod _ (image : Image) (launch : Launch) where
+  -- The shared rules keep 64 bytes from either end of the lower half of the addresses.
+  abbrev pub is_inside : ℕ → Bool
+  is_inside address = leb 64 address && ltb address (2 ^ 47 - 64)
+
+  abbrev pub is_code_at : ℕ → Bool
+  is_code_at address = leb launch.base address && ltb address (launch.base + image.code_end)
+
+  abbrev pub is_own_at : ℕ → Bool
+  is_own_at address =
+      (leb launch.base address && ltb address (launch.base + image.memory_size))
+      || (leb (toNat launch.stack_top - image.stack_size) address
+          && ltb address (toNat launch.stack_top))
+
+  abbrev pub permission_at : ℕ → Permission
+  permission_at address =
+      cond (is_inside address)
+        (cond (is_code_at address) Permission.executable
+          (cond (is_own_at address) Permission.writable Permission.unmapped))
+        Permission.unmapped
+
+  pub stays_inside :
+      (address : ℕ) → can_read (permission_at address) ≡ true → 64 ≤ address × address < 2 ^ 47 - 64
+  stays_inside address mapped =
+      by_test (is_inside address) (λ inside. grind_qf only inside)
+        λ outside. absurd (cc (rw outside at mapped))
+
+  pub only_code :
+      (address : ℕ) → can_fetch (permission_at address) ≡ true → IsCode image launch address
+  only_code address may_run =
+      by_test (is_code_at address) (λ is_code. grind_qf only is_code)
+        λ not_code. absurd (runs_no_other _ _ (rw not_code at may_run))
+    where
+      runs_no_other : (inside own : Bool)
+          → can_fetch
+              (cond inside (cond own Permission.writable Permission.unmapped) Permission.unmapped)
+            ≡ true
+          → ⊥
+      runs_no_other true true never = cc never
+      runs_no_other true false never = cc never
+      runs_no_other false _ never = cc never
+
+  owns : (address : ℕ) → is_own_at address ≡ true → IsOwn image launch address
+  owns address is_own = grind
+
+  mod _ (code_fits : image.code_end ≤ image.memory_size) where
+    pub only_own :
+        (address : ℕ) → can_read (permission_at address) ≡ true → IsOwn image launch address
+    only_own address mapped =
+        by_test (is_code_at address)
+          (λ is_code.
+            let (from, until) : IsCode image launch address = grind_qf only is_code in
+            inl (from, omega (until, code_fits)))
+          λ not_code.
+            by_test (is_own_at address) (owns address)
+              λ not_own. absurd (nothing _ (rw (not_code, not_own) at mapped))
+      where
+        nothing : (inside : Bool)
+            → can_read (cond inside Permission.unmapped Permission.unmapped) ≡ true
+            → ⊥
+        nothing true never = cc never
+        nothing false never = cc never
+
+    pub only_data : (address : ℕ)
+        → can_write (permission_at address) ≡ true
+        → IsOwn image launch address × (IsCode image launch address → ⊥)
+    only_data address may_write =
+        by_test (is_code_at address)
+          (λ is_code. absurd (writes_no_code _ (rw is_code at may_write)))
+          λ not_code. (only_own address (reads_too _ may_write),
+            λ is_code. grind_qf (not_code, is_code.0, is_code.1))
+      where
+        writes_no_code : (inside : Bool)
+            → can_write (cond inside Permission.executable Permission.unmapped) ≡ true
+            → ⊥
+        writes_no_code true never = cc never
+        writes_no_code false never = cc never
+
+        reads_too :
+            (permission : Permission) → can_write permission ≡ true → can_read permission ≡ true
+        reads_too Permission.writable _ = refl
+        reads_too Permission.unmapped never = absurd (cc never)
+        reads_too Permission.shared never = absurd (cc never)
+        reads_too Permission.readable never = absurd (cc never)
+        reads_too Permission.executable never = absurd (cc never)

@@ -5,12 +5,12 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.o3_witness.specs.Lemmas.Machine use
-    CanAttempt, beside_gate, contents_of, is_identity, on_host, plain_machine,
+    CanAttempt, beside_gate, contents_of, is_identity, on_host, plain_chip, plain_machine,
     translates_beside_gate, under_way, unpaged
 from Rattle.x86_processor.specs.Instruction use
-    Attempt, GetsTo, Host, IsAccess, IsAllowed, IsGranted, IsSafe, MayRun, Progress, Registers,
-    Translates, at_first, begins, chooses, continues, fetches, flushes, grants, is_code, location,
-    picks, saves, translates
+    Attempt, Chip, GetsTo, Host, IsAccess, IsAllowed, IsGranted, IsSafe, MayRun, Progress,
+    Registers, Translates, at_first, begins, chooses, continues, fetches, flushes, grants, is_code,
+    location, picks, process_on, saves, translates
 from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads, updates, writes
 from RattleLanguage.Bytes use Range, in_range, range
 from RattleLists.Cases use by_test
@@ -75,12 +75,12 @@ is_passed (Prog.ask (Req.persist _) _) = true
 is_passed (Prog.ask (Req.changeTlb _) _) = true
 is_passed _ = false
 
-mod _ (host : Host) {image : Image} {rights : Rights} {cpu : Cpu Registers}
-    (can : CanAttempt image rights cpu) (may_run : MayRun host image rights cpu)
+mod _ (chip : Chip) {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (can : CanAttempt image rights cpu) (may_run : MayRun (process_on chip) image rights cpu)
     (is_missing : ℕ → Bool)
     (is_no_code : (address : ℕ) → is_missing address ≡ true → is_code image address ≡ false) where
-  abbrev attempt : Attempt host image rights cpu
-  attempt = unpaged host can
+  abbrev attempt : Attempt (process_on chip) image rights cpu
+  attempt = unpaged chip can
 
   is_safe : (now : Progress) → GetsTo attempt now → IsSafe attempt now
   unfolding MayRun
@@ -146,21 +146,22 @@ mod _ (host : Host) {image : Image} {rights : Rights} {cpu : Cpu Registers}
 
     -- Only the code's bytes matter on the way there.
     first_is_safe :
-        let rest = first_access is_missing (contents_of other) (cycle host cpu.registers) in
+        let rest =
+          first_access is_missing (contents_of other) (cycle (process_on chip) cpu.registers) in
         (is_passed rest ≡ false)
         × (saved : Regs) × IsSafe attempt (under_way rest saved (contents_of cpu.bytes) false)
     first_is_safe =
         let (is_stopped, saved, gets) = stops _ _ begins in (is_stopped, saved, is_safe _ gets)
 
-mod _ (host : Host) {image : Image} {access : Access} {cpu : Cpu Registers}
+mod _ (chip : Chip) {image : Image} {access : Access} {cpu : Cpu Registers}
     (can : CanAttempt image (atomic access) cpu) where
   abbrev pub Makes : Prog Regs → Type 0
-  Makes (Prog.ask request _) = IsAccess (unpaged host can) access request
+  Makes (Prog.ask request _) = IsAccess (unpaged chip can) access request
   Makes _ = ⊥
 
   makes : (rest : Prog Regs) (saved : Regs)
       → is_passed rest ≡ false
-      → IsSafe (unpaged host can) (under_way rest saved (contents_of cpu.bytes) false)
+      → IsSafe (unpaged chip can) (under_way rest saved (contents_of cpu.bytes) false)
       → Makes rest
   makes (Prog.ret _) _ _ safe = cc only (safe.2 access refl)
   makes (Prog.exit (Exit.raise (Exception.pageFault _ _ _))) _ _ safe = cc only safe.1.1
@@ -180,11 +181,11 @@ mod _ (host : Host) {image : Image} {access : Access} {cpu : Cpu Registers}
   pub atomic_comes_first : (is_missing : ℕ → Bool) (other : ℕ → ℕ)
       → ((address : ℕ) → is_missing address ≡ true → is_code image address ≡ false)
       → ((address n : ℕ) → image.bytes address ≡ some n → other address ≡ n)
-      → MayRun host image (atomic access) cpu
-      → Makes (first_access is_missing (contents_of other) (cycle host cpu.registers))
+      → MayRun (process_on chip) image (atomic access) cpu
+      → Makes (first_access is_missing (contents_of other) (cycle (process_on chip) cpu.registers))
   atomic_comes_first is_missing other is_no_code has_code may_run =
       let (is_stopped, saved, safe) =
-        first_is_safe host can may_run is_missing is_no_code other has_code in
+        first_is_safe chip can may_run is_missing is_no_code other has_code in
       makes _ saved is_stopped safe
 
 abbrev pub word_of : Access → Range
@@ -196,14 +197,14 @@ abbrev pub kind_of : Access → AccessKind
 kind_of (reads _) = AccessKind.read
 kind_of _ = AccessKind.write
 
-mod _ (host : Host) {image : Image} {readable writable : ℕ → Bool} {other : Cpu Registers}
+mod _ (chip : Chip) {image : Image} {readable writable : ℕ → Bool} {other : Cpu Registers}
     (can_plainly : CanAttempt image (plain readable writable) other) where
   start_is_granted : (kind : AccessKind) (start size : ℕ)
       → 0 < size
       → IsGranted
-          (unpaged host can_plainly)
+          (unpaged chip can_plainly)
           kind
-          (location (unpaged host can_plainly) (record { start = start; size = size }))
+          (location (unpaged chip can_plainly) (record { start = start; size = size }))
       → grants image (plain readable writable) kind start ≡ true
   start_is_granted _ _ zero never _ = absurd (omega only never)
   start_is_granted kind start (suc _) _ granted =
@@ -215,22 +216,22 @@ mod _ (host : Host) {image : Image} {readable writable : ℕ → Bool} {other : 
       {access : Access} {cpu : Cpu Registers} (can : CanAttempt image (atomic access) cpu)
       (rest : Prog Regs)
       → 0 < (word_of access).size
-      → Makes host can rest
-      → IsAllowed (unpaged host can_plainly) rest
+      → Makes chip can rest
+      → IsAllowed (unpaged chip can_plainly) rest
       → grants image (plain readable writable) (kind_of access) (word_of access).start ≡ true
   access_is_granted {access = reads word} _ (Prog.ask (Req.load _) _) has_bytes same allowed =
       start_is_granted AccessKind.read word.start word.size has_bytes
-        (subst (IsGranted (unpaged host can_plainly) AccessKind.read) same allowed)
+        (subst (IsGranted (unpaged chip can_plainly) AccessKind.read) same allowed)
   access_is_granted {access = writes word} _ (Prog.ask (Req.store kind bytes) next) has_bytes same
         allowed =
       start_is_granted AccessKind.write word.start word.size has_bytes (
-        subst (IsGranted (unpaged host can_plainly) AccessKind.write) same.1 (
-          subst (λ it. IsAllowed (unpaged host can_plainly) (Prog.ask (Req.store it bytes) next))
+        subst (IsGranted (unpaged chip can_plainly) AccessKind.write) same.1 (
+          subst (λ it. IsAllowed (unpaged chip can_plainly) (Prog.ask (Req.store it bytes) next))
             same.0 allowed))
   access_is_granted {access = updates word} _ (Prog.ask (Req.rmw RmwKind.lock _ _) _) has_bytes same
         allowed =
       start_is_granted AccessKind.write word.start word.size has_bytes
-        (subst (IsGranted (unpaged host can_plainly) AccessKind.write) same allowed)
+        (subst (IsGranted (unpaged chip can_plainly) AccessKind.write) same allowed)
   access_is_granted {access = updates _} _ (Prog.ask (Req.rmw RmwKind.implicit _ _) _) _ _ never =
       absurd never
   access_is_granted _ _ _ never _ = absurd never
@@ -241,23 +242,23 @@ mod _ (host : Host) {image : Image} {readable writable : ℕ → Bool} {other : 
       → other.registers ≡ cpu.registers
       → 0 < (word_of access).size
       → grants image (plain readable writable) (kind_of access) (word_of access).start ≡ false
-      → MayRun host image (plain readable writable) other
-      → ¬ MayRun host image (atomic access) cpu
+      → MayRun (process_on chip) image (plain readable writable) other
+      → ¬ MayRun (process_on chip) image (atomic access) cpu
   plain_is_not_atomic {cpu} can same_registers has_bytes is_refused may_run atomically =
       let has_code = λ (address n : ℕ) (found : image.bytes address ≡ some n).
         (can.has_image address n found).0 in
       let (_, _, safe) =
-        first_is_safe host can_plainly may_run (λ _. false) (λ _ never. absurd (cc only never))
+        first_is_safe chip can_plainly may_run (λ _. false) (λ _ never. absurd (cc only never))
           cpu.bytes has_code in
       let made =
-        atomic_comes_first host can (λ _. false) cpu.bytes (λ _ never. absurd (cc only never))
+        atomic_comes_first chip can (λ _. false) cpu.bytes (λ _ never. absurd (cc only never))
           has_code atomically in
       cc only (is_refused,
         access_is_granted can _ has_bytes
           (subst⁻¹
-            (λ registers.
-              Makes host can
-                (first_access (λ _. false) (contents_of cpu.bytes) (cycle host registers)))
+            (λ registers. Makes chip can (
+              first_access (λ _. false) (contents_of cpu.bytes)
+                (cycle (process_on chip) registers)))
             same_registers made)
           safe.1)
 
@@ -283,8 +284,8 @@ loads_word_or_updates _ = false
 
 -- Names for an `unfolding` line: what it takes to run `plain_machine`.
 unfoldable pub running : Unit {0}
-unfolding Unfold.all first_access plain_machine plainVendor plainModel plainLeaves plainCpu
-    plainHost UserConfig-systemRegs
+unfolding Unfold.all first_access plain_chip plainVendor plainModel plainLeaves plainCpu plainHost
+    UserConfig-systemRegs
 running = tt
 
 abbrev pub IsQuietAt : (base : ℕ) (code : Lists.List ℕ) (offset : ℕ) → Type 0
@@ -319,7 +320,7 @@ is_seen :
     {image : Image} {cpu : Cpu Registers} (access : Access)
     (can : CanAttempt image (atomic access) cpu) (rest : Prog Regs)
     → IsWordOrUpdate access
-    → Makes plain_machine can rest
+    → Makes plain_chip can rest
     → loads_word_or_updates rest ≡ true
 is_seen (reads word) _ (Prog.ask (Req.load _) _) is_word same =
     rw (same, length-map, length-range', is_word)
@@ -339,7 +340,7 @@ pub quiet_is_not_atomic :
 quiet_is_not_atomic {image} {access} {cpu} base code offset can ends is_at is_wide quiet may_run =
     let is_missing = λ (address : ℕ). eqb address (base + length code) in
     let made =
-      atomic_comes_first plain_machine can is_missing (with_code base code cpu.bytes)
+      atomic_comes_first plain_chip can is_missing (with_code base code cpu.bytes)
         (λ address missing.
           let same : address ≡ base + length code = grind_qf only missing in
           rw (same, ends.nothing_follows))
