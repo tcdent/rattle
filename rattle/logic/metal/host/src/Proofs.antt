@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Metal has what crates ask of a host.
+-- Metal has what crates ask of a host, for each of its two kinds of image.
 
 mod Proofs {𝓁} where
 from Prim.Native.Nat use ℕ
 from Prim.Native.String use String
-from RattleDenotation.Platform use Exchange, Footprint
+from RattleDenotation.Platform use Exchange, Footprint, SystemCall
 from RattleDescriptions.Io.Started use nothing_given
 from RattleDescriptions.Linking.HostFacts {𝓁} use
     Has64BitPointers, HasReturningCall, HasSystemCall, HasTarget, Supports, SupportsAtomicPointers,
@@ -15,12 +15,13 @@ from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.Target use Target
 from RattleMetal.Calls use
-    halt, halt_operands, is_below, its_text, metal_calls, no_operands, port_in8, port_out8,
-    read_operands, read_tsc, report, shows_some, write_operands
+    halt, halt_operands, is_below, its_text, launching_calls, metal_calls, no_operands, port_in16,
+    port_in32, port_in8, port_out16, port_out32, port_out8, read_operands, read_tsc, report,
+    shows_some, stop_others, wide_read_operands, wide_write_operands, write_operands
 from RattleMetal.Target use x86_64_metal
-from RattleMetalHost.Host {𝓁} use metal_host
+from RattleMetalHost.Host {𝓁} use host_with, launching_host, metal_host
 from RattleMetalInputs.Launch use no_launch
-from RattleMetalSignatures.Signatures use named, on_a_port
+from RattleMetalSignatures.Signatures use fits_the_port, named, on_a_port, on_an_aligned_port
 from RattleOwnership.Values use IsValidTarget
 from RattleSpecs.Proofs.SepAssertion {𝓁} use second
 from RattleSpecs.Proofs.SepScript {𝓁} use entailed
@@ -32,8 +33,8 @@ from RattleSpecs.ThisTarget use targeting
 from RattleStatements.Linking.Launching {𝓁} use KnownLoader, no_loader
 from RattleStatements.Linking.Programs {𝓁} use HostFact, KnownHost, nothing_foreign
 from std.Bool use Bool, false, true
-from std.List use List, [], map, ◌∷◌
-from std.Option use Option, some
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 -- ---- Each row has the footprint that its signature gives
@@ -51,6 +52,26 @@ writes_a_port : (target : Target) (arguments : List Argument)
     → write_operands (operands_of target arguments) ≡ some (footprint_of arguments)
 writes_a_port _ [ with_u32 port, with_u8 value ] _ defined = rw defined refl
 writes_a_port _ _ fits _ = absurd (cc only fits)
+
+reads_wide : (size : ℕ) (target : Target) (arguments : List Argument)
+    → map parameter_of arguments ≡ [ takes_u32 ]
+    → is_defined
+        (returns_number [ takes_u32 ] (on_an_aligned_port size) none)
+        (footprint_of arguments)
+      ≡ true
+    → wide_read_operands size (operands_of target arguments) ≡ some (footprint_of arguments)
+reads_wide _ _ [ with_u32 port ] _ defined = rw defined refl
+reads_wide _ _ _ fits _ = absurd (cc only fits)
+
+writes_wide : (size limit : ℕ) (target : Target) (arguments : List Argument)
+    → map parameter_of arguments ≡ [ takes_u32, takes_u32 ]
+    → is_defined
+        (returns_number [ takes_u32, takes_u32 ] (fits_the_port size limit) none)
+        (footprint_of arguments)
+      ≡ true
+    → wide_write_operands size limit (operands_of target arguments) ≡ some (footprint_of arguments)
+writes_wide _ _ _ [ with_u32 port, with_u32 value ] _ defined = rw defined refl
+writes_wide _ _ _ _ fits _ = absurd (cc only fits)
 
 has_no_operands : (target : Target) (arguments : List Argument)
     → map parameter_of arguments ≡ []
@@ -78,11 +99,23 @@ answers_a_byte : (call : Exchange) (result : ℤ)
 answers_a_byte _ (pos _) it = (grind only it, tt)
 answers_a_byte _ (negsuc _) never = let clash : false ≡ true = never in absurd (cc only clash)
 
+answers_below : (limit : ℕ) (call : Exchange) (result : ℤ)
+    → is_below limit result ≡ true
+    → IsAnswer (returns_number [ takes_u32 ] (λ _. true) (some limit)) call result
+answers_below _ _ (pos _) it = (grind only it, tt)
+answers_below _ _ (negsuc _) never = let clash : false ≡ true = never in absurd (cc only clash)
+
 answers_zero : (call : Exchange) (result : ℤ)
     → is_below 1 result ≡ true
     → IsAnswer (named "port_out8") call result
 answers_zero _ (pos _) it = (grind only it, tt)
 answers_zero _ (negsuc _) never = let clash : false ≡ true = never in absurd (cc only clash)
+
+answers_yes_or_no : (call : Exchange) (result : ℤ)
+    → is_below 2 result ≡ true
+    → IsAnswer (named "stop_others") call result
+answers_yes_or_no _ (pos _) it = (grind only it, tt)
+answers_yes_or_no _ (negsuc _) never = let clash : false ≡ true = never in absurd (cc only clash)
 
 counts_its_text : (call : Exchange) (result : ℤ)
     → shows_some (record call { result = result }) ≡ true
@@ -92,82 +125,164 @@ counts_its_text _ (negsuc _) never = let clash : false ≡ true = never in absur
 
 -- ---- The facts
 
-pub reads_ports :
-    (target : Target) → HasCallAs false target metal_calls "port_in8" (named "port_in8")
-reads_ports target = record {
-  row = port_in8;
-  listed = refl;
-  kind = refl;
-  loads = λ _ _. (refl, refl);
-  has_footprint = λ arguments fits _ defined _ _. reads_a_port target arguments fits defined;
-  accepts = λ _ _. refl;
-  stops = refl;
-  answers = λ _ call. answers_a_byte call call.result;
-}
+mod _ (table : (name : String) → Option SystemCall) where
+  pub reads_ports :
+      table "port_in8" ≡ some port_in8
+      → (target : Target) → HasCallAs false target table "port_in8" (named "port_in8")
+  reads_ports listed target = record {
+    row = port_in8;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ defined _ _. reads_a_port target arguments fits defined;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ call. answers_a_byte call call.result;
+  }
 
-pub writes_ports :
-    (target : Target) → HasCallAs false target metal_calls "port_out8" (named "port_out8")
-writes_ports target = record {
-  row = port_out8;
-  listed = refl;
-  kind = refl;
-  loads = λ _ _. (refl, refl);
-  has_footprint = λ arguments fits _ defined _ _. writes_a_port target arguments fits defined;
-  accepts = λ _ _. refl;
-  stops = refl;
-  answers = λ _ call. answers_zero call call.result;
-}
+  pub writes_ports :
+      table "port_out8" ≡ some port_out8
+      → (target : Target) → HasCallAs false target table "port_out8" (named "port_out8")
+  writes_ports listed target = record {
+    row = port_out8;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ defined _ _. writes_a_port target arguments fits defined;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ call. answers_zero call call.result;
+  }
 
-pub reads_the_counter :
-    (target : Target) → HasCallAs false target metal_calls "read_tsc" (named "read_tsc")
-reads_the_counter target = record {
-  row = read_tsc;
-  listed = refl;
-  kind = refl;
-  loads = λ _ _. (refl, refl);
-  has_footprint = λ arguments fits _ _ _ _. has_no_operands target arguments fits;
-  accepts = λ _ _. refl;
-  stops = refl;
-  answers = λ _ _ _. tt;
-}
+  pub reads_in16 :
+      table "port_in16" ≡ some port_in16
+      → (target : Target) → HasCallAs false target table "port_in16" (named "port_in16")
+  reads_in16 listed target = record {
+    row = port_in16;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ defined _ _. reads_wide 2 target arguments fits defined;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ call. answers_below 0x1_0000 call call.result;
+  }
 
-pub halts : (target : Target) → HasCallAs false target metal_calls "halt" (named "halt")
-halts target = record {
-  row = halt;
-  listed = refl;
-  kind = refl;
-  loads = λ _ _. (refl, refl);
-  has_footprint = λ arguments fits _ _ _ _. has_a_status target arguments fits;
-  accepts = λ _ _. refl;
-  stops = refl;
-  answers = λ _ _ _. tt;
-}
+  pub reads_in32 :
+      table "port_in32" ≡ some port_in32
+      → (target : Target) → HasCallAs false target table "port_in32" (named "port_in32")
+  reads_in32 listed target = record {
+    row = port_in32;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ defined _ _. reads_wide 4 target arguments fits defined;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ call. answers_below 0x1_0000_0000 call call.result;
+  }
 
-pub reports : (target : Target) → HasCallAs true target metal_calls "report" (named "report")
-reports target = record {
-  row = report;
-  listed = refl;
-  kind = refl;
-  loads = λ _ _. (refl, refl);
-  has_footprint = λ arguments fits _ _ _ _. has_its_text target arguments fits;
-  accepts = λ _ _. refl;
-  stops = refl;
-  answers = λ _ call. counts_its_text call call.result;
-}
+  pub writes_out16 :
+      table "port_out16" ≡ some port_out16
+      → (target : Target) → HasCallAs false target table "port_out16" (named "port_out16")
+  writes_out16 listed target = record {
+    row = port_out16;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint =
+        λ arguments fits _ defined _ _. writes_wide 2 0x1_0000 target arguments fits defined;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ call. answers_zero call call.result;
+  }
 
-abbrev return_fact : (limits : CompilationConfig) (name : String)
-    → HasReturningCall name (metal_host limits)
-    → HostFact (metal_host limits)
-return_fact _ name proof = record {
+  pub writes_out32 :
+      table "port_out32" ≡ some port_out32
+      → (target : Target) → HasCallAs false target table "port_out32" (named "port_out32")
+  writes_out32 listed target = record {
+    row = port_out32;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint =
+        λ arguments fits _ defined _ _. writes_wide 4 0x1_0000_0000 target arguments fits defined;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ call. answers_zero call call.result;
+  }
+
+  pub reads_the_counter :
+      table "read_tsc" ≡ some read_tsc
+      → (target : Target) → HasCallAs false target table "read_tsc" (named "read_tsc")
+  reads_the_counter listed target = record {
+    row = read_tsc;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ _ _ _. has_no_operands target arguments fits;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ _ _. tt;
+  }
+
+  pub halts :
+      table "halt" ≡ some halt
+      → (target : Target) → HasCallAs false target table "halt" (named "halt")
+  halts listed target = record {
+    row = halt;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ _ _ _. has_a_status target arguments fits;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ _ _. tt;
+  }
+
+  pub reports :
+      table "report" ≡ some report
+      → (target : Target) → HasCallAs true target table "report" (named "report")
+  reports listed target = record {
+    row = report;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ _ _ _. has_its_text target arguments fits;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ call. counts_its_text call call.result;
+  }
+
+  pub stops_others :
+      table "stop_others" ≡ some stop_others
+      → (target : Target) → HasCallAs false target table "stop_others" (named "stop_others")
+  stops_others listed target = record {
+    row = stop_others;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ _ _ _. has_no_operands target arguments fits;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ call. answers_yes_or_no call call.result;
+  }
+
+abbrev return_fact :
+    (table : (name : String) → Option SystemCall) (limits : CompilationConfig) (name : String)
+    → HasReturningCall name (host_with table limits)
+    → HostFact (host_with table limits)
+return_fact _ _ name proof = record {
   id = fact_for_return name;
   Holds = HasReturningCall name;
   proof = proof;
 }
 
-abbrev call_fact : (limits : CompilationConfig) (name : String)
-    → HasSystemCall name (named name) (metal_host limits)
-    → HostFact (metal_host limits)
-call_fact _ name proof = record {
+abbrev call_fact :
+    (table : (name : String) → Option SystemCall) (limits : CompilationConfig) (name : String)
+    → HasSystemCall name (named name) (host_with table limits)
+    → HostFact (host_with table limits)
+call_fact _ _ name proof = record {
   id = fact_for_call name;
   Holds = HasSystemCall name (named name);
   proof = proof;
@@ -190,33 +305,86 @@ known_no_launch = record no_loader {
   starts = λ _ _ _ _ _ _ _ _ _ _. entailed (second _);
 }
 
--- It has no fact 4 or 5: nothing maps pages or starts a thread here. This is for a program
--- whose `main` takes nothing.
+-- It has no fact 4 or 5: nothing maps pages or starts a thread here.
+abbrev basic_facts : (table : (name : String) → Option SystemCall) (limits : CompilationConfig)
+    → List (HostFact (host_with table limits))
+basic_facts _ _ = [
+  record {
+    id = 0;
+    Holds = Supports;
+    proof = record { aligns_atomics = omega; aligns_pages = refl };
+  },
+  record {
+    id = 1;
+    Holds = SupportsAtomicPointers;
+    proof = record { aligned = refl; wide = omega; aligns_words = omega };
+  },
+  record { id = 2; Holds = Has64BitPointers; proof = record { size = refl } },
+  record { id = 3; Holds = HasTarget (targeting x86_64_metal); proof = record { it = refl } },
+  record { id = 6; Holds = SupportsSystemCalls; proof = record { it = refl } },
+]
+
+-- That a table has the rows that every program may use. `refl` proves each.
+abbrev HasRows : (table : (name : String) → Option SystemCall) → Type 0
+HasRows table =
+    (table "port_in8" ≡ some port_in8)
+    × (table "port_out8" ≡ some port_out8)
+    × (table "port_in16" ≡ some port_in16)
+    × (table "port_in32" ≡ some port_in32)
+    × (table "port_out16" ≡ some port_out16)
+    × (table "port_out32" ≡ some port_out32)
+    × (table "read_tsc" ≡ some read_tsc)
+    × (table "halt" ≡ some halt)
+    × (table "report" ≡ some report)
+
+abbrev call_facts : (table : (name : String) → Option SystemCall)
+    → HasRows table
+    → (limits : CompilationConfig) → List (HostFact (host_with table limits))
+call_facts table has limits =
+    [ call_fact table limits "port_in8" (reads_ports table has.0 x86_64_metal),
+      call_fact table limits "port_out8" (writes_ports table has.1 x86_64_metal),
+      call_fact table limits "port_in16" (reads_in16 table has.2 x86_64_metal),
+      call_fact table limits "port_in32" (reads_in32 table has.3 x86_64_metal),
+      call_fact table limits "port_out16" (writes_out16 table has.4 x86_64_metal),
+      call_fact table limits "port_out32" (writes_out32 table has.5 x86_64_metal),
+      call_fact table limits "read_tsc" (reads_the_counter table has.6 x86_64_metal),
+      call_fact table limits "halt" (halts table has.7 x86_64_metal),
+      call_fact table limits "report" (reports table has.8 x86_64_metal) ]
+
+abbrev return_facts : (table : (name : String) → Option SystemCall) (limits : CompilationConfig)
+    → List (HostFact (host_with table limits))
+return_facts table limits = [ return_fact table limits "port_in8" (record { it = λ _. refl }),
+    return_fact table limits "port_out8" (record { it = λ _. refl }),
+    return_fact table limits "port_in16" (record { it = λ _. refl }),
+    return_fact table limits "port_in32" (record { it = λ _. refl }),
+    return_fact table limits "port_out16" (record { it = λ _. refl }),
+    return_fact table limits "port_out32" (record { it = λ _. refl }),
+    return_fact table limits "read_tsc" (record { it = λ _. refl }) ]
+
+-- This is for a program whose `main` takes nothing.
 abbrev pub known_metal : (limits : CompilationConfig) → KnownHost (metal_host limits)
 known_metal limits = record {
   valid = x86_64_metal_is_valid;
   foreign = nothing_foreign;
   loading = known_no_launch;
   facts =
-      [ record {
-        id = 0;
-        Holds = Supports;
-        proof = record { aligns_atomics = omega; aligns_pages = refl };
-      },
-        record {
-          id = 1;
-          Holds = SupportsAtomicPointers;
-          proof = record { aligned = refl; wide = omega; aligns_words = omega };
-        },
-        record { id = 2; Holds = Has64BitPointers; proof = record { size = refl } },
-        record { id = 3; Holds = HasTarget (targeting x86_64_metal); proof = record { it = refl } },
-        record { id = 6; Holds = SupportsSystemCalls; proof = record { it = refl } },
-        call_fact limits "port_in8" (reads_ports x86_64_metal),
-        call_fact limits "port_out8" (writes_ports x86_64_metal),
-        call_fact limits "read_tsc" (reads_the_counter x86_64_metal),
-        call_fact limits "halt" (halts x86_64_metal),
-        call_fact limits "report" (reports x86_64_metal),
-        return_fact limits "port_in8" (record { it = λ _. refl }),
-        return_fact limits "port_out8" (record { it = λ _. refl }),
-        return_fact limits "read_tsc" (record { it = λ _. refl }) ];
+      basic_facts metal_calls limits
+      ++ call_facts metal_calls (refl, refl, refl, refl, refl, refl, refl, refl, refl) limits
+      ++ return_facts metal_calls limits;
+}
+
+-- The same for an image that launches another. It has all of those facts, so a crate that asks for no
+-- more links into either kind.
+abbrev pub known_launching : (limits : CompilationConfig) → KnownHost (launching_host limits)
+known_launching limits = record {
+  valid = x86_64_metal_is_valid;
+  foreign = nothing_foreign;
+  loading = known_no_launch;
+  facts =
+      basic_facts launching_calls limits
+      ++ call_facts launching_calls (refl, refl, refl, refl, refl, refl, refl, refl, refl) limits
+      ++ [ call_fact launching_calls limits "stop_others"
+            (stops_others launching_calls refl x86_64_metal) ]
+      ++ return_facts launching_calls limits
+      ++ [ return_fact launching_calls limits "stop_others" (record { it = λ _. refl }) ];
 }
