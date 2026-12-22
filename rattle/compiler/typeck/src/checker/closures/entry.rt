@@ -3,14 +3,17 @@
 
 //! `main`, whose signature gives the program's exit status whatever result it writes.
 
-ghost { from Rattle.typeck.specs.Ids use Builds, Grows, HasExpr, HasTy, NamesFunction };
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Grows, HasExpr, HasPattern, HasStatement, HasTy, NamesFunction
+};
 
 use crate::checker::Checker;
 use crate::context::{Frame, Target};
-use crate::{Callee, Error, Expr, ExprKind, Feature, Statement};
+use crate::{Callee, Error, Expr, ExprKind, Feature, Pattern, PatternKind, Statement};
 use base::{SmallVec, Span};
-use syntax::{Block, Function};
-use types::{Head, Item, LangItem, Scalar, Ty};
+use syntax::{Block, Function, Parameter};
+use types::{Head, IntTy, Item, LangItem, Scalar, Ty};
 
 impl<'src> Checker<'src> {
     /// The result that `main` writes, and where.
@@ -21,6 +24,62 @@ impl<'src> Checker<'src> {
             Some(written) => (self.resolve_type(written), written.span()),
             None => (self.cx.unit(), main.name().span()),
         }
+    }
+
+    /// `let (first, second) = entry_words(());`, by the patterns that the author wrote as parameters.
+    pub(crate) fn entry_words(&mut self, main: Function<'src>) -> Statement
+        ensures { Grows self.old.cx self.new.cx × HasStatement self.new.cx result }
+    {
+        let (span, first_name) = (main.name().span(), self.cx.names().len());
+        let word = self.scalar(Scalar::Int(IntTy::Usize));
+        let pair = self.tuple_type(&[word, word]);
+        let words = if self.cx.lang(LangItem::EntryWords).is_none() {
+            self.reject(span, Error::MainNeedsMetal)
+        } else {
+            let unit = self.unit(span);
+            let given = self.pass_to(span, LangItem::EntryWords, unit);
+            self.expect(span, self.cx.ty(given), pair);
+            given
+        };
+
+        // Its header has been checked to have two.
+        let written = main.parameters();
+        let first = self.entry_word(written.get(0), word, first_name, span);
+        let second = self.entry_word(written.get(1), word, first_name, span);
+        let run = self.cx.add_subpatterns(&[(0, first), (1, second)]);
+        Statement::Let {
+            pattern: self.cx.add_pattern(PatternKind::Construct(0, run), pair, span),
+            written: None,
+            value: Some(words),
+            otherwise: None,
+        }
+    }
+
+    fn entry_word(
+        &mut self,
+        written: Option<Parameter<'src>>,
+        word: Ty,
+        first_name: usize,
+        span: Span,
+    ) -> Pattern
+        requires { HasTy self.old.cx word }
+        ensures { Grows self.old.cx self.new.cx × HasPattern self.new.cx result }
+    {
+        match written {
+            Some(source) => self.parameter(source, word, first_name),
+            None => self.unnamed(span, word, false).0,
+        }
+    }
+
+    /// The body, with a statement before it.
+    pub(crate) fn after(&mut self, first: Statement, body: Expr) -> Expr
+        requires { HasStatement self.old.cx first × HasExpr self.old.cx body }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let (ty, span) = (self.cx.ty(body), self.cx.span(body));
+        let ended = self.ending_temporaries(body);
+        let statements = self.cx.add_statements(&[first]);
+        self.cx.add(ExprKind::Block(statements, ended), ty, span)
     }
 
     /// `enter_main(()); leave_main(status)`, so that `std` can buffer what is printed in between.

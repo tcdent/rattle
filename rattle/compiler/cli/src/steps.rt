@@ -17,9 +17,10 @@ use files::Disk;
 use hosted::{Boundary, Image};
 use link_versions::Versions;
 use mir_library::{Foreign, Layouts};
-use object::Object;
+use object::{Object, Symbol};
 use pool::Pool;
 use resolve::Interface;
+use runtime::Launch;
 use std::collections::HashMap;
 use std::sync::Arc;
 use targets::{File, Runtime};
@@ -262,6 +263,7 @@ fn link_bare(arguments: &Arguments<'_>, objects: Vec<Object>, pool: &Pool) -> Re
         |error| format!("error: {}", messages::adapter_error(&error)),
     )?;
     let needed = pruned(objects, boundary.roots(), pool);
+    let launch = launch_of(arguments, needed.iter().any(|it| reads_launch_value(it)))?;
 
     let program = codegen::link_bare(
         needed,
@@ -270,12 +272,38 @@ fn link_bare(arguments: &Arguments<'_>, objects: Vec<Object>, pool: &Pool) -> Re
         arguments.limits,
         arguments.runtime(),
         arguments.bare(),
-        None,
+        launch,
         stack,
         pool,
     )
     .map_err(|error| link_error(arguments, &error))?;
     disk::write_executable(arguments.output, &program)
+}
+
+/// What the start code has to keep for the program, which reads it or doesn't. Only a caller that follows
+/// Microsoft's convention gives the two words, so a flat image has none.
+pub fn launch_of(arguments: &Arguments<'_>, is_read: bool) -> Result<Option<Launch>, String> {
+    if !is_read {
+        return Ok(None);
+    }
+    if arguments.format().file != File::Pe {
+        return Err(String::from(
+            "error: this program's `main` is `extern \"win64\"`, so it needs `--format pe`; in Bazel, `format = \"pe\"`",
+        ));
+    }
+    Ok(Some(Launch::Words))
+}
+
+fn reads_launch_value(object: &Object) -> bool {
+    let value = Symbol::Static(ItemId::launch_value());
+    for batch in object.batches() {
+        for it in batch.definitions() {
+            if it.contents().relocations().iter().any(|one| one.target() == value) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Foreign code runs on the program's stack and checks no limit, so only the link can leave it room.
