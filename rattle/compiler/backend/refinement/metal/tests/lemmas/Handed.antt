@@ -1,0 +1,398 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A launch that passes a value: the machine as a loader found it, in the shape in which a kernel takes
+-- it. Two lists have room for 256 ranges each, and the first says which memory the program may claim.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.metal_example.specs.Lemmas.OneImage
+from Rattle.metal_example.specs.Lemmas.OneImage use
+    boot, cfg, contents, image, low_is_apart, low_is_memory, maps_low, registers, tables, word_at
+from Rattle.metal_example.specs.Lemmas.Passing use anywhere, bytes_in, claiming
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Lemmas.Clean use fresh_is_clean
+from Rattle.metal_image.specs.Lemmas.Lists use first_or_later
+from Rattle.metal_image.specs.Loaded use IsInput, IsLoaded, IsOwn, IsUsable, Launch, WalksTo
+from Rattle.metal_image.specs.Passed use ArePassed, laid_out
+from RattleDenotation.Program use Program
+from RattleGuarantees.Verified use Loader
+from RattleLanguage.Bytes use Bytes, Range, in_range, range
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, Ty, TypeDefinition, TypeId, aggregate_constant, default_repr,
+    next_constant, no_constants, scalar_constant, u64
+from RattleLanguage.Value use Byte, Provenance, byte, uninit
+from RattleMetalInputs.Launch use launch_static, typed_loader
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+use X86.Config.Config
+from X86.Config.Config use CpuModel
+from X86.Machine.Fresh use Machine-Fresh
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use Processor
+use X86.Machine.Walk
+from X86.Machine.Walk use PhysFrame, Walk, WalkResult
+from X86.State.Regs use Gpr, eqGpr
+from X86.Std.BitVec use toNat_ofNat, ◌#◌
+use X86.Std.Fin
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The types
+
+-- `struct RangeList { starts: [u64; 256], ends: [u64; 256], len: usize }`, and
+-- `struct Machine { ram: RangeList, reclaimable: RangeList, rsdp: u64 }`, both `repr(C)`.
+abbrev list_id : TypeId
+list_id = 1
+
+abbrev machine_id : TypeId
+machine_id = 2
+
+abbrev struct_of : List Ty → TypeDefinition
+struct_of fields = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ fields ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev numbers : Ty
+numbers = Ty.array (Ty.int u64) 256
+
+abbrev types : TypeId → Option TypeDefinition
+types id = cond (eqb id list_id) (some (struct_of [ numbers, numbers, Ty.usize ])) (
+    cond (eqb id machine_id) (some (struct_of [ Ty.named list_id, Ty.named list_id, Ty.int u64 ]))
+      none)
+
+-- A program with these types, and with no code and no statics of its own.
+abbrev pub taking : List Range → Program
+taking usable = record (claiming usable) {
+  declarations.types = types;
+  declarations.limits = record { max_type_depth = 8 };
+}
+
+-- ## The value
+
+abbrev filled : (room : ℕ) → List ℕ → Constants
+filled zero _ = no_constants
+filled (suc room) [] = next_constant (scalar_constant (Ty.int u64) 0) (filled room [])
+filled (suc room) (first ∷ rest) =
+    next_constant (scalar_constant (Ty.int u64) first) (filled room rest)
+
+abbrev list_of : (starts ends : List ℕ) (len : ℕ) → Constant
+list_of starts ends len = aggregate_constant (Ty.named list_id) 0 (
+    next_constant (aggregate_constant numbers 0 (filled 256 starts)) (
+      next_constant (aggregate_constant numbers 0 (filled 256 ends))
+        (next_constant (scalar_constant Ty.usize len) no_constants)))
+
+abbrev pub value : Constant
+value = aggregate_constant (Ty.named machine_id) 0 (
+    next_constant (list_of [ 0x8000, 0xA000 ] [ 0x9000, 0xC000 ] 2) (
+      next_constant (list_of [ 0xC000 ] [ 0xD000 ] 1)
+        (next_constant (scalar_constant (Ty.int u64) 0xE_0000) no_constants)))
+
+-- What the type says of the memory that a program may claim: the ranges of the first list.
+abbrev ranges : (count : ℕ) (starts ends : Constants) → List Range
+ranges (suc count) (next_constant (scalar_constant _ start) starts)
+      (next_constant (scalar_constant _ end) ends) =
+    range start (end - start) ∷ ranges count starts ends
+ranges _ _ _ = []
+
+abbrev ram_of : Constant → List Range
+ram_of
+      (aggregate_constant _ _ (
+        next_constant
+          (aggregate_constant _ _ (
+            next_constant (aggregate_constant _ _ starts) (
+              next_constant
+                (aggregate_constant _ _ ends)
+                (next_constant (scalar_constant _ len) no_constants))))
+          _)) =
+    ranges len starts ends
+ram_of _ = []
+
+abbrev pub loader : Loader ((given : Constant) × (given ≡ value))
+loader = typed_loader (taking []).declarations (Ty.named machine_id) (λ given. given ≡ value) ram_of
+
+pub may_be_given : loader.may_give (value, refl) ≡ true
+may_be_given = refl
+
+pub gives_its_ram : loader.usable (value, refl) ≡ [ range 0x8000 0x1000, range 0xA000 0x2000 ]
+gives_its_ram = refl
+
+-- ## Its bytes in memory
+
+abbrev pub size : ℕ
+size = 8216
+
+abbrev pub byte_at : ℕ → ℕ
+byte_at address = word_at (address / 8 * 8) / 2 ^ (8 * (address % 8)) % 256
+
+abbrev pub bytes_from : (address count : ℕ) → List ℕ
+bytes_from _ zero = []
+bytes_from address (suc count) = byte_at address ∷ bytes_from (suc address) count
+
+abbrev the_static : Static
+the_static = launch_static (Ty.named machine_id) value
+
+abbrev encoded : Option (ℕ × Bytes)
+encoded = laid_out (taking []) anywhere 0 the_static
+
+abbrev size_in : Option (ℕ × Bytes) → ℕ
+size_in none = 0
+size_in (some (it, _)) = it
+
+has_size : size_in encoded ≡ size
+has_size = refl
+
+-- Whether a byte of the encoding is the one in memory. This type leaves none open.
+abbrev is_held : Byte → ℕ → Bool
+is_held uninit _ = false
+is_held (byte number _) held = eqb number held
+
+abbrev all_held : Bytes → (offset count : ℕ) → Bool
+all_held _ _ zero = true
+all_held bytes offset (suc count) =
+    is_held (bytes offset) (byte_at (0x5000 + offset)) && all_held bytes (suc offset) count
+
+holds_all : all_held (bytes_in encoded) 0 size ≡ true
+holds_all = refl
+
+held_at : (bytes : Bytes) (from count offset : ℕ)
+    → all_held bytes from count ≡ true
+    → offset < count
+    → is_held (bytes (from + offset)) (byte_at (0x5000 + (from + offset))) ≡ true
+held_at bytes from zero offset _ inside = absurd omega
+held_at bytes from (suc count) zero all _ =
+    let same : from ≡ from + 0 = omega in
+    subst (λ it. is_held (bytes it) (byte_at (0x5000 + it)) ≡ true) same (grind_qf only all)
+held_at bytes from (suc count) (suc offset) all inside =
+    let same : suc from + offset ≡ from + suc offset = omega in
+    subst (λ it. is_held (bytes it) (byte_at (0x5000 + it)) ≡ true) same
+      (held_at bytes (suc from) count offset (grind_qf only all) omega)
+
+held_from_the_start : (bytes : Bytes) (count offset : ℕ)
+    → all_held bytes 0 count ≡ true
+    → offset < count
+    → is_held (bytes offset) (byte_at (0x5000 + offset)) ≡ true
+held_from_the_start bytes count offset all inside =
+    let same : 0 + offset ≡ offset = omega in
+    subst (λ it. is_held (bytes it) (byte_at (0x5000 + it)) ≡ true) same
+      (held_at bytes 0 count offset all inside)
+
+in_the_list : (from count offset : ℕ)
+    → offset < count
+    → get_elem? (bytes_from from count) offset ≡ some (byte_at (from + offset))
+in_the_list from zero offset inside = absurd omega
+in_the_list from (suc count) zero _ =
+    let same : from ≡ from + 0 = omega in ap (λ it. some (byte_at it)) same
+in_the_list from (suc count) (suc offset) inside =
+    let same : suc from + offset ≡ from + suc offset = omega in
+    in_the_list (suc from) count offset omega ∙ ap (λ it. some (byte_at it)) same
+
+none_after :
+    (from count offset n : ℕ) → get_elem? (bytes_from from count) offset ≡ some n → offset < count
+none_after from zero offset n found = absurd (cc found)
+none_after from (suc count) zero n _ = omega
+none_after from (suc count) (suc offset) n found =
+    let later = none_after (suc from) count offset n found in omega
+
+-- ## The launch
+
+abbrev pub launch : Launch
+launch = record {
+  base = 0x1000;
+  stack_top = 0x3000 # 64;
+  input = bytes_from 0x5000 size;
+  input_start = 0x5000;
+  usable = [ range 0x8000 0x1000, range 0xA000 0x2000 ];
+}
+
+-- The loader gives the program what the value says, and passes the value.
+pub is_as_said : loader.usable (value, refl) ≡ launch.usable
+is_as_said = refl
+
+pub passes : ArePassed (taking launch.usable) (loader.statics (value, refl)) launch.input
+passes = record {
+  placement = anywhere;
+  nans = 0;
+  bytes = bytes_in encoded;
+  is_laid_out = refl;
+  agrees = agree;
+}
+  where
+    is_it : (it : Byte) (number held : ℕ) (origin : Provenance)
+        → is_held it held ≡ true
+        → it ≡ byte number origin
+        → held ≡ number
+    is_it uninit _ _ _ _ same = absurd (cc same)
+    is_it (byte one _) number held _ is same = grind_qf (is, same)
+
+    agree : (offset number : ℕ) (origin : Provenance)
+        → offset < length launch.input
+        → bytes_in encoded offset ≡ byte number origin
+        → get_elem? launch.input offset ≡ some number
+    agree offset number origin inside same =
+        in_the_list 0x5000 size offset inside
+        ∙ ap some (
+            is_it (bytes_in encoded offset) number (byte_at (0x5000 + offset)) origin
+              (held_from_the_start (bytes_in encoded) size offset holds_all inside) same)
+
+abbrev pub processor : Processor
+processor = record OneImage.processor {
+  regs = record registers {
+    user.gpr =
+        Table.set (Table.set registers.gpr Gpr.rdi (Bits.ofNat 64 0x5000)) Gpr.rsi
+          (Bits.ofNat 64 8216);
+  };
+}
+
+abbrev pub start : X86Machine 1
+start = record OneImage.start { processors = Table.const processor }
+
+-- ## It is loaded
+
+is_fresh : Machine-Fresh start
+unfolding Zen.all
+is_fresh = record {
+  processors = λ _. record {
+    notRunning = λ entry rest same. absurd (cc same);
+    consistent = refl;
+    hidden = refl;
+    tlb = refl;
+    readAhead = refl;
+    guestTlb = refl;
+    virt = (refl, refl);
+    timer = refl;
+  };
+  mem = refl;
+  inFlight = refl;
+  shootdowns = refl;
+}
+
+own_is_below : (place : PAddr) → IsOwn image launch place → place < 0x3000
+unfolding X86.Proofs.Unfold.all
+own_is_below place (inl within) = omega (within.0, within.1)
+own_is_below place (inr within) = omega (within.0, within.1)
+
+input_bounds : (place : PAddr) → IsInput launch place → (0x5000 ≤ place) × (place < 0x7018)
+input_bounds place within = (within.0, within.1)
+
+usable_bounds : (place : PAddr) → IsUsable launch place → (0x8000 ≤ place) × (place < 0xC000)
+usable_bounds place (part, listed, inside) = elim (first_or_later listed) [
+  | inl is_it ↦
+      let within : in_range (range 0x8000 0x1000) place ≡ true =
+        subst (λ it. in_range it place ≡ true) is_it inside in
+      (grind_qf only within, grind_qf only within)
+  | inr later ↦ elim (first_or_later later) [
+    | inl is_it ↦
+        let within : in_range (range 0xA000 0x2000) place ≡ true =
+          subst (λ it. in_range it place ≡ true) is_it inside in
+        (grind_qf only within, grind_qf only within)
+    | inr none_left ↦ elim none_left [ ]
+  ]
+]
+
+given_is_low : (place : PAddr) → IsInput launch place ⊎ IsUsable launch place → place < 0x20_0000
+given_is_low place (inl within) = omega (input_bounds place within).1
+given_is_low place (inr is_usable) = omega (usable_bounds place is_usable).1
+
+abbrev GivenIsApart : CpuModel → Type 0
+GivenIsApart cpu =
+    (place : PAddr)
+    → IsInput launch place ⊎ IsUsable launch place
+    → (address : Bits 64) (walk : Walk) (table : PhysFrame)
+    → WalksTo cpu OneImage.paging (Config.isRam cfg) contents address walk
+    → walk.result ≡ WalkResult.table table
+    → (place < Walk.entryAddress walk table address)
+      ⊎ (Walk.entryAddress walk table address + 8 ≤ place)
+
+given_is_apart : GivenIsApart (cfg.cpu boot)
+given_is_apart place given = low_is_apart place (given_is_low place given)
+
+-- What memory holds, as a number.
+held_there : (place : PAddr) → Bits.toNat (Table.get contents place) ≡ byte_at place
+unfolding Table.get Table.ofFn
+held_there place = toNat_ofNat _ _
+
+holds_input : (offset n : ℕ)
+    → get_elem? launch.input offset ≡ some n
+    → Bits.toNat (Table.get contents (0x5000 + offset)) ≡ n
+holds_input offset n found =
+    let inside = none_after 0x5000 size offset n found in
+    held_there (0x5000 + offset) ∙ cc (in_the_list 0x5000 size offset inside, found)
+
+pub is_loaded : IsLoaded cfg boot image launch start
+unfolding Zen.all
+is_loaded =
+    let one = OneImage.is_loaded in
+    record {
+      holds_file = one.holds_file;
+      is_aligned = refl;
+      is_memory = λ place own. low_is_memory place (omega (own_is_below place own));
+      is_supervisor = record {
+        is_long_mode = refl;
+        in_ring_0 = refl;
+        no_breakpoints = refl;
+        no_single_step = refl;
+        no_pending_trap = refl;
+        no_interrupt_shadow = refl;
+        no_pointer_masking = refl;
+        no_address_split = refl;
+        no_branch_tracking = refl;
+        no_shadow_stack = refl;
+        runs_plainly = refl;
+      };
+      has_possible_settings = record {
+        cr0 = refl;
+        cet_needs_wp = refl;
+        cr4 = refl;
+        fred = refl;
+        xcr0 = refl;
+      };
+      caches_are_on = refl;
+      is_quiet = record {
+        interrupts_are_off = refl;
+        none_is_requested = (refl, refl);
+        none_is_forced = (refl, refl);
+        none_was_masked = refl;
+        timer_is_silent = refl;
+      };
+      maps_itself = λ address access own.
+          maps_low address access (omega (own_is_below (Bits.toNat address) own));
+      is_low = λ place own. omega (own_is_below place own);
+      tables_in_memory = tables;
+      tables_apart = λ place own. low_is_apart place (omega (own_is_below place own));
+      is_ready = refl;
+      is_at_start = refl;
+      stack_has_room = omega;
+      stack_is_apart = λ _ inside. inr (omega (inside.0, inside.1));
+      has_stack = refl;
+      holds_input = holds_input;
+      input_is_memory = λ place within.
+          let bounds = input_bounds place within in
+          (low_is_memory place (omega bounds.1),
+            λ own. absurd (omega (own_is_below place own, bounds.0)));
+      input_is_mapped = λ address access within kernel _ _ plain.
+          maps_low address access (omega (input_bounds (Bits.toNat address) within).1) kernel plain;
+      passes_input = (refl, refl);
+      usable_is_memory = λ place is_usable.
+          let bounds = usable_bounds place is_usable in
+          (low_is_memory place (omega bounds.1), omega bounds.1,
+            λ own. absurd (omega (own_is_below place own, bounds.0)));
+      usable_is_apart = refl;
+      usable_is_mapped = λ address access is_usable kernel _ plain.
+          maps_low address access (omega (usable_bounds (Bits.toNat address) is_usable).1) kernel
+            plain;
+      given_is_apart = λ i _.
+          subst (λ it. GivenIsApart (cfg.cpu it)) (sym (Fin.ext i boot omega)) given_is_apart;
+      is_alone = λ other differs. absurd (differs (Fin.ext other boot omega));
+      others_stay_stopped = λ other differs. absurd (differs (Fin.ext other boot omega));
+      starts_clean = fresh_is_clean cfg boot (IsOwn image launch) start is_fresh;
+      input_reads = tt;
+    }

@@ -1,0 +1,366 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the instructions that only ring 0 has a use for ask of the machine, each by itself: `in` and
+-- `out` at every width, `rdtsc`, `cli` and `hlt`. No compiled code contains one. The routines of the
+-- runtime do, and `cli` is also the start code's.
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌^◌
+from Rattle.metal_image.specs.Lemmas.Fetching use
+    IsCode, LeadsTo-instructionCycle, TreeLeadsTo, TreeLeadsTo-then
+from Rattle.metal_image.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Words.Proofs.Bits use bit-and, bit-zero, same_bits
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
+from X86.Base.Size use Size32Down, Size32Down-size, bits as Size-bits
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Cycle use instructionCycle, singleStep
+from X86.Decode.Decoder use decode
+from X86.Init use
+    Bool, List, [], eqBits, false, none, refl, some, true, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌==◌,
+    ◌||◌, ◌∷◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+use X86.Insn.General.PortInstr as Ports
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+from X86.Insn.ReadWrite use readGpr, writeEdxEax, writeGpr, writeGprPair
+from X86.Insn.StepTrap use Instr-stepTrap
+use X86.Insn.System.FlagInstr as Flagging
+use X86.Insn.System.Privileged as Ring0
+use X86.Insn.System.SystemInstr as System
+from X86.Isa use x86Isa
+from X86.Machine.Memory use Fence
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog, Stop
+from X86.Machine.Request use PlatformReq, Port, Req
+use X86.Msr.TscMsr as Clock
+from X86.Proofs.Bare use x86Isa_plain
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+use X86.Sem.Access
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Fault
+use X86.Sem.Progress
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>=◌, ◌>>◌
+from X86.State.Debug use PendingBreakpoint, PendingBreakpoint-hits, eqPendingBreakpoint
+from X86.State.Mode use
+    Regs-awaitsEndbranch, Regs-inV86Mode, Regs-ioPrivileged, Regs-stepsInstructions, Regs-trapDue,
+    Regs-trapPending
+use X86.State.Regs
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Segment use ring0
+use X86.Std.BitVec
+from X86.Syntax.General use FlagInstr, PortInstr
+from X86.Syntax.Instr use Instr
+from X86.Syntax.System use Privileged, SystemInstr
+from native.List use length
+from std.Path use subst, subst⁻¹
+
+-- ## From an instruction to its cycle
+
+-- What an instruction does once it is fetched, with the checks around it, where the registers are fit
+-- for it.
+pub record AsksFor (instr : Instr) (IsFit : Regs → Type 0) (tree : Regs → Prog (Unit {0} × Regs))
+    : Type 0 where
+  pub out : (context : Sem.Env) (regs : Regs)
+      → IsSupervisorState regs
+      → IsFit regs
+      → Regs-awaitsEndbranch context.start ≡ false
+      → context.start.systemFlags.tf ≡ false
+      → (do run instr; singleStep instr context.start) context regs ≡ tree regs
+
+abbrev pub Always : Regs → Type 0
+Always _ = Unit {0}
+
+mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
+    (is_low : (address : PAddr) → IsFetched address → address + 1 < 2 ^ 47)
+    (fetched_is_own : (address : PAddr) → IsFetched address → IsOwn address) (cpu : CpuModel)
+    {regs : Regs} (is_supervisor : IsSupervisorState regs) where
+  not_awaited : Regs-awaitsEndbranch regs ≡ false
+  unfolding Regs-awaitsEndbranch
+  not_awaited = rw is_supervisor.no_branch_tracking
+
+  -- In ring 0, a processor that is at the instruction fetches it and does that.
+  pub cycle_of :
+      {instr : Instr} {bytes : List Byte} {IsFit : Regs → Type 0}
+      {tree : Regs → Prog (Unit {0} × Regs)}
+      → Decodes cpu bytes instr
+      → AsksFor instr IsFit tree
+      → ((next : Bits 64) → IsFit (after_fetch regs next))
+      → IsCode IsFetched memory (toNat regs.rip) bytes
+      → (next : Bits 64) × (toNat next ≡ toNat regs.rip + length bytes)
+        × TreeLeadsTo IsFetched IsOwn memory
+            (Prog.bind (tree (after_fetch regs next)) λ result. Prog.ret result.1)
+            (x86Isa cpu regs EntryPoint.instruction)
+  unfolding Sem.run
+  cycle_of {instr} {bytes} {IsFit} {tree} decodes asks is_fit is_code =
+      let context : Sem.Env = record { cpu = cpu; start = regs } in
+      let (next, ends, fetched) =
+        LeadsTo-instructionCycle {context = context} is_low fetched_is_own bytes is_supervisor
+          is_code decodes in
+      let runs =
+        asks.out context (after_fetch regs next) (IsSupervisorState-after_fetch is_supervisor next)
+          (is_fit next) not_awaited is_supervisor.no_single_step in
+      let whole =
+        TreeLeadsTo-then (λ result. Prog.ret result.1)
+          (subst (λ rest. TreeLeadsTo IsFetched IsOwn memory rest (instructionCycle context regs))
+            runs fetched.out) in
+      (next, ends,
+        subst⁻¹ (TreeLeadsTo IsFetched IsOwn memory _)
+          (x86Isa_plain regs is_supervisor.runs_plainly cpu) whole)
+
+-- ## Ports
+
+lowest_ring : (level : Bits 2) → Bits.ule ring0 level ≡ true
+unfolding Bits.ule BitVec.toNat BitVec.ofNat
+lowest_ring level = grind
+
+-- The port in `dx`.
+abbrev pub port_in_dx : Size32Down → Regs → Port
+port_in_dx width regs = record { number = Bits.zext 16 (Table.get regs.gpr Gpr.rdx); width = width }
+
+-- A port that is no multiple of the width could make the processor use several.
+abbrev pub IsAlignedIn : Size32Down → Regs → Type 0
+IsAlignedIn width regs = Ports.Port-aligned (port_in_dx width regs) ≡ true
+
+abbrev pub in_instr : Size32Down → Instr
+in_instr width = Instr.port (PortInstr.inPort width none)
+
+abbrev pub out_instr : Size32Down → Instr
+out_instr width = Instr.port (PortInstr.outPort width none)
+
+-- What `rax` holds once a value of that width is written to its low part. At 32 bits, the rest is
+-- cleared.
+abbrev pub in_rax :
+    (width : Size32Down) (old : Bits 64) → Bits (Size-bits (Size32Down-size width)) → Bits 64
+in_rax Size32Down.b8 old value = Bits.splice old 0 value
+in_rax Size32Down.b16 old value = Bits.splice old 0 value
+in_rax Size32Down.b32 _ value = Bits.zext 64 value
+
+abbrev pub with_rax : Regs → Bits 64 → Regs
+with_rax regs value = record regs { user.gpr = Table.set regs.gpr Gpr.rax value }
+
+-- It waits for older stores, and puts what the port gives in `rax`.
+abbrev pub in_tree : Size32Down → Regs → Prog (Unit {0} × Regs)
+in_tree width regs = Prog.ask (Req.fence Fence.drain) λ _.
+    Prog.ask (Req.platform (PlatformReq.portIn (port_in_dx width regs)))
+      λ value. Prog.ret (tt, with_rax regs (in_rax width (Table.get regs.gpr Gpr.rax) value))
+
+-- It waits for older stores, writes the low part of `rax` to the port, and waits again.
+abbrev pub out_tree : Size32Down → Regs → Prog (Unit {0} × Regs)
+out_tree width regs = Prog.ask (Req.fence Fence.drain) λ _.
+    Prog.ask
+      (Req.platform
+        (PlatformReq.portOut (port_in_dx width regs) (Bits.zext _ (Table.get regs.gpr Gpr.rax))))
+      λ _. Prog.ask (Req.fence Fence.drain) λ _. Prog.ret (tt, regs)
+
+mod _ where
+  unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+      ExecUnit.enter ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure Sem.ask Sem.lift Sem.askPlatform
+      Sem.modifyRegs Prog.bind Prog.request
+
+  pub in_asks : (width : Size32Down) → AsksFor (in_instr width) (IsAlignedIn width) (in_tree width)
+  unfolding Ports.run Ports.runAfter Ports.Port-numbered Ports.Port-reading Ports.Port-authorize
+      Ports.Port-read readGpr writeGpr Access.fence Regs-ioPrivileged Regs-inV86Mode Registers.gpr
+      Registers.setGpr
+  in_asks Size32Down.b8 = record {
+    out = λ context regs is aligned no_tracking no_step. simp (is.in_ring_0, is.is_long_mode,
+        is.no_single_step, lowest_ring, aligned, no_tracking, no_step);
+  }
+  in_asks Size32Down.b16 = record {
+    out = λ context regs is aligned no_tracking no_step. simp (is.in_ring_0, is.is_long_mode,
+        is.no_single_step, lowest_ring, aligned, no_tracking, no_step);
+  }
+  in_asks Size32Down.b32 = record {
+    out = λ context regs is aligned no_tracking no_step. simp (is.in_ring_0, is.is_long_mode,
+        is.no_single_step, lowest_ring, aligned, no_tracking, no_step);
+  }
+
+  pub out_asks :
+      (width : Size32Down) → AsksFor (out_instr width) (IsAlignedIn width) (out_tree width)
+  unfolding Ports.run Ports.runAfter Ports.Port-numbered Ports.Port-writing Ports.Port-authorize
+      Ports.Port-write readGpr Access.fence Regs-ioPrivileged Regs-inV86Mode Registers.gpr
+  out_asks width = record {
+    out = λ context regs is aligned no_tracking no_step. simp (is.in_ring_0, is.is_long_mode,
+        is.no_single_step, lowest_ring, aligned, no_tracking, no_step);
+  }
+
+-- ## The clock
+
+abbrev pub rdtsc : Instr
+rdtsc = Instr.system SystemInstr.rdtsc
+
+-- The low half of the counter in `rax`, and the high one in `rdx`.
+abbrev pub stamped : Regs → Bits 64 → Regs
+stamped regs stamp = record regs {
+  user.gpr =
+      Table.set (Table.set regs.gpr Gpr.rax (Bits.zext 64 (Bits.slice stamp 0 32))) Gpr.rdx
+        (Bits.zext 64 (Bits.slice stamp 32 32));
+}
+
+abbrev pub rdtsc_tree : Regs → Prog (Unit {0} × Regs)
+rdtsc_tree regs =
+    Prog.ask (Req.platform PlatformReq.clock)
+      λ time. Prog.ret (tt, stamped regs (Regs.timeStamp regs time))
+
+mod _ where
+  unfolding ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure Sem.ask Sem.lift Sem.askPlatform
+      Sem.modifyRegs Prog.bind Prog.request
+
+  -- Whether or not the counter is kept from users.
+  may_read : (context : Sem.Env) (regs : Regs)
+      → IsSupervisorState regs
+      → Fault.requireTsc context regs ≡ Prog.ret (tt, regs)
+  unfolding Fault.requireTsc Fault.requireCpl0 Fault.gpIf Sem.raiseIf BitVec.toNat BitVec.ofNat
+  may_read context regs is = by_setting regs.cr4.tsd
+    where
+      by_setting : (only_ring_0 : Bool)
+          → (if only_ring_0 then Fault.requireCpl0 else Sem.pure tt) context regs
+            ≡ Prog.ret (tt, regs)
+      by_setting true = simp is.in_ring_0
+      by_setting false = refl
+
+  pub rdtsc_asks : AsksFor rdtsc Always rdtsc_tree
+  unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+      ExecUnit.enter System.run System.readTsc Clock.read writeEdxEax writeGprPair writeGpr
+      Registers.gpr Registers.setGpr
+  rdtsc_asks = record {
+    out = λ context regs is _ no_tracking no_step.
+        simp (may_read context regs is, is.no_single_step, no_tracking, no_step);
+  }
+
+-- ## Interrupts off
+
+abbrev pub cli : Instr
+cli = Instr.flag FlagInstr.cli
+
+abbrev pub undisturbed : Regs → Regs
+undisturbed regs = record regs { user.systemFlags.ie = false }
+
+abbrev pub cli_tree : Regs → Prog (Unit {0} × Regs)
+cli_tree regs = Prog.ret (tt, undisturbed regs)
+
+pub cli_asks : AsksFor cli Always cli_tree
+unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+    ExecUnit.enter ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure Sem.modifyRegs Prog.bind
+    Flagging.run Flagging.setInterruptFlag Registers.setSystemFlags Regs-ioPrivileged
+cli_asks = record {
+  out = λ context regs is _ no_tracking no_step.
+      simp (is.in_ring_0, is.no_single_step, lowest_ring, no_tracking, no_step);
+}
+
+-- ## The end
+
+abbrev pub hlt : Instr
+hlt = Instr.privileged Privileged.hlt
+
+none_enabled : (enabled : Bits 4) → 0 # 4 &&& enabled ≡ 0 # 4
+none_enabled enabled = same_bits _ _ λ i _. rw (bit-and (0 # 4) enabled i, bit-zero)
+
+-- It saves the registers and stops.
+abbrev pub hlt_tree : Regs → Prog (Unit {0} × Regs)
+hlt_tree regs = Prog.ask (Req.persist λ _. regs) λ _. Prog.exit (Exit.stop Stop.halted)
+
+none_due : (regs : Regs)
+    → IsSupervisorState regs
+    → ((regs.breakpointDue != PendingBreakpoint.no) ≡ false) × (Regs-trapDue regs ≡ false)
+unfolding Regs-trapDue Regs-trapPending PendingBreakpoint-hits BitVec.toNat BitVec.ofNat
+none_due regs is = by_kind regs.breakpointDue regs.busLockDue _ is.no_pending_trap
+  where
+    by_kind : (due : PendingBreakpoint) (locked : Bool) (enabled : Bits 4)
+        → (due != PendingBreakpoint.no || locked) ≡ false
+        → ((due != PendingBreakpoint.no) ≡ false)
+          × ((PendingBreakpoint-hits due &&& enabled != 0 # 4
+                || due == PendingBreakpoint.unnamed
+                || locked)
+              ≡ false)
+    by_kind PendingBreakpoint.no locked enabled nothing =
+        (refl, rw (none_enabled enabled, nothing) refl)
+    by_kind PendingBreakpoint.perhaps _ _ nothing = absurd (cc nothing)
+    by_kind PendingBreakpoint.unnamed _ _ nothing = absurd (cc nothing)
+    by_kind (PendingBreakpoint.matched _) _ _ nothing = absurd (cc nothing)
+
+pub hlt_asks : AsksFor hlt Always hlt_tree
+unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+    ExecUnit.enter ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure Sem.modifyRegs Sem.ask Sem.lift
+    Sem.persist Sem.commit Sem.stop Sem.raiseIf Prog.bind Prog.request Ring0.run Ring0.runWith
+    Ring0.require Ring0.raisesUd Ring0.execWith Fault.requireCpl0 Fault.gpIf Progress.halt
+    Progress.unlessTrapped Regs-stepsInstructions BitVec.toNat BitVec.ofNat
+hlt_asks = record {
+  out = λ context regs is _ no_tracking no_step. simp (is.in_ring_0, is.no_single_step,
+      is.no_pending_trap, no_tracking, no_step, (none_due regs is).0, (none_due regs is).1);
+}
+
+-- ## Their bytes
+
+abbrev pub in_bytes : Size32Down → List Byte
+in_bytes Size32Down.b8 = [ 0xEC # 8 ]
+in_bytes Size32Down.b16 = [ 0x66 # 8, 0xED # 8 ]
+in_bytes Size32Down.b32 = [ 0xED # 8 ]
+
+abbrev pub out_bytes : Size32Down → List Byte
+out_bytes Size32Down.b8 = [ 0xEE # 8 ]
+out_bytes Size32Down.b16 = [ 0x66 # 8, 0xEF # 8 ]
+out_bytes Size32Down.b32 = [ 0xEF # 8 ]
+
+mod _ (cpu : CpuModel) where
+  -- On any processor, with APX on or off.
+  abbrev Reads : List Byte → Instr → Type 0
+  Reads bytes instr =
+      (has_apx : Bool) → Parser-feed (decode (user_dialect cpu has_apx)) bytes ≡ some (instr, [])
+
+  reads_in : (width : Size32Down) → Reads (in_bytes width) (in_instr width)
+  unfolding X86.Proofs.Unfold.all Parser-feed
+  reads_in Size32Down.b8 true = refl
+  reads_in Size32Down.b8 false = refl
+  reads_in Size32Down.b16 true = refl
+  reads_in Size32Down.b16 false = refl
+  reads_in Size32Down.b32 true = refl
+  reads_in Size32Down.b32 false = refl
+
+  reads_out : (width : Size32Down) → Reads (out_bytes width) (out_instr width)
+  unfolding X86.Proofs.Unfold.all Parser-feed
+  reads_out Size32Down.b8 true = refl
+  reads_out Size32Down.b8 false = refl
+  reads_out Size32Down.b16 true = refl
+  reads_out Size32Down.b16 false = refl
+  reads_out Size32Down.b32 true = refl
+  reads_out Size32Down.b32 false = refl
+
+  reads_rdtsc : Reads [ 0x0F # 8, 0x31 # 8 ] rdtsc
+  unfolding X86.Proofs.Unfold.all Parser-feed
+  reads_rdtsc true = refl
+  reads_rdtsc false = refl
+
+  reads_cli : Reads [ 0xFA # 8 ] cli
+  unfolding X86.Proofs.Unfold.all Parser-feed
+  reads_cli true = refl
+  reads_cli false = refl
+
+  reads_hlt : Reads [ 0xF4 # 8 ] hlt
+  unfolding X86.Proofs.Unfold.all Parser-feed
+  reads_hlt true = refl
+  reads_hlt false = refl
+
+mod _ (cpu : CpuModel) where
+  pub in_decodes : (width : Size32Down) → Decodes cpu (in_bytes width) (in_instr width)
+  in_decodes width = record { out = reads_in cpu width }
+
+  pub out_decodes : (width : Size32Down) → Decodes cpu (out_bytes width) (out_instr width)
+  out_decodes width = record { out = reads_out cpu width }
+
+  pub rdtsc_decodes : Decodes cpu [ 0x0F # 8, 0x31 # 8 ] rdtsc
+  rdtsc_decodes = record { out = reads_rdtsc cpu }
+
+  pub cli_decodes : Decodes cpu [ 0xFA # 8 ] cli
+  cli_decodes = record { out = reads_cli cpu }
+
+  pub hlt_decodes : Decodes cpu [ 0xF4 # 8 ] hlt
+  hlt_decodes = record { out = reads_hlt cpu }
