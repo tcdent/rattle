@@ -1,0 +1,45 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a call's store means for the code around it: the address that it leaves is what the return
+-- reads, and no byte of code has changed.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.metal_image.specs.Lemmas.Branches use slot_of, stored_at
+from Rattle.metal_image.specs.Lemmas.Buffered use unwritten
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode
+from Rattle.metal_image.specs.Lemmas.Marks use distinct
+from RattleX86Words.Proofs.Bits use bit-shr, same_bits
+from X86.Base.Address use Bytes-loc, Contents, Contents-read, Contents-write, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
+from X86.Init use List, refl, ◌>>>◌, ◌≡◌
+from X86.Proofs.Bytes use Contents-read_write_place, Loc-place_loc
+from X86.Std.List use ◌∈◌
+from std.Path use ap, subst, ◌∙◌
+
+unmoved : (word : Bits 64) → word >>> 0 ≡ word
+unmoved word =
+    same_bits _ _ λ i _. let same : 0 + i ≡ i = omega in bit-shr word 0 i ∙ ap (Bits.bit word) same
+
+-- The slot of a word is where its bytes go.
+pub in_slot :
+    {at word : Bits 64} {place : PAddr} → place ∈ Bytes-loc (stored_at at word) → place ∈ slot_of at
+in_slot {at} {word} {place} = subst (λ it. place ∈ it) (Loc-place_loc (slot_of at) (word >>> 0))
+
+pub reads_back : (seen : Contents) (at word : Bits 64)
+    → Contents-read (Contents-write seen (stored_at at word)) 64 (slot_of at) ≡ word
+reads_back seen at word =
+    Contents-read_write_place seen (slot_of at) refl (distinct 8 (toNat at)) (word >>> 0)
+    ∙ unmoved word
+
+-- Code that the store misses is as it was.
+pub code_stays :
+    {Code : PAddr → Type 0} {seen : Contents} {first : ℕ} (bytes : List Byte) (at word : Bits 64)
+    → ((place : PAddr) → Code place → place ∈ slot_of at → ⊥)
+    → IsCode Code seen first bytes
+    → IsCode Code (Contents-write seen (stored_at at word)) first bytes
+code_stays {seen} {first} _ at word apart has index byte found =
+    let (is_code, same) = has index byte found in
+    (is_code,
+      unwritten seen (stored_at at word) (first + index) (λ here. apart _ is_code (in_slot here))
+        ∙ same)

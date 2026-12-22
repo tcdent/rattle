@@ -3,20 +3,24 @@
 -- One instruction of the start code in a row, before compiled code's rules hold: from its bytes, and
 -- from what it asks once it is fetched, to the instructions after it.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Branches use
+    IsSlot, call, call_asks, jmp, jmp_so, ret, ret_asks, slot_of, stored_at
+from Rattle.metal_image.specs.Lemmas.ClearDirection use cld, cld_asks, upward
 from Rattle.metal_image.specs.Lemmas.Controls use
     IsUsualCr0, IsUsualCr4, from_control, reads_control, shows_cr0, shows_cr4, to_control, to_cr0,
     to_cr4, with_cr0, with_vector_bits
-from Rattle.metal_image.specs.Lemmas.DefaultFloats use awaits_none
+from Rattle.metal_image.specs.Lemmas.DefaultFloats use
+    HoldsDefault, awaits_none, default_bytes, runs_ldmxcsr, with_default_floats
 from Rattle.metal_image.specs.Lemmas.Fetching use IsCode
 from Rattle.metal_image.specs.Lemmas.Kept use
-    Keeps, keeps_after, keeps_fetched, keeps_fixed, keeps_flags
+    Keeps, keeps_after, keeps_fetched, keeps_fixed, keeps_flags, keeps_upward
 from Rattle.metal_image.specs.Lemmas.Logic use
     Logical, Source, logic, logic_asks, result_of, value_in, wide
 from Rattle.metal_image.specs.Lemmas.LookedUp use LooksUpAlike
 from Rattle.metal_image.specs.Lemmas.Moves use moves, moves_so
 from Rattle.metal_image.specs.Lemmas.Rows use Row
-from Rattle.metal_image.specs.Lemmas.Special use cycle_to
+from Rattle.metal_image.specs.Lemmas.Special use cli, cli_asks, cycle_to
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_of_tree
 from Rattle.metal_image.specs.Lemmas.Story use End, Goal, Goes, Story
 from Rattle.metal_image.specs.Lemmas.Supervisor use
@@ -27,14 +31,16 @@ from Rattle.metal_image.specs.Loaded use IsSupervisorState
 from RattleX86Decoding.Decoding use Decodes
 from RattleX86Execution.User use fixed_part, with_flags
 from RattleX86Instructions.Cycle use after_fetch
-from X86.Base.Address use Contents, PAddr
+from X86.Base.Address use Bytes-loc, Contents, Contents-read, Contents-write, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte, subsetOf, toNat
 use X86.Base.Table
-from X86.Config.Config use Config
+from X86.Config.Config use Config, CpuModel-has
+use X86.Config.Feature as Feature
 from X86.Cycle use singleStep
-from X86.Init use Bool, List, false, true, ◌#◌, ◌+++◌, ◌≡◌
+from X86.Init use Bool, List, addBits, addNat, false, true, ◌#◌, ◌+++◌, ◌+◌, ◌≡◌
 from X86.Insn.Instr use run
+from X86.Machine.Memory use Fence
 use X86.Machine.Prog
 from X86.Machine.Prog use Prog
 from X86.Msr.XsaveOffsets use CpuModel-reportedComponents, CpuModel-userComponents
@@ -42,10 +48,15 @@ use X86.Sem.Sem
 from X86.Sem.Sem use ◌>>◌
 from X86.State.Control use
     Cr0-ofBits, Cr0-toBits, Cr4-toBits, Flags, SystemFlags, Xcr0-consistent, Xcr0-toBits
-from X86.State.Mode use Regs-awaitsEndbranch, Regs-paging
+from X86.State.Mode use
+    Regs-awaitsEndbranch, Regs-cetControl, Regs-in8086Mode, Regs-inRealMode, Regs-inUserMode,
+    Regs-inV86Mode, Regs-mode, Regs-mutesBreakpoints, Regs-paging, Regs-runsPlainly,
+    Regs-shadowActive, Regs-shadowEnabled, Regs-tracking, Regs-trapPending
+use X86.State.Mxcsr
 from X86.State.Regs use Gpr, Regs, SystemRegs, eqGpr
+use X86.Std.BitVec
 from X86.Std.Fin use Fin
-from X86.Std.List use length
+from X86.Std.List use length, range', ◌∈◌
 from X86.Syntax.Instr use Instr
 from X86.Syntax.Operand use ControlReg
 from std.Logic use ◌⊎◌
@@ -163,6 +174,21 @@ switches_there {first} {now} {old} {new} there switches next ends flags same_dir
         same_direction = moved.same_direction;
         same_floats = moved.same_floats;
       })
+
+-- `ldmxcsr` changes nothing that ring 0 relies on.
+keeps_floats : {regs : Regs} → IsSupervisorState regs → Keeps regs (with_default_floats regs)
+unfolding Regs-mode Regs-trapPending Regs-tracking Regs-runsPlainly Regs-cetControl Regs-in8086Mode
+    Regs-inRealMode Regs-inV86Mode Regs-inUserMode Regs-mutesBreakpoints Regs-shadowActive
+    Regs-shadowEnabled
+keeps_floats {regs} is_supervisor =
+    let still : IsSupervisorState (with_default_floats regs) = assumption in
+    record {
+      is_supervisor = still;
+      same_paging = refl;
+      same_virt = refl;
+      same_flag = refl;
+      same_clock = refl;
+    }
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
@@ -491,3 +517,246 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   ∙ halves)
                 (ap (λ it. it.xcr0.zmmHi256) (sym there.same_system)) usual.0 usual.1 usual.2)
               (goes now now.flags refl)
+
+    -- ## Those that go elsewhere
+
+    -- A jump. The link fills in how far, counted from the next instruction.
+    pub then_jumps : {bytes : List Byte} (distance : Bits 64) (to : ℕ)
+        → ((next : Bits 64) → toNat next ≡ pc + length bytes → toNat (next + distance) ≡ to)
+        → to < 2 ^ 47
+        → Decodes (cfg.cpu boot) bytes (jmp distance)
+        → IsCode Code seen pc bytes
+        → GoesOn gpr to
+        → RowTo Aim now seen told
+    then_jumps {bytes} distance to leads low decodes is_code goes_on =
+        then_early
+          (λ last final.
+            (next : Bits 64) × (toNat next ≡ to)
+            × (last ≡ wrote now next now.gpr now.flags)
+            × (final ≡ seen))
+          there.is_supervisor decodes
+          (subst⁻¹ (λ at. IsCode Code seen at bytes) there.is_at is_code)
+          (λ next ends.
+            let arrives = leads next (ends ∙ ap (λ at. at + length bytes) there.is_at) in
+            subst⁻¹ (Asks cfg.profile now Code Own Data _ now seen told)
+              (jmp_so context (after_fetch now next) (fetched next) awaits
+                there.is_supervisor.no_single_step distance (rw arrives low))
+              (Asks.fences Fence.discardRewritten
+                (Asks.returns ((next + distance, arrives, refl, refl), refl))))
+          λ last final (next, ends, is_last, is_final).
+            let (kept, then_there) = goes_there there next ends now.gpr now.flags refl in
+            (subst⁻¹ (Keeps now) is_last kept,
+              subst⁻¹ (λ it. RowTo Aim last it told) is_final
+                (goes_on last (
+                  subst⁻¹ (IsThere first system gpr to) is_last (
+                    subst (λ it. IsThere first system it to (wrote now next now.gpr now.flags))
+                      there.same_gpr then_there))))
+
+    -- A call. It leaves the address of the next instruction below what the stack had.
+    pub then_calls : {bytes : List Byte} (distance : Bits 64) (to : ℕ)
+        → let top = Table.get gpr Gpr.rsp + BitVec.neg (8 # 64) in
+          ((next : Bits 64) → toNat next ≡ pc + length bytes → toNat (next + distance) ≡ to)
+          → to < 2 ^ 47
+          → IsSlot top
+          → Own (toNat top)
+          → ((back : Bits 64) (place : PAddr) → place ∈ Bytes-loc (stored_at top back) → Data place)
+          → Decodes (cfg.cpu boot) bytes (call distance)
+          → IsCode Code seen pc bytes
+          → ((last : Regs) (back : Bits 64)
+              → toNat back ≡ pc + length bytes
+              → IsThere first system (Table.set gpr Gpr.rsp top) to last
+              → RowTo Aim last (Contents-write seen (stored_at top back)) told)
+          → RowTo Aim now seen told
+    then_calls {bytes} distance to leads low slot is_own are_data decodes is_code goes_on =
+        let top = Table.get gpr Gpr.rsp + BitVec.neg (8 # 64) in
+        let top_now = Table.get now.gpr Gpr.rsp + BitVec.neg (8 # 64) in
+        let same : top_now ≡ top =
+          ap (λ it. Table.get it Gpr.rsp + BitVec.neg (8 # 64)) there.same_gpr in
+        then_early
+          (λ last final.
+            (back next : Bits 64) × (toNat back ≡ pc + length bytes)
+            × (toNat next ≡ to)
+            × (last ≡ wrote now next (Table.set now.gpr Gpr.rsp top_now) now.flags)
+            × (final ≡ Contents-write seen (stored_at top_now back)))
+          there.is_supervisor decodes
+          (subst⁻¹ (λ at. IsCode Code seen at bytes) there.is_at is_code)
+          (λ next ends.
+            let comes_back = ends ∙ ap (λ at. at + length bytes) there.is_at in
+            let arrives = leads next comes_back in
+            call_asks context (after_fetch now next) (fetched next) awaits
+              there.is_supervisor.no_single_step distance (rw arrives low)
+              (subst⁻¹ IsSlot same slot) (subst⁻¹ (λ it. Own (toNat it)) same is_own)
+              (subst⁻¹ (λ it. (place : PAddr) → place ∈ Bytes-loc (stored_at it next) → Data place)
+                same (are_data next))
+              (Asks.returns ((next, next + distance, comes_back, arrives, refl, refl), refl)))
+          λ last final (back, next, comes_back, ends, is_last, is_final).
+            let (kept, then_there) =
+              goes_there there next ends (Table.set now.gpr Gpr.rsp top_now) now.flags refl in
+            (subst⁻¹ (Keeps now) is_last kept,
+              subst⁻¹ (λ it. RowTo Aim last it told)
+                (is_final ∙ ap (λ it. Contents-write seen (stored_at it back)) same)
+                (goes_on last back comes_back (
+                  subst⁻¹ (IsThere first system (Table.set gpr Gpr.rsp top) to) is_last (
+                    subst
+                      (λ it.
+                        IsThere first system it to
+                          (wrote now next (Table.set now.gpr Gpr.rsp top_now) now.flags))
+                      (λ i. Table.set (there.same_gpr i) Gpr.rsp (same i)) then_there))))
+
+    -- A return, to the address at the top of the stack.
+    pub then_returns : {bytes : List Byte} (back : Bits 64)
+        → let top = Table.get gpr Gpr.rsp in
+          IsSlot top
+          → ((place : PAddr) → place ∈ slot_of top → Own place)
+          → Contents-read seen 64 (slot_of top) ≡ back
+          → toNat back < 2 ^ 47
+          → Decodes (cfg.cpu boot) bytes ret
+          → IsCode Code seen pc bytes
+          → GoesOn (Table.set gpr Gpr.rsp (top + 8 # 64)) (toNat back)
+          → RowTo Aim now seen told
+    then_returns {bytes} back slot are_own holds low decodes is_code goes_on =
+        let after = λ (it : Registers). Table.set it Gpr.rsp (Table.get it Gpr.rsp + 8 # 64) in
+        let same : Table.get now.gpr Gpr.rsp ≡ Table.get gpr Gpr.rsp =
+          ap (λ it. Table.get it Gpr.rsp) there.same_gpr in
+        then_early
+          (λ last final. (last ≡ wrote now back (after now.gpr) now.flags) × (final ≡ seen))
+          there.is_supervisor decodes
+          (subst⁻¹ (λ at. IsCode Code seen at bytes) there.is_at is_code)
+          (λ next _.
+            ret_asks context (after_fetch now next) (fetched next) awaits
+              there.is_supervisor.no_single_step back (subst⁻¹ IsSlot same slot)
+              (subst⁻¹ (λ it. (place : PAddr) → place ∈ slot_of it → Own place) same are_own)
+              (subst⁻¹ (λ it. Contents-read seen 64 (slot_of it) ≡ back) same holds) low
+              (Asks.returns ((refl, refl), refl)))
+          λ last final (is_last, is_final).
+            let (kept, then_there) = goes_there there back refl (after now.gpr) now.flags refl in
+            (subst⁻¹ (Keeps now) is_last kept,
+              subst⁻¹ (λ it. RowTo Aim last it told) is_final
+                (goes_on last (
+                  subst⁻¹ (IsThere first system (after gpr) (toNat back)) is_last (
+                    subst
+                      (λ it.
+                        IsThere first system (after it) (toNat back)
+                          (wrote now back (after now.gpr) now.flags))
+                      there.same_gpr then_there))))
+
+    -- Interrupts are off already, so this changes nothing.
+    pub then_cli : {bytes : List Byte}
+        → first.systemFlags.ie ≡ false
+        → Decodes (cfg.cpu boot) bytes cli
+        → IsCode Code seen pc bytes
+        → GoesOn gpr (pc + length bytes)
+        → RowTo Aim now seen told
+    unfolding Prog.bind
+    then_cli off =
+        let still_off : now.systemFlags.ie ≡ false = ap (λ it. it.ie) there.same_flags ∙ off in
+        then_writes gpr (λ (it : Regs). it.gpr) there.same_gpr
+          λ next Then goes.
+            subst⁻¹
+              (λ tree.
+                Asks cfg.profile now Code Own Data Then now seen told
+                  (Prog.bind tree λ result. Prog.ret result.1))
+              (cli_asks.out context (after_fetch now next) (fetched next) tt awaits
+                there.is_supervisor.no_single_step)
+              (subst
+                (λ it.
+                  Asks cfg.profile now Code Own Data Then now seen told
+                    (Prog.ret (record (after_fetch now next) { user.systemFlags.ie = it })))
+                still_off (goes now.flags refl))
+
+    -- ## Those that set what the others leave alone
+
+    -- From here on, strings are copied upward.
+    pub then_cld : {bytes : List Byte}
+        → Decodes (cfg.cpu boot) bytes cld
+        → IsCode Code seen pc bytes
+        → ((last : Regs)
+            → IsThere (record first { user.flags.df = false }) system gpr (pc + length bytes) last
+            → RowTo Aim last seen told)
+        → RowTo Aim now seen told
+    unfolding Prog.bind
+    then_cld {bytes} decodes is_code goes_on =
+        let Ended = λ (last : Regs) (final : Contents).
+          (next : Bits 64) × (toNat next ≡ pc + length bytes)
+          × (last ≡ upward (after_fetch now next))
+          × (final ≡ seen) in
+        then_early Ended there.is_supervisor decodes
+          (subst⁻¹ (λ at. IsCode Code seen at bytes) there.is_at is_code)
+          (λ next ends.
+            subst⁻¹
+              (λ tree.
+                Asks cfg.profile now Code Own Data (Goes told Ended) now seen told
+                  (Prog.bind tree λ result. Prog.ret result.1))
+              (cld_asks {context = context} {regs = after_fetch now next} awaits
+                there.is_supervisor.no_single_step there.is_supervisor.no_single_step)
+              (Asks.returns
+                ((next, ends ∙ ap (λ at. at + length bytes) there.is_at, refl, refl), refl)))
+          λ last final (next, ends, is_last, is_final).
+            let moved = (goes_there there next ends now.gpr now.flags refl).1 in
+            let kept = keeps_upward next there.is_supervisor in
+            let then_there : IsThere (record first { user.flags.df = false }) system gpr
+                (pc + length bytes) (upward (after_fetch now next)) =
+              record {
+                is_supervisor = kept.is_supervisor;
+                is_at = ends;
+                same_system = there.same_system;
+                same_gpr = there.same_gpr;
+                same_code = moved.same_code;
+                same_flags = moved.same_flags;
+                same_hidden = moved.same_hidden;
+                same_direction = refl;
+                same_floats = moved.same_floats;
+              } in
+            (subst⁻¹ (Keeps now) is_last kept,
+              subst⁻¹ (λ it. RowTo Aim last it told) is_final
+                (goes_on last
+                  (subst⁻¹ (IsThere _ system gpr (pc + length bytes)) is_last then_there)))
+
+    -- From here on, floats are rounded and masked as compiled code needs it.
+    pub then_resets_floats :
+        CpuModel-has (cfg.cpu boot) Feature.sse ≡ true
+        → (pc % 4 ≡ 0) × (pc + 12 ≤ 2 ^ 47)
+        → ((place : PAddr) → place ∈ range' (pc + 8) 4 → Own place)
+        → HoldsDefault seen (pc + 8)
+        → (system.cr4.osfxsr ≡ true) × (system.cr0.em ≡ false) × (system.cr0.ts ≡ false)
+        → IsCode Code seen pc default_bytes
+        → ((last : Regs)
+            → IsThere (record first { user.mxcsr = Mxcsr.initial }) system gpr (pc + 7) last
+            → RowTo Aim last seen told)
+        → RowTo Aim now seen told
+    then_resets_floats has_sse placed are_own holds has_vectors is_code goes_on =
+        Row.then
+          (Goes told λ last final.
+            (next : Bits 64) × (toNat next ≡ pc + 7)
+            × (last ≡ with_default_floats (after_fetch now next))
+            × (final ≡ seen))
+          (runs_ldmxcsr is_low code_is_own (cfg.cpu boot) there.is_supervisor has_sse
+            (subst⁻¹ (λ at. IsCode Code seen at default_bytes) there.is_at is_code)
+            (rw there.is_at (omega only placed.0, omega only placed.1)) (rw there.is_at are_own)
+            (rw there.is_at holds) (ap (λ it. it.cr4.osfxsr) there.same_system ∙ has_vectors.0,
+              ap (λ it. it.cr0.em) there.same_system ∙ has_vectors.1,
+              ap (λ it. it.cr0.ts) there.same_system ∙ has_vectors.2)
+            λ next ends.
+              Asks.returns ((next, ends ∙ ap (λ at. at + 7) there.is_at, refl, refl), refl))
+          (λ last final _ ((next, ends, is_last, _), _).
+            subst⁻¹ (Keeps now) is_last
+              (keeps_after (keeps_fetched next there.is_supervisor) (keeps_floats (fetched next))))
+          (λ last final left ((next, ends, is_last, is_final), is_left).
+            let moved = (goes_there there next ends now.gpr now.flags refl).1 in
+            let then_there : IsThere (record first { user.mxcsr = Mxcsr.initial }) system gpr
+                (pc + 7) (with_default_floats (after_fetch now next)) =
+              record {
+                is_supervisor = (keeps_floats (fetched next)).is_supervisor;
+                is_at = ends;
+                same_system = there.same_system;
+                same_gpr = there.same_gpr;
+                same_code = moved.same_code;
+                same_flags = moved.same_flags;
+                same_hidden = moved.same_hidden;
+                same_direction = moved.same_direction;
+                same_floats = refl;
+              } in
+            subst⁻¹ (RowTo Aim last final) is_left (
+              subst⁻¹ (λ it. RowTo Aim last it told) is_final
+                (goes_on last (subst⁻¹ (IsThere _ system gpr (pc + 7)) is_last then_there))))
+          λ _ _ _ never. absurd never.0
