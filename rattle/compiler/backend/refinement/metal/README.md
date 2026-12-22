@@ -43,5 +43,6 @@ These definitions are trusted, with [the model's](../model/README.md) that they 
 | [`Subset.antt`](specs/Subset.antt) | The instructions that an image may run in ring 0 |
 | [`Passed.antt`](specs/Passed.antt) | What the bytes that a loader passes say to the program |
 | [`Executable.antt`](specs/Executable.antt) | `RunsAs` and `IsCompiledFrom` |
+| [`Built.antt`](specs/Built.antt) | `IsFlatImageOf`, the same of the bytes that the compiler writes |
 | [`Calls.antt`](../../../../logic/metal/calls/src/Calls.antt) | The calls that a program may make |
 | [`Launch.antt`](../../../../logic/metal/inputs/src/Launch.antt) | How a program sees what the loader passes |
