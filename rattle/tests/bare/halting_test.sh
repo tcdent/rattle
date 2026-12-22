@@ -26,3 +26,15 @@ check() {
 check panics a 1 "panicked: the loader's word wasn't zero"
 check overflows a 2 ""
 check returns a 0 ""
+
+# The program takes no more below its loader's stack pointer than its size of stack, wherever that pointer is.
+limit() {
+  CALLED=$1 tests/bare/boot.sh tests/bare/returns/returns 2>&1 > /dev/null | sed -n 's/^limit: //p'
+}
+
+aligned=$(limit 0)
+called=$(limit 8)
+if [ -z "$called" ] || [ "$called" -lt "$((aligned - 8))" ]; then
+  echo "a stack that ends 8 bytes lower has the limit ${called:-unknown}, and an aligned one has $aligned" >&2
+  exit 1
+fi

@@ -4,7 +4,8 @@
 # boot.sh IMAGE [SECONDS [FILE]]: boots a flat image under QEMU, and prints what it writes to the first serial
 # port. FILE gets the block that says why the program ended, as a debugger would read it. With LAUNCH_SIZE set,
 # the loader passes a value, and says that it has that size. With INTERRUPTED set, an interrupt arrives after each
-# of the image's instructions, and this says on stderr how many did. BOOT_SECONDS is another way to give the time.
+# of the image's instructions, and this says on stderr how many did. With CALLED set, the loader's stack ends that
+# many bytes lower, and this says on stderr what the program took as its stack's limit. BOOT_SECONDS is another way to give the time.
 #
 # After that time it asks QEMU's monitor about the processor, and fails unless that has halted with interrupts
 # off, as every image here does in the end. With -no-reboot QEMU exits when the machine resets, as a fault with
@@ -17,7 +18,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cp "$1" "$work/image.bin"
-gcc -m32 -c ${INTERRUPTED:+-DINTERRUPTED} ${LAUNCH_SIZE:+"-DLAUNCH_SIZE=$LAUNCH_SIZE"} -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
+gcc -m32 -c ${INTERRUPTED:+-DINTERRUPTED} ${LAUNCH_SIZE:+"-DLAUNCH_SIZE=$LAUNCH_SIZE"} ${CALLED:+"-DCALLED=$CALLED"} -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
 ld -m elf_i386 -Ttext=0x100000 -o "$work/stub.elf" "$work/stub.o"
 
 # The loader puts the image at 2 MiB, and byte 32 of its first page has the block's offset.
@@ -32,6 +33,10 @@ cat "$work/serial"
 if [ -n "${INTERRUPTED:-}" ]; then
   taken=$(grep -aoE '^[0-9a-f]+: 0x[0-9a-f]+' "$work/monitor" | sed 's/.*: //' || true)
   echo "interrupts: $((${taken:-0}))" >&2
+fi
+
+if [ -n "${CALLED:-}" ]; then
+  echo "limit: $((0x$(sed -n 's/.*R15=\([0-9a-f]*\).*/\1/p' "$work/monitor")))" >&2
 fi
 
 # Bit 9 of the flags is whether interrupts are on.

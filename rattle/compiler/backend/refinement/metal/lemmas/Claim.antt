@@ -1,0 +1,338 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A verified program's flat image keeps `main`'s contract. `RattleBehavior.Proofs.Claims` has what a
+-- claim says of MIR's trace. Here that is taken to what the image shows, which has no panic's report.
+
+from Prim.Native.Nat use Ordering, ℕ, ◌+◌
+from Prim.Native.String use String, compare
+from Rattle.metal_image.specs.Claim use KeepsClaim, MeetsClaim, RunsWell, ShowsOnly
+from Rattle.metal_image.specs.Executable use
+    IsCompiledFrom, RunsAs, apart_from_reports, labels_until, sends_none
+from Rattle.metal_image.specs.Loaded use Image
+from Rattle.metal_image.specs.Observe use observe
+from RattleBehavior.Behavior use
+    HangingCalls, Snapshot, Source, StartsIn, Status, as_loaded, crashed
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Behavior use IsUnfinished, keeps_termination, steps_to
+from RattleBehavior.Proofs.Claims use
+    Ensures, IsShown, from_mir, is_safe, must_halt, shown_panic, shown_requests, shows_a_trace,
+    source_of
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Platform use Event, Exchange, SystemCall, calls_in, is_refusal, replied
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count, is_of_report
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Claim, IsCorrect, apart_from_reports as apart_from_a_panic
+from RattleGuarantees.Limit use KeepsWithin, RequestsOnly
+from RattleGuarantees.Typed use AreTyped
+from RattleGuarantees.Verified use IsVerified, Loader, loaded
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use without
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use is_report
+from RattleMachine.Machine use State
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattleReordering.Proofs.NeverPanics use shows_all
+from RattleThreads.Proofs.Endless.Extend use is_true
+from X86.Base.Lts use Lts
+from X86.Config.Config use Config
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from std.Bool use Bool, cond, false, false≢true, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+-- ## A report's row
+
+-- It doesn't end the program. The panic after it does. `RattleMetalHost.Proofs` has the same, which no
+-- backend proof can import.
+reports_go_on : (name : String) (row : SystemCall)
+    → is_report name ≡ true
+    → metal_calls name ≡ some row
+    → row.exits ≡ false
+reports_go_on name row is found =
+    let same : "report" ≡ name =
+      path_by_compare "report" name (was_equal (compare "report" name) is) in
+    let one : metal_calls "report" ≡ some row = ap metal_calls same ∙ found in
+    ap (λ (it : Option SystemCall). elim it as (λ _. Bool) [ some own ↦ own.exits | none ↦ false ])
+      (sym one)
+  where
+    was_equal : (it : Ordering)
+        → elim it as (λ _. Bool) [ Ordering.eq ↦ true | _ ↦ false ] ≡ true
+        → it ≡ Ordering.eq
+    was_equal Ordering.eq _ = refl
+    was_equal Ordering.lt never = absurd (cc only never)
+    was_equal Ordering.gt never = absurd (cc only never)
+
+-- ## Taking the reports out
+
+by_two : {A : Type 0} (p q : A → Bool) (first : A) (rest : List A) (a b : Bool)
+    → p first ≡ a
+    → q first ≡ b
+    → without p (without q rest) ≡ without q (without p rest)
+    → without p (without q (first ∷ rest)) ≡ without q (without p (first ∷ rest))
+by_two p q first rest true true one two later = simp (one, two, later)
+by_two p q first rest true false one two later = simp (one, two, later)
+by_two p q first rest false true one two later = simp (one, two, later)
+by_two p q first rest false false one two later = simp (one, two, later)
+
+either_order : {A : Type 0} (p q : A → Bool) (all : List A)
+    → without p (without q all) ≡ without q (without p all)
+either_order p q [] = refl
+either_order p q (first ∷ rest) =
+    by_two p q first rest (p first) (q first) refl refl (either_order p q rest)
+
+once_more : {A : Type 0} (p : A → Bool) (first : A) (rest : List A) (is : Bool)
+    → p first ≡ is
+    → without p (without p rest) ≡ without p rest
+    → without p (without p (first ∷ rest)) ≡ without p (first ∷ rest)
+once_more p first rest true same later = rw same later
+once_more p first rest false same later = rw (same, same) (ap (λ it. first ∷ it) later)
+
+twice : {A : Type 0} (p : A → Bool) (all : List A) → without p (without p all) ≡ without p all
+twice p [] = refl
+twice p (first ∷ rest) = once_more p first rest (p first) refl (twice p rest)
+
+fewer_requests :
+    (table : String → Option SystemCall) (Allowed : Builtin → Type 0) (trace : List Event)
+    → RequestsOnly table Allowed trace
+    → RequestsOnly table Allowed (without is_of_report trace)
+fewer_requests _ _ [] _ = tt
+fewer_requests table Allowed (first ∷ rest) all =
+    by_first first (is_of_report first) refl all (fewer_requests table Allowed rest)
+  where
+    by_first : (it : Event) (is : Bool)
+        → is_of_report it ≡ is
+        → RequestsOnly table Allowed (it ∷ rest)
+        → (RequestsOnly table Allowed rest → RequestsOnly table Allowed (without is_of_report rest))
+        → RequestsOnly table Allowed (without is_of_report (it ∷ rest))
+    by_first (Event.requested _ _) true is (_, more) later = rw is (later more)
+    by_first (Event.requested _ _) false is (own, more) later = rw is (own, later more)
+    by_first (Event.replied _ _) true is more later = rw is (later more)
+    by_first (Event.replied _ _) false is more later = rw is (later more)
+    by_first _ _ _ more later = later more
+
+-- A count that skips reports doesn't change.
+same_count : (test : Exchange → Bool)
+    → ((call : Exchange) → is_of_report (replied 0 call) ≡ true → test call ≡ false)
+    → (trace : List Event)
+    → count test (calls_of (without is_of_report trace)) ≡ count test (calls_of trace)
+same_count _ _ [] = refl
+same_count test skips (first ∷ rest) =
+    by_first first (is_of_report first) refl (same_count test skips rest)
+  where
+    by_first : (it : Event) (is : Bool)
+        → is_of_report it ≡ is
+        → count test (calls_of (without is_of_report rest)) ≡ count test (calls_of rest)
+        → count test (calls_of (without is_of_report (it ∷ rest)))
+          ≡ count test (calls_of (it ∷ rest))
+    by_first (Event.replied _ call) true is later = rw (is, skips call is) (omega later)
+    by_first (Event.replied _ call) false is later =
+        rw is (ap (λ n. cond (test call) 1 0 + n) later)
+    by_first (Event.requested _ _) true is later = rw is later
+    by_first (Event.requested _ _) false is later = rw is later
+    by_first _ _ _ later = later
+
+-- What a claim apart from reports says of a trace, it says of the trace without them, if a claim that
+-- never panics is of a trace that has none.
+mod _ {κ μ} (claim : Claim {κ, μ}) (trace : List Event)
+    (has_none : claim.may_panic ≡ false → without is_of_report trace ≡ trace) where
+  same_to_it :
+      cond claim.may_panic (without is_of_report trace) trace
+      ≡ cond claim.may_panic
+          (without is_of_report (without is_of_report trace))
+          (without is_of_report trace)
+  same_to_it = by_kind claim.may_panic has_none
+    where
+      by_kind : (may : Bool)
+          → (may ≡ false → without is_of_report trace ≡ trace)
+          → cond may (without is_of_report trace) trace
+            ≡ cond may
+                (without is_of_report (without is_of_report trace))
+                (without is_of_report trace)
+      by_kind true _ = sym (twice is_of_report trace)
+      by_kind false is = sym (is refl)
+
+  still_always :
+      (apart_from_a_panic claim).always trace
+      → (apart_from_a_panic claim).always (without is_of_report trace)
+  still_always = subst claim.always same_to_it
+
+  still_ensures : (status : Status)
+      → Ensures (apart_from_a_panic claim) status trace
+      → Ensures (apart_from_a_panic claim) status (without is_of_report trace)
+  still_ensures (Status.exited code) holds = subst (claim.ensures code) same_to_it holds
+  still_ensures Status.panicked holds = holds
+  still_ensures _ _ = tt
+
+-- ## One image
+
+mod _ {κ μ} {Input : Type 0} (loader : Loader Input) (defaults : RuntimeConfig)
+    (limits : CompilationConfig) (crates : List CrateCode) (main : FunctionId)
+    (typed : AreTyped x86_64_metal limits crates) (input : Input) (claim : Claim {κ, μ}) where
+  abbrev program : Program
+  program = loaded loader (link x86_64_metal limits metal_calls crates) main input
+
+  abbrev config : RuntimeConfig
+  config = record defaults { inputs = none }
+
+  abbrev source : Source
+  source = source_of config program main
+
+  -- The claim, without what it can't see.
+  abbrev kept : Claim {κ, μ}
+  kept = apart_from_a_panic claim
+
+  mod _
+      (correct : (first : State)
+        → StartsIn source first
+        → IsCorrect (as_loaded config program) main kept) where
+    -- A program that never panics has a trace with no report.
+    has_none : (whole : Snapshot)
+        → IsShown config program main whole
+        → claim.may_panic ≡ false
+        → without is_of_report whole.trace ≡ whole.trace
+    has_none whole shown never =
+        let (trace, is_possible, same) = shows_a_trace config program main whole shown in
+        let own =
+          shows_all typed metal_calls (loader.statics input) (loader.usable input) main kept
+            reports_go_on (correct is_possible.0 is_possible.2) never trace is_possible in
+        subst (λ it. without is_of_report it ≡ it) same
+          (either_order is_of_report is_refusal trace ∙ ap calls_in own)
+
+    -- Some run of MIR shows this apart from its reports.
+    abbrev IsApart : Snapshot → Type 0
+    IsApart seen =
+        (whole : Snapshot) × IsShown config program main whole × (apart_from_reports whole ≡ seen)
+
+    shows_only : (limit : Option (Builtin → Type 0))
+        → ((first : State)
+            → StartsIn source first
+            → KeepsWithin (as_loaded config program) source.main limit)
+        → (seen : Snapshot) → ∥ IsApart seen ∥₁
+        → ShowsOnly limit seen
+    shows_only none _ _ _ = tt
+    shows_only (some _) keeps seen shown = λ may passes.
+        (∥∥₁_elim shown ∥∥₁_prop λ (whole, is_shown, same).
+            ∥∥₁_map
+              (shown_requests config program main (keeps _ is_shown.2 may passes) whole is_shown)
+              λ asks.
+                subst
+                  (λ (it : Snapshot).
+                    RequestsOnly metal_calls (λ operation. may operation ≡ true) it.trace)
+                  same
+                  (fewer_requests metal_calls (λ operation. may operation ≡ true) whole.trace asks),
+          λ ends. is_true _ (
+            ∥∥₁_elim shown ∥∥₁_prop λ (whole, is_shown, same).
+              shown_panic config program main (keeps _ is_shown.2 may passes) is_shown.2
+                (is_shown.3).0 (steps_to is_shown.0 is_shown.1)
+                (ap (λ (it : Snapshot). it.status) same ∙ ends)))
+
+    abbrev Holds : Snapshot → Type (κ ⊔ μ)
+    Holds seen =
+        ¬ (seen.status ≡ crashed) × kept.always seen.trace × Ensures kept seen.status seen.trace
+
+    it_holds : (seen : Snapshot) → ∥ IsApart seen ∥₁ → ∥ Holds seen ∥₁
+    it_holds seen shown = ∥∥₁_elim shown ∥∥₁_prop λ (whole, is_shown, same).
+        let none_there = has_none whole is_shown in
+        ∥∥₁_map (from_mir config program main correct whole is_shown) λ it. subst Holds same (it.0,
+          still_always claim whole.trace none_there it.1,
+          still_ensures claim whole.trace none_there whole.status it.2)
+
+    keeps_claim : (seen : Snapshot) → ∥ IsApart seen ∥₁ → KeepsClaim kept seen
+    keeps_claim seen shown =
+        let facts = it_holds seen shown in
+        record {
+          has_not_crashed = λ same. ∥∥₁_elim facts ⊥_prop λ it. it.0 same;
+          may_panic = λ same. is_true _ (
+              ∥∥₁_map facts
+                λ it. (subst (λ status. Ensures kept status seen.trace) same it.2).lower);
+          always = ∥∥₁_map facts λ it. it.1;
+          ensures = λ _ same.
+              ∥∥₁_map facts λ it. subst (λ status. Ensures kept status seen.trace) same it.2;
+          limit =
+              shows_only kept.limit (λ first starts. (correct first starts).keeps_limit) seen shown;
+        }
+
+    counts_alike : (test : Exchange → Bool)
+        → (claim.may_panic ≡ true
+            → (call : Exchange) → is_of_report (replied 0 call) ≡ true
+            → test call ≡ false)
+        → (whole : Snapshot) → IsShown config program main whole
+        → count test (calls_of (without is_of_report whole.trace))
+          ≡ count test (calls_of whole.trace)
+    counts_alike test skips whole shown = by_kind claim.may_panic refl
+      where
+        by_kind : (may : Bool)
+            → claim.may_panic ≡ may
+            → count test (calls_of (without is_of_report whole.trace))
+              ≡ count test (calls_of whole.trace)
+        by_kind true may = same_count test (skips may) whole.trace
+        by_kind false never = ap (λ trace. count test (calls_of trace)) (has_none whole shown never)
+
+    runs_well :
+        {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode : _ → Type 0) (may_hang : HangingCalls)
+        (start : X86Machine n)
+        → RunsAs source cfg boot IsCode sends_none may_hang start
+        → RunsWell source kept cfg boot IsCode may_hang start
+    runs_well cfg boot IsCode may_hang start runs = record {
+      is_defined = runs.is_defined;
+      keeps_to_subset = runs.keeps_to_subset;
+      keeps_code = runs.keeps_code;
+      keeps = λ labels now steps. keeps_claim (observe boot labels now) (
+          ∥∥₁_map (runs.is_explained labels now steps) λ (run, time, whole, starts, explains, same).
+            (whole, (run, time, starts, explains), same));
+      is_explained = runs.is_explained;
+      has_cause = runs.is_allowed;
+      ends = λ assumed is_total grants skips run starts is_fair since settled endless.
+          ∥∥₁_elim (runs.is_allowed run starts is_fair) ⊥_prop λ (whole, why, same).
+            let seen = λ (time : ℕ). observe boot (labels_until run.label time) (run.state time) in
+            let shown : (time : ℕ) → IsShown config program main (whole time) =
+              λ time. (why.run, why.clock time, why.starts, why.explains time) in
+            let alike : (time : ℕ)
+                → count assumed.finitely_many (calls_of (seen time).trace)
+                  ≡ count assumed.finitely_many (calls_of (whole time).trace) =
+              λ time.
+                ap (λ (it : Snapshot). count assumed.finitely_many (calls_of it.trace))
+                  (sym (same time))
+                ∙ counts_alike assumed.finitely_many skips (whole time) (shown time) in
+            must_halt config program main correct assumed is_total may_hang grants why since
+              (λ time order. sym (alike time) ∙ settled time order ∙ alike since)
+              (keeps_termination why λ time.
+                subst IsUnfinished
+                  (sym (ap (λ (it : Snapshot). it.status) (same time) ∙ endless time)) tt);
+    }
+
+-- ## The theorem
+
+-- Each claim that the compiler writes is apart from reports already.
+pub image_meets_claim {κ μ} :
+    {Input : Type 0} {loader : Loader Input} {defaults : RuntimeConfig} {limits : CompilationConfig}
+    {crates : List CrateCode} {main : FunctionId} {claim : Input → Claim {κ, μ}}
+    → IsVerified x86_64_metal limits metal_calls loader crates main
+        (λ input. apart_from_a_panic (claim input))
+    → (image : Image)
+    → IsCompiledFrom loader defaults (link x86_64_metal limits metal_calls crates) main image
+    → MeetsClaim loader defaults (link x86_64_metal limits metal_calls crates) main claim image
+image_meets_claim {loader} {defaults} {limits} {crates} {main} {claim} verified image compiled =
+    record {
+      runs = λ input is_given cfg boot launch may_hang start passed usable is_host is_loaded.
+          let own : RuntimeConfig = record defaults { inputs = none } in
+          let mir = loaded loader (link x86_64_metal limits metal_calls crates) main input in
+          let correct : (first : State)
+              → StartsIn (source_of own mir main) first
+              → IsCorrect (as_loaded own mir) main (apart_from_a_panic (claim input)) =
+            λ first starts.
+              verified.correct.given input
+                (record { is_given = is_given; starts = (first, starts) }) in
+          runs_well loader defaults limits crates main verified.typed.each input (claim input)
+            correct cfg boot _ may_hang start
+            ((compiled.is_executable input is_given).runs cfg boot launch may_hang start passed
+              usable (is_safe own mir main correct) is_host is_loaded);
+    }
