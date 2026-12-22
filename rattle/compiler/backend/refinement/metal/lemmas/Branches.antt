@@ -1,0 +1,520 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The jumps, calls and returns that the start code runs before compiled code's rules hold.
+
+from Prim.Native.Nat use min, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Controls use bind_assoc, untrapped
+from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
+from Rattle.metal_image.specs.Lemmas.Fetching use
+    LeadsTo, LeadsTo-Yields, LeadsTo-bind, LeadsTo-lift, TreeLeadsTo-bind, TreeLeadsTo-then,
+    TreeLeadsTo-translate, Yields-linearAddress, Yields-linearAligned, arrives
+from Rattle.metal_image.specs.Lemmas.Kept use keeps_fixed
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_of_tree
+from Rattle.metal_image.specs.Lemmas.Story use End, Story
+from Rattle.metal_image.specs.Lemmas.Supervisor use
+    IsSupervisorState-in64BitMode, Yields-programAccess, supervisor_access
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.parts.specs.Lay use lay_disp, lay_head
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.x64.specs.Needs use Needs
+from Rattle.x64.specs.Operand use word
+from Rattle.x64.types use Inst, Rel
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Proofs.Tests use eqb_of_eq, leb_of_le
+from RattleLemmas.Widths use FitsSigned, w32
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+from RattleX86Execution.User use IsFlat, fixed_part
+from RattleX86Words.Proofs.Bits use
+    bit-or, bit-shl, bit-zero, bit-zext, bit_within, same_bits, toNat-splice_low
+from RattleX86Words.Proofs.Words use slice_lowest, toNat-add-ofNat_of_lt, zext_self
+from X86.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-read, Contents-write, Loc, Loc-place, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Base.Size use Size, Size16Up
+use X86.Base.Table
+use X86.Config.Choice as Choices
+from X86.Config.Config use CpuModel, Vendor
+from X86.Config.Profile use Profile
+from X86.Cycle use singleStep
+from X86.Decode.Decoder use decode
+from X86.Init use
+    Bool, [], addBits, addNat, false, none, some, subBits, subNat, true, !◌, ◌#◌, ◌+◌, ◌-◌, ◌<<<◌,
+    ◌==◌, ◌>>>◌, ◌|||◌, ◌∷◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+use X86.Insn.General.Branch as Branching
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+from X86.Insn.StepTrap use Instr-stepTrap
+from X86.Machine.Memory use Fence, StoreKind
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+use X86.Sem.Access
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use pure, ◌>>=◌, ◌>>◌
+use X86.Sem.Stack
+from X86.State.Mode use Regs-awaitsEndbranch
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+from X86.State.Translation use Access-isShadow, AccessKind
+use X86.Std.BitVec
+from X86.Std.BitVec use ext, toNat_lt
+from X86.Std.List use head, headD, length, range', ◌∈◌
+from X86.Syntax.General use Branch
+from X86.Syntax.Instr use Instr
+from std.Bool use and-false
+from std.Path use ap, refl, subst⁻¹, ◌∙◌
+
+abbrev pub with_stack : Regs → Bits 64 → Regs
+with_stack regs at = record regs { user.gpr = Table.set regs.gpr Gpr.rsp at }
+
+abbrev pub going_to : Regs → Bits 64 → Regs
+going_to regs target = record regs { user.rip = target }
+
+mod _ {context : Sem.Env} {regs : Regs} (is : IsSupervisorState regs) where
+  -- An address in the lower half may be jumped to.
+  passes : (target : Bits 64)
+      → toNat target < 2 ^ 47
+      → Stack.checkTarget target context regs ≡ Prog.ret (tt, regs)
+  unfolding Stack.checkTarget Sem.void ◌>>=◌ Sem.pure Prog.bind
+  passes target is_low =
+      rw
+        (Yields-linearAddress {context = context} is IsFlat.cs target 1 AccessKind.execute
+          omega).out
+        refl
+
+  -- What the processor wrote is current from there on.
+  pub jumps_so : (target : Bits 64)
+      → toNat target < 2 ^ 47
+      → Stack.jump target context regs
+        ≡ Prog.ask (Req.fence Fence.discardRewritten) λ _. Prog.ret (tt, going_to regs target)
+  unfolding Stack.jump Access.fence ◌>>=◌ Sem.ask Sem.lift Sem.modifyRegs Prog.bind Prog.request
+  jumps_so target is_low = simp (passes target is_low)
+
+abbrev pub jmp : Bits 64 → Instr
+jmp distance = Instr.branch (Branch.jmp Size16Up.b64 distance)
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) where
+  pub jmp_so : (distance : Bits 64)
+      → toNat (regs.rip + distance) < 2 ^ 47
+      → Prog.bind
+          ((do run (jmp distance); singleStep (jmp distance) context.start) context regs)
+          (λ result. Prog.ret result.1)
+        ≡ Prog.ask
+            (Req.fence Fence.discardRewritten)
+            λ _. Prog.ret (going_to regs (regs.rip + distance))
+  unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+      ExecUnit.enter Branching.run Branching.jumpTo Branching.relativeTarget ◌>>=◌ Sem.when Sem.regs
+      Sem.startRegs Sem.pure Prog.bind
+  jmp_so distance is_low =
+      simp (no_tracking, no_step, is.no_single_step, zext_self,
+        jumps_so {context = context} is _ is_low)
+
+-- ## The stack
+
+-- A word at an address that is a multiple of eight.
+pub record IsSlot (at : Bits 64) : Type 0 where
+  pub is_aligned : toNat at % 8 ≡ 0
+  pub is_low : toNat at + 8 ≤ 2 ^ 47
+
+abbrev pub slot_of : Bits 64 → Loc
+slot_of at = range' (toNat at) 8
+
+one_piece : (found : Bits 64) → (0 # 64) ||| Bits.zext 64 found <<< 0 ≡ found
+one_piece found = same_bits _ _ λ i small.
+    simp (bit-or, bit-zero, bit-shl, bit-zext) (grind_qf only (small, bit_within found i))
+
+add_nothing : (word : Bits 64) → word + 0 # 64 ≡ word
+add_nothing word = ext _ _ (toNat-add-ofNat_of_lt word 0 (omega (toNat_lt word)) ∙ omega)
+
+splice_all : (old new : Bits 64) → Bits.splice old 0 new ≡ new
+splice_all old new = ext _ _ (omega (toNat-splice_low old new omega, toNat_lt old))
+
+mod _ {context : Sem.Env} {regs : Regs} (is : IsSupervisorState regs) where
+  -- The stack pointer is a whole register in 64-bit code.
+  offset_is : (delta : Bits 64)
+      → Stack.stackOffset delta context regs ≡ Prog.ret (Table.get regs.gpr Gpr.rsp + delta, regs)
+  unfolding Stack.stackOffset Stack.stackBits ◌>>=◌ Sem.regs Sem.pure Prog.bind
+  offset_is delta = simp (IsSupervisorState-in64BitMode is, slice_lowest, zext_self)
+
+  moves_stack : (delta : Bits 64)
+      → Stack.moveStack delta context regs
+        ≡ Prog.ret (tt, with_stack regs (Table.get regs.gpr Gpr.rsp + delta))
+  unfolding Stack.moveStack Stack.setStack Stack.stackBits ◌>>=◌ Sem.regs Sem.pure Sem.when
+      Sem.usuallyIf Sem.modifyRegs Prog.bind Registers.gpr Registers.setGpr
+  moves_stack delta = simp (IsSupervisorState-in64BitMode is, slice_lowest, zext_self, splice_all)
+
+-- The bytes of a word, each at its place.
+abbrev pub stored_at : (at word : Bits 64) → Bytes
+stored_at at word = Loc-place (slot_of at) (word >>> 0)
+
+mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env} {regs : Regs}
+    (is : IsSupervisorState regs) where
+  -- It lies in one page and one cache line, so it is translated once.
+  LeadsTo-locate : (at : Bits 64) (kind : AccessKind)
+      → Access-isShadow (supervisor_access regs kind) ≡ false
+      → IsSlot at
+      → IsOwn (toNat at)
+      → LeadsTo IsFetched IsOwn memory context
+          (Access.locate Seg.ss at 8 kind)
+          regs
+          (pure (slot_of at))
+          regs
+  unfolding Access.locate Physical.locate Physical.locateLines Physical.locateInPage
+  LeadsTo-locate at kind is_plain slot is_own =
+      let first = toNat at in
+      let aligned = slot.is_aligned in
+      let low = slot.is_low in
+      let one_page = eqb_of_eq (min 8 (4096 - first % 4096)) 8 omega in
+      let one_line = leb_of_le 8 (64 - first % 64) omega in
+      LeadsTo-Yields (Yields-linearAligned is IsFlat.ss at 8 kind omega) (
+        LeadsTo-Yields (Yields-programAccess is kind) (
+          LeadsTo-lift (
+            rw (one_page, one_line)
+              (TreeLeadsTo-bind (TreeLeadsTo-translate regs at kind is_plain is_own)
+                (arrives refl)))))
+
+  never_tears : (cpu : CpuModel) (at : Bits 64)
+      → IsSlot at
+      → Physical.tearing cpu Atomicity.ordinary (headD (slot_of at) 0) (length (slot_of at)) ≡ none
+  unfolding Physical.tearing Physical.within
+  never_tears cpu at slot =
+      let aligned = slot.is_aligned in rw (leb_of_le (toNat at % 8 + 8) 8 omega) refl
+
+  abbrev loads_slot : Bits 64 → Sem.Sem (Bits 64)
+  loads_slot at = do Access.load 64 (← Access.locate Seg.ss at 8 AccessKind.read)
+
+  LeadsTo-loads : (at : Bits 64)
+      → IsSlot at
+      → IsOwn (toNat at)
+      → LeadsTo IsFetched IsOwn memory context
+          (loads_slot at)
+          regs
+          (do found ← Sem.ask (Req.load (slot_of at)); pure ((0 # 64) ||| Bits.zext 64 found <<< 0))
+          regs
+  unfolding Access.load Access.loadAs Physical.load Physical.split Physical.tears
+      Physical.loadPieces Physical.loadPiece Prog.mapM ◌>>=◌ pure Sem.cpu Sem.lift Sem.ask Prog.bind
+      Prog.request Access-isShadow
+  LeadsTo-loads at slot is_own =
+      LeadsTo-bind (LeadsTo-locate at AccessKind.read refl slot is_own)
+        (record { out = arrives (rw (never_tears context.cpu at slot) refl) })
+
+  pop_is :
+      let top = Table.get regs.gpr Gpr.rsp in
+      Stack.popValue 64 context regs
+      ≡ Prog.bind (loads_slot top context regs) λ found.
+        Prog.bind (Stack.moveStack (8 # 64) context found.1) λ moved. Prog.ret (found.0, moved.1)
+  unfolding Stack.popValue ◌>>=◌ Sem.pure Prog.bind
+  pop_is = simp (offset_is is, add_nothing, bind_assoc)
+
+  abbrev stores_slot : (at word : Bits 64) → Sem.Sem Unit
+  stores_slot at word = do Access.store (← Access.locate Seg.ss at 8 AccessKind.write) word
+
+  LeadsTo-stores : (at word : Bits 64)
+      → IsSlot at
+      → IsOwn (toNat at)
+      → LeadsTo IsFetched IsOwn memory context
+          (stores_slot at word)
+          regs
+          (Sem.ask (Req.store StoreKind.plain (stored_at at word)))
+          regs
+  unfolding Access.store Access.storeAs Physical.store Physical.split Physical.tears
+      Physical.storePieces Physical.storePiece Physical.mayRepeat Prog.forM Prog.pure ◌>>=◌ pure
+      Sem.cpu Sem.lift Sem.ask Prog.bind Prog.request Access-isShadow
+  LeadsTo-stores at word slot is_own =
+      LeadsTo-bind (LeadsTo-locate at AccessKind.write refl slot is_own)
+        (record { out = arrives (rw (never_tears context.cpu at slot) refl) })
+
+  push_is : (word : Bits 64)
+      → let down = BitVec.neg (8 # 64) in
+        Stack.pushValue word context regs
+        ≡ Prog.bind
+            (stores_slot (Table.get regs.gpr Gpr.rsp + down) word context regs)
+            λ stored. Stack.moveStack down context stored.1
+  unfolding Stack.pushValue Stack.stackSlot ◌>>=◌ Prog.bind
+  push_is word = simp (offset_is is, bind_assoc)
+
+  mod _ {IsData : PAddr → Type 0} {profile : Profile} {one : Regs} {Then : End} {saved : Regs}
+      {told : Story} where
+    abbrev AsksWith : Contents → Prog Regs → Type 0
+    AsksWith seen = Asks profile one IsFetched IsOwn IsData Then saved seen told
+
+    -- It takes the word at the top of the stack.
+    pops : (word : Bits 64) (rest : Bits 64 × Regs → Prog Regs)
+        → let top = Table.get regs.gpr Gpr.rsp in
+          IsSlot top
+          → ((place : PAddr) → place ∈ slot_of top → IsOwn place)
+          → Contents-read memory 64 (slot_of top) ≡ word
+          → AsksWith memory (rest (word, with_stack regs (top + 8 # 64)))
+          → AsksWith memory (Prog.bind (Stack.popValue 64 context regs) rest)
+    unfolding ◌>>=◌ pure Sem.lift Sem.ask Prog.bind Prog.request
+    pops word rest slot are_own holds goes =
+        let top = Table.get regs.gpr Gpr.rsp in
+        let after = λ (found : Bits 64 × Regs).
+          Prog.bind
+            (Prog.bind (Stack.moveStack (8 # 64) context found.1)
+              λ moved. Prog.ret (found.0, moved.1))
+            rest in
+        let ends : AsksWith memory (after (word, regs)) =
+          subst⁻¹
+            (λ tree.
+              AsksWith memory (Prog.bind (Prog.bind tree λ moved. Prog.ret (word, moved.1)) rest))
+            (moves_stack is (8 # 64)) goes in
+        subst⁻¹ (AsksWith memory)
+          (ap (λ tree. Prog.bind tree rest) pop_is ∙ bind_assoc (loads_slot top context regs) _ _)
+          (asks_of_tree
+            (Asks.loads are_own
+              (subst⁻¹ (λ it. AsksWith memory (after (it, regs))) (one_piece _ ∙ holds) ends))
+            (TreeLeadsTo-then after (LeadsTo-loads top slot (are_own _ head)).out))
+
+    -- It puts a word below what the stack had. The store is what the program sees from there on.
+    pushes : (word : Bits 64) (rest : Unit {0} × Regs → Prog Regs)
+        → let top = Table.get regs.gpr Gpr.rsp + BitVec.neg (8 # 64) in
+          IsSlot top
+          → IsOwn (toNat top)
+          → ((place : PAddr) → place ∈ Bytes-loc (stored_at top word) → IsData place)
+          → AsksWith (Contents-write memory (stored_at top word)) (rest (tt, with_stack regs top))
+          → AsksWith memory (Prog.bind (Stack.pushValue word context regs) rest)
+    unfolding ◌>>=◌ pure Sem.lift Sem.ask Prog.bind Prog.request
+    pushes word rest slot is_own are_data goes =
+        let top = Table.get regs.gpr Gpr.rsp + BitVec.neg (8 # 64) in
+        let after = λ (stored : Unit {0} × Regs).
+          Prog.bind (Stack.moveStack (BitVec.neg (8 # 64)) context stored.1) rest in
+        subst⁻¹ (AsksWith memory)
+          (ap (λ tree. Prog.bind tree rest) (push_is word)
+            ∙ bind_assoc (stores_slot top word context regs) _ _)
+          (asks_of_tree
+            (Asks.stores are_data (
+              subst⁻¹
+                (λ tree.
+                  AsksWith (Contents-write memory (stored_at top word)) (Prog.bind tree rest))
+                (moves_stack is (BitVec.neg (8 # 64))) goes))
+            (TreeLeadsTo-then after (LeadsTo-stores top word slot is_own).out))
+
+-- ## A return
+
+abbrev pub ret : Instr
+ret = Instr.branch (Branch.ret Size16Up.b64 (0 # 16))
+
+-- A core's general registers and where it is don't matter for that.
+still_supervisor : {regs last : Regs}
+    → IsSupervisorState regs
+    → fixed_part last ≡ fixed_part regs
+    → IsSupervisorState last
+still_supervisor is same = (keeps_fixed is same).is_supervisor
+
+-- One word less on the stack, and on from there.
+abbrev pub returned : Regs → Bits 64 → Regs
+returned regs back = record regs {
+  user.gpr = Table.set regs.gpr Gpr.rsp (Table.get regs.gpr Gpr.rsp + 8 # 64);
+  user.rip = back;
+}
+
+-- A stack pointer that moves by nothing.
+stays_there : (gpr : Table.Table Gpr (Bits 64)) (top : Bits 64)
+    → let there = Table.set gpr Gpr.rsp top in
+      Table.set there Gpr.rsp (Table.get there Gpr.rsp + 0 # 64) ≡ there
+unfolding Table.get Table.set
+stays_there gpr top =
+    rw (add_nothing top)
+      (Table.ext _ _ λ name. by_cases (name == Gpr.rsp) (λ yes. rw yes refl) λ no. rw no refl)
+
+none_more : Bits.zext 64 (0 # 16) ≡ 0 # 64
+unfolding X86.Proofs.Unfold.all
+none_more = refl
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) where
+  abbrev after_pop : Bits 64 × Regs → Prog Regs
+  after_pop popped = Prog.bind (Stack.jump popped.0 context popped.1) λ jumped.
+      Prog.bind (Stack.moveStack (0 # 64) context jumped.1) λ moved.
+        Prog.bind (singleStep ret context.start context moved.1) λ result. Prog.ret result.1
+
+  ret_is :
+      Prog.bind
+        ((do run ret; singleStep ret context.start) context regs)
+        (λ result. Prog.ret result.1)
+      ≡ Prog.bind (Stack.popValue 64 context regs) after_pop
+  unfolding run isBranchTarget checkEndbranch dispatch exec Instr-unit ExecUnit.enter Branching.run
+      Branching.jumpTo Branching.popReturn ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure Prog.bind
+  ret_is = simp (no_tracking, is.no_shadow_stack, zext_self, none_more, bind_assoc)
+
+  mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} {profile : Profile}
+      {one : Regs} {Then : End} {saved : Regs} {told : Story} where
+    abbrev AsksThis : Prog Regs → Type 0
+    AsksThis = Asks profile one IsFetched IsOwn IsData Then saved memory told
+
+    after_pop_is : (back : Bits 64)
+        → toNat back < 2 ^ 47
+        → after_pop (back, with_stack regs (Table.get regs.gpr Gpr.rsp + 8 # 64))
+          ≡ Prog.ask (Req.fence Fence.discardRewritten) λ _. Prog.ret (returned regs back)
+    unfolding Prog.bind fixed_part
+    after_pop_is back is_low =
+        let popped = with_stack regs (Table.get regs.gpr Gpr.rsp + 8 # 64) in
+        let popped_is : IsSupervisorState popped = still_supervisor is refl in
+        let jumped = going_to popped back in
+        let jumped_is : IsSupervisorState jumped = still_supervisor is refl in
+        let last_is : IsSupervisorState (returned regs back) = still_supervisor is refl in
+        let stays : with_stack jumped (Table.get jumped.gpr Gpr.rsp + 0 # 64) ≡ returned regs back =
+          ap (λ gpr. record regs { user.gpr = gpr; user.rip = back })
+            (stays_there regs.gpr (Table.get regs.gpr Gpr.rsp + 8 # 64)) in
+        simp (jumps_so {context = context} popped_is back is_low,
+          moves_stack {context = context} jumped_is (0 # 64), stays,
+          untrapped context (returned regs back) last_is no_tracking no_step ret
+            (returned regs back) last_is.no_single_step)
+
+    -- It goes back to the address at the top of the stack, and takes that off.
+    pub ret_asks : (back : Bits 64)
+        → let top = Table.get regs.gpr Gpr.rsp in
+          IsSlot top
+          → ((place : PAddr) → place ∈ slot_of top → IsOwn place)
+          → Contents-read memory 64 (slot_of top) ≡ back
+          → toNat back < 2 ^ 47
+          → AsksThis (Prog.ret (returned regs back))
+          → AsksThis (
+              Prog.bind
+                ((do run ret; singleStep ret context.start) context regs)
+                λ result. Prog.ret result.1)
+    ret_asks back slot are_own holds is_low goes = subst⁻¹ AsksThis ret_is (
+        pops is back after_pop slot are_own holds
+          (subst⁻¹ AsksThis (after_pop_is back is_low) (Asks.fences Fence.discardRewritten goes)))
+
+-- ## A call
+
+abbrev pub call : Bits 64 → Instr
+call distance = Instr.branch (Branch.call Size16Up.b64 distance)
+
+-- The address of the next instruction is on the stack.
+abbrev pub called : Regs → (target : Bits 64) → Regs
+called regs target = record regs {
+  user.gpr = Table.set regs.gpr Gpr.rsp (Table.get regs.gpr Gpr.rsp + BitVec.neg (8 # 64));
+  user.rip = target;
+}
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) (distance : Bits 64)
+    (is_low : toNat (regs.rip + distance) < 2 ^ 47) where
+  abbrev target : Bits 64
+  target = regs.rip + distance
+
+  -- Whether the target is checked before the push or after it, it passes.
+  abbrev checks : Sem.Sem Unit
+  checks =
+      Sem.beforeFault (Stack.checkTarget target)
+        (Sem.whenShown Choices.badCallChecksStack (Sem.void (Stack.stackSlot 64 1)))
+
+  checked : checks context regs ≡ Prog.ret (tt, regs)
+  unfolding Sem.onFault Sem.attempt Sem.detach Sem.lift Sem.regs Sem.pure Sem.modifyRegs ◌>>=◌
+      Prog.bind Prog.attempt
+  checked = simp (passes {context = context} is target is_low)
+
+  abbrev after_push : Unit {0} × Regs → Prog Regs
+  after_push pushed =
+      Prog.bind (Branching.popAtFault Size.b64 (Stack.checkTarget target) context pushed.1) λ kept.
+        Prog.bind (Stack.jump target context kept.1) λ jumped.
+          Prog.bind (singleStep (call distance) context.start context jumped.1)
+            λ result. Prog.ret result.1
+
+  call_is :
+      Prog.bind
+        ((do run (call distance); singleStep (call distance) context.start) context regs)
+        (λ result. Prog.ret result.1)
+      ≡ Prog.ask (Req.choice Choices.badCallPushes) λ late.
+        Prog.bind
+          ((Sem.when (! late) checks) context regs)
+          λ passed. Prog.bind (Stack.pushValue regs.rip context passed.1) after_push
+  unfolding run isBranchTarget checkEndbranch dispatch exec Instr-unit ExecUnit.enter Branching.run
+      Branching.jumpTo Branching.relativeTarget Branching.callTo Branching.pushReturn
+      Sem.unlessShown Sem.shows Sem.ask Sem.lift Sem.when ◌>>=◌ Sem.regs Sem.startRegs Sem.pure
+      Prog.bind Prog.request Prog.shows
+  call_is = simp (no_tracking, is.no_shadow_stack, zext_self, and-false, bind_assoc)
+
+  called_is : IsSupervisorState (called regs target)
+  unfolding fixed_part
+  called_is = still_supervisor is refl
+
+  after_push_is :
+      after_push (tt, with_stack regs (Table.get regs.gpr Gpr.rsp + BitVec.neg (8 # 64)))
+      ≡ Prog.ask (Req.fence Fence.discardRewritten) λ _. Prog.ret (called regs target)
+  unfolding Prog.bind fixed_part Branching.popAtFault ◌>>=◌ Sem.regs Sem.when Sem.pure
+  after_push_is =
+      let pushed = with_stack regs (Table.get regs.gpr Gpr.rsp + BitVec.neg (8 # 64)) in
+      let pushed_is : IsSupervisorState pushed = still_supervisor is refl in
+      simp (pushed_is.no_shadow_stack, jumps_so {context = context} pushed_is target is_low,
+        untrapped context (called regs target) called_is no_tracking no_step (call distance)
+          (called regs target) called_is.no_single_step)
+
+  mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} {profile : Profile}
+      {one : Regs} {Then : End} {saved : Regs} {told : Story} where
+    abbrev AsksThen : Contents → Prog Regs → Type 0
+    AsksThen seen = Asks profile one IsFetched IsOwn IsData Then saved seen told
+
+    -- It leaves the address of the next instruction on the stack, and goes to its target.
+    pub call_asks :
+        let top = Table.get regs.gpr Gpr.rsp + BitVec.neg (8 # 64) in
+        IsSlot top
+        → IsOwn (toNat top)
+        → ((place : PAddr) → place ∈ Bytes-loc (stored_at top regs.rip) → IsData place)
+        → AsksThen (Contents-write memory (stored_at top regs.rip)) (Prog.ret (called regs target))
+        → AsksThen memory (
+            Prog.bind
+              ((do run (call distance); singleStep (call distance) context.start) context regs)
+              λ result. Prog.ret result.1)
+    unfolding Sem.when Sem.pure Prog.bind
+    call_asks slot is_own are_data goes =
+        let top = Table.get regs.gpr Gpr.rsp + BitVec.neg (8 # 64) in
+        let goes_on : AsksThen memory
+            (Prog.bind (Stack.pushValue regs.rip context regs) after_push) =
+          pushes is regs.rip after_push slot is_own are_data (
+            subst⁻¹ (AsksThen (Contents-write memory (stored_at top regs.rip))) after_push_is
+              (Asks.fences Fence.discardRewritten goes)) in
+        subst⁻¹ (AsksThen memory) call_is (
+          Asks.chooses Choices.badCallPushes (elim [
+            | true ↦ λ _. goes_on
+            | false ↦ λ _.
+                subst⁻¹
+                  (λ tree. AsksThen memory (
+                    Prog.bind tree
+                      λ passed. Prog.bind (Stack.pushValue regs.rip context passed.1) after_push))
+                  checked goes_on
+          ]))
+
+-- ## Their bytes
+
+reads_ret : (cpu : CpuModel) (vendor : Vendor) (has_apx : Bool)
+    → Parser-feed (decode (user_dialect (record cpu { vendor = vendor }) has_apx)) [ 0xC3 # 8 ]
+      ≡ some (ret, [])
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_ret cpu Vendor.intel true = refl
+reads_ret cpu Vendor.intel false = refl
+reads_ret cpu Vendor.amd true = refl
+reads_ret cpu Vendor.amd false = refl
+
+pub ret_decodes : (cpu : CpuModel) → Decodes cpu [ 0xC3 # 8 ] ret
+ret_decodes cpu = record { out = reads_ret cpu cpu.vendor }
+
+-- The link fills in how far.
+pub jmp_decodes : (cpu : CpuModel) (far : ℤ)
+    → FitsSigned w32 far
+    → Needs cpu (Inst.Jmp (Rel.Near far))
+    → Decodes cpu (0xE9 # 8 ∷ distance_bytes far) (jmp (word far))
+unfolding lay_head lay_disp
+jmp_decodes cpu far fits has = (encodes (Inst.Jmp (Rel.Near far)) fits tt).0 cpu has
+
+pub call_decodes : (cpu : CpuModel) (far : ℤ)
+    → FitsSigned w32 far
+    → Needs cpu (Inst.Call far)
+    → Decodes cpu (0xE8 # 8 ∷ distance_bytes far) (call (word far))
+unfolding lay_head lay_disp
+call_decodes cpu far fits has = (encodes (Inst.Call far) fits tt).0 cpu has

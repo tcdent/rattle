@@ -1,0 +1,154 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The start code's first call as a built image has it: `call` at 0x302A to the routine at 0x31A0
+-- that turns interrupts off, whose `ret` comes back to 0x302F. The processor is that of `TurningOn`,
+-- as a loader left it.
+
+from Prim.Native.Nat use ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg, contents
+from Rattle.metal_example.specs.Lemmas.TurningOn use is_supervisor, loaded
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Lemmas.Branches use
+    IsSlot, call, call_asks, call_decodes, called, ret, ret_asks, slot_of, stored_at
+from Rattle.metal_image.specs.Lemmas.DefaultFloats use awaits_none
+from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
+from Rattle.metal_image.specs.Lemmas.Kept use keeps_fixed
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use Goes, Story
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.parts.specs.Lay use little
+from RattleIntegers.Integer use pos
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.User use fixed_part
+from X86.Base.Address use Bytes-loc, Contents, Contents-read, Contents-write, Loc-place, PAddr
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Cycle use singleStep
+from X86.Init use [], addBits, ◌#◌, ◌+◌, ◌∷◌, ◌≡◌
+from X86.Insn.Instr use run
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+use X86.Proofs.Unfold
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>◌
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.BitVec
+from X86.Std.List use head, tail, ◌∈◌
+from std.Path use ap, refl, subst
+
+as_built : 0xE8 # 8 ∷ distance_bytes (pos 0x171) ≡ [ 0xE8 # 8, 0x71 # 8, 1 # 8, 0 # 8, 0 # 8 ]
+unfolding little
+as_built = refl
+
+reads_as_built :
+    Decodes (cfg.cpu boot) [ 0xE8 # 8, 0x71 # 8, 1 # 8, 0 # 8, 0 # 8 ] (call (0x171 # 64))
+unfolding Zen.all
+reads_as_built =
+    subst (λ bytes. Decodes (cfg.cpu boot) bytes (call (0x171 # 64))) as_built
+      (call_decodes (cfg.cpu boot) (pos 0x171) omega refl)
+
+-- Once the call is fetched, and once `cli` has run and the `ret` is fetched.
+abbrev calling : Regs
+calling = record loaded { user.rip = 0x302F # 64 }
+
+abbrev away : Regs
+away = record (called calling (0x31A0 # 64)) { user.rip = 0x31A2 # 64 }
+
+abbrev after_store : Contents
+after_store = Contents-write contents (stored_at (0x2FF8 # 64) (0x302F # 64))
+
+-- The address to come back to is what the program sees there.
+is_there : Contents-read after_store 64 (slot_of (0x2FF8 # 64)) ≡ 0x302F # 64
+unfolding X86.Proofs.Unfold.all
+is_there = refl
+
+stays_in_ring_0 : (regs : Regs) → fixed_part regs ≡ fixed_part loaded → IsSupervisorState regs
+stays_in_ring_0 regs same = (keeps_fixed is_supervisor same).is_supervisor
+
+calling_is : IsSupervisorState calling
+unfolding fixed_part
+calling_is = stays_in_ring_0 calling refl
+
+away_is : IsSupervisorState away
+unfolding fixed_part
+away_is = stays_in_ring_0 away refl
+
+abbrev IsStack : PAddr → Type 0
+IsStack place = (0x2FF8 ≤ place) × (place < 0x3000)
+
+is_slot : IsSlot (0x2FF8 # 64)
+unfolding BitVec.toNat BitVec.ofNat
+is_slot = record { is_aligned = refl; is_low = omega }
+
+in_stack : (place : PAddr) → place ∈ slot_of (0x2FF8 # 64) → IsStack place
+unfolding BitVec.toNat BitVec.ofNat
+in_stack _ head = (omega, omega)
+in_stack _ (tail head) = (omega, omega)
+in_stack _ (tail (tail head)) = (omega, omega)
+in_stack _ (tail (tail (tail head))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail head)))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail (tail head))))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail (tail (tail head)))))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail (tail (tail (tail head))))))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail (tail (tail (tail (tail never)))))))) = elim never [ ]
+
+top_is : Table.get calling.gpr Gpr.rsp + BitVec.neg (8 # 64) ≡ 0x2FF8 # 64
+unfolding Zen.all
+top_is = refl
+
+goes_to : calling.rip + 0x171 # 64 ≡ 0x31A0 # 64
+unfolding X86.Proofs.Unfold.all
+goes_to = refl
+
+abbrev context : Regs → Sem.Env
+context regs = record { cpu = cfg.cpu boot; start = regs }
+
+-- No byte of a word is off the stack.
+in_store :
+    (place : PAddr) → place ∈ Bytes-loc (stored_at (0x2FF8 # 64) (0x302F # 64)) → IsStack place
+unfolding Bytes-loc Loc-place BitVec.toNat BitVec.ofNat
+in_store = in_stack
+
+goes_out : (profile : Profile)
+    → Asks profile calling
+        (λ _. ⊥)
+        IsStack IsStack
+        (Goes Story.done λ last seen. (last ≡ called calling (0x31A0 # 64)) × (seen ≡ after_store))
+        calling contents Story.done
+        (Prog.bind
+          ((do run (call (0x171 # 64)); singleStep (call (0x171 # 64)) calling)
+            (context calling)
+            calling)
+          λ result. Prog.ret result.1)
+unfolding BitVec.toNat BitVec.ofNat
+goes_out profile =
+    call_asks (context calling) calling calling_is (awaits_none calling_is)
+      calling_is.no_single_step (0x171 # 64) (rw goes_to omega) (rw top_is is_slot)
+      (rw top_is (omega, omega)) (rw top_is in_store)
+      (Asks.returns ((ap (called calling) goes_to, rw top_is refl), refl))
+
+stack_there : Table.get away.gpr Gpr.rsp ≡ 0x2FF8 # 64
+unfolding Zen.all
+stack_there = refl
+
+is_back : toNat (0x302F # 64) ≡ 0x302F
+unfolding X86.Proofs.Unfold.all
+is_back = refl
+
+comes_low : toNat (0x302F # 64) < 2 ^ 47
+comes_low = rw is_back omega
+
+comes_back : (profile : Profile)
+    → Asks profile away
+        (λ _. ⊥)
+        IsStack IsStack
+        (Goes Story.done λ last _. toNat last.rip ≡ 0x302F)
+        away after_store Story.done
+        (Prog.bind
+          ((do run ret; singleStep ret away) (context away) away)
+          λ result. Prog.ret result.1)
+comes_back profile =
+    ret_asks (context away) away away_is (awaits_none away_is) away_is.no_single_step (0x302F # 64)
+      (rw stack_there is_slot) (rw stack_there in_stack) (rw stack_there is_there) comes_low
+      (Asks.returns (is_back, refl))
