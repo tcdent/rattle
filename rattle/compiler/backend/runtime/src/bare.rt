@@ -24,7 +24,7 @@ ghost { from Rattle.assembler.specs.Labels use SettlesWithin };
 ghost { from Rattle.runtime.specs.Routines use AreFew };
 
 use crate::thread;
-use crate::{Fills, RuntimeConfig, at, inputs};
+use crate::{Calls, Fills, RuntimeConfig, at, inputs};
 use assembler::AluOp::{Add, And, Cmp, Sub};
 use assembler::Instruction::{Alu, Cmov, Lea, Load, Mov, MovAbs, Ret, ShiftImm, Store};
 use assembler::Register::{
@@ -215,6 +215,43 @@ const ROUTINES: &[(&str, &[u8])] = &[
     ("stop_others", &STOP_OTHERS),
 ];
 
+/// The routines behind the rows of Metal's table of calls, `logic/metal/calls/src/Calls.antt`, but for
+/// `report`, which every image has. Compiled code calls one as it calls a system call's on Linux, with a
+/// word for each operand. What it answers is all of `rax`, and has to be what the row allows.
+const CALLS: &[(&str, &[u8])] = &[
+    // `mov edx, edi`, `in al, dx`, `movzx eax, al`.
+    ("port_in8", &[0x89, 0xfa, 0xec, 0x0f, 0xb6, 0xc0, 0xc3]),
+    // The same with `in ax, dx` and `movzx eax, ax`.
+    (
+        "port_in16",
+        &[0x89, 0xfa, 0x66, 0xed, 0x0f, 0xb7, 0xc0, 0xc3],
+    ),
+    // `in eax, dx` clears the upper half of `rax` itself.
+    ("port_in32", &[0x89, 0xfa, 0xed, 0xc3]),
+    // `mov edx, edi`, `mov eax, esi`, `out dx, al`, `xor eax, eax`.
+    (
+        "port_out8",
+        &[0x89, 0xfa, 0x89, 0xf0, 0xee, 0x31, 0xc0, 0xc3],
+    ),
+    // With `out dx, ax`.
+    (
+        "port_out16",
+        &[0x89, 0xfa, 0x89, 0xf0, 0x66, 0xef, 0x31, 0xc0, 0xc3],
+    ),
+    // With `out dx, eax`.
+    (
+        "port_out32",
+        &[0x89, 0xfa, 0x89, 0xf0, 0xef, 0x31, 0xc0, 0xc3],
+    ),
+    (
+        "read_tsc",
+        &[0x0f, 0x31, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3],
+    ),
+    ("stop_others", &STOP_OTHERS),
+    // This ends the program, so it answers nothing.
+    ("halt", &HALT),
+];
+
 const ENTRY_REGISTER: &str = "entry_register";
 
 /// What a link chooses for a program with nothing under it.
@@ -388,6 +425,27 @@ pub fn routines(imported: &[ItemId]) -> Object {
         Vec::new(),
     );
     Object::new(definitions, vec![settings])
+}
+
+/// Those of the routines for the table's calls that a program makes. A call of anything else is left to
+/// the linker, which refuses it.
+pub fn calls(made: &Calls) -> Object {
+    let mut definitions = Vec::new();
+    for call in CALLS {
+        if made.has(ItemId::root(call.0)) {
+            definitions.push(own(call.0, plain(call.1)));
+        }
+    }
+    Object::new(definitions, Vec::new())
+}
+
+/// The names that Metal's table of calls has a routine for.
+pub fn call_names() -> Vec<String> {
+    let mut names = vec![String::from("report")];
+    for call in CALLS {
+        names.push(String::from(call.0));
+    }
+    names
 }
 
 /// The names that an import's `link_name` can have in a program for this machine.
