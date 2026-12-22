@@ -20,8 +20,8 @@ from Rattle.metal_image.specs.Lemmas.Parked use IsParked, IsServedAway, parked_s
 from Rattle.metal_image.specs.Lemmas.Quiet use pulse_is_silent, pulse_keeps
 from Rattle.metal_image.specs.Lemmas.Settled use Shows
 from Rattle.metal_image.specs.Lemmas.Stepping use
-    Asks, IsCalm, IsServed, IsUnseen, Joining, Leaves, Proceeds, Shown, calm_moves, from_ready,
-    from_running
+    Asks, IsCalm, IsServed, IsUnseen, Joining, Leaves, Proceeds, Shown, calm_moves, from_halted,
+    from_ready, from_running
 from Rattle.metal_image.specs.Lemmas.Story use End, Says, Story, Tells, Way, status_after, told_on
 from Rattle.metal_image.specs.Observe use events_of, trace_of
 from RattleDenotation.Platform use Event
@@ -47,7 +47,7 @@ use X86.Machine.Platform
 use X86.Machine.Processor
 from X86.Machine.Processor use
     EntryPoint, Processor, ProcessorEvent, ProcessorEvent-access, ProcessorEvent-isLocal, Status
-from X86.Machine.Prog use Prog
+from X86.Machine.Prog use Prog, Stop
 from X86.Machine.Step use Machine-Serve, Machine-Step, Platform-Serve, Processor-Step
 from X86.Machine.Timers use Machine-timerStep
 from X86.Proofs.Basics use
@@ -89,6 +89,10 @@ unseen_shows_nothing i (ProcessorEvent.interrupt _) _ _ = refl
 unseen_shows_nothing i (ProcessorEvent.speculative _) _ _ = refl
 unseen_shows_nothing i (ProcessorEvent.early _) _ _ = refl
 unseen_shows_nothing i ProcessorEvent.evict _ _ = refl
+
+-- The boot processor runs an instruction, or it has halted.
+pub data Phase : Type 0 where
+  asking resting : Phase
 
 -- ## The machine around the processor
 
@@ -593,25 +597,29 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     abbrev AsksOf : Regs → Contents → Story → Prog Regs → Type 0
     AsksOf = Asks cfg.profile first IsCode IsOwn IsData Then
 
-    pub data Stage (regs : Regs) (seen : Contents) (told : Story) : Status → Type 0 where
+    pub data Stage (regs : Regs) (seen : Contents) (told : Story) : Phase → Status → Type 0 where
       begins : {status : Status}
           → status ≡ Status.ready
           → regs ≡ first
           → AsksOf first seen told (x86Isa (cfg.cpu boot) first EntryPoint.instruction)
-          → Stage regs seen told status
+          → Stage regs seen told Phase.asking status
       runs : {status : Status} (rest : Prog Regs)
           → status ≡ Status.running EntryPoint.instruction rest
           → AsksOf regs seen told rest
-          → Stage regs seen told status
+          → Stage regs seen told Phase.asking status
+      rests : {status : Status}
+          → status ≡ Status.stopped Stop.halted
+          → regs ≡ first
+          → Stage regs seen told Phase.resting status
 
     -- The instruction still has this to tell, and maybe the next ones too.
-    pub record IsUnderWay (seen : Contents) (told : Story) (processor : Processor)
+    pub record IsUnderWay (phase : Phase) (seen : Contents) (told : Story) (processor : Processor)
         (processors : Table (Fin n) Processor) (memory : Memory (Fin n))
         (platform : Platform.Platform n) : Type 0 where
       pub calm : Calm seen processor
       pub still : IsStill seen memory platform
       pub kept : Keeps first processor.regs
-      pub stage : Stage processor.regs seen told processor.status
+      pub stage : Stage processor.regs seen told phase processor.status
       pub others : Others processors
 
     -- It is over. The next one hasn't begun, or the processor has halted.
@@ -628,10 +636,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       pub status : processor.status ≡ status_after way
       pub others : Others processors
 
+    abbrev pub InPhase : Phase → Contents → Story → X86Machine n → Type 0
+    InPhase phase seen told machine =
+        IsUnderWay phase seen told (Table.get machine.processors boot) machine.processors
+          machine.mem machine.platform
+
     abbrev pub UnderWay : Contents → Story → X86Machine n → Type 0
-    UnderWay seen told machine =
-        IsUnderWay seen told (Table.get machine.processors boot) machine.processors machine.mem
-          machine.platform
+    UnderWay = InPhase Phase.asking
 
     abbrev pub Over : X86Machine n → Type 0
     Over machine =
@@ -641,12 +652,26 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     abbrev pub TellsAt : Label n → (told left : Story) → Type 0
     TellsAt label told left = (adjust : Bits 64) → Tells adjust left told (events_of adjust label)
 
-    pub data Advances (label : Label n) (after : X86Machine n) (told : Story) : Type 0 where
-      on : (seen : Contents) (left : Story)
-          → UnderWay seen left after
+    -- Nothing changes for the program while the processor rests.
+    abbrev pub IsKept : Phase → (seen now_seen : Contents) (told left : Story) → Type 0
+    IsKept Phase.asking _ _ _ _ = Unit
+    IsKept Phase.resting seen now_seen told left = (now_seen ≡ seen) × (left ≡ told)
+
+    is_kept : (phase : Phase) (seen : Contents) (told : Story) → IsKept phase seen seen told told
+    is_kept Phase.asking _ _ = tt
+    is_kept Phase.resting _ _ = (refl, refl)
+
+    pub data Advances (phase : Phase) (seen : Contents) (label : Label n) (after : X86Machine n)
+        (told : Story) : Type 0 where
+      on : (now_seen : Contents) (left : Story)
+          → InPhase phase now_seen left after
           → TellsAt label told left
-          → Advances label after told
-      done : (over : Over after) → TellsAt label told over.left → Advances label after told
+          → IsKept phase seen now_seen told left
+          → Advances phase seen label after told
+      done :
+          phase ≡ Phase.asking
+          → (over : Over after) → TellsAt label told over.left
+          → Advances phase seen label after told
 
     silent : (label : Label n) (told : Story)
         → ((adjust : Bits 64) → events_of adjust label ≡ [])
@@ -669,7 +694,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               (Table.get machine.processors boot)
               event after
           → Machine-Serve cfg (x86Memory cfg.profile) machine boot event served_by
-          → Advances
+          → Advances Phase.asking seen
               (Label.processor boot event)
               (record served_by { processors = Table.set machine.processors boot after })
               told
@@ -693,8 +718,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                         quietly told unseen (
                           subst
                             (λ it.
-                              IsUnderWay seen told it (Table.set machine.processors boot after)
-                                served_by.mem served_by.platform)
+                              IsUnderWay Phase.asking seen told it
+                                (Table.set machine.processors boot after) served_by.mem
+                                served_by.platform)
                             (sym entered.1)
                             (record {
                               calm =
@@ -727,7 +753,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               others_after machine.processors boot after way.others λ differs. absurd (differs refl)
 
           settle : (now_seen : Contents) (left : Story)
-              → IsUnderWay now_seen left after
+              → IsUnderWay Phase.asking now_seen left after
                   (Table.set machine.processors boot after)
                   served_by.mem served_by.platform
               → UnderWay now_seen left
@@ -735,22 +761,23 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           settle now_seen left moved =
               subst
                 (λ it.
-                  IsUnderWay now_seen left it (Table.set machine.processors boot after)
+                  IsUnderWay Phase.asking now_seen left it (Table.set machine.processors boot after)
                     served_by.mem served_by.platform)
                 (sym (get_set_same machine.processors boot after)) moved
 
           quietly : (left : Story)
               → IsUnseen IsEntry machine.mem.contents event
-              → IsUnderWay seen left after
+              → IsUnderWay Phase.asking seen left after
                   (Table.set machine.processors boot after)
                   served_by.mem served_by.platform
-              → Advances
+              → Advances Phase.asking seen
                   (Label.processor boot event)
                   (record served_by { processors = Table.set machine.processors boot after })
                   left
           quietly left unseen moved =
               Advances.on seen left (settle seen left moved)
                 (silent (Label.processor boot event) left (unseen_shows_nothing boot event unseen))
+                tt
 
           proceeds : {all : Story}
               → Proceeds x86Isa cfg.profile
@@ -760,7 +787,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   apart way.still.marked Then
                   (Table.get machine.processors boot)
                   event after all
-              → Advances
+              → Advances Phase.asking seen
                   (Label.processor boot event)
                   (record served_by { processors = Table.set machine.processors boot after })
                   all
@@ -781,9 +808,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   stage = Stage.runs rest running asks;
                   others = boot_moves;
                 }))
-                λ adjust.
+                (λ adjust.
                   subst (Tells adjust left _) (append-nil _)
-                    (Tells.says boot says (Tells.nothing refl))
+                    (Tells.says boot says (Tells.nothing refl)))
+                tt
           proceeds
                 (Proceeds.writes_memory {told = left} _ bytes rest joining to_data calm kept running
                   asks stored) =
@@ -800,6 +828,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 }))
                 (silent (Label.processor boot event) left
                   λ adjust. ap (λ it. events_of adjust (Label.processor boot it)) stored)
+                tt
           proceeds (Proceeds.ends {told = left} which {last} ended kept commits finished) =
               let unseen = subst (IsUnseen IsEntry machine.mem.contents) (sym commits) tt in
               let still_kept : Keeps first last = elim kept [
@@ -807,7 +836,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 | inr goes_on ↦
                     keeps last seen left (subst (λ it. Then it last seen left) goes_on ended)
               ] in
-              Advances.done
+              Advances.done refl
                 (subst
                   (λ it.
                     IsOver it (Table.set machine.processors boot after) served_by.mem
@@ -829,12 +858,71 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   }))
                 (silent (Label.processor boot event) left (unseen_shows_nothing boot event unseen))
 
-      boot_timer : {seen : Contents} {told : Story} {machine : X86Machine n}
-          → UnderWay seen told machine
+      -- A halted processor may still look up addresses, and nothing of that shows.
+      boot_rests :
+          {seen : Contents} {told : Story} {machine served_by : X86Machine n}
+          {event : ProcessorEvent} {after : Processor}
+          → InPhase Phase.resting seen told machine
+          → Processor-Step x86Isa cfg.profile
+              (cfg.cpu boot)
+              (Config.isRam cfg)
+              (Table.get machine.processors boot)
+              event after
+          → Machine-Serve cfg (x86Memory cfg.profile) machine boot event served_by
+          → Advances Phase.resting seen
+              (Label.processor boot event)
+              (record served_by { processors = Table.set machine.processors boot after })
+              told
+      boot_rests {seen} {told} {machine} {served_by} {event} {after} way step serve =
+          elim way.stage [
+            | rests halted is_first ↦
+                let idle =
+                  from_halted x86Isa cfg.profile (cfg.cpu boot) (Config.isRam cfg) contents
+                    machine.mem.contents seen first IsCode IsOwn IsData IsEntry code_is_own apart
+                    way.still.marked way.calm step halted (served way.still serve) in
+                Advances.on seen told
+                  (subst
+                    (λ it.
+                      IsUnderWay Phase.resting seen told it
+                        (Table.set machine.processors boot after) served_by.mem served_by.platform)
+                    (sym (get_set_same machine.processors boot after))
+                    (record {
+                      calm = idle.calm;
+                      still = unseen_is_still way.still serve idle.unseen;
+                      kept = subst (Keeps first) (sym idle.regs) way.kept;
+                      stage = Stage.rests (idle.status ∙ halted) (idle.regs ∙ is_first);
+                      others =
+                          others_after machine.processors boot after way.others
+                            λ differs. absurd (differs refl);
+                    }))
+                  (silent (Label.processor boot event) told
+                    (unseen_shows_nothing boot event idle.unseen))
+                  (refl, refl)
+          ]
+
+      boot_moves_on :
+          (phase : Phase) {seen : Contents} {told : Story} {machine served_by : X86Machine n}
+          {event : ProcessorEvent} {after : Processor}
+          → InPhase phase seen told machine
+          → Processor-Step x86Isa cfg.profile
+              (cfg.cpu boot)
+              (Config.isRam cfg)
+              (Table.get machine.processors boot)
+              event after
+          → Machine-Serve cfg (x86Memory cfg.profile) machine boot event served_by
+          → Advances phase seen
+              (Label.processor boot event)
+              (record served_by { processors = Table.set machine.processors boot after })
+              told
+      boot_moves_on Phase.asking way step serve = boot_steps way step serve
+      boot_moves_on Phase.resting way step serve = boot_rests way step serve
+
+      boot_timer : {phase : Phase} {seen : Contents} {told : Story} {machine : X86Machine n}
+          → InPhase phase seen told machine
           → (which : TimerKind)
-          → Advances (Label.timer boot which) (Machine-timerStep machine boot which) told
+          → Advances phase seen (Label.timer boot which) (Machine-timerStep machine boot which) told
       unfolding Machine-timerStep Platform.post
-      boot_timer {seen} {told} {machine} way which =
+      boot_timer {phase} {seen} {told} {machine} way which =
           let processor = Table.get machine.processors boot in
           let (quiet, asks_nothing) =
             pulse_is_silent processor.regs processor.apic (Table.get machine.platform.time boot)
@@ -847,7 +935,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           Advances.on seen told
             (subst
               (λ it.
-                IsUnderWay seen told it (Machine-timerStep machine boot which).processors
+                IsUnderWay phase seen told it (Machine-timerStep machine boot which).processors
                   machine.mem (Machine-timerStep machine boot which).platform)
               (sym (get_set_same machine.processors boot _))
               (record {
@@ -868,7 +956,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                     others_after machine.processors boot _ way.others
                       λ differs. absurd (differs refl);
               }))
-            (silent (Label.timer boot which) told λ _. refl)
+            (silent (Label.timer boot which) told λ _. refl) (is_kept phase seen told)
 
       boot_stays : (machine : X86Machine n) {i : Fin n} (after : Processor)
           → (i == boot) ≡ false
@@ -880,9 +968,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
 
       -- A step of another processor leaves the instruction where it was, and shows nothing.
       other_steps :
-          {seen : Contents} {told : Story} {machine served_by : X86Machine n} {i : Fin n}
-          {event : ProcessorEvent} {after : Processor}
-          → UnderWay seen told machine
+          {phase : Phase} {seen : Contents} {told : Story} {machine served_by : X86Machine n}
+          {i : Fin n} {event : ProcessorEvent} {after : Processor}
+          → InPhase phase seen told machine
           → i ≢ boot
           → Processor-Step x86Isa cfg.profile
               (cfg.cpu i)
@@ -890,11 +978,12 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               (Table.get machine.processors i)
               event after
           → Machine-Serve cfg (x86Memory cfg.profile) machine i event served_by
-          → Advances
+          → Advances phase seen
               (Label.processor i event)
               (record served_by { processors = Table.set machine.processors i after })
               told
-      other_steps {seen} {told} {machine} {served_by} {i} {event} {after} way differs step serve =
+      other_steps {phase} {seen} {told} {machine} {served_by} {i} {event} {after} way differs step
+            serve =
           let (parked, unseen) =
             parked_steps x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) contents
               machine.mem.contents IsEntry way.still.marked (way.others i differs) step
@@ -902,7 +991,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           Advances.on seen told
             (subst
               (λ it.
-                IsUnderWay seen told it (Table.set machine.processors i after) served_by.mem
+                IsUnderWay phase seen told it (Table.set machine.processors i after) served_by.mem
                   served_by.platform)
               (sym (boot_stays machine after (beq_false_of_ne i boot differs)))
               (record {
@@ -913,14 +1002,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 others = others_after machine.processors i after way.others λ _. parked;
               }))
             (silent (Label.processor i event) told (unseen_shows_nothing i event unseen))
+            (is_kept phase seen told)
 
-      other_timer : {seen : Contents} {told : Story} {machine : X86Machine n} {i : Fin n}
-          → UnderWay seen told machine
+      other_timer :
+          {phase : Phase} {seen : Contents} {told : Story} {machine : X86Machine n} {i : Fin n}
+          → InPhase phase seen told machine
           → (i == boot) ≡ false
           → (which : TimerKind)
-          → Advances (Label.timer i which) (Machine-timerStep machine i which) told
+          → Advances phase seen (Label.timer i which) (Machine-timerStep machine i which) told
       unfolding Machine-timerStep Platform.post
-      other_timer {seen} {told} {machine} {i} way elsewhere which =
+      other_timer {phase} {seen} {told} {machine} {i} way elsewhere which =
           let differs : i ≢ boot = λ same. absurd (cc (elsewhere, beq_of_eq i boot same)) in
           let processor = Table.get machine.processors i in
           let parked = way.others i differs in
@@ -935,8 +1026,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           Advances.on seen told
             (subst
               (λ it.
-                IsUnderWay seen told it (Machine-timerStep machine i which).processors machine.mem
-                  (Machine-timerStep machine i which).platform)
+                IsUnderWay phase seen told it (Machine-timerStep machine i which).processors
+                  machine.mem (Machine-timerStep machine i which).platform)
               (sym (boot_stays machine _ elsewhere))
               (record {
                 calm = way.calm;
@@ -958,15 +1049,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   holds_tables = parked.holds_tables;
                 };
               }))
-            (silent (Label.timer i which) told λ _. refl)
+            (silent (Label.timer i which) told λ _. refl) (is_kept phase seen told)
 
       pub machine_steps :
-          {seen : Contents} {told : Story} {machine after : X86Machine n} {label : Label n}
-          → UnderWay seen told machine
+          {phase : Phase} {seen : Contents} {told : Story} {machine after : X86Machine n}
+          {label : Label n}
+          → InPhase phase seen told machine
           → metal cfg sends_none machine label after
-          → Advances label after told
+          → Advances phase seen label after told
       unfolding closed Platform.tick Platform.post Machine-timerStep
-      machine_steps {seen} {told} {machine} way
+      machine_steps {phase} {seen} {told} {machine} way
             (Machine-Step.processor {i} {e = event} {c} {t} step serve, _) =
           by_cases (i == boot) (λ here. at_boot (eq_of_beq i boot here))
             λ elsewhere. other_steps way (λ same. differs elsewhere same) step serve
@@ -976,7 +1068,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
 
           at_boot :
               i ≡ boot
-              → Advances
+              → Advances phase seen
                   (Label.processor i event)
                   (record t { processors = Table.set machine.processors i c })
                   told
@@ -986,11 +1078,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   Processor-Step x86Isa cfg.profile (cfg.cpu at) (Config.isRam cfg)
                     (Table.get machine.processors at) event c
                   → Machine-Serve cfg (x86Memory cfg.profile) machine at event t
-                  → Advances (Label.processor at event)
+                  → Advances phase seen (Label.processor at event)
                       (record t { processors = Table.set machine.processors at c }) told)
-                (sym same) (λ step serve. boot_steps way step serve) step serve
-      machine_steps {seen} {told} {machine} way (Machine-Step.memory step, _) =
-          Advances.on seen _
+                (sym same) (λ step serve. boot_moves_on phase way step serve) step serve
+      machine_steps {phase} {seen} {told} {machine} way (Machine-Step.memory step, _) =
+          Advances.on seen told
             (record {
               calm = way.calm;
               still = landing_still {machine = machine} way.still step;
@@ -998,13 +1090,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               stage = way.stage;
               others = way.others;
             })
-            λ _. Tells.nothing refl
-      machine_steps {seen} {told} {machine} way (Machine-Step.device _, is_closed) =
+            (λ _. Tells.nothing refl) (is_kept phase seen told)
+      machine_steps {phase} {seen} {told} {machine} way (Machine-Step.device _, is_closed) =
           absurd (cc is_closed)
-      machine_steps {seen} {told} {machine} way (Machine-Step.deviceInterrupt, is_closed) =
+      machine_steps {phase} {seen} {told} {machine} way (Machine-Step.deviceInterrupt, is_closed) =
           absurd (cc is_closed)
-      machine_steps {seen} {told} {machine} way (Machine-Step.tick, _) =
-          Advances.on seen _
+      machine_steps {phase} {seen} {told} {machine} way (Machine-Step.tick, _) =
+          Advances.on seen told
             (record {
               calm = way.calm;
               still =
@@ -1014,19 +1106,24 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               stage = way.stage;
               others = way.others;
             })
-            λ _. Tells.nothing refl
-      machine_steps {seen} {told} {machine} way (Machine-Step.timer {i} {which}, _) =
+            (λ _. Tells.nothing refl) (is_kept phase seen told)
+      machine_steps {phase} {seen} {told} {machine} way (Machine-Step.timer {i} {which}, _) =
           by_cases (i == boot)
             (λ here.
               subst
-                (λ at. Advances (Label.timer at which) (Machine-timerStep machine at which) told)
+                (λ at.
+                  Advances phase seen (Label.timer at which) (Machine-timerStep machine at which)
+                    told)
                 (sym (eq_of_beq i boot here)) (boot_timer way which))
             λ elsewhere. other_timer way elsewhere which
-      machine_steps {seen} {told} {machine} way (Machine-Step.shootdown _ _ sent _ _ _ _, _) =
+      machine_steps {phase} {seen} {told} {machine} way
+            (Machine-Step.shootdown _ _ sent _ _ _ _, _) =
           absurd (no_signals {machine = machine} way.still sent way.still.no_shootdown)
-      machine_steps {seen} {told} {machine} way (Machine-Step.skipShootdown _ _ sent _ _ _, _) =
+      machine_steps {phase} {seen} {told} {machine} way
+            (Machine-Step.skipShootdown _ _ sent _ _ _, _) =
           absurd (no_signals {machine = machine} way.still sent way.still.no_shootdown)
-      machine_steps {seen} {told} {machine} way (Machine-Step.splitShootdown _ _ sent _ _ _, _) =
+      machine_steps {phase} {seen} {told} {machine} way
+            (Machine-Step.splitShootdown _ _ sent _ _ _, _) =
           absurd (no_signals {machine = machine} way.still sent way.still.no_shootdown)
 
       -- ## A whole run
@@ -1061,7 +1158,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             (record { seen = seen; left = told; under_way = way; showed = λ _. Tells.nothing refl })
       follows {seen} {told} way (Lts.Steps.cons {l = label} {ls = labels} step rest) =
           elim (machine_steps way step) [
-            | on now_seen left next shows_it ↦ elim (follows next rest) [
+            | on now_seen left next shows_it _ ↦ elim (follows next rest) [
               | inl inside ↦ inl (record {
                 seen = inside.seen;
                 left = inside.left;
@@ -1079,7 +1176,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 goes_on = passed.goes_on;
               })
             ]
-            | done over shows_it ↦ inr (record {
+            | done _ over shows_it ↦ inr (record {
               before = [ label ];
               after = labels;
               splits = refl;
@@ -1089,4 +1186,28 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               showed = λ adjust. told_on (shows_it adjust) (Tells.nothing refl);
               goes_on = rest;
             })
+          ]
+
+      -- ## A halt
+
+      -- From a halt on, the processor stays halted with the same registers, the program sees the same,
+      -- and nothing more shows.
+      pub stays_halted :
+          {start now : X86Machine n} {labels : List (Label n)} {seen : Contents} {told : Story}
+          → InPhase Phase.resting seen told start
+          → Lts.Steps (metal cfg sends_none) start labels now
+          → InPhase Phase.resting seen told now × TellsBy labels told told
+      stays_halted way Lts.Steps.nil = (way, λ _. Tells.nothing refl)
+      stays_halted {now} {seen} {told} way (Lts.Steps.cons {l = label} {ls = labels} step rest) =
+          elim (machine_steps way step) [
+            | on now_seen left next shows_it same ↦
+                let here =
+                  subst (λ it. InPhase Phase.resting it told _) same.0
+                    (subst (λ it. InPhase Phase.resting now_seen it _) same.1 next) in
+                let (still_here, nothing_shows) = stays_halted here rest in
+                (still_here,
+                  λ adjust.
+                    told_on (subst (λ it. Tells adjust it told _) same.1 (shows_it adjust))
+                      (nothing_shows adjust))
+            | done asks _ _ ↦ absurd (cc asks)
           ]

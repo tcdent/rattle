@@ -41,7 +41,7 @@ from X86.Machine.PageEntry use PageEntry
 use X86.Machine.Processor
 from X86.Machine.Processor use
     EntryPoint, Isa, Processor, ProcessorEvent, ProcessorEvent-isWalkUpdate,
-    ProcessorEvent-ofTranslation, Status, Status-accepts
+    ProcessorEvent-ofTranslation, Status, Status-accepts, Stop-accepts
 from X86.Machine.Prog use Exit, Prog, Stop
 use X86.Machine.ReadAhead
 from X86.Machine.ReadAhead use ReadAhead
@@ -514,6 +514,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
         → Idles processor event after
           ⊎ ((event ≡ ProcessorEvent.tau)
               × (after ≡ Processor.enter processor isa cpu EntryPoint.instruction))
+    unfolding Status-accepts
     from_ready (Processor-Step.start _) _ _ = inr (refl, refl)
     from_ready (Processor-Step.answer asking _) ready _ = absurd (cc (asking, ready))
     from_ready (Processor-Step.answerEarly asking _ _) ready _ = absurd (cc (asking, ready))
@@ -523,7 +524,8 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
     from_ready (Processor-Step.wake waiting) ready _ = absurd (cc (waiting, ready))
     from_ready (Processor-Step.raise raised) ready _ = absurd (cc (raised, ready))
     from_ready (Processor-Step.interrupt {e = event} admitted accepted) ready _ = absurd (
-        accepts_nothing calm.setting.is_supervisor calm.setting.is_bare calm.undisturbed accepted
+        accepts_nothing calm.setting.is_supervisor calm.setting.is_bare calm.undisturbed
+          Status.ready (λ _. refl) accepted
           (subst (λ status. Status-accepts status event ≡ true) ready admitted))
     from_ready Processor-Step.receive _ served = absurd served
     from_ready (Processor-Step.lose _ _) _ served = absurd served
@@ -546,6 +548,51 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
     from_ready (Processor-Step.prefetch _ _) _ _ =
         inl (record { calm = calm; regs = refl; status = refl; unseen = Leaves.all tt })
     from_ready (Processor-Step.lease used) _ _ = absurd (no_lease used)
+
+    -- A halted processor looks up addresses and drops what it has cached, but it stays halted.
+    pub from_halted : {event : ProcessorEvent} {after : Processor}
+        → Processor-Step isa profile cpu is_ram processor event after
+        → processor.status ≡ Status.stopped Stop.halted
+        → Served event
+        → Idles processor event after
+    unfolding Status-accepts Stop-accepts
+    from_halted (Processor-Step.start waiting) halted _ = absurd (cc (waiting, halted))
+    from_halted (Processor-Step.answer asking _) halted _ = absurd (cc (asking, halted))
+    from_halted (Processor-Step.answerEarly asking _ _) halted _ = absurd (cc (asking, halted))
+    from_halted (Processor-Step.commit finished) halted _ = absurd (cc (finished, halted))
+    from_halted (Processor-Step.stop stopping) halted _ = absurd (cc (stopping, halted))
+    from_halted (Processor-Step.resume resuming) halted _ = absurd (cc (resuming, halted))
+    from_halted (Processor-Step.wake waiting) halted _ = absurd (cc (waiting, halted))
+    from_halted (Processor-Step.raise raised) halted _ = absurd (cc (raised, halted))
+    from_halted (Processor-Step.interrupt {e = event} admitted accepted) halted _ = absurd (
+        accepts_nothing calm.setting.is_supervisor calm.setting.is_bare calm.undisturbed
+          (Status.stopped Stop.halted) (λ _. refl) accepted
+          (subst (λ status. Status-accepts status event ≡ true) halted admitted))
+    from_halted Processor-Step.receive _ served = absurd served
+    from_halted (Processor-Step.lose _ _) _ served = absurd served
+    from_halted (Processor-Step.walk {e = event} fill) _ served =
+        let (given, is_read) = fill_given fill served.walks in
+        record {
+          calm = with_cache _ processor.readAhead given calm.trusts;
+          regs = refl;
+          status = refl;
+          unseen = is_read;
+        }
+    from_halted (Processor-Step.setDirty asking _ _) halted _ = absurd (cc (asking, halted))
+    from_halted (Processor-Step.readAhead _ asking _) halted _ = absurd (cc (asking, halted))
+    from_halted (Processor-Step.evict evicted) _ _ = record {
+      calm = with_cache _ processor.readAhead (evict_given evicted) calm.trusts;
+      regs = refl;
+      status = refl;
+      unseen = tt;
+    }
+    from_halted (Processor-Step.prefetch _ _) _ _ = record {
+      calm = calm;
+      regs = refl;
+      status = refl;
+      unseen = Leaves.all tt;
+    }
+    from_halted (Processor-Step.lease used) _ _ = absurd (no_lease used)
 
   -- ## Inside the instruction
 
