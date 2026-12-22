@@ -105,9 +105,10 @@ A routine is machine code in [the runtime](../compiler/backend/runtime/src/bare.
 | `identity` | `fn(first: usize, second: usize) -> (usize, usize)` | Returns its arguments, in `rax` and `rdx` |
 | `copy_from` | `fn(address: usize, into: *mut u8, count: usize)` | Copies bytes from an address |
 | `call_win64` | `fn(function: usize, ..) -> usize` | Calls an address with up to five words, by Microsoft's convention |
+| `stop_others` | `fn() -> usize` | Sends an INIT to every other processor, and gives 1. It gives 0 and changes nothing without an x2APIC, or on another processor than the one that the machine started with. [`launch`](../library/launch/src/lib.rt) imports it |
 | `jump` | `fn(entry: usize, stack: usize, argument: usize, size: usize) -> !` | Leaves for other code, with a new `rsp`, and with `argument` in `rdi` and `size` in `rsi` |
 
-[`bare`](../library/bare/src/lib.rt) imports the first four rows and `entry_register` as safe functions, with contracts that say nothing of a device. For the rest, a contract depends on the program, so write the import yourself. Any crate can, under any name, with the types and the clauses that fit one use:
+[`bare`](../library/bare/src/lib.rt) imports the first five rows and `entry_register` as safe functions, with contracts that say nothing of a device. For the rest, a contract depends on the program, so write the import yourself. Any crate can, under any name, with the types and the clauses that fit one use:
 
 ```rattle
 #[repr(C)]

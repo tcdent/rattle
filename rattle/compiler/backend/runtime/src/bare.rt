@@ -141,6 +141,42 @@ const JUMP: [u8; 25] = [
 /// `cli`, which the start code calls too.
 const INTERRUPTS_OFF: &str = "interrupts_off";
 
+/// `fn() -> usize`, which sends an INIT to every other processor and gives 1. Without an x2APIC, or on
+/// another processor than the one that the machine started with, it gives 0 and has changed nothing. It
+/// tests for the first before it reads or writes a register that only an x2APIC has. The rest of
+/// `IA32_APIC_BASE` stays as it was. The controller has to be on before its mode can be set.
+///
+/// A write of the command register may overtake this processor's stores, so the fences come first, as
+/// both vendors' manuals ask.
+const STOP_OTHERS: [u8; 77] = [
+    0x49, 0x89, 0xd8, // mov r8, rbx
+    0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+    0x0f, 0xa2, // cpuid
+    0x4c, 0x89, 0xc3, // mov rbx, r8
+    0x0f, 0xba, 0xe1, 0x15, // bt ecx, 21: it has an x2APIC
+    0x73, 0x37, // jnc to the end
+    0xb9, 0x1b, 0x00, 0x00, 0x00, // mov ecx, IA32_APIC_BASE
+    0x0f, 0x32, // rdmsr
+    0x0f, 0xba, 0xe0, 0x08, // bt eax, 8: the machine started with this one
+    0x73, 0x2a, // jnc to the end
+    0x0f, 0xba, 0xe8, 0x0b, // bts eax, 11: the controller is on
+    0x72, 0x02, // jc past the next
+    0x0f, 0x30, // wrmsr
+    0x0f, 0xba, 0xe8, 0x0a, // bts eax, 10: x2APIC mode
+    0x72, 0x02, // jc past the next
+    0x0f, 0x30, // wrmsr
+    0x0f, 0xae, 0xf0, // mfence
+    0x0f, 0xae, 0xe8, // lfence
+    0xb9, 0x30, 0x08, 0x00, 0x00, // mov ecx, the command register
+    0xb8, 0x00, 0x45, 0x0c, 0x00, // mov eax, an INIT to all but this one
+    0x31, 0xd2, // xor edx, edx
+    0x0f, 0x30, // wrmsr
+    0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+    0xc3, // ret
+    0x31, 0xc0, // xor eax, eax
+    0xc3, // ret
+];
+
 /// What an import's `link_name` can be, with the routine's code. Only `call_win64` uses the stack.
 /// [`ENTRY_REGISTER`] is a routine too.
 const ROUTINES: &[(&str, &[u8])] = &[
@@ -176,6 +212,7 @@ const ROUTINES: &[(&str, &[u8])] = &[
         "read_tsc",
         &[0x0f, 0x31, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3],
     ),
+    ("stop_others", &STOP_OTHERS),
 ];
 
 const ENTRY_REGISTER: &str = "entry_register";
