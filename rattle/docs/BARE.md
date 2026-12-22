@@ -98,6 +98,7 @@ A routine is machine code in [the runtime](../compiler/backend/runtime/src/bare.
 |---|---|---|
 | `port_in8`, `port_in16`, `port_in32` | `fn(port: u16) -> u8` | Reads an I/O port |
 | `port_out8`, `port_out16`, `port_out32` | `fn(port: u16, value: u8)` | Writes one |
+| `read_tsc` | `fn() -> u64` | Reads the processor's time-stamp counter. It has no unit, and nothing says how a read is ordered with other accesses |
 | `halt` | `fn() -> !` | Stops the processor for good |
 | `interrupts_off` | `fn()` | `cli` |
 | `entry_register` | `fn(index: usize) -> usize` | What the loader left in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` or `rsp`, for 0 to 6 |
