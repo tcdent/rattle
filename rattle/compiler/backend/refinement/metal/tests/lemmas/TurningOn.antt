@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lemmas about the start code's system instructions assume, met on the way of one processor
+-- through them. It is that of `OneImage`, but a loader left it with SSE and XSAVE off, and with SSE
+-- made to fault. So those lemmas say something.
+
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg, registers
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Lemmas.Controls use
+    IsUsualCr0, IsUsualCr4, with_cr0, with_cr4, with_vector_bits
+from Rattle.metal_image.specs.Lemmas.Enabling use usual_cr0, usual_cr4
+from Rattle.metal_image.specs.Lemmas.RingZero use it_follows
+from Rattle.metal_image.specs.Lemmas.Started use HasStarted, with_vectors
+from Rattle.metal_image.specs.Lemmas.VectorState use
+    low_word, states_after, usual_states, with_vector_state, xsetbv, xsetbv_asks
+from Rattle.metal_image.specs.Lemmas.Vectors use cr0_after, next_cr0, next_cr4
+from Rattle.metal_image.specs.Loaded use HasPossibleSettings, IsSupervisorState
+from Rattle.x86_processor.specs.Instruction use SuitsMode, in_ring_0
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Config.Config use CpuModel-has
+use X86.Config.Feature as Feature
+from X86.Cycle use singleStep
+from X86.Init use ◌#◌, ◌|||◌, ◌≡◌
+from X86.Insn.Instr use run
+from X86.Machine.Prog use Prog
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>◌
+from X86.State.Control use Cr0, Xcr0-toBits
+from X86.State.Mode use Regs-consistent
+use X86.State.Mxcsr
+from X86.State.Regs use Gpr, Regs, eqGpr
+from std.Bool use false, true
+from std.Path use ap, refl
+
+-- ## As the loader left it
+
+abbrev loaded : Regs
+loaded = record registers {
+  system.cr0.mp = false;
+  system.cr0.em = true;
+  system.cr0.ts = true;
+  system.cr4.osfxsr = false;
+  system.cr4.osxmmexcpt = false;
+  system.cr4.osxsave = false;
+  system.xcr0.sse = false;
+  system.xcr0.avx = false;
+}
+
+is_supervisor : IsSupervisorState loaded
+unfolding Zen.all
+is_supervisor = record {
+  is_long_mode = refl;
+  in_ring_0 = refl;
+  no_breakpoints = refl;
+  no_single_step = refl;
+  no_pending_trap = refl;
+  no_interrupt_shadow = refl;
+  no_pointer_masking = refl;
+  no_address_split = refl;
+  no_branch_tracking = refl;
+  no_shadow_stack = refl;
+  runs_plainly = refl;
+}
+
+is_possible : HasPossibleSettings (cfg.cpu boot) loaded
+unfolding Zen.all
+is_possible = record { cr0 = refl; cet_needs_wp = refl; cr4 = refl; fred = refl; xcr0 = refl }
+
+is_consistent : Regs-consistent loaded ≡ true
+unfolding Zen.all
+is_consistent = refl
+
+caches_are_on : loaded.cr0.cd ≡ false
+unfolding Zen.all
+caches_are_on = refl
+
+-- ## CR0, and then CR4
+
+takes_cr0 : IsUsualCr0 (next_cr0 loaded.cr0) loaded
+takes_cr0 = usual_cr0 is_supervisor is_consistent is_possible caches_are_on
+
+abbrev past_cr0 : Regs
+past_cr0 = with_cr0 loaded (next_cr0 loaded.cr0)
+
+has_xsave : CpuModel-has (cfg.cpu boot) Feature.xsave ≡ true
+unfolding Zen.all
+has_xsave = refl
+
+takes_cr4 : IsUsualCr4 (cfg.cpu boot) (next_cr4 loaded.cr4) past_cr0
+takes_cr4 =
+    usual_cr4 is_supervisor is_consistent is_possible past_cr0 refl refl
+      (ap (λ (it : Cr0). it.wp) (cr0_after loaded.cr0)) has_xsave
+      ((Zen.is_host 0 omega).reports_xsave boot)
+
+-- ## XCR0
+
+abbrev past_cr4 : Regs
+past_cr4 = with_cr4 past_cr0 (with_vector_bits loaded.cr4)
+
+-- `xor ecx, ecx`, `xgetbv` and `or eax, 7`.
+abbrev before_states : Regs
+before_states =
+    let word = Xcr0-toBits loaded.xcr0 in
+    record past_cr4 {
+      user.gpr =
+          Table.set
+            (Table.set (Table.set loaded.gpr Gpr.rcx (0 # 64)) Gpr.rax
+              (Bits.zext 64 (low_word (Bits.zext 64 (Bits.slice word 0 32)) ||| 7 # 32)))
+            Gpr.rdx (Bits.zext 64 (Bits.slice word 32 32));
+    }
+
+abbrev context : Sem.Env
+context = record { cpu = cfg.cpu boot; start = before_states }
+
+takes_states :
+    (do run xsetbv; singleStep xsetbv before_states) context before_states
+    ≡ Prog.ret (tt, record before_states { system.xcr0 = with_vector_state loaded.xcr0 })
+unfolding Zen.all
+takes_states =
+    let (consistent, reported, modelled) =
+      usual_states (cfg.cpu boot) loaded.xcr0 is_possible.xcr0
+        ((Zen.is_host 0 omega).lists_vector_state boot) in
+    xsetbv_asks context before_states
+      (record {
+        is_long_mode = refl;
+        in_ring_0 = refl;
+        no_breakpoints = refl;
+        no_single_step = refl;
+        no_pending_trap = refl;
+        no_interrupt_shadow = refl;
+        no_pointer_masking = refl;
+        no_address_split = refl;
+        no_branch_tracking = refl;
+        no_shadow_stack = refl;
+        runs_plainly = refl;
+      })
+      refl refl refl refl (with_vector_state loaded.xcr0) (states_after loaded.xcr0) refl consistent
+      reported modelled
+
+-- ## When all of it is done
+
+abbrev ready : Regs
+ready = record loaded {
+  system = with_vectors loaded.system;
+  user.systemFlags.rf = false;
+  user.flags.df = false;
+  user.mxcsr = Mxcsr.initial;
+}
+
+has_started : HasStarted loaded ready
+has_started = record {
+  system = refl;
+  same_code = refl;
+  same_flags = refl;
+  same_hidden = refl;
+  copies_forward = refl;
+  has_default_floats = refl;
+}
+
+-- So compiled code may run there, for a host that says what is on.
+suits : SuitsMode in_ring_0 (record Zen.settings { xcr0 = ready.xcr0 }) ready false
+suits = it_follows is_supervisor has_started (record { osxsave = refl; xcr0 = refl })
