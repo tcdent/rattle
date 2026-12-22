@@ -11,18 +11,12 @@ from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_fixed
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_weaken
 from Rattle.metal_image.specs.Lemmas.Story use Goes, Story, Way
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
-from Rattle.x64.specs.Exec use exec
-from Rattle.x64.specs.State use Core, State
-from Rattle.x64.types use Inst
-from Rattle.x64_performs.specs.Lemmas.Performs use view
 from Rattle.x86_processor.specs.Instruction use
     Attempt, Chip, GetsTo, IsGranted, IsRingZero, IsSafe, KeepsControl, MayRun, Progress, ReadsGate,
     Registers, Step, at_first, begins, chooses, continues, fences, fetches, flushes, grants,
     grants_write, left_by, loads, modifies, physical, picks, registers_of, registers_with, retires,
     saves, stores, translates
-from Rattle.x86_processor.specs.Lemmas.Attempt use control_is_kernel, permissions
-from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, executes_as_program
-from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from Rattle.x86_processor.specs.Lemmas.Attempt use control_is_kernel
 from RattleFunction.Processor use Cpu, Image, Rights
 from RattleLanguage.Bytes use in_range
 from X86.Base.Address use Contents, PAddr
@@ -48,6 +42,13 @@ from std.Logic use inl, inr
 from std.Option use some
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
+-- What the program looks up is never the table of interrupts.
+pub the_programs_own : {address : Bits 64} {access : Access} {ac : Bool}
+    → access.privilege ≡ Privilege.supervisor ac
+    → ¬ (ReadsGate address access)
+unfolding readsBreakpointGate
+the_programs_own same reads = absurd (cc (rw same at reads.0))
+
 mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
     (attempt : Attempt (on_metal chip) image rights cpu) where
   -- The attempt that the machine makes.
@@ -62,14 +63,6 @@ mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
     pub lets_write :
         (address : ℕ) → grants image rights AccessKind.write address ≡ true → Data address
 
-  -- It doesn't ask for the table of interrupts, as `int3` does. In ring 0 nothing takes over there.
-  abbrev pub NeverReadsGate : Type 0
-  NeverReadsGate =
-      (address : Bits 64) (access : Access) (next : Translation → Prog Regs) (now : Progress)
-      → GetsTo attempt now
-      → now.rest ≡ Prog.ask (Req.translate address access) next
-      → ¬ (ReadsGate address access)
-
   -- It ended as an attempt does that retires.
   pub record Retired (last : Regs) (final : Contents) : Type 0 where
     pub now : Progress
@@ -79,8 +72,7 @@ mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
     pub keeps : Keeps attempt.start last
 
   mod _ {Code Own Data : PAddr → Type 0} (on_machine : IsOnMachine Code Own Data)
-      (safe : (now : Progress) → GetsTo attempt now → IsSafe attempt now) (no_gate : NeverReadsGate)
-      (told : Story) where
+      (safe : (now : Progress) → GetsTo attempt now → IsSafe attempt now) (told : Story) where
     abbrev AsksOf : Regs → Contents → Prog Regs → Type 0
     AsksOf saved contents =
         Asks chip.config.cfg.profile attempt.start Code Own Data (Goes told Retired) saved contents
@@ -152,9 +144,9 @@ mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
               Asks.translates (own_of access.kind (toNat address) may) (not_a_user is_own) is_plain
                 (asks_from (next (Translation.ok (toNat address))) saved contents _ (
                   continues gets (
-                    translates (λ _. sym (on_machine.in_place (toNat address)),
-                      no_gate address access next _ gets refl))))
-          | inr reads ↦ absurd (no_gate address access next _ gets refl reads)
+                    translates
+                      (λ _. sym (on_machine.in_place (toNat address)), the_programs_own is_own))))
+          | inr never ↦ absurd never
         ]
     asks_from (Prog.ask (Req.fetch places) next) saved contents has gets =
         Asks.fetches (its_place {kind = AccessKind.execute} on_machine.lets_run (safe _ gets).1)
@@ -193,7 +185,6 @@ mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
   pub asks_step : {Code Own Data : PAddr → Type 0} {model : CpuModel} (told : Story)
       → IsOnMachine Code Own Data
       → MayRun (on_metal chip) image rights cpu
-      → NeverReadsGate
       → chip.config.cfg.cpu attempt.core ≡ model
       → Asks chip.config.cfg.profile attempt.start Code Own Data
           (Goes told λ last final.
@@ -202,10 +193,10 @@ mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
           attempt.start attempt.contents told
           (x86Isa model attempt.start EntryPoint.instruction)
   unfolding MayRun
-  asks_step {Code} {Own} {Data} told on_machine may_run no_gate same_model =
+  asks_step {Code} {Own} {Data} told on_machine may_run same_model =
       let asks =
-        asks_from on_machine (λ now gets. may_run.1 cpu attempt now at_first gets) no_gate told _ _
-          _ _ begins in
+        asks_from on_machine (λ now gets. may_run.1 cpu attempt now at_first gets) told _ _ _ _
+          begins in
       let whole =
         x86Isa_plain attempt.start on_machine.is_supervisor.runs_plainly
           (chip.config.cfg.cpu attempt.core) in
@@ -288,19 +279,3 @@ mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers} {reg
     lets_read = lets_read;
     lets_write = lets_write;
   }
-
--- ## The compiler's own instructions
-
--- None that the compiler's table has reads the gate.
-pub table_reads_no_gate :
-    {chip : Chip} {image : Image} {pc next : ℕ} {i : Inst} {core : Core} {after : State}
-    {cpu : Cpu Registers} (rights : Rights)
-    → HasInst (on_metal chip) image pc i next
-    → Shows (on_metal chip) view core pc cpu
-    → exec i next (record core { perm = permissions image rights }) ≡ some after
-    → (attempt : Attempt (on_metal chip) image rights cpu) → NeverReadsGate attempt
-unfolding readsBreakpointGate
-table_reads_no_gate rights code shown ran attempt address access next now gets same reads =
-    let as_program =
-      executes_as_program rights code shown ran attempt now gets address access next same in
-    absurd (cc (rw as_program at reads.0))

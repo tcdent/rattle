@@ -6,15 +6,15 @@
 -- same, and both stand in the same place again.
 
 from Prim.Native.Nat use suc, ℕ, ◌*◌
+from Rattle.metal_image.specs.Lemmas.Attempted use the_programs_own
 from Rattle.metal_image.specs.Lemmas.Hosted use on_metal
 from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_fixed
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_weaken
 from Rattle.metal_image.specs.Lemmas.Story use Goes, Story, Way
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
 from Rattle.x86_processor.specs.Instruction use
-    Attempt, Chip, GetsTo, IsAllowed, IsGranted, IsRingZero, IsSafe, MayRun, Progress, ReadsGate,
-    Registers, Retries, after_fault, at_first, continues, control_state, is_access, is_code,
-    registers_of, saves
+    Attempt, Chip, IsAllowed, IsGranted, IsRingZero, IsSafe, MayRun, Registers, Retries,
+    after_fault, at_first, continues, control_state, is_access, is_code, registers_of, saves
 from Rattle.x86_processor.specs.Lemmas.Attempt use control_is_kernel
 from Rattle.x86_processor.specs.Lemmas.User.Alone use
     Effect, IsReading, action_is_granted, chose, fenced, flushed, got_code, granted_has_right,
@@ -40,7 +40,7 @@ from RattleThreads.Machine use
 from RattleThreads.Runs use IsSound, ProcessSteps, is_advance_of, stays, then_steps
 from X86.Base.Address use
     Bytes, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place, PAddr
-from X86.Base.Bits use Bits, toNat
+from X86.Base.Bits use toNat
 use X86.Base.Table
 from X86.Config.Config use CpuModel
 from X86.Config.Profile use Policy-admits
@@ -261,19 +261,6 @@ mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) wh
 
   -- ## The walk down what an instruction asks
 
-  -- The instruction at these registers doesn't ask for the table of interrupts, where it may run.
-  abbrev pub SparesGate : Registers → Type 0
-  SparesGate start =
-      (rights : Rights) (bytes : ℕ → ℕ)
-      → MayRun (on_metal chip) host.image rights (record { registers = start; bytes = bytes })
-      → (attempt : Attempt (on_metal chip) host.image rights
-          (record { registers = start; bytes = bytes }))
-        (now : Progress)
-      → GetsTo attempt now
-      → (address : Bits 64) (access : Access) (next : Translation → Prog Regs)
-      → now.rest ≡ Prog.ask (Req.translate address access) next
-      → ¬ (ReadsGate address access)
-
   -- The process is sound for as long as this instruction lasts.
   abbrev pub StaysSound : Processes → Type 0
   StaysSound now =
@@ -326,8 +313,8 @@ mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) wh
         (may_fetch : (address : ℕ) → is_code host.image address ≡ true → Code address)
         (may_load : (address : ℕ) → own_pages.is_present address ≡ true → Own address)
         (may_store : (address : ℕ) → own_pages.is_writable address ≡ true → Data address)
-        (is_supervisor : IsSupervisorState first) (spares_gate : SparesGate start) (told : Story)
-        (begun : Processes) (sound : StaysSound begun) (trace : List Event) where
+        (is_supervisor : IsSupervisorState first) (told : Story) (begun : Processes)
+        (sound : StaysSound begun) (trace : List Event) where
       -- The machine is done with the instruction, and so is the process.
       pub record Finished (last : Regs) (final : Contents) : Type 0 where
         pub keeps : Keeps first last
@@ -708,37 +695,6 @@ mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) wh
           subst (AsksOf _ _) (sym over.is_over) (Asks.returns (over.finished, refl))
       retire_or (inr so) goes_on = goes_on so
 
-      never_gates :
-          {log : Log} {saved : Regs} {contents : Contents} {address : Bits 64} {access : Access}
-          {next : Translation → Prog Regs}
-          → SoFar log saved contents (Prog.ask (Req.translate address access) next)
-          → ¬ (ReadsGate address access)
-      never_gates {address} {access} {next} so =
-          let old = under_way so in
-          let may_run = (witness so).alone.may_run in
-          at_the_start may_run (never_retried may_run old.retries) old.inside.attempt
-            old.inside.gets refl
-        where
-          at_the_start : {rights : Rights} {bytes : ℕ → ℕ} {last : Cpu Registers} {now : Progress}
-              → MayRun
-                  (on_metal chip)
-                  host.image rights
-                  (record { registers = start; bytes = bytes })
-              → last ≡ record { registers = start; bytes = bytes }
-              → (attempt : Attempt (on_metal chip) host.image rights last) → GetsTo attempt now
-              → now.rest ≡ Prog.ask (Req.translate address access) next
-              → ¬ (ReadsGate address access)
-          at_the_start {rights} {bytes} {now} may_run same =
-              subst
-                (λ cpu.
-                  (attempt : Attempt (on_metal chip) host.image rights cpu)
-                  → GetsTo attempt now
-                  → now.rest ≡ Prog.ask (Req.translate address access) next
-                  → ¬ (ReadsGate address access))
-                (sym same)
-                λ attempt gets asks.
-                  spares_gate rights bytes may_run attempt now gets address access next asks
-
       -- What an instruction saves early is fit too.
       may_persist :
           {log : Log} {saved : Regs} {contents : Contents} {change : Regs → Regs}
@@ -794,20 +750,17 @@ mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) wh
               (chose λ yes.
                 subst (λ it. Policy-admits (chip.config.cfg.profile which) it ≡ true) yes admits)
               so.fit)
-      walk (Prog.ask (Req.translate address access) next) so =
-          let spared = never_gates so in
-          elim (is_safe so).1 [
-            | inl (is_own, is_plain, (_, may)) ↦
-                let fits = alone_has_rights held (witness so).alone in
-                let right = granted_has_right fits access.kind (toNat address) may in
-                let there : place_of own_pages (toNat address) ≡ toNat address = omega in
-                Asks.translates
-                  (may_load (toNat address) (is_there access.kind (toNat address) right))
-                  (not_a_user is_own) is_plain
-                  (walk (next (Translation.ok (toNat address)))
-                    (quietly _ so refl (translated (λ _. sym there) spared) so.fit))
-            | inr reads ↦ absurd (spared reads)
-          ]
+      walk (Prog.ask (Req.translate address access) next) so = elim (is_safe so).1 [
+        | inl (is_own, is_plain, (_, may)) ↦
+            let fits = alone_has_rights held (witness so).alone in
+            let right = granted_has_right fits access.kind (toNat address) may in
+            let there : place_of own_pages (toNat address) ≡ toNat address = omega in
+            Asks.translates (may_load (toNat address) (is_there access.kind (toNat address) right))
+              (not_a_user is_own) is_plain
+              (walk (next (Translation.ok (toNat address)))
+                (quietly _ so refl (translated (λ _. sym there) (the_programs_own is_own)) so.fit))
+        | inr never ↦ absurd never
+      ]
       walk (Prog.ask (Req.fetch places) next) so =
           let granted = (is_safe so).1 in
           Asks.fetches (its_place so AccessKind.execute may_fetch granted) (
@@ -926,7 +879,6 @@ mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) wh
       → Stands seen trace now (Task.ready (registers_of regs.user))
       → host.kernel.service_at (registers_of regs.user) ≡ none
       → StaysSound now
-      → SparesGate (registers_of regs.user)
       → Asks chip.config.cfg.profile regs Code Own Data
           (Goes told λ last final.
             Keeps regs last
@@ -935,7 +887,7 @@ mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) wh
           regs seen told
           (x86Isa model regs EntryPoint.instruction)
   walks {Code} {Own} {Data} {model} {regs} {seen} {trace} {now} told is_held core same_model suits
-        is_supervisor begin no_service sound spares =
+        is_supervisor begin no_service sound =
       let start = registers_of regs.user in
       let begun : Processes = record (with_task now 0 (Task.executing start [])) {
         stable = assigned now.stable 0 now.mapped;
@@ -957,7 +909,7 @@ mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) wh
       let holds = held is_held.valid start regs now.mapped begin.none_mapped in
       let asks =
         walk is_held.valid start regs now.mapped begin.none_mapped is_held.may_fetch
-          is_held.may_load is_held.may_store is_supervisor spares told begun still_sound trace
+          is_held.may_load is_held.may_store is_supervisor told begun still_sound trace
           (Sem.run instructionCycle (chip.config.cfg.cpu core) regs)
           (record {
             doing = record {
