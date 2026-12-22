@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Writes a flat image whose loader passes a value of 13 bytes, to the path that it is given. The word
-//! after that says whether the image leaves the loader's stack alone.
+//! after that says whether it has the start code for Metal.
 //!
 //! The image's `main` first writes zeros over the loader's copy of the value, as a program may that
 //! claims that memory. Then it sends to the first serial port what its own static has, and after that
-//! `.` if the 64 bytes below the loader's stack pointer are as the loader left them, or else `!`.
+//! three signs, each of them `.` if all is well: `!` if the start code wrote on the loader's stack, `d` if
+//! string instructions count down, and `r` if floats aren't rounded as they are by default.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
 use assembler::AluOp::{Add, And, Cmp, Sub};
-use assembler::Instruction::{Alu, Load, Mov, Ret, Store};
+use assembler::Instruction::{Alu, Load, Mov, Ret, Store, ZeroExtend};
 use assembler::Register::{R12, Rax, Rbp, Rbx, Rdi, Rsi};
 use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
 use assembler::Source::{Imm, Reg};
@@ -32,9 +33,12 @@ const UNTOUCHED: i32 = 0xcc;
 
 const SERIAL_PORT: i32 = 0x3f8;
 
+/// What `mxcsr` has when a processor starts.
+const DEFAULT_FLOATS: i32 = 0x1f80;
+
 fn main() {
     let path = std::env::args().nth(1).expect("a path");
-    let leaves_loader_stack = std::env::args().nth(2).as_deref() == Some("leaves");
+    let is_metal = std::env::args().nth(2).as_deref() == Some("metal");
     let bare = BareConfig {
         scratch: 0,
         own_stack: true,
@@ -51,7 +55,7 @@ fn main() {
             link::MEMORY_END_OFFSET,
             bare,
             Some(LAUNCH),
-            leaves_loader_stack,
+            is_metal,
         ),
         runtime::bare_routines(bare.scratch),
         program(),
@@ -125,8 +129,29 @@ fn main_code() -> Code {
     });
     asm.emit(Mov(Rsi, Reg(Rbp)));
     send(&mut asm);
+
+    // `pushfq` and `pop rax`, whose bit 10 is the direction.
+    asm.append(&Code::new(vec![0x9c, 0x58], Vec::new()));
+    asm.emit(Alu(And, Rax, Imm(1 << 10)));
+    sign(&mut asm, 0, b'd');
+    // `push rax`, `stmxcsr [rsp]` and `pop rax`.
+    asm.append(&Code::new(vec![0x50, 0x0f, 0xae, 0x1c, 0x24, 0x58], Vec::new()));
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    sign(&mut asm, DEFAULT_FLOATS, b'r');
     asm.emit(Ret);
     asm.finish_short()
+}
+
+/// Sends `.` if `rax` is that number, and otherwise `other`.
+fn sign(asm: &mut Assembler, expected: i32, other: u8) {
+    let same = asm.new_label();
+    let to_same = same.label();
+    asm.emit(Mov(Rsi, Imm(b'.' as i32)));
+    asm.emit(Alu(Cmp, Rax, Imm(expected)));
+    asm.jump(JumpIf(Condition::Equal), to_same);
+    asm.emit(Mov(Rsi, Imm(other as i32)));
+    asm.bind(same);
+    send(asm);
 }
 
 /// Leaves that register of the loader's in `rbx`.

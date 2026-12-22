@@ -9,7 +9,7 @@ set -euo pipefail
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# check LAUNCH_IMAGE STACK SIZE OUTPUT REASON
+# check LAUNCH_IMAGE START SIZE OUTPUT REASON
 check() {
   local output reason
   "$1" "$work/image" "$2"
@@ -23,8 +23,8 @@ check() {
   fi
 }
 
-check "$1" leaves 13 "launch value!." 0
-check "$1" leaves 12 "" 3
-check "$1" leaves 14 "" 3
-# The other start code pushes on the loader's stack, which shows that the last byte is a real test.
-check "$1" uses 13 "launch value!!" 0
+check "$1" metal 13 "launch value!..." 0
+check "$1" metal 12 "" 3
+check "$1" metal 14 "" 3
+# The start code of `--bare` sets none of this, which shows that the last three are real tests.
+check "$1" bare 13 "launch value!!dr" 0

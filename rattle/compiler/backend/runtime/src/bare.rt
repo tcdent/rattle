@@ -85,6 +85,17 @@ const ENABLE_VECTORS: [u8; 37] = [
     0xc3, // ret
 ];
 
+/// `ldmxcsr` of the word after it, and `ret`. That word is what a processor starts with: numbers are
+/// rounded to the nearest, small ones aren't taken for 0, and no exception faults. It needs what
+/// [`ENABLE_VECTORS`] turns on.
+const RESET_FLOATS: [u8; 12] = [
+    0x0f, 0xae, 0x15, 0x01, 0x00, 0x00, 0x00, // ldmxcsr [rip + 1]
+    0xc3, // ret
+    0x80, 0x1f, 0x00, 0x00,
+];
+
+const RESET_FLOATS_NAME: &str = "reset_floats";
+
 /// The start code's own routine, which no program can name.
 const ENABLE_VECTORS_NAME: &str = "enable_vectors";
 
@@ -196,8 +207,9 @@ const REFUSE_LAUNCH: &str = "refuse_launch";
 /// An object that calls `main` and halts when it returns. `zeros_start` and `memory_end` are where
 /// the image's first page keeps those two offsets. A program with imports needs [`routines`] too.
 ///
-/// With `leaves_loader_stack` and its own stack, the image never writes the loader's, so that all of
-/// it can be memory that the program claims.
+/// With `is_metal`, the start code is the one for Metal. It takes nothing from the loader that it can
+/// set itself. If the image has its own stack, it never writes the loader's, so that all of that can
+/// be memory that the program claims.
 pub fn object(
     main: Declaration,
     fills: &Fills,
@@ -207,7 +219,7 @@ pub fn object(
     memory_end: i32,
     config: BareConfig,
     launch: Option<Launch>,
-    leaves_loader_stack: bool,
+    is_metal: bool,
 ) -> Object
     requires fits { reserve < 2 ^ 31 }
     requires few { AreFew fills.now.ids fills.now.holes }
@@ -223,7 +235,7 @@ pub fn object(
         memory_end,
         config.own_stack,
         launch,
-        leaves_loader_stack,
+        is_metal,
     );
 
     let mut definitions = vec![
@@ -250,6 +262,9 @@ pub fn object(
         let block = Contents::Zeroed(launch.size.max(8), launch.align.max(8));
         definitions.push(Definition::new(declaration, block));
         definitions.push(own(REFUSE_LAUNCH, stop_for(WRONG_LAUNCH)));
+    }
+    if is_metal {
+        definitions.push(own(RESET_FLOATS_NAME, plain(&RESET_FLOATS)));
     }
     let mut imports = crate::imports(main, fills);
     imports.push(Declaration::new(
@@ -405,12 +420,15 @@ fn start(
     memory_end: i32,
     own_stack: bool,
     launch: Option<Launch>,
-    leaves_loader_stack: bool,
+    is_metal: bool,
 ) -> Code
     requires few { AreFew fills.now.ids fills.now.holes }
 {
     let mut asm = Assembler::new();
-    let switches_first = own_stack && leaves_loader_stack;
+    if is_metal {
+        count_up(&mut asm);
+    }
+    let switches_first = own_stack && is_metal;
     if switches_first {
         // Interrupts are still off, as the loader left them. The call below writes this stack, and has
         // returned before the zeros are cleared, which the stack is among.
@@ -431,6 +449,9 @@ fn start(
     // A loader that called has left the stack pointer 8 short of a multiple of 16.
     asm.emit(Alu(And, Rsp, Imm(-16)));
     asm.refer(Call, own_symbol(ENABLE_VECTORS_NAME));
+    if is_metal {
+        asm.refer(Call, own_symbol(RESET_FLOATS_NAME));
+    }
     asm.emit(MovAbs(R12, stack));
     if own_stack && !switches_first {
         // The loader's stack is left where it was, and `entry_register` still gives its pointer.
@@ -452,6 +473,13 @@ fn start(
     asm.refer(Call, main);
     asm.refer(Jump, own_symbol(STOP));
     asm.finish_short()
+}
+
+/// `cld`, so that the runtime's string instructions count up.
+fn count_up(asm: &mut Assembler)
+    ensures settles { SettlesWithin asm.old asm.new 16 }
+{
+    asm.append(&Code::new(vec![0xfc], Vec::new()));
 }
 
 /// Where the start code keeps the loader's stack pointer, if it leaves that stack at once.

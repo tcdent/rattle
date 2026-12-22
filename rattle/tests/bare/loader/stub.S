@@ -3,7 +3,7 @@
    A loader for QEMU's -kernel, which starts it in 32-bit protected mode as Multiboot says. It maps the
    first GiB, enters long mode, copies the image to 2 MiB over memory that it has dirtied, and jumps to
    the image's first byte with a stack that ends at 4 MiB and a number in rdi. With LAUNCH_SIZE, it passes
-   a value of 13 bytes instead, and says that it has that size. */
+   a value of 13 bytes instead, says that it has that size, and leaves DF and MXCSR as no program wants them. */
 .code32
 .section .text
 .globl _start
@@ -61,6 +61,13 @@ long:
     rep movsb
     mov $0x3e0001, %edi
     mov $LAUNCH_SIZE, %esi
+    /* Floats that are rounded up, which takes CR4.OSFXSR, and string instructions that count down. */
+    mov %cr4, %rax
+    or $0x200, %eax
+    mov %rax, %cr4
+    mov $rounds_up, %eax
+    ldmxcsr (%rax)
+    std
 #else
     mov $0x1234abcd, %edi
 #endif
@@ -70,6 +77,7 @@ long:
 gdt: .quad 0, 0x00af9a000000ffff, 0x00af92000000ffff
 gdtr: .word 23
       .long gdt
+rounds_up: .long 0x5f80
 value: .ascii "launch value!"
 value_end:
 kernel: .incbin "image.bin"
