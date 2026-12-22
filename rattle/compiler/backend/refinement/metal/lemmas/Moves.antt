@@ -1,0 +1,140 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The moves that the start code runs before compiled code's rules hold.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.metal_image.specs.Lemmas.Logic use Source, operand, value_in, wide
+from Rattle.metal_image.specs.Lemmas.Routines use reg
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, little
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.x64.specs.Instr use instr
+from Rattle.x64.specs.Needs use Needs
+from Rattle.x64.specs.Operand use byte
+from Rattle.x64.types use Coding, Inst, Op-Type as Op
+from RattleLemmas.Proofs.Tests use leb_of_le
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Size use Size
+use X86.Base.Table
+from X86.Config.Config use CpuModel, Vendor
+from X86.Cycle use singleStep
+from X86.Decode.Decoder use decode
+from X86.Init use Bool, List, [], false, some, true, ◌#◌, ◌∷◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+use X86.Insn.General.Move as Moving
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+use X86.Insn.ReadWrite
+from X86.Insn.StepTrap use Instr-stepTrap
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>=◌, ◌>>◌
+from X86.State.Mode use Regs-awaitsEndbranch
+from X86.State.Regs use Gpr, Gpr-ofBits, Gpr-ofNumber, Regs, eqGpr
+use X86.Std.BitVec
+from X86.Syntax.General use Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Reg, TwoOperands
+from native.Bool use leb
+from std.List use map
+from std.Path use refl
+
+abbrev pub moves : (size : Size) → Gpr → Source size → Instr
+moves size target source =
+    Instr.move (Move.mov size (TwoOperands.reg (Reg.low target) (operand source)))
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) where
+  -- Only the target changes. A write of 32 bits clears its upper half.
+  pub moves_so : (is_wide : Bool) (target : Gpr) (source : Source (wide is_wide))
+      → Prog.bind
+          ((do
+            run (moves (wide is_wide) target source)
+            singleStep (moves (wide is_wide) target source) context.start)
+            context regs)
+          (λ result. Prog.ret result.1)
+        ≡ Prog.ret (record regs {
+          user.gpr = Table.set regs.gpr target (Bits.zext 64 (value_in regs source));
+        })
+  unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+      ExecUnit.enter ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure Sem.modifyRegs Prog.bind
+      Moving.run Registers.gpr Registers.setGpr ReadWrite.TwoOperands-left
+      ReadWrite.TwoOperands-readRight ReadWrite.RegMem-write ReadWrite.RegMemImm-read
+      ReadWrite.readReg ReadWrite.readGpr ReadWrite.writeReg ReadWrite.writeGpr
+  moves_so true _ (Source.constant _) = simp (no_tracking, no_step, is.no_single_step)
+  moves_so true _ (Source.register _) = simp (no_tracking, no_step, is.no_single_step)
+  moves_so false _ (Source.constant _) = simp (no_tracking, no_step, is.no_single_step)
+  moves_so false _ (Source.register _) = simp (no_tracking, no_step, is.no_single_step)
+
+-- ## The start code's
+
+abbrev ReadsMove : List Byte → Instr → Type 0
+ReadsMove bytes instr =
+    (cpu : CpuModel) (vendor : Vendor) (has_apx : Bool)
+    → Parser-feed (decode (user_dialect (record cpu { vendor = vendor }) has_apx)) bytes
+      ≡ some (instr, [])
+
+reads_saves_stack :
+    ReadsMove [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ] (moves Size.b64 Gpr.rbx (Source.register Gpr.rsp))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_saves_stack cpu Vendor.intel true = refl
+reads_saves_stack cpu Vendor.intel false = refl
+reads_saves_stack cpu Vendor.amd true = refl
+reads_saves_stack cpu Vendor.amd false = refl
+
+pub saves_stack : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ]
+        (moves Size.b64 Gpr.rbx (Source.register Gpr.rsp))
+saves_stack cpu = record { out = reads_saves_stack cpu cpu.vendor }
+
+reads_saves_rcx :
+    ReadsMove [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ] (moves Size.b64 Gpr.r13 (Source.register Gpr.rcx))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_saves_rcx cpu Vendor.intel true = refl
+reads_saves_rcx cpu Vendor.intel false = refl
+reads_saves_rcx cpu Vendor.amd true = refl
+reads_saves_rcx cpu Vendor.amd false = refl
+
+pub saves_rcx : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ]
+        (moves Size.b64 Gpr.r13 (Source.register Gpr.rcx))
+saves_rcx cpu = record { out = reads_saves_rcx cpu cpu.vendor }
+
+reads_saves_rdx :
+    ReadsMove [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ] (moves Size.b64 Gpr.r14 (Source.register Gpr.rdx))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_saves_rdx cpu Vendor.intel true = refl
+reads_saves_rdx cpu Vendor.intel false = refl
+reads_saves_rdx cpu Vendor.amd true = refl
+reads_saves_rdx cpu Vendor.amd false = refl
+
+pub saves_rdx : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ]
+        (moves Size.b64 Gpr.r14 (Source.register Gpr.rdx))
+saves_rdx cpu = record { out = reads_saves_rdx cpu cpu.vendor }
+
+-- `mov r12d, size`, for a stack whose size fits. The four bytes hold it, the lowest first. The
+-- compiler's table is for processors that have its baseline.
+abbrev pub size_bytes : (size : ℕ) → List Byte
+size_bytes size = 0x41 # 8 ∷ 0xBC # 8 ∷ map byte (little 4 size [])
+
+pub takes_size : (cpu : CpuModel) (size : ℕ)
+    → size < 2 ^ 32
+    → Needs cpu (Inst.Op Coding.Plain (Op.Const (reg 12) size))
+    → Decodes cpu (size_bytes size) (moves Size.b32 Gpr.r12 (Source.constant (Bits.ofNat 32 size)))
+unfolding little lay_head lay_disp lay_rm Gpr-ofNumber Gpr-ofBits BitVec.toNat BitVec.ofNat
+takes_size cpu size small has =
+    let fits : leb size 0xFFFF_FFFF ≡ true = leb_of_le size 0xFFFF_FFFF omega in
+    let sets = Inst.Op Coding.Plain (Op.Const (reg 12) size) in
+    (rw fits at (encodes sets omega (rw fits omega))).0 cpu has
