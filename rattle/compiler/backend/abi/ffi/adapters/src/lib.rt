@@ -88,15 +88,20 @@ pub fn firmware_call(objects: &[Object]) -> Option<Name> {
     None
 }
 
-/// Adds an object of adapters, and makes each `extern "C" fn` pointer point to code.
+/// Adds an object of adapters, and makes each `extern "C" fn` pointer point to code. With
+/// `keeps_above`, an adapter that calls foreign code keeps nothing below `rsp`.
 #[partial]
-pub fn add(objects: Vec<Object>, limits: CompilationConfig) -> Result<Vec<Object>, Error> {
+pub fn add(
+    objects: Vec<Object>,
+    limits: CompilationConfig,
+    keeps_above: bool,
+) -> Result<Vec<Object>, Error> {
     let (all, items) = (crossings(&objects), declared_items(&objects, limits));
     let mut types = Types::new(&items);
 
     let (mut adapters, mut imports) = (Vec::new(), vec![enter()]);
     for crossing in &all {
-        adapters.push(define(&mut types, crossing)?);
+        adapters.push(define(&mut types, crossing, keeps_above)?);
         if let Some(name) = imported_name(crossing) {
             imports.push(Declaration::foreign(name.as_str()));
         }
@@ -130,18 +135,26 @@ fn declare_functions(objects: &[Object], crossings: &[Crossing]) -> Vec<Declarat
 }
 
 #[partial]
-pub fn define(types: &mut Types<'_>, crossing: &Crossing) -> Result<Definition, Error> {
-    adapter(types, crossing).ok_or(Error(crossing.name().clone()))
+pub fn define(
+    types: &mut Types<'_>,
+    crossing: &Crossing,
+    keeps_above: bool,
+) -> Result<Definition, Error> {
+    adapter(types, crossing, keeps_above).ok_or(Error(crossing.name().clone()))
 }
 
 #[partial]
-fn adapter(types: &mut Types<'_>, crossing: &Crossing) -> Option<Definition> {
+fn adapter(types: &mut Types<'_>, crossing: &Crossing, keeps_above: bool) -> Option<Definition> {
     let plan = Plan::new(types, crossing)?;
     let code = match crossing.role() {
         Role::Import | Role::ShimImport => {
-            code::call(&plan, Some(foreign_id(crossing.symbol()?.as_str())))?
+            code::call(
+                &plan,
+                Some(foreign_id(crossing.symbol()?.as_str())),
+                keeps_above,
+            )?
         }
-        Role::CallOfPointer | Role::FirmwareCall => code::call(&plan, None)?,
+        Role::CallOfPointer | Role::FirmwareCall => code::call(&plan, None, keeps_above)?,
         Role::Entry | Role::ThreadEnd => code::entry(&plan, crossing.function())?,
     };
 
