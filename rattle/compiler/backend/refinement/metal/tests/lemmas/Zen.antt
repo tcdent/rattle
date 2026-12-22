@@ -1,0 +1,198 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A virtual machine as KVM makes one on AMD's first EPYC: x86-64-v3, with the x2APIC that KVM adds.
+-- Its CPUID is what KVM offered a guest on an EPYC 7551P (KVM_GET_SUPPORTED_CPUID), with what the
+-- program that runs the machine fills in: the bit that says there is a hypervisor, and each
+-- processor's number.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.metal_image.specs.Executable use IsHost
+use X86.Base.Bits
+from X86.Base.Prelude use compareNat, ltb_iff, ◌<ᵇ◌
+from X86.Chip.Chip use Chip
+from X86.Chip.Claim use
+    Config-Valid, CpuModel-fits, CpuModel-profile, Evidence, Evidence-knownResult
+from X86.Chip.Covered use CpuModel-covered
+from X86.Config.Config use Config, CpuModel, CpuModel-asReported, CpuModel-lastLeaf, Vendor
+from X86.Config.Feature use CpuidReg, CpuidResult, CpuidResult-get
+from X86.Config.Vmx use VmxSupport-absent
+from X86.Init use eqNat, if◌then◌else◌, ◌#◌, ◌==◌
+use X86.Proofs.Unfold
+use X86.Std.Fin
+use X86.Std.Option
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from X86User.Machine.UserConfig use UserConfig
+from std.Bool use false, true
+from std.Logic use ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev answer : (eax ebx ecx edx : ℕ) → CpuidResult
+answer eax ebx ecx edx = record { eax = eax # 32; ebx = ebx # 32; ecx = ecx # 32; edx = edx # 32 }
+
+abbrev nothing : CpuidResult
+nothing = answer 0 0 0 0
+
+abbrev pub zen : Evidence
+zen = Evidence.measured Chip.zen1
+
+-- Leaves and subleaves that aren't here are zero in KVM's table too.
+unfoldable pub leaves : (id leaf subleaf : ℕ) → CpuidResult
+leaves id leaf subleaf =
+    if leaf == 0 then answer 0xD 0x68747541 0x444D4163 0x69746E65
+    else if leaf == 1 then answer 0x800F12 0x800 0xF6F83203 0x78BFBFF
+    else if leaf == 6 then answer 4 0 0 0
+    else if leaf == 7 then (if subleaf == 0 then answer 0 0x209C01AB 0 0x20000000 else nothing)
+    else if leaf == 0xB
+    then record {
+      eax = 0 # 32;
+      ebx = if subleaf == 0 then 1 # 32 else 0 # 32;
+      ecx = 0 # 32;
+      edx = Bits.ofNat 32 id;
+    }
+    else if leaf == 0xD
+    then (if subleaf == 0 then answer 7 0x340 0x340 0
+        else if subleaf == 1 then answer 0xF 0x340 0 0
+        else if subleaf == 2 then answer 0x100 0x240 0 0
+        else nothing)
+    else if leaf == 0x40000000 then answer 0x40000001 0x4B4D564B 0x564B4D56 0x4D
+    else if leaf == 0x40000001 then answer 0x1007EFB 0 0 0
+    else if leaf == 0x80000000 then answer 0x80000021 0x68747541 0x444D4163 0x69746E65
+    else if leaf == 0x80000001 then answer 0x800F12 0x40000000 0xC003F7 0x2FD3FBFF
+    else if leaf == 0x80000005 then answer 0xFF40FF40 0xFF40FF40 0x20080140 0x40040140
+    else if leaf == 0x80000006 then answer 0x36006400 0x56006400 0x2006140 0x200C140
+    else if leaf == 0x80000007 then answer 0 0 0 0x100
+    else if leaf == 0x80000008 then answer 0x303030 0x2001005 0x603F 0
+    else if leaf == 0x8000000A then answer 1 8 0 0x1001947B
+    else if leaf == 0x80000019 then answer 0xF040F040 0 0 0
+    else if leaf == 0x8000001A then answer 3 0 0 0
+    else if leaf == 0x8000001D
+    then (if subleaf == 0 then answer 0x4121 0x1C0003F 0x3F 0
+        else if subleaf == 1 then answer 0x4122 0xC0003F 0xFF 0
+        else if subleaf == 2 then answer 0x4143 0x1C0003F 0x3FF 2
+        else if subleaf == 3 then answer 0x1C163 0x3C0003F 0x1FFF 1
+        else nothing)
+    else if leaf == 0x80000021 then answer 0x10000204 0 6 0
+    else nothing
+
+unfoldable pub processor_of : (id : ℕ) → CpuModel
+processor_of id = CpuModel-asReported record {
+  vendor = Vendor.amd;
+  cpuid = leaves id;
+  result = λ f n x. Option.getD (Evidence-knownResult f n x zen) (0 # n);
+  lacksMsr = λ _. true;
+  features = λ _. false;
+  vmx = VmxSupport-absent;
+}
+
+-- With half a gibibyte of memory from address zero on.
+unfoldable pub machine_of : (last : ℕ) → Config (suc last)
+machine_of last = record {
+  cpu = λ i. processor_of i.val;
+  topology = record { core = λ i. i.val; socket = λ _. 0 };
+  msrScope = λ _. none;
+  ramPage = λ page. page <ᵇ 2 ^ 17;
+  profile = CpuModel-profile (processor_of 0) zen;
+}
+
+-- What the firmware or loader has turned on.
+abbrev pub settings : UserConfig
+settings = record {
+  lastCore = 0;
+  cfg = machine_of 0;
+  osxsave = true;
+  rdtsc = true;
+  fsgsbase = false;
+  busLockDetect = false;
+  la57 = false;
+  lass = false;
+  linuxGdt = false;
+  xcr0 = record {
+    x87 = true;
+    sse = true;
+    avx = true;
+    bndregs = false;
+    bndcsr = false;
+    opmask = false;
+    zmmHi256 = false;
+    hi16Zmm = false;
+    pkru = false;
+    tilecfg = false;
+    tiledata = false;
+    apx = false;
+  };
+  fixedMsr = λ _. none;
+}
+
+-- `unfolding Zen.all` evaluates the machine, and the model with it.
+unfoldable pub all : Unit {0}
+unfolding X86.Proofs.Unfold.all leaves processor_of machine_of UserConfig-systemRegs
+all = tt
+
+-- ## It is one that the model covers
+
+computed : (id : ℕ)
+    → (CpuModel-profile (processor_of id) zen ≡ CpuModel-profile (processor_of 0) zen)
+      × (CpuModel-fits (processor_of id) zen ≡ true)
+      × (CpuModel-covered (processor_of id) ≡ true)
+unfolding all
+computed id = (refl, refl, refl)
+
+abbrev IsBeyond : ℕ → Type 0
+IsBeyond leaf =
+    ((0xD < leaf) × (leaf < 0x40000000))
+    ⊎ ((0x40000001 < leaf) × (leaf < 0x80000000))
+    ⊎ (0x80000021 < leaf)
+
+unlisted : (id leaf subleaf : ℕ) → IsBeyond leaf → leaves id leaf subleaf ≡ nothing
+unfolding leaves
+unlisted id leaf subleaf beyond =
+    let other : (x : ℕ) → ¬ (leaf ≡ x) → (leaf == x) ≡ false = λ x differs. grind_qf in
+    rw (other 0 omega, other 1 omega, other 6 omega, other 7 omega, other 0xB omega,
+      other 0xD omega, other 0x40000000 omega, other 0x40000001 omega, other 0x80000000 omega,
+      other 0x80000001 omega, other 0x80000005 omega, other 0x80000006 omega,
+      other 0x80000007 omega, other 0x80000008 omega, other 0x8000000A omega,
+      other 0x80000019 omega, other 0x8000001A omega, other 0x8000001D omega,
+      other 0x80000021 omega)
+
+beyond_last : (id leaf : ℕ) → CpuModel-lastLeaf (processor_of id) leaf < leaf → IsBeyond leaf
+unfolding all
+beyond_last id leaf later = grind_qf
+
+empty : (reg : CpuidReg) → CpuidResult-get nothing reg ≡ 0 # 32
+unfolding CpuidResult-get
+empty CpuidReg.eax = refl
+empty CpuidReg.ebx = refl
+empty CpuidReg.ecx = refl
+empty CpuidReg.edx = refl
+
+pub is_valid : (last : ℕ) → last < 2 ^ 32 → Config-Valid (machine_of last) zen
+unfolding all
+is_valid last few = record {
+  profileCovers = λ _ _ _ shown. shown;
+  resultFixed = λ _ _ width _ _ known. ap (λ x. Option.getD x (0 # width)) known;
+  fits = λ i. (computed i.val).1;
+  covered = λ i. (computed i.val).2;
+  reportedWorks = λ _ _ on. on;
+  unreportedAgree = λ _ _ _ same. same;
+  oneVendor = λ _ _. refl;
+  nothingBeyondLastLeaf = λ i leaf subleaf reg later.
+      ap (λ x. CpuidResult-get x reg) (unlisted i.val leaf subleaf (beyond_last i.val leaf later))
+      ∙ empty reg;
+  saveAreaFits = λ _ _. refl;
+  apicIdsDistinct = λ i j same.
+      let low : i.val % 2 ^ 32 ≡ j.val % 2 ^ 32 = ap Bits.toNat same in
+      Fin.ext i j (omega (i.isLt, j.isLt));
+  physBitsBound = λ _. omega;
+  ramAddressable = λ _ address ram. omega ((ltb_iff (address / 4096) (2 ^ 17)).0 ram);
+}
+
+pub is_host : (last : ℕ) → last < 2 ^ 32 → IsHost (machine_of last)
+unfolding all
+is_host last few = record {
+  evidence = zen;
+  is_modeled = is_valid last few;
+  has_features = λ _. refl;
+  reports_xsave = λ _. refl;
+  lists_vector_state = λ _. refl;
+}

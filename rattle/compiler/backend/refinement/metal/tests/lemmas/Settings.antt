@@ -1,37 +1,60 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- What is asked of the processor and of its settings can be met, and refuses what it should.
+-- What the theorem assumes of the processor, the loader and what was passed is met together: by a
+-- virtual machine on KVM as an image without input is launched in it. And the assumption on settings
+-- refuses what it should.
 
-from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg, registers
-from Rattle.metal_image.specs.Loaded use HasPossibleSettings
-from X86.Base.Bits use subsetOf
-from X86.Config.Config use CpuModel-reports
-from X86.Config.Feature use xsave
-from X86.Init use ◌#◌
-from X86.Msr.XsaveOffsets use CpuModel-userComponents
-use X86.Proofs.Unfold
-from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves, plainVendor
-from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from Prim.Native.Nat use ℕ
+from Rattle.metal_example.specs.Lemmas.OneImage use
+    boot, cfg, image, is_loaded, launch, registers, start
+use Rattle.metal_example.specs.Lemmas.StoringImage
+use Rattle.metal_example.specs.Lemmas.TwoProcessors
+use Rattle.metal_example.specs.Lemmas.WarmStart
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Executable use IsHost
+from Rattle.metal_image.specs.Loaded use HasPossibleSettings, Image, IsLoaded, Launch
+from Rattle.metal_image.specs.Passed use ArePassed
+from RattleDenotation.Program use Program
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
 from std.Bool use false, false≢true, true
-from std.Path use refl, sym, ◌≡◌
+from std.List use []
+from std.Path use refl, sym
 
--- CPUID of the model's plain processor says what `IsHost` asks it to say. The processor isn't a host all
--- the same, since it lacks later features.
-pub reports_xsave : CpuModel-reports (cfg.cpu boot) xsave ≡ true
-unfolding X86.Proofs.Unfold.all plainHost plainCpu plainLeaves plainVendor
-reports_xsave = refl
+-- ## The assumptions hold together
 
-pub lists_vector_state : subsetOf (7 # 64) (CpuModel-userComponents (cfg.cpu boot)) ≡ true
-unfolding X86.Proofs.Unfold.all plainHost plainCpu plainLeaves plainVendor
-lists_vector_state = refl
+-- What `IsExecutableOf.runs` asks of a machine and its launch, for a program that takes no value.
+abbrev IsMet : {n : ℕ} → Config n → Fin n → Image → Launch → X86Machine n → Type 0
+IsMet cfg boot image launch start =
+    IsHost cfg
+    × IsLoaded cfg boot image launch start
+    × ((program : Program) → ArePassed program [] launch.input)
+
+pub by_one_processor : IsMet cfg boot image launch start
+by_one_processor = (Zen.is_host 0 omega, is_loaded, λ _. refl)
+
+-- The second one is halted.
+pub by_two_processors : IsMet TwoProcessors.cfg TwoProcessors.boot image launch TwoProcessors.start
+by_two_processors = (Zen.is_host 1 omega, TwoProcessors.is_loaded, λ _. refl)
+
+-- With look-ups and copies of code from before.
+pub by_a_warm_one : IsMet cfg boot image launch WarmStart.start
+by_a_warm_one = (Zen.is_host 0 omega, WarmStart.warm_is_loaded, λ _. refl)
+
+pub by_an_image_that_stores :
+    IsMet cfg boot StoringImage.image StoringImage.launch StoringImage.start
+by_an_image_that_stores = (Zen.is_host 0 omega, StoringImage.is_loaded, λ _. refl)
+
+-- ## Settings that no processor can hold
 
 -- Shadow stacks may be on only while ring 0 heeds write protection.
 pub refuses_cet_alone :
     HasPossibleSettings (cfg.cpu boot) (record registers { cr4.cet = true; cr0.wp = false }) → ⊥
 refuses_cet_alone it = false≢true (sym it.cet_needs_wp)
 
--- The plain processor has no FRED, so nothing can have turned it on.
+-- This processor has no FRED, so nothing can have turned it on.
 pub refuses_what_it_lacks :
     HasPossibleSettings (cfg.cpu boot) (record registers { cr4.fred = true }) → ⊥
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves plainVendor
+unfolding Zen.all
 refuses_what_it_lacks it = false≢true it.cr4

@@ -7,11 +7,11 @@
 set -euo pipefail
 
 block=$(mktemp)
-trap 'rm -f "$block"' EXIT
+trap 'rm -f "$block" "$block.registers"' EXIT
 
-# check PROGRAM OUTPUT REASON MESSAGE
+# check PROGRAM OUTPUT REASON MESSAGE [STATUS]: rax has the reason too, and rdx the status of a program that ended well.
 check() {
-  local output reason length message
+  local output reason length message rax rdx
   output=$(tests/bare/boot.sh "tests/bare/$1/$1" 3 "$block")
   length=$(od -An -tu8 -N8 "$block" | tr -d ' ')
   # `tail` reads all that `head` writes, so neither fails.
@@ -21,11 +21,16 @@ check() {
     echo "$1 wrote '$output', and left the reason $reason and the message '$message'" >&2
     exit 1
   fi
+  read -r rax rdx < "$block.registers"
+  if [ $((0x$rax)) != "$3" ] || [ $((0x$rdx)) != "${5:-$((0x$rdx))}" ]; then
+    echo "$1 ended with $rax in rax and $rdx in rdx" >&2
+    exit 1
+  fi
 }
 
 check panics a 1 "panicked: the loader's word wasn't zero"
 check overflows a 2 ""
-check returns a 0 ""
+check returns a 0 "" 1
 
 # The program takes no more below its loader's stack pointer than its size of stack, wherever that pointer is.
 limit() {

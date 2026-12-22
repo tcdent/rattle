@@ -4,6 +4,7 @@
 -- for nothing impossible.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.metal_example.specs.Lemmas.Zen
 from Rattle.metal_image.specs.Lemmas.Clean use fresh_is_clean
 from Rattle.metal_image.specs.Lemmas.Lists use first_or_later
 from Rattle.metal_image.specs.Loaded use
@@ -15,7 +16,6 @@ use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte
 from X86.Base.Size use Size32Up
 use X86.Base.Table
-from X86.Chip.Claim use Evidence
 use X86.Config.Config
 from X86.Config.Config use Config, CpuModel
 from X86.Init use [], ◌#◌, ◌&&◌, ◌>>>◌, ◌∷◌
@@ -43,7 +43,6 @@ use X86.Std.BitVec
 use X86.Std.Fin
 from X86.Std.Fin use Fin
 use X86.Std.List
-from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves, plainVendor
 from X86User.Exec.SystemRegs use UserConfig-systemRegs
 from native.Bool use eqb
 from native.List use get_elem?
@@ -55,10 +54,9 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## The machine
 
--- One processor with the features of x86-64-v3, which the model's own claim covers.
+-- One processor of AMD's first EPYC, as KVM shows it to a guest.
 abbrev pub cfg : Config 1
-unfolding plainHost
-cfg = (plainHost 0 Evidence.manual).config.cfg
+cfg = Zen.machine_of 0
 
 -- `out dx, al` and `hlt`, in the low two bytes.
 abbrev pub code : ℕ
@@ -126,9 +124,7 @@ registers =
         fs = flat;
         gs = flat;
       };
-      system = record (UserConfig-systemRegs (plainHost 0 Evidence.manual).config 0x200) {
-        cpl = ring0;
-      };
+      system = record (UserConfig-systemRegs Zen.settings 0x200) { cpl = ring0 };
       hidden = HiddenRegs-initial;
     }
 
@@ -169,14 +165,14 @@ holds_file (suc zero) byte found =
 holds_file (suc (suc offset)) byte found = absurd (cc found)
 
 is_memory : (address : PAddr) → IsOwn image launch address → Config.isRam cfg address ≡ true
-unfolding X86.Proofs.Unfold.all plainHost
+unfolding Zen.all
 is_memory address own = grind
 
 is_alone : (other : Fin 1) → other ≢ boot → Processor-outcome processor ≡ Outcome.halted
 is_alone other differs = absurd (differs (Fin.ext other boot omega))
 
 pub is_fresh : Machine-Fresh start
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 is_fresh = record {
   processors = λ _. record {
     notRunning = λ entry rest same. absurd (cc same);
@@ -238,7 +234,7 @@ pub reads_first : (address : Bits 64)
     → Bits.toNat address < 0x20_0000
     → Contents-read contents 64 (Walk.entry (Walk.root paging) (table_at 0x20_0000) address)
       ≡ 0x20_1003 # 64
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 reads_first address small =
     let place : Walk.entry (Walk.root paging) (table_at 0x20_0000) address
         ≡ List.range' (0x20_0000 + 8 * Bits.field address 39 9) 8 =
@@ -250,7 +246,7 @@ reads_second : (address : Bits 64)
     → Bits.toNat address < 0x20_0000
     → Contents-read contents 64 (Walk.entry (first address) (table_at 0x20_1000) address)
       ≡ 0x20_2003 # 64
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 reads_second address small =
     let place : Walk.entry (first address) (table_at 0x20_1000) address
         ≡ List.range' (0x20_1000 + 8 * Bits.field address 30 9) 8 =
@@ -262,7 +258,7 @@ reads_third : (address : Bits 64)
     → Bits.toNat address < 0x20_0000
     → Contents-read contents 64 (Walk.entry (second address) (table_at 0x20_2000) address)
       ≡ 0x83 # 64
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 reads_third address small =
     let place : Walk.entry (second address) (table_at 0x20_2000) address
         ≡ List.range' (0x20_2000 + 8 * Bits.field address 21 9) 8 =
@@ -274,7 +270,7 @@ abbrev pub Reads : Bits 64 → Walk → Type 0
 Reads address = WalksTo (cfg.cpu boot) paging (Config.isRam cfg) contents address
 
 pub is_read : (address : Bits 64) → Bits.toNat address < 0x20_0000 → Reads address (third address)
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 is_read address small =
     let one : Reads address (first address) =
       subst
@@ -296,7 +292,7 @@ low_bits address small = rw (toNat-zext 21 (address >>> 0), toNat-shr address 0)
 is_same : (address : Bits 64)
     → Bits.toNat address < 0x20_0000
     → Walk.target (third address) low_page address ≡ Bits.toNat address
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 is_same address small =
     let sum : Walk.target (third address) low_page address ≡ 0 + Bits.field address 0 21 = refl in
     sum ∙ low_bits address small
@@ -306,7 +302,7 @@ allows : (address : Bits 64) (kind : AccessKind) (privilege : Privilege) (width 
       Access-isUser access ≡ false
       → Access-isShadow access ≡ false
       → Walk.faultCause (third address) paging access ≡ none
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 allows address _ Privilege.user _ kernel _ = absurd (true≢false kernel)
 allows address AccessKind.shadowRead _ _ _ plain = absurd (true≢false plain)
 allows address AccessKind.shadowWrite _ _ _ plain = absurd (true≢false plain)
@@ -325,7 +321,7 @@ is_allowed address access kernel plain =
     allows address access.kind access.privilege access.width kernel plain
 
 pub low_is_memory : (address : PAddr) → address < 0x20_0000 → Config.isRam cfg address ≡ true
-unfolding X86.Proofs.Unfold.all plainHost
+unfolding Zen.all
 low_is_memory address small = grind
 
 pub maps_low : (address : Bits 64) (access : Access)
@@ -333,7 +329,7 @@ pub maps_low : (address : Bits 64) (access : Access)
     → Access-isUser access ≡ false
     → Access-isShadow access ≡ false
     → MapsItself (cfg.cpu boot) paging (Config.isRam cfg) contents address access
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 maps_low address access small kernel plain = record {
   walk = third address;
   page = low_page;
@@ -418,7 +414,7 @@ past_root : (address : Bits 64) (table : PhysFrame)
           (cfg.cpu boot)
           paging address
           (Contents-read contents 64 (Walk.entry (Walk.root paging) table address)))
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 past_root address table reached =
     let is_table : (Walk.root paging).result ≡ WalkResult.table (table_at 0x20_0000) = refl in
     let same_table : table_at 0x20_0000 ≡ table = cc (is_table, reached) in
@@ -452,7 +448,7 @@ past_first : (address : Bits 64) (table : PhysFrame)
           (cfg.cpu boot)
           paging address
           (Contents-read contents 64 (Walk.entry (first address) table address)))
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 past_first address table reached =
     let is_table : (first address).result ≡ WalkResult.table (table_at 0x20_1000) = refl in
     let same_table : table_at 0x20_1000 ≡ table = cc (is_table, reached) in
@@ -486,7 +482,7 @@ past_second : (address : Bits 64) (table : PhysFrame)
           (cfg.cpu boot)
           paging address
           (Contents-read contents 64 (Walk.entry (second address) table address)))
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 past_second address table reached =
     let is_table : (second address).result ≡ WalkResult.table (table_at 0x20_2000) = refl in
     let same_table : table_at 0x20_2000 ≡ table = cc (is_table, reached) in
@@ -513,7 +509,7 @@ past_second address table reached =
       ])
 
 pub known : (address : Bits 64) (walk : Walk) → Reads address walk → Known address walk
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 known address _ WalksTo.from_root = Known.root refl
 known address _ (WalksTo.through {before} {table} prior reached _) =
     let then : Walk → Type 0 = λ it.
@@ -539,7 +535,7 @@ pub tables : (address : Bits 64) (walk : Walk) (table : PhysFrame)
     → Reads address walk
     → walk.result ≡ WalkResult.table table
     → (table.writeBack && Config.isRam cfg table.base) ≡ true
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 tables address walk table reads reached =
     let in_memory : (base : PAddr)
         → (Config.isRam cfg base ≡ true)
@@ -563,7 +559,7 @@ tables_are_high : (address : Bits 64) (walk : Walk) (table : PhysFrame)
     → Reads address walk
     → walk.result ≡ WalkResult.table table
     → 0x20_0000 ≤ table.base
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+unfolding Zen.all
 tables_are_high address walk table reads reached =
     let high : (base : PAddr)
         → 0x20_0000 ≤ base
@@ -635,7 +631,7 @@ pub given_is_apart : GivenIsApart (cfg.cpu boot)
 given_is_apart place given = low_is_apart place (given_is_low place given)
 
 pub is_loaded : IsLoaded cfg boot image launch start
-unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves plainVendor
+unfolding Zen.all
 is_loaded = record {
   holds_file = holds_file;
   is_aligned = refl;

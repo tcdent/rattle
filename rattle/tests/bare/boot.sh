@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # boot.sh IMAGE [SECONDS [FILE]]: boots a flat image under QEMU, and prints what it writes to the first serial
-# port. FILE gets the block that says why the program ended, as a debugger would read it. With LAUNCH_SIZE set,
+# port. FILE gets the block that says why the program ended, as a debugger would read it, and FILE.registers gets
+# rax and rdx. With LAUNCH_SIZE set,
 # the loader passes a value, and says that it has that size. With INTERRUPTED set, an interrupt arrives after each
 # of the image's instructions, and this says on stderr how many did. With CALLED set, the loader's stack ends that
 # many bytes lower, and this says on stderr what the program took as its stack's limit. BOOT_SECONDS is another way to give the time.
@@ -46,4 +47,7 @@ if ! grep -q 'HLT=1' "$work/monitor" || (( 0x${flags:-200} & 0x200 )); then
   echo "error: the machine reset or QEMU failed, or the processor hasn't halted with interrupts off" >&2
   exit 1
 fi
-[ -z "${3:-}" ] || cp "$work/ending" "$3"
+if [ -n "${3:-}" ]; then
+  cp "$work/ending" "$3"
+  sed -n 's/.*RAX=\([0-9a-f]*\).*RDX=\([0-9a-f]*\).*/\1 \2/p' "$work/monitor" > "$3.registers"
+fi
