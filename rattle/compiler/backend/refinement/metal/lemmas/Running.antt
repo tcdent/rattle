@@ -20,11 +20,13 @@ from Rattle.metal.specs.Lemmas.Stepping use
     Asks, IsCalm, IsServed, IsUnseen, Leaves, Proceeds, Shown, Written, from_ready, from_running
 from Rattle.metal.specs.Observe use call, events_of, out_name, trace_of
 from RattleDenotation.Platform use Event
+from RattleIntegers.Integer use pos
 from RattleX86Words.Proofs.Equality use beq_of_eq
 from X86.Base.Address use
     ByteUpdate, Bytes, Bytes-loc, Contents, Contents-holds, Contents-read, Contents-write, Loc,
     Loc-Value, Loc-change, Loc-place, PAddr, byteAfter, newBytes
 use X86.Base.Bits
+from X86.Base.Bits use Bits
 use X86.Base.Lts
 use X86.Base.Table
 from X86.Base.Table use Table
@@ -65,23 +67,27 @@ from std.Path use ap, subst, sym, ◌∙◌
 abbrev pub shown : List Written → List Event
 shown [] = []
 shown (written ∷ rest) =
-    call (out_name written.0.width) [ Bits.toNat written.0.number, Bits.toNat written.1 ] 0
+    call (out_name written.0.width) [ Bits.toNat written.0.number, Bits.toNat written.1 ] (pos 0)
     ++ shown rest
+
+-- A run shows these events, whatever constant the time-stamp counter has.
+abbrev pub AlwaysShows : {n : ℕ} → List (Label n) → List Event → Type 0
+AlwaysShows labels events = (adjust : Bits 64) → trace_of adjust labels ≡ events
 
 unseen_shows_nothing :
     {n : ℕ} {IsEntry : PAddr → Type 0} {now : Contents} (i : Fin n) (event : ProcessorEvent)
     → IsUnseen IsEntry now event
-    → events_of (Label.processor i event) ≡ []
-unseen_shows_nothing i (ProcessorEvent.platform _ _) unseen = absurd unseen
-unseen_shows_nothing i ProcessorEvent.tau _ = refl
-unseen_shows_nothing i (ProcessorEvent.memory _) _ = refl
-unseen_shows_nothing i (ProcessorEvent.receive _) _ = refl
-unseen_shows_nothing i (ProcessorEvent.commit _ _) _ = refl
-unseen_shows_nothing i (ProcessorEvent.raise _) _ = refl
-unseen_shows_nothing i (ProcessorEvent.interrupt _) _ = refl
-unseen_shows_nothing i (ProcessorEvent.speculative _) _ = refl
-unseen_shows_nothing i (ProcessorEvent.early _) _ = refl
-unseen_shows_nothing i ProcessorEvent.evict _ = refl
+    → (adjust : Bits 64) → events_of adjust (Label.processor i event) ≡ []
+unseen_shows_nothing i (ProcessorEvent.platform _ _) unseen _ = absurd unseen
+unseen_shows_nothing i ProcessorEvent.tau _ _ = refl
+unseen_shows_nothing i (ProcessorEvent.memory _) _ _ = refl
+unseen_shows_nothing i (ProcessorEvent.receive _) _ _ = refl
+unseen_shows_nothing i (ProcessorEvent.commit _ _) _ _ = refl
+unseen_shows_nothing i (ProcessorEvent.raise _) _ _ = refl
+unseen_shows_nothing i (ProcessorEvent.interrupt _) _ _ = refl
+unseen_shows_nothing i (ProcessorEvent.speculative _) _ _ = refl
+unseen_shows_nothing i (ProcessorEvent.early _) _ _ = refl
+unseen_shows_nothing i ProcessorEvent.evict _ _ = refl
 
 -- ## The machine around the processor
 
@@ -597,9 +603,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         : Type 0 where
       on : (seen : Contents) (left : List Written)
           → UnderWay seen left after
-          → events_of label ++ shown left ≡ shown writes
+          → ((adjust : Bits 64) → events_of adjust label ++ shown left ≡ shown writes)
           → Advances label after writes
-      done : Over after → events_of label ≡ [] → writes ≡ [] → Advances label after writes
+      done :
+          Over after
+          → ((adjust : Bits 64) → events_of adjust label ≡ [])
+          → writes ≡ []
+          → Advances label after writes
 
     with_status : {seen : Contents} {processor : Processor}
         → Calm seen processor
@@ -699,9 +709,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   (Label.processor boot event)
                   (record served_by { processors = Table.set machine.processors boot after })
                   left
-          quietly left unseen moved =
-              Advances.on seen left (settle seen left moved)
-                (ap (λ events. events ++ shown left) (unseen_shows_nothing boot event unseen))
+          quietly left unseen moved = Advances.on seen left (settle seen left moved) λ adjust.
+              ap (λ events. events ++ shown left) (unseen_shows_nothing boot event unseen adjust)
 
           proceeds : {all : List Written}
               → Proceeds x86Isa cfg.profile
@@ -737,7 +746,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   stage = Stage.runs rest running asks;
                   others = boot_moves;
                 }))
-                (ap (λ it. events_of (Label.processor boot it) ++ shown left) sends)
+                λ adjust. ap (λ it. events_of adjust (Label.processor boot it) ++ shown left) sends
           proceeds
                 (Proceeds.writes_memory {writes = left} bytes rest to_data calm regs running asks
                   stored) =
@@ -752,7 +761,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   stage = Stage.runs rest running asks;
                   others = boot_moves;
                 }))
-                (ap (λ it. events_of (Label.processor boot it) ++ shown left) stored)
+                λ adjust. ap (λ it. events_of adjust (Label.processor boot it) ++ shown left) stored
           proceeds (Proceeds.ends same commits finished) =
               let unseen = subst (IsUnseen IsEntry machine.mem.contents) (sym commits) tt in
               Advances.done
@@ -811,7 +820,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                     others_after machine.processors boot _ way.others
                       λ differs. absurd (differs refl);
               }))
-            refl
+            λ _. refl
 
       boot_stays : (machine : X86Machine n) {i : Fin n} (after : Processor)
           → (i == boot) ≡ false
@@ -855,7 +864,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 stage = way.stage;
                 others = others_after machine.processors i after way.others λ _. parked;
               }))
-            (ap (λ events. events ++ shown writes) (unseen_shows_nothing i event unseen))
+            λ adjust.
+              ap (λ events. events ++ shown writes) (unseen_shows_nothing i event unseen adjust)
 
       other_timer : {seen : Contents} {writes : List Written} {machine : X86Machine n} {i : Fin n}
           → UnderWay seen writes machine
@@ -901,7 +911,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   holds_tables = parked.holds_tables;
                 };
               }))
-            refl
+            λ _. refl
 
       pub machine_steps :
           {seen : Contents} {writes : List Written} {machine after : X86Machine n} {label : Label n}
@@ -941,7 +951,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               stage = way.stage;
               others = way.others;
             })
-            refl
+            λ _. refl
       machine_steps {seen} {writes} {machine} way (Machine-Step.device _, is_closed) =
           absurd (cc is_closed)
       machine_steps {seen} {writes} {machine} way (Machine-Step.deviceInterrupt, is_closed) =
@@ -957,7 +967,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               stage = way.stage;
               others = way.others;
             })
-            refl
+            λ _. refl
       machine_steps {seen} {writes} {machine} way (Machine-Step.timer {i} {which}, _) =
           by_cases (i == boot)
             (λ here.
@@ -983,7 +993,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         pub between : X86Machine n
         pub gets_there : Lts.Steps (metal cfg sends_none) start before between
         pub over : Over between
-        pub showed : trace_of before ≡ shown writes
+        pub showed : AlwaysShows before (shown writes)
         pub goes_on : Lts.Steps (metal cfg sends_none) between after now
 
       -- The run is still inside the instruction, and has shown the writes that it has made.
@@ -992,7 +1002,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         pub seen : Contents
         pub left : List Written
         pub under_way : UnderWay seen left now
-        pub showed : trace_of labels ++ shown left ≡ shown writes
+        pub showed : (adjust : Bits 64) → trace_of adjust labels ++ shown left ≡ shown writes
 
       pub follows :
           {start now : X86Machine n} {labels : List (Label n)} {seen : Contents}
@@ -1001,7 +1011,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           → Lts.Steps (metal cfg sends_none) start labels now
           → StaysIn writes labels now ⊎ Passes writes start labels now
       follows {seen} {writes} way Lts.Steps.nil =
-          inl (record { seen = seen; left = writes; under_way = way; showed = refl })
+          inl (record { seen = seen; left = writes; under_way = way; showed = λ _. refl })
       follows {seen} {writes} way (Lts.Steps.cons {l = label} {ls = labels} step rest) =
           elim (machine_steps way step) [
             | on now_seen left next shows_it ↦ elim (follows next rest) [
@@ -1009,10 +1019,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 seen = inside.seen;
                 left = inside.left;
                 under_way = inside.under_way;
-                showed =
-                    append_assoc (events_of label) (trace_of labels) (shown inside.left)
-                    ∙ ap (λ it. events_of label ++ it) inside.showed
-                    ∙ shows_it;
+                showed = λ adjust.
+                    append_assoc (events_of adjust label) (trace_of adjust labels)
+                      (shown inside.left)
+                    ∙ ap (λ it. events_of adjust label ++ it) (inside.showed adjust)
+                    ∙ shows_it adjust;
               })
               | inr passed ↦ inr (record {
                 before = label ∷ passed.before;
@@ -1021,7 +1032,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 between = passed.between;
                 gets_there = Lts.Steps.cons step passed.gets_there;
                 over = passed.over;
-                showed = ap (λ it. events_of label ++ it) passed.showed ∙ shows_it;
+                showed = λ adjust.
+                    ap (λ it. events_of adjust label ++ it) (passed.showed adjust)
+                    ∙ shows_it adjust;
                 goes_on = passed.goes_on;
               })
             ]
@@ -1032,7 +1045,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               between = _;
               gets_there = Lts.Steps.cons step Lts.Steps.nil;
               over = over;
-              showed = ap (λ it. it ++ []) silent ∙ ap shown (sym none_left);
+              showed = λ adjust. ap (λ it. it ++ []) (silent adjust) ∙ ap shown (sym none_left);
               goes_on = rest;
             })
           ]

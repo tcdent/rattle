@@ -4,7 +4,7 @@ What a backend has to prove of a flat image that runs with no operating system, 
 
 ## The theorem
 
-Every fair run of the image corresponds to a fair run of its MIR. A read or a write of a port shows as a call, in the same order, and both runs end the same way. A panic ends the run, and shows nothing else: MIR's trace has its text as a call to `report`, which does nothing on this platform, so the traces are compared apart from it.
+Every fair run of the image corresponds to a fair run of its MIR. A read or a write of a port shows as a call, and so does a read of the time-stamp counter, in the same order, and both runs end the same way. A panic ends the run, and shows nothing else: MIR's trace has its text as a call to `report`, which does nothing on this platform, so the traces are compared apart from it.
 
 The image also runs nothing but its own code, and never writes any of it (`KeepsCode`). On Linux the file shows that, since its segments say what can't be written. A flat image has no segments, and a loader maps all of it to be written, so here it is a part of what is proved of each run. `Image.code_end` says where the code ends. The first page, whose jump is the first instruction to run, and the constants lie before that.
 
@@ -26,6 +26,7 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 - **No device writes memory or sends an interrupt,** which is what the model calls a closed machine. A port may give any value.
 - **Every device answers a port access,** as [the table of calls](../../../../logic/metal/README.md) says. In the model, a system with one that never answers has no fair run.
 - **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0, with no breakpoint, single step or other setting that makes an instruction trap or fault; the image lies below 2^47; every table that the loader's tables lead to is in ordinary memory; and nothing can interrupt the processor before its first instruction.
+- **The stack has its room, apart from the image.** Without a stack of its own, an image takes the bytes below its loader's pointer. A loader that puts the stack right above the image has to leave room for both.
 - **Usable memory is mapped, and holds no page table that is in use.** The image runs on the tables that its loader left. Firmware keeps its tables in memory that its map calls free once its services have ended, so a loader that passes that map on as it is breaks this. A program that claimed such a table would keep to its MIR, and change what its own addresses mean.
 - **Usable ranges are apart** (`are_apart`)**.** None is empty, starts at address 0 or overlaps another. They may touch, and stand in any order. MIR has no start with any other list. A machine can have ordinary memory at address 0, and a loader has to leave that page out.
 - **An INIT that a loader sent has been taken.** A loader can stop the other processors with one. Nothing tells it when they have taken it: the x2APIC has no sign of that, neither vendor's manual bounds the time, and a processor that is in system management mode puts it off. So a loader waits, and that this was enough is assumed: when the image starts, no message is on its way and the others' stores have landed.
