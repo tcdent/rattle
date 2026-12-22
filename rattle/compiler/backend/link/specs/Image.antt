@@ -1,0 +1,149 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is in a flat image, which runs with nothing under it. `Memory` says the same of a process that
+-- Linux has loaded.
+--
+-- This speaks of the file's own bytes, since no model of a loader makes memory of them. A loader copies
+-- the file to a multiple of a page, and leaves room after it for the zeros. It may leave anything
+-- there: the start code clears them. Nothing in the file says what may be written, so this says where
+-- that starts.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.limits.specs.TheConstants use MAX_OFFSET
+from Rattle.link.specs.Internal.Bytes use HasAt
+from Rattle.link.specs.Link use
+    CanLayOut, IsDefined, MayUse, AllTargets, Defines, definitions_of, image_size, is_cache,
+    is_code, is_from_linux, locals_footprint
+from Rattle.link.specs.Memory use initial_bytes, pointer_entries, rights_of
+from Rattle.link.specs.Placement use
+    AreTogether, FitsEachCopy, IsInRange, Labels, end_of_item, start_of_item
+from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    Cache, FirstLocal, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart, Marker, PointersEnd,
+    PointersStart, Runtime, Start, ThreadLocal, Zeroed, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Quantifiers use All, AllPairs
+from RattleLemmas.Widths use w32, w64
+from native.List use get_or, length, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## When it links
+
+-- As `CanLink`, but for two things. No name is kept, so none can be too long. And a loader promises
+-- the image no alignment above a page's.
+pub record CanLinkFlat (objects : List Object) : Type 0 where
+  pub can_lay_out : CanLayOut (definitions_of objects)
+  pub are_aligned : All (λ it. align_of it.contents ≤ 4096) (definitions_of objects)
+  pub has_start : Defines objects (Runtime Start)
+  pub has_imports : All (λ object. All (IsDefined objects) object.imports) objects
+  pub has_targets :
+      All (λ object. All (AllTargets (MayUse objects object)) object.definitions) objects
+  -- It has no stubs, so every distance has to fit in 32 bits.
+  pub is_small : image_size objects ≤ MAX_OFFSET
+
+-- ## The first page
+
+-- "RATTLEFL".
+abbrev pub magic : ℕ
+magic = 0x4c46454c54544152
+
+-- A near jump to `start`, whose distance counts from its end, and then four numbers.
+abbrev pub first_words : (start zeros_start memory_size ending : ℕ) → Bytes
+first_words start zeros_start memory_size ending =
+    [ 0xe9 ] ++ to_le_bytes w32 (start - 5) ++ replicate 3 0
+    ++ flat_map (to_le_bytes w64) [ magic, zeros_start, memory_size, ending ]
+
+-- ## The items
+
+-- These are in the file. The others start as zeros, and lie past it.
+abbrev pub is_in_file : Contents → Bool
+is_in_file (Zeroed _ _) = false
+is_in_file (Cache _ _) = false
+is_in_file (ThreadLocal _ _) = false
+is_in_file _ = true
+
+mod _ (offset : Symbol → ℕ) (file : Bytes) (zeros_start memory_size code_end : ℕ) where
+  abbrev pub IsKept : Definition → Type 0
+  IsKept it =
+      cond (is_in_file it.contents)
+        (HasAt file (start_of_item offset it) (initial_bytes offset it)
+          × (end_of_item offset it ≤ zeros_start))
+        ((zeros_start ≤ start_of_item offset it) × (end_of_item offset it ≤ memory_size))
+
+  pub record IsInImage (it : Definition) : Type 0 where
+    pub has_bytes : IsKept it
+    pub has_size : length (initial_bytes offset it) ≡ size_of it.contents
+    pub is_aligned : start_of_item offset it % align_of it.contents ≡ 0
+    -- So the address is aligned too, wherever the loader put the image.
+    pub divides_a_page : 4096 % align_of it.contents ≡ 0
+    pub starts_a_slot :
+        ((id : ℕ) × (symbol_of it ≡ Symbols.ThreadLocal id)) ⊎ (start_of_item offset it % 16 ≡ 0)
+    pub fits_each_copy : FitsEachCopy offset (start_of_item offset it) it.contents
+    pub is_in_range : IsInRange offset (start_of_item offset it) (end_of_item offset it) it.contents
+    -- A constant with pointers counts as written, since the start code fills them in.
+    pub is_apart :
+        cond (rights_of it.contents).may_write (code_end ≤ start_of_item offset it)
+          (end_of_item offset it ≤ code_end)
+
+-- `ending` is the block that says why the program ended, if there is one.
+pub record HasImage (objects : List Object) (ending : Symbol) (file : Bytes) : Type 0 where
+  pub offset : Symbol → ℕ  -- from the first byte, which is at the load address
+  pub zeros_start : ℕ
+  pub memory_size : ℕ
+  pub code_end : ℕ  -- what the program may write starts here
+  pub ending_offset : ℕ
+  pub has_ending :
+      ((ending_offset ≡ offset ending) × Defines objects ending) ⊎ (ending_offset ≡ 0)
+  pub has_first_page :
+      HasAt file 0 (first_words (offset (Runtime Start)) zeros_start memory_size ending_offset)
+  pub file_ends : length file ≡ zeros_start
+  pub is_in_order :
+      (4096 ≤ code_end) × (code_end ≤ zeros_start) × (zeros_start < memory_size)
+      × (memory_size ≤ MAX_OFFSET)
+  pub are_pages : (code_end % 4096 ≡ 0) × (zeros_start % 4096 ≡ 0) × (memory_size % 4096 ≡ 0)
+  pub starts_in_code : (4096 ≤ offset (Runtime Start)) × (offset (Runtime Start) < code_end)
+  -- The markers. The thread locals take one or more whole pages.
+  pub first : (offset (Marker LoadAddress) ≡ 0) × (4096 ≤ offset (Marker PointersStart))
+  pub last :
+      (symbol : Symbol) → is_from_linux symbol ≡ false → offset symbol ≤ offset (Marker LocalsEnd)
+  pub ends : offset (Marker LocalsEnd) ≡ memory_size
+  pub has_locals :
+      (offset (Marker LocalsStart) % 4096 ≡ 0)
+      × (offset (Marker LocalsStart) < offset (Marker LocalsEnd))
+  pub has_first_local :
+      (offset (Marker LocalsAlign) ≡ 4096) × (offset (Marker FirstLocal) ≡ offset (Marker LocalsStart))
+  pub locals_are_tight :
+      memory_size
+      ≡ offset (Marker LocalsStart) + (locals_footprint (definitions_of objects) / 4096 + 1) * 4096
+  pub has_items :
+      All (IsInImage offset file zeros_start memory_size code_end) (definitions_of objects)
+  pub are_disjoint :
+      AllPairs
+        (λ a b.
+          (end_of_item offset a ≤ start_of_item offset b)
+          ⊎ (end_of_item offset b ≤ start_of_item offset a))
+        (definitions_of objects)
+  pub has_labels :
+      let all = definitions_of objects in
+      (k : ℕ) (default : Definition)
+      → k + 1 < length all
+      → Labels offset (get_or all k default) (get_or all (k + 1) default)
+  pub has_text : AreTogether is_code offset (definitions_of objects)
+  pub has_cache : AreTogether is_cache offset (definitions_of objects)
+  -- All of both ranges, and not only the items in them, is what the start code clears.
+  pub ranges_are_zeros :
+      (zeros_start ≤ has_cache.start) × (zeros_start ≤ offset (Marker LocalsStart))
+  -- The start code reads this list, and fills in the pointers that it names. It writes none of it.
+  pub has_pointers :
+      let entries = flat_map (pointer_entries offset) (definitions_of objects) in
+      HasAt file (offset (Marker PointersStart)) entries
+      × (offset (Marker PointersEnd) ≡ offset (Marker PointersStart) + length entries)
+      × (offset (Marker PointersEnd) ≤ code_end)
