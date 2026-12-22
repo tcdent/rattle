@@ -22,7 +22,7 @@ use base::{ItemId, Name};
 use link::Flat;
 use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol, foreign_id};
 use pool::Pool;
-use runtime::{BareConfig, Fills, Launch, RuntimeConfig};
+use runtime::{BareConfig, Calls, Fills, Launch, RuntimeConfig};
 use std::io::Write;
 
 const SIZE: i32 = 13;
@@ -51,7 +51,9 @@ fn main() {
         },
     };
     let bare = BareConfig { own_stack: true };
-    let imported = [foreign_id("entry_register"), foreign_id("port_out8")];
+    let imported = [foreign_id("entry_register")];
+    let mut calls = Calls::none();
+    calls.add(ItemId::root("port_out8"));
     let objects = vec![
         runtime::bare_object(
             declare_main(),
@@ -66,6 +68,7 @@ fn main() {
             Some(launch),
         ),
         runtime::bare_routines(&imported),
+        runtime::bare_calls(&calls),
         runtime::launch_object(launch),
         program(match launch {
             Launch::Copied { .. } => ALIGN,
@@ -92,24 +95,13 @@ fn declare_main() -> Declaration {
     )
 }
 
-/// `main`, and the routine that copies bytes, which `codegen` gives other programs.
 fn program(align: i32, is_spoiled: bool) -> Object {
-    let copy = Declaration::new(
-        Symbol::Runtime(Runtime::Copy),
-        Name::new("rattle_copy"),
-        Vec::new(),
-    );
-    // `mov rcx, rdx`, `rep movsb`, `ret`.
-    let code = Code::new(vec![0x48, 0x89, 0xd1, 0xf3, 0xa4, 0xc3], Vec::new());
+    let main = Contents::Code(main_code(align, is_spoiled));
     Object::new(
-        vec![
-            Definition::new(declare_main(), Contents::Code(main_code(align, is_spoiled))),
-            Definition::new(copy, Contents::Code(code)),
-        ],
+        vec![Definition::new(declare_main(), main)],
         vec![
             runtime::launch_declaration(),
             Declaration::foreign("entry_register"),
-            Declaration::foreign("port_out8"),
         ],
     )
 }
@@ -193,7 +185,10 @@ fn entry_register(asm: &mut Assembler, index: i32) {
 /// Sends the byte in `rsi`.
 fn send(asm: &mut Assembler) {
     asm.emit(Mov(Rdi, Imm(SERIAL_PORT)));
-    asm.refer(Call, Symbol::Function(foreign_id("port_out8")));
+    asm.refer(
+        Call,
+        Symbol::Runtime(Runtime::SystemCall(ItemId::root("port_out8"))),
+    );
 }
 
 /// Runs `body` with `rbx` at each of `count` bytes, from where it is.
