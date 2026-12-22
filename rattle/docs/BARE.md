@@ -28,7 +28,7 @@ The image is position independent, and fills in its own pointers.
 1. Copy the file to any address that is a multiple of 4,096.
 2. Leave the memory after it free, up to the size that the first page gives. The start code clears that, so it may hold anything.
 3. Be in long mode and ring 0, with those pages mapped at the same addresses, writable and executable.
-4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. With `--own-stack` it needs only enough for one call, since the program's stack is then a block of the image's own memory.
+4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory.
 5. Jump or call to the first byte.
 
 | Offset | In the first page |
@@ -43,7 +43,7 @@ The image is position independent, and fills in its own pointers.
 
 ## What the start code does
 
-It turns interrupts off, clears the memory after the file, keeps the loader's registers for the routine `entry_register`, turns on SSE and AVX, fills in the pointers in statics, and calls `main`. The processor needs AVX2, as every Rattle program does, and nothing checks for it.
+It turns interrupts off, turns on SSE and AVX, clears the memory after the file, keeps the loader's registers for the routine `entry_register`, fills in the pointers in statics, and calls `main`. The processor needs AVX2, as every Rattle program does, and nothing checks for it.
 
 When `main` returns, the processor halts. A panic and a stack overflow do the same. Neither shows anything, since what a panic shows and where is the program's business. They leave [why](#why-it-ended) in memory.
 
@@ -57,7 +57,7 @@ A debugger can read why a halted program stopped. The first page says where the 
 | 8 | The message, in 1,024 bytes, which is the most that `core` sends |
 | 1,032 | As a `u32`: 1 for a panic, 2 if the program ran out of something, such as stack, and otherwise 0 |
 
-`rax` holds a 1 or a 2 then too. If `main` returned or the program halted itself, the block has a 0, and `rax` may hold anything.
+`rax` holds a 1 or a 2 then too. If `main` returned or the program halted itself, the block and `rax` have a 0, and `rdx` has the status, from 0 to 255.
 
 The block lies in the memory after the file, which the start code clears. So an image that starts again loses it, and nothing here says that memory survives a reset. The runtime writes it, which no theorem covers.
 
