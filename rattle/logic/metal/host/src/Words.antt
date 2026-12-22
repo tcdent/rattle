@@ -1,0 +1,195 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Any two words of 64 bits can be laid out, whatever the program declares. So their loader names no
+-- declarations.
+
+mod Words {𝓁} where
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Expressions use scalar_value
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Syntax use IntTy, Ty, u32, u64
+from RattleLanguage.Target use PointerSize, bits32, bits64, unsigned_word
+from RattleLanguage.Types use Concrete, Declarations, array_of, scalar
+from RattleLanguage.Value use Value, aggregate, fits, from_bits, int, next_value, no_values, width
+from RattleContracts.Proofs.Program {𝓁} use both_true
+from RattleDenotation.Program use Program
+from RattleDescriptions.Io.Started use entered_with
+from RattleDescriptions.Use {𝓁} use a_static
+from RattleLanguage.Syntax use Static
+from RattleMachine.Statics use Placement
+from RattleMetal.Target use x86_64_metal
+from RattleMetalHost.Loading {𝓁} use example_starts, launch_fits, load_with_launch
+from RattleMetalHost.Starting {𝓁} use LaunchValue, launch_law, launch_starts, no_memory
+from RattleMetalInputs.Launch use launch_value_id, lays_out, two_words, words_type, words_value
+from RattleOwnership.Model use nil
+from RattleStatements.Linking.Launching {𝓁} use KnownLoader, LoadsWithInputs, load_before
+from RattleStatements.Linking.Loading {𝓁} use HaveOwnIds
+from RattleOwnership.Values use HasLayout, HasType, int_type
+from RattleSep.Places.Typing use
+    aggregate_typed, array_variants, has_layout_if, int_typed, layout_found, stored_with,
+    the_variant
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+wide : (n : ℕ) → ltb n 0x1_0000_0000_0000_0000 ≡ true → fits u64 (pos n) ≡ true
+wide n small = grind_qf
+
+is_itself : (n : ℕ) → ltb n 0x1_0000_0000_0000_0000 ≡ true → from_bits u64 n ≡ pos n
+is_itself n small = grind_qf
+
+mod _ (D : Declarations) where
+  abbrev context : Context
+  context = record { declarations = D; environment = [] }
+
+  typed_word : (n : ℕ)
+      → ltb n 0x1_0000_0000_0000_0000 ≡ true
+      → HasType ⦃D = D⦄ (int_type u64) (int u64 (pos n))
+  typed_word n small = int_typed ⦃D = D⦄ u64 (pos n) (wide n small)
+
+  -- Whatever is typed at a type has that type for MIR's own test.
+  has_it : {c : Concrete} {v : Value} (ty : Ty)
+      → HasType ⦃D = D⦄ c v
+      → concrete context ty ≡ some c
+      → has_type context v ty ≡ true
+  has_it {c} {v} ty typed is =
+      (λ i. is_some (bind (bind (is i) (layout_of D)) λ (l : Layout). l.encode 0 v))
+      ∙ ap (λ (o : Option Layout). is_some (bind o λ l. l.encode 0 v))
+          (layout_found ⦃D = D⦄ typed.has_layout)
+      ∙ ap (λ (o : Option Bytes). is_some o) (stored_with ⦃D = D⦄ 0 typed).encodes
+
+  one_word : (n : ℕ)
+      → unsigned_word D.target ≡ u64
+      → ltb n 0x1_0000_0000_0000_0000 ≡ true
+      → scalar_value context Ty.usize n ≡ some (int u64 (pos n))
+  one_word n is_wide small =
+      let checked = λ (v : Value). only_if (has_type context v Ty.usize) v in
+      let v = int u64 (pos n) in
+      (λ i. bind (constant_value (Ty.int (is_wide i)) n) checked)
+      ∙ (λ i. bind (only_if (small i) (int u64 (is_itself n small i))) checked)
+      ∙ ap (λ b. only_if b v)
+          (has_it Ty.usize (typed_word n small) λ i. some (scalar (Ty.int (is_wide i))))
+
+  words_typed : (w : ℕ × ℕ)
+      → HasLayout ⦃D = D⦄ (array_of (int_type u64) 2)
+      → ltb w.0 0x1_0000_0000_0000_0000 ≡ true
+      → ltb w.1 0x1_0000_0000_0000_0000 ≡ true
+      → HasType ⦃D = D⦄ (array_of (int_type u64) 2) (
+          aggregate
+            (array_of (int_type u64) 2)
+            0
+            (next_value (int u64 (pos w.0)) (next_value (int u64 (pos w.1)) no_values)))
+  words_typed w laid_out first second =
+      aggregate_typed ⦃D = D⦄ laid_out
+        (the_variant ⦃D = D⦄ (array_variants ⦃D = D⦄ (int_type u64) 2) 0 refl)
+        (int u64 (pos w.0), (int u64 (pos w.1), tt))
+        (typed_word w.0 first, (typed_word w.1 second, tt))
+
+  pub words_lay_out : (w : ℕ × ℕ)
+      → unsigned_word D.target ≡ u64
+      → HasLayout ⦃D = D⦄ (array_of (int_type u64) 2)
+      → ltb w.0 0x1_0000_0000_0000_0000 ≡ true
+      → ltb w.1 0x1_0000_0000_0000_0000 ≡ true
+      → lays_out D words_type (words_value w) ≡ true
+  words_lay_out w is_wide laid_out first second =
+      let c = array_of (int_type u64) 2 in
+      let is : concrete context words_type ≡ some c =
+        λ i. some (array_of (scalar (Ty.int (is_wide i))) 2) in
+      let test = λ (o : Option Value). elim o as (λ _. Bool) [
+        | some it ↦ has_type context it words_type
+        | none ↦ false
+      ] in
+      ap test (λ i. bind (is i) λ own.
+        bind
+          (bind (one_word w.0 is_wide first i) λ a.
+            bind (bind (one_word w.1 is_wide second i) λ b. some (next_value b no_values))
+              λ rest. some (next_value a rest))
+          λ fields. some (aggregate own 0 fields))
+      ∙ has_it words_type (words_typed w laid_out first second) is
+
+abbrev is_wide_enough : PointerSize → Bool
+is_wide_enough bits64 = true
+is_wide_enough bits32 = false
+
+as_wide : (size : PointerSize)
+    → is_wide_enough size ≡ true
+    → unsigned_word (record x86_64_metal { pointer_size = size }) ≡ u64
+as_wide bits64 _ = refl
+as_wide bits32 never = let clash : false ≡ true = never in absurd (cc only clash)
+
+as_laid_out :
+    (D : Declarations) (c : Concrete) → is_some (layout_of D c) ≡ true → HasLayout ⦃D = D⦄ c
+as_laid_out D c has =
+    (elim (layout_of D c) as (λ o. layout_of D c ≡ o → is_some o ≡ true → HasLayout ⦃D = D⦄ c) [
+      | some l ↦ λ found _. has_layout_if ⦃D = D⦄ c l found
+      | none ↦ λ _ never. let clash : false ≡ true = never in absurd (cc only clash)
+    ])
+      refl has
+
+-- `refl` proves that it holds of a program for this target.
+abbrev words_fit : Program → Bool
+words_fit P =
+    launch_fits words_type (words_value (0, 0)) P
+    && (is_wide_enough P.declarations.target.pointer_size
+        && is_some (layout_of P.declarations (array_of (int_type u64) 2)))
+
+-- The two loaders give the same to a program that this one fits.
+pub load_with_words : (P : Program)
+    → P.usable ≡ []
+    → HaveOwnIds P.statics
+    → words_fit P ≡ true
+    → ((more : List Static) (placement : Placement P.declarations.target)
+        → load_before P more placement ≡ true)
+    → LoadsWithInputs two_words P
+load_with_words P none_usable ids fit loads =
+    let D = P.declarations in
+    let rest =
+      is_wide_enough D.target.pointer_size && is_some (layout_of D (array_of (int_type u64) 2)) in
+    let first = both_true (launch_fits words_type (words_value (0, 0)) P) rest fit in
+    let second =
+      both_true (is_wide_enough D.target.pointer_size)
+        (is_some (layout_of D (array_of (int_type u64) 2))) first.1 in
+    let is_wide = as_wide D.target.pointer_size second.0 in
+    let laid_out = as_laid_out D (array_of (int_type u64) 2) second.1 in
+    let each = λ (w : ℕ × ℕ) (given : two_words.may_give w ≡ true).
+      let both =
+        both_true (ltb w.0 0x1_0000_0000_0000_0000) (ltb w.1 0x1_0000_0000_0000_0000) given in
+      words_lay_out D w is_wide laid_out both.0 both.1 in
+    let it =
+      load_with_launch words_type words_value no_memory (λ _. refl) (0, 0) D (each (0, 0) refl) P
+        none_usable ids (λ i. (first.0 i, D)) loads in
+    let begins =
+      example_starts words_type words_value no_memory (λ _. refl) (0, 0) D (each (0, 0) refl) P
+        none_usable ids (λ i. (first.0 i, D)) loads in
+    record {
+      are_free = it.are_free;
+      alone = it.alone;
+      starts = λ main. ((0, 0), record { is_given = refl; starts = (begins main).starts });
+      given = λ main w started.
+          it.given main w (record { is_given = each w started.is_given; starts = started.starts });
+    }
+
+-- Of `two_words`. It names no declarations, so a verdict can cite it as it stands.
+abbrev pub known_two_words : KnownLoader
+known_two_words = record {
+  launcher = record { Input = ℕ × ℕ; loader = two_words; model = entered_with };
+  sharing = record { definitions = []; entries = [ (launch_value_id, LaunchValue, nil) ] };
+  uses = [ a_static launch_value_id (λ _. LaunchValue) nil ];
+  asks = [ (launch_value_id, launch_law words_type words_value entered_with) ];
+  gives_no_body = λ ⦃R⦄ ⦃S⦄ _ _ _. (tt, tt);
+  fits = words_fit;
+  laid_out_by = λ P. P.declarations;
+  no_usable = λ _. refl;
+  loads = λ P none_usable ids fit. load_with_words P none_usable ids λ i. (fit i).0;
+  starts = λ _ _ _ asked P placement input _ same_types _.
+      launch_starts words_type words_value entered_with asked.0 P placement same_types input;
+  uses_hold = λ _ _ _ _ found. (record { found = found.0 }, tt);
+  uses_are_listed = λ _. (tt, tt);
+}
