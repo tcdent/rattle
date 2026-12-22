@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # boot.sh IMAGE [SECONDS [FILE]]: boots a flat image under QEMU, and prints what it writes to the first serial
-# port. FILE gets the block that says why the program ended, as a debugger would read it.
+# port. FILE gets the block that says why the program ended, as a debugger would read it. With LAUNCH_SIZE set,
+# the loader passes a value, and says that it has that size.
 #
 # After that time it asks QEMU's monitor about the processor, and fails unless that has halted with interrupts
 # off, as every image here does in the end. With -no-reboot QEMU exits when the machine resets, as a fault with
@@ -15,7 +16,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cp "$1" "$work/image.bin"
-gcc -m32 -c -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
+gcc -m32 -c ${LAUNCH_SIZE:+"-DLAUNCH_SIZE=$LAUNCH_SIZE"} -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
 ld -m elf_i386 -Ttext=0x100000 -o "$work/stub.elf" "$work/stub.o"
 
 # The loader puts the image at 2 MiB, and byte 32 of its first page has the block's offset.

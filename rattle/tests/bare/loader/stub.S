@@ -2,7 +2,8 @@
 
    A loader for QEMU's -kernel, which starts it in 32-bit protected mode as Multiboot says. It maps the
    first GiB, enters long mode, copies the image to 2 MiB over memory that it has dirtied, and jumps to
-   the image's first byte with a stack that ends at 4 MiB and a number in rdi. */
+   the image's first byte with a stack that ends at 4 MiB and a number in rdi. With LAUNCH_SIZE, it passes
+   a value of 13 bytes instead, and says that it has that size. */
 .code32
 .section .text
 .globl _start
@@ -48,13 +49,29 @@ long:
     mov $kernel_end - kernel, %ecx
     rep movsb
     mov $0x400000, %esp
+#ifdef LAUNCH_SIZE
+    /* A value, at an odd address outside the image, and a pattern below the stack pointer. */
+    mov $0x3fff00, %edi
+    mov $0x100, %ecx
+    mov $0xcc, %al
+    rep stosb
+    mov $value, %esi
+    mov $0x3e0001, %edi
+    mov $value_end - value, %ecx
+    rep movsb
+    mov $0x3e0001, %edi
+    mov $LAUNCH_SIZE, %esi
+#else
     mov $0x1234abcd, %edi
+#endif
     mov $0x200000, %eax
     jmp *%rax
 .align 8
 gdt: .quad 0, 0x00af9a000000ffff, 0x00af92000000ffff
 gdtr: .word 23
       .long gdt
+value: .ascii "launch value!"
+value_end:
 kernel: .incbin "image.bin"
 kernel_end:
 .section .bss

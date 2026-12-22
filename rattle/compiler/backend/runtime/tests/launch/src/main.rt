@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes a flat image whose loader passes a value of 13 bytes, to the path that it is given. The word
+//! after that says whether the image leaves the loader's stack alone.
+//!
+//! The image's `main` first writes zeros over the loader's copy of the value, as a program may that
+//! claims that memory. Then it sends to the first serial port what its own static has, and after that
+//! `.` if the 64 bytes below the loader's stack pointer are as the loader left them, or else `!`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use assembler::AluOp::{Add, And, Cmp, Sub};
+use assembler::Instruction::{Alu, Load, Mov, Ret, Store};
+use assembler::Register::{R12, Rax, Rbp, Rbx, Rdi, Rsi};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Reg};
+use assembler::{Address, Assembler, Condition, Register, Width};
+use base::{ItemId, Name};
+use link::Flat;
+use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol, foreign_id};
+use pool::Pool;
+use runtime::{BareConfig, Fills, Launch, RuntimeConfig};
+use std::io::Write;
+
+const LAUNCH: Launch = Launch { size: 13, align: 64 };
+
+const RESERVE: u32 = 4112;
+
+/// What the loader puts below its stack pointer.
+const UNTOUCHED: i32 = 0xcc;
+
+const SERIAL_PORT: i32 = 0x3f8;
+
+fn main() {
+    let path = std::env::args().nth(1).expect("a path");
+    let leaves_loader_stack = std::env::args().nth(2).as_deref() == Some("leaves");
+    let bare = BareConfig {
+        scratch: 0,
+        own_stack: true,
+    };
+    let objects = vec![
+        runtime::bare_object(
+            declare_main(),
+            &Fills::new(),
+            RuntimeConfig::new(RESERVE as u64)
+                .with_stack_size(limits::DEFAULT_BARE_STACK_BYTES)
+                .with_table_space(limits::DEFAULT_BARE_TABLE_SPACE_BYTES),
+            RESERVE,
+            link::ZEROS_START_OFFSET,
+            link::MEMORY_END_OFFSET,
+            bare,
+            Some(LAUNCH),
+            leaves_loader_stack,
+        ),
+        runtime::bare_routines(bare.scratch),
+        program(),
+    ];
+    let image = link::link_flat(&objects, Flat::Image, runtime::ending_symbol(), &Pool::new(1))
+        .expect("the image links");
+    let mut file = std::fs::File::create(&path).expect("the path can be written");
+    file.write_all(image.to_vec().as_slice()).expect("there is room");
+}
+
+fn declare_main() -> Declaration {
+    Declaration::new(Symbol::Function(ItemId::root("main")), Name::new("main"), Vec::new())
+}
+
+/// `main`, and the routine that copies bytes, which `codegen` gives other programs.
+fn program() -> Object {
+    let copy = Declaration::new(
+        Symbol::Runtime(Runtime::Copy),
+        Name::new("rattle_copy"),
+        Vec::new(),
+    );
+    // `mov rcx, rdx`, `rep movsb`, `ret`.
+    let code = Code::new(vec![0x48, 0x89, 0xd1, 0xf3, 0xa4, 0xc3], Vec::new());
+    let value = Declaration::new(
+        runtime::launch_symbol(),
+        Name::new("_launch_value"),
+        Vec::new(),
+    );
+    Object::new(
+        vec![
+            Definition::new(declare_main(), Contents::Code(main_code())),
+            Definition::new(copy, Contents::Code(code)),
+        ],
+        vec![
+            value,
+            Declaration::foreign("entry_register"),
+            Declaration::foreign("port_out8"),
+        ],
+    )
+}
+
+fn main_code() -> Code {
+    let mut asm = Assembler::new();
+    entry_register(&mut asm, 0);
+    each(&mut asm, LAUNCH.size as i32, |asm| {
+        asm.emit(Mov(Rax, Imm(0)));
+        asm.emit(Store(Width::Bits8, at(Rbx, 0), Rax));
+    });
+
+    // The address is a multiple of 64, or `rbp` isn't 0 and the first byte sent is another.
+    asm.refer(LoadAddress(Rbx), runtime::launch_symbol());
+    asm.emit(Mov(Rbp, Reg(Rbx)));
+    asm.emit(Alu(And, Rbp, Imm(LAUNCH.align as i32 - 1)));
+    asm.emit(Alu(Add, Rbx, Reg(Rbp)));
+    each(&mut asm, LAUNCH.size as i32, |asm| {
+        asm.emit(Load(Rsi, Width::Bits8, at(Rbx, 0)));
+        send(asm);
+    });
+
+    entry_register(&mut asm, 6);
+    asm.emit(Alu(Sub, Rbx, Imm(64)));
+    asm.emit(Mov(Rbp, Imm(b'.' as i32)));
+    each(&mut asm, 64, |asm| {
+        let same = asm.new_label();
+        let to_same = same.label();
+        asm.emit(Load(Rax, Width::Bits8, at(Rbx, 0)));
+        asm.emit(Alu(Cmp, Rax, Imm(UNTOUCHED)));
+        asm.jump(JumpIf(Condition::Equal), to_same);
+        asm.emit(Mov(Rbp, Imm(b'!' as i32)));
+        asm.bind(same);
+    });
+    asm.emit(Mov(Rsi, Reg(Rbp)));
+    send(&mut asm);
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// Leaves that register of the loader's in `rbx`.
+fn entry_register(asm: &mut Assembler, index: i32) {
+    asm.emit(Mov(Rdi, Imm(index)));
+    asm.refer(Call, Symbol::Function(foreign_id("entry_register")));
+    asm.emit(Mov(Rbx, Reg(Rax)));
+}
+
+/// Sends the byte in `rsi`.
+fn send(asm: &mut Assembler) {
+    asm.emit(Mov(Rdi, Imm(SERIAL_PORT)));
+    asm.refer(Call, Symbol::Function(foreign_id("port_out8")));
+}
+
+/// Runs `body` with `rbx` at each of `count` bytes, from where it is.
+fn each(asm: &mut Assembler, count: i32, body: impl Fn(&mut Assembler)) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    asm.emit(Mov(R12, Imm(count)));
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, R12, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    body(asm);
+    asm.emit(Alu(Add, Rbx, Imm(1)));
+    asm.emit(Alu(Sub, R12, Imm(1)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+}
+
+fn at(base: Register, offset: i32) -> Address {
+    Address { base, offset }
+}
