@@ -12,7 +12,7 @@
 //! Interrupts stay off, since compiled code keeps values in the 128 bytes below `rsp`. A program that
 //! turns them on has to give every vector its own stack first, through the interrupt stack table.
 //! There is one thread, no heap and no way to stop but to halt, which a panic and a stack overflow
-//! do too, after they say so at `--report-port`. A program that needs pages, threads or a futex doesn't link.
+//! do too, and say nothing. A program that needs pages, threads or a futex doesn't link.
 //!
 //! A crate reaches a routine as it would a C function, by an `extern "C"` block whose `link_name` is the
 //! routine's name, and [`library/bare`](../../../../library/bare) has one for most. So each use of a
@@ -42,6 +42,10 @@ const ENTRY_REGISTERS: i32 = 32;
 
 /// `cli`, `hlt`, and a jump back to the `hlt` in case an interrupt that can't be masked wakes it.
 const HALT: [u8; 4] = [0xfa, 0xf4, 0xeb, 0xfd];
+
+/// `fn(text: *const u8, size: u64) -> i64`, which shows none of the text and says so: `xor eax, eax`,
+/// `ret`. What a panic shows, and where, is the program's business.
+const SHOW_NOTHING: [u8; 3] = [0x31, 0xc0, 0xc3];
 
 /// Compiled code uses AVX2, which faults until the system turns it on. This clears `CR0.EM` and
 /// `CR0.TS`, sets `CR0.MP` and `CR4`'s `OSFXSR`, `OSXMMEXCPT` and `OSXSAVE`, and adds the x87, SSE and
@@ -132,8 +136,6 @@ pub struct BareConfig {
     pub scratch: u64,
     /// Whether the stack is a block of the image's own memory, and not what lies below the loader's.
     pub own_stack: bool,
-    /// The I/O port of a 16550 that gets a panic's message, and a line on a stack overflow.
-    pub report_port: Option<u16>,
 }
 
 /// An object that calls `main` and halts when it returns. `zeros_start` and `memory_end` are where
@@ -164,12 +166,12 @@ pub fn object(
 
     let mut definitions = vec![
         crate::routine(Runtime::Start, "_start", start),
-        crate::routine(Runtime::Overflow, "_overflow", overflow(config.report_port)),
+        crate::routine(Runtime::Overflow, "_overflow", plain(&HALT)),
         crate::routine(Runtime::Panic, "_panic", plain(&HALT)),
         own(ENABLE_VECTORS_NAME, plain(&ENABLE_VECTORS)),
         own(INTERRUPTS_OFF, plain(&[0xfa, 0xc3])),
         // `core` gives a panic's message to this before it aborts.
-        own("report", report(config.report_port)),
+        own("report", plain(&SHOW_NOTHING)),
         crate::settings(tables),
         inputs::bounds(),
     ];
@@ -183,48 +185,6 @@ pub fn object(
 
 fn own_stack_symbol() -> Symbol {
     Symbol::Static(foreign_id("_own_stack"))
-}
-
-/// Waits until the 16550 at `port` can take a byte, and leaves `port` in `edx`: `mov edx, port + 5`,
-/// `in al, dx`, `test al, 0x20`, `jz` back to the `in`, `mov edx, port`.
-fn wait_to_send(port: u16, code: &mut Vec<u8>) {
-    code.push(0xba);
-    code.extend_from_slice(&(port.wrapping_add(5) as u32).to_le_bytes());
-    code.extend_from_slice(&[0xec, 0xa8, 0x20, 0x74, 0xfb, 0xba]);
-    code.extend_from_slice(&(port as u32).to_le_bytes());
-}
-
-/// `fn(text: *const u8, size: u64) -> i64`, which sends the text to that port, or nowhere. It
-/// returns 0, and uses no stack.
-fn report(port: Option<u16>) -> Code {
-    let Some(port) = port else {
-        return plain(&[0x31, 0xc0, 0xc3]);
-    };
-    // `mov al, [rdi]`, `out dx, al`, `inc rdi`, `dec rsi`.
-    let mut each = Vec::new();
-    wait_to_send(port, &mut each);
-    each.extend_from_slice(&[0x8a, 0x07, 0xee, 0x48, 0xff, 0xc7, 0x48, 0xff, 0xce]);
-
-    // `test rsi, rsi`, `jz` past the loop, the loop with its `jnz` back, `xor eax, eax`, `ret`.
-    let size = (each.len() % 256) as u8;
-    let mut code = vec![0x48, 0x85, 0xf6, 0x74, size.wrapping_add(2)];
-    code.append(&mut each);
-    code.extend_from_slice(&[0x75, 0u8.wrapping_sub(size.wrapping_add(2)), 0x31, 0xc0, 0xc3]);
-    plain(&code)
-}
-
-/// What a function jumps to when its frame doesn't fit. It says so at that port, with `mov al, byte`
-/// and `out dx, al` for each byte, and halts. It uses no stack, since there is none left.
-fn overflow(port: Option<u16>) -> Code {
-    let mut code = Vec::new();
-    if let Some(port) = port {
-        for byte in b"stack overflow\n" {
-            wait_to_send(port, &mut code);
-            code.extend_from_slice(&[0xb0, *byte, 0xee]);
-        }
-    }
-    code.extend_from_slice(&HALT);
-    plain(&code)
 }
 
 /// What a program's imports can name, as C functions. `scratch` is how many zeroed bytes the routine of

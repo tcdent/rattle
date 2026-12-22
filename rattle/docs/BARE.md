@@ -3,7 +3,7 @@
 `rattle link --bare` writes a flat image for x86-64 that runs with no operating system, such as a kernel. What such a program assumes of the machine, it imports as [routines](#routines), each with a contract. Its verdict is conditional, like that of a program that calls C: it is about the program's MIR, and it lists each contract as an axiom. No theorem covers the image, its start code or the routines.
 
 ```starlark
-rattle_binary(name = "kernel", bare = True, axioms = ["bare"], own_stack = True, stack_size = 1 << 20, report_port = 0x3f8, deps = ["@rattle//library/bare"])
+rattle_binary(name = "kernel", bare = True, axioms = ["bare"], own_stack = True, stack_size = 1 << 20, deps = ["@rattle//library/bare"])
 ```
 
 ```rattle
@@ -42,7 +42,7 @@ The image is position independent, and fills in its own pointers.
 
 It turns interrupts off, clears the memory after the file, keeps the loader's registers for the routine `entry_register`, turns on SSE and AVX, fills in the pointers in statics, and calls `main`. The processor needs AVX2, as every Rattle program does, and nothing checks for it.
 
-When `main` returns, the processor halts. A panic and a stack overflow do the same. With `--report-port 0x3f8`, a panic first sends its message to the 16550 at that port, and an overflow sends `stack overflow`. Neither sets the port up, and each waits for it to be ready.
+When `main` returns, the processor halts. A panic and a stack overflow do the same. Neither says why, since what a panic shows and where is the program's business.
 
 ## The stack
 
@@ -122,4 +122,5 @@ A program can also use `core`, and crates that need no more. There are no pages 
 - A theorem about the image. The verdict stops at MIR, as it does for a program that calls C, and the start code, the routines and the two link steps are trusted.
 - Interrupt handlers, control registers and model-specific registers.
 - A way to return to firmware, and an ELF file.
+- A way for a program to show a panic's message. `core` gives it to the call `report`, which shows nothing here.
 - Formatting. `fmt` and `derive(Debug)` are in `std`.
