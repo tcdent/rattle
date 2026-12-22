@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""What the build rules have to know of each target. The compiler's own description is compiler/targets."""
+
+# The logic that a verdict is checked with, which adds the proofs about the target's platform to ours.
+PLATFORM_LOGIC = {
+    "x86_64-linux": Label("//bazel:checked_linux_logic"),
+    "x86_64-metal": Label("//bazel:checked_metal_logic"),
+}
+
+DEFAULT_TARGET = "x86_64-linux"
+
+TARGET_ATTRIBUTES = {
+    "target": attr.string(doc = "What the program runs on, if not Linux. The crate has to list it in `#![targets(..)]`.", values = [""] + PLATFORM_LOGIC.keys()),
+}

@@ -13,6 +13,7 @@ load(":checked.bzl", "CHECKED_ATTRIBUTES", "actions_for")
 load(":limits.bzl", "limit_words")
 load(":logic.bzl", "LogicInfo", unchecked_logic = "logic")
 load(":malloc.bzl", "MALLOC_TUNING")
+load(":targets.bzl", "DEFAULT_TARGET", "PLATFORM_LOGIC", "TARGET_ATTRIBUTES")
 
 ProofInfo = provider(
     doc = "A proved crate.",
@@ -155,9 +156,12 @@ def _checked(target):
     return target[LogicInfo]
 
 def logic_for(ctx, step):
-    """A verdict always has our Linux, so it takes the program's logic only if that adds to ours."""
-    own, linux = _checked(ctx.attr.logic), _checked(ctx.attr._linux_logic)
-    return linux if step == "verdict" and linux.hashes not in own.bases else own
+    """A verdict always has the target's platform, so it takes the program's logic only if that adds to it."""
+    own, platform = _checked(ctx.attr.logic), _checked(ctx.attr._platform_logic)
+    return platform if step == "verdict" and platform.hashes not in own.bases else own
+
+def _platform_logic(target):
+    return PLATFORM_LOGIC[target or DEFAULT_TARGET]
 
 def _run_step(ctx, step, arguments, inputs, other_outputs = [], extension = None):
     output = ctx.actions.declare_file("%s.%s" % (ctx.label.name, extension or step))
@@ -292,7 +296,7 @@ def prove_and_compile(ctx, proof, options, bodies, other_inputs = [], other_outp
     hints = [word for file in bodies for word in ["--bodies", file.path]]
     return _run_step(ctx, "verdict", options + _processor(ctx) + hints + [file.path for file in theorems], bodies + theorems + other_inputs, other_outputs)
 
-PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | {
+PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | TARGET_ATTRIBUTES | {
     "axioms": attr.string_list(doc = "The axioms that its specs and proofs may use: `Prim.Axiom.lem`, `Prim.Axiom.ac` or those of its logic's libraries. It needs all that its dependencies list."),
     "logic": attr.label(doc = "A rattle_logic, if its specs or proofs import other antt libraries. It needs all that its dependencies add.", default = "//bazel:checked_logic", providers = [LogicInfo]),
     "needs_type_depth": attr.int(doc = "Its theorem holds for every `max_type_depth` from this one up. It is proved at this depth, so its constants and futures have to fit. By default that is the build's.", default = -1),
@@ -302,7 +306,7 @@ PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | {
     "sliced": attr.bool(doc = "Whether each verdict takes only the items that the program's unsliced crates reach, and links and type checks those again. That is faster for a large library of which programs use little."),
     "specs": attr.label_list(doc = "The files of its specs/ and lemmas/.", allow_files = [".antt"]),
     "unproved": attr.string_list(doc = "Modules, like `io-error`, that its theorem leaves out, but for what the others use. A program that needs the rest gets no verdict."),
-    "_linux_logic": attr.label(default = "//bazel:checked_linux_logic"),
+    "_platform_logic": attr.label(default = _platform_logic),
 }
 
 def _checked_logic_impl(ctx):
