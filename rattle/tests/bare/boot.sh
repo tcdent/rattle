@@ -3,8 +3,9 @@
 
 # boot.sh IMAGE [SECONDS]: boots a flat image under QEMU, and prints what it writes to the first serial port.
 #
-# QEMU has no way to say that the processor halted, so this waits for the time to pass. With -no-reboot QEMU
-# exits when the machine resets, as a fault with no handler makes it do, and then this fails.
+# After that time it asks QEMU's monitor about the processor, and fails unless that has halted with interrupts
+# off, as every image here does in the end. With -no-reboot QEMU exits when the machine resets, as a fault with
+# no handler makes it do. Then the monitor answers nothing, and this fails too.
 
 set -euo pipefail
 
@@ -16,11 +17,16 @@ cp "$1" "$work/image.bin"
 gcc -m32 -c -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
 ld -m elf_i386 -Ttext=0x100000 -o "$work/stub.elf" "$work/stub.o"
 
-status=0
-timeout "${2:-3}" qemu-system-x86_64 -kernel "$work/stub.elf" -cpu max -m 64 -display none -no-reboot \
-  -serial stdio 2> "$work/errors" || status=$?
-if [ $status != 124 ]; then
-  cat "$work/errors" >&2
-  echo "error: the machine reset or QEMU failed, with status $status" >&2
+# `quit` can overtake the answer to what comes before it.
+{ sleep "${2:-3}"; echo 'info registers'; sleep 0.5; echo quit; } |
+  timeout "$((${2:-3} + 20))" qemu-system-x86_64 -kernel "$work/stub.elf" -cpu max -m 64 -display none \
+    -no-reboot -monitor stdio -serial "file:$work/serial" > "$work/monitor" 2> "$work/errors" || true
+cat "$work/serial"
+
+# Bit 9 of the flags is whether interrupts are on.
+flags=$(sed -n 's/.*RFL=\([0-9a-f]*\).*/\1/p' "$work/monitor")
+if ! grep -q 'HLT=1' "$work/monitor" || (( 0x${flags:-200} & 0x200 )); then
+  cat "$work/errors" "$work/monitor" >&2
+  echo "error: the machine reset or QEMU failed, or the processor hasn't halted with interrupts off" >&2
   exit 1
 fi

@@ -351,7 +351,6 @@ _ATTRIBUTES = _STEP_ATTRIBUTES | _FUEL | FOREIGN_ATTRIBUTES | PROOF_ATTRIBUTES |
 _RUNTIME_CONFIG = {
     "foreign_stack": attr.string(doc = "How much stack foreign code can count on."),
     "stack_size": attr.string(doc = "The stack size to use when `ulimit -s` is too large."),
-    "report_port": attr.string(doc = "With `bare`, the I/O port of a 16550 that gets a panic's message, and a line on a stack overflow."),
     "scratch_space": attr.string(doc = "With `bare`, how much zeroed memory the routine `scratch` hands out."),
     "table_space": attr.string(doc = "Room for the tables that generic code builds."),
 }
@@ -462,10 +461,9 @@ def _with_shims(name, cc_deps, rust_deps, attributes):
     compile_shims(shims, name + ".shims", cc_deps, rust_deps)
     return attributes | {"shims": shims}
 
-def _sizes(stack_size, table_space, foreign_stack, scratch_space = 0, report_port = None):
+def _sizes(stack_size, table_space, foreign_stack, scratch_space = 0):
     return {
         "foreign_stack": str(foreign_stack) if foreign_stack else None,
-        "report_port": str(report_port) if report_port != None else None,
         "scratch_space": str(scratch_space) if scratch_space else None,
         "stack_size": str(stack_size) if stack_size else None,
         "table_space": str(table_space) if table_space else None,
@@ -484,7 +482,7 @@ def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core 
     _add_dev(name, attributes)
     _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
 
-def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, scratch_space = 0, report_port = None, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, scratch_space = 0, test_deps = [], unproved_tests = [], **kwargs):
     """A crate with a `main`, linked into a Linux executable.
 
     The sizes are in bytes, and 0 means the compiler's default.
@@ -497,7 +495,7 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     crates each list that target, and with `efi = True` too, an application that UEFI firmware loads. `bare = True`
     makes the same image of crates that list only Linux. Its `stack_size` is what it takes below its loader's stack pointer, and
     `scratch_space` is what the routine `scratch` hands out. With `own_stack = True` the stack is a block of the image's
-    own memory instead, and `report_port` is the I/O port of a 16550 that gets a panic's message. A program that calls
+    own memory instead. A program that calls
     firmware names the `foreign_stack` that firmware can count on, which comes out of `stack_size`. Its imports are routines
     of the runtime, so it has no `cc_deps`, and its verdict is conditional on the `axioms` for those.
     """
@@ -511,10 +509,10 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
         fail("%s is for `efi`, so it needs `target = \"x86_64-metal\"` or `bare = True`" % name)
     if bare and (cc_deps != None or rust_deps != None):
         fail("%s is `bare`, so it has no `cc_deps` or `rust_deps`" % name)
-    if (scratch_space or report_port != None) and not bare:
-        fail("%s isn't `bare`, so it has no use for `scratch_space` or `report_port`" % name)
+    if scratch_space and not bare:
+        fail("%s isn't `bare`, so it has no use for `scratch_space`" % name)
     _add_dev(name, attributes)
-    config = _sizes(stack_size, table_space, foreign_stack, scratch_space, report_port)
+    config = _sizes(stack_size, table_space, foreign_stack, scratch_space)
     is_conditional = bare.get("bare", False) and attributes.get("proved", True)
     if cc_deps == None and rust_deps == None and not is_conditional:
         if (foreign_stack and not bare) or foreign:
