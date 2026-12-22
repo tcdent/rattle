@@ -30,7 +30,7 @@ The image is position independent, and fills in its own pointers.
 1. Copy the file to any address that is a multiple of 4,096.
 2. Leave the memory after it free, up to the size that the first page gives. The start code clears that, so it may hold anything.
 3. Be in long mode and ring 0, with those pages mapped at the same addresses, writable and executable.
-4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory.
+4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory. Either way the link refuses a size of 4 GiB or more, and one that isn't above the 4,112 bytes that the runtime keeps of it, or above `--foreign-stack` if that is more.
 5. Jump or call to the first byte.
 
 | Offset | In the first page |
