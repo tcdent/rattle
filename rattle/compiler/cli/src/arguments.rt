@@ -7,6 +7,7 @@ use driver::Tests;
 use limits::{CompilationConfig, EffortConfig};
 use resolve::BuildTarget;
 use runtime::RuntimeConfig;
+use targets::{File, Format, Platform};
 
 pub const USAGE: &str = "\
 usage: rattle STEP --crate-name NAME --output FILE [OPTION]... INPUT...
@@ -242,13 +243,13 @@ pub struct Arguments<'a> {
     table_space: Option<u64>,
     /// What the program runs on, which each of its crates has to support.
     pub target: BuildTarget,
-    /// Whether the program runs with nothing under it.
-    pub is_bare: bool,
-    /// Whether such a program is an application for UEFI.
-    pub is_efi: bool,
+    /// What `--bare` or `--efi` links crates for, which are compiled for another target.
+    linked_for: Option<BuildTarget>,
+    /// The kind of file that `--efi` asks for.
+    file: Option<File>,
     pub uses_avx512: bool,
     /// What `--foreign-stack` names.
-    pub named_foreign_stack: Option<u64>,
+    named_foreign_stack: Option<u64>,
     /// How many zeroed bytes the routine `scratch` hands out, in a program with nothing under it.
     pub scratch_space: u64,
     /// Whether such a program's stack is a block of its own memory.
@@ -308,8 +309,8 @@ impl<'a> Arguments<'a> {
             stack_size: None,
             table_space: None,
             target: BuildTarget::X64Linux,
-            is_bare: false,
-            is_efi: false,
+            linked_for: None,
+            file: None,
             uses_avx512: false,
             named_foreign_stack: None,
             scratch_space: 0,
@@ -333,12 +334,12 @@ impl<'a> Arguments<'a> {
             } else if word.as_str() == "--unproved" {
                 allows_unproved = true;
             } else if word.as_str() == "--bare" {
-                arguments.is_bare = true;
+                arguments.linked_for = Some(BuildTarget::X64Metal);
             } else if word.as_str() == "--own-stack" {
                 arguments.own_stack = true;
             } else if word.as_str() == "--efi" {
-                arguments.is_bare = true;
-                arguments.is_efi = true;
+                arguments.linked_for = Some(BuildTarget::X64Metal);
+                arguments.file = Some(File::Efi);
             } else if word.as_str() == "--incremental" {
                 arguments.is_incremental = true;
             } else if word.as_str() == "--watch" {
@@ -387,9 +388,8 @@ impl<'a> Arguments<'a> {
         if arguments.seed.is_some() && !matches!(arguments.step, Step::Interpret) {
             return Err(String::from("error: only `interpret` takes `--seed`"));
         }
-        arguments.check_target();
         arguments.check_image()?;
-        arguments.check_bare()?;
+        arguments.check_format()?;
         arguments.check_processor()?;
         arguments.check_mir()?;
         if arguments.is_trial && !matches!(arguments.step, Step::Theorem) {
@@ -524,31 +524,26 @@ impl<'a> Arguments<'a> {
         Ok(())
     }
 
-    /// A program for the processor itself is linked as `--bare` says. Like a crate's conditions, the
-    /// target goes to every step, and one that reads no source ignores it.
-    fn check_target(&mut self) {
-        if self.target == BuildTarget::X64Metal
-            && matches!(self.step, Step::Build | Step::Link | Step::Verdict)
+    fn check_format(&self) -> Result<(), String> {
+        if self.linked_for.is_some()
+            && !matches!(self.step, Step::Build | Step::Link | Step::Verdict)
         {
-            self.is_bare = true;
-        }
-    }
-
-    fn check_bare(&self) -> Result<(), String> {
-        if !self.is_bare {
-            return Ok(());
-        }
-        if !matches!(self.step, Step::Build | Step::Link | Step::Verdict) {
             return Err(String::from(
                 "error: only `build`, `link` and `verdict` take `--bare` or `--efi`",
             ));
         }
-        if self.image.is_some() || self.is_incremental {
+        let format = self.format();
+        if self.image.is_some() && format.file != File::Joined
+            || self.is_incremental && !format.is_patched
+        {
             return Err(String::from(
                 "error: `--bare` and `--efi` don't go with `--image`, `--incremental` or `--watch`",
             ));
         }
-        if matches!(self.step, Step::Build) && matches!(self.level(), Level::O3) {
+        if matches!(self.step, Step::Build)
+            && matches!(self.level(), Level::O3)
+            && !format.is_built_whole
+        {
             return Err(String::from(
                 "error: `build` doesn't take `-O3` with `--bare` or `--efi` yet; `link` takes `-O3` objects",
             ));
@@ -561,7 +556,7 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `link` and `verdict` take an `--image`"));
         }
         if !self.axioms.is_empty()
-            && (self.image.is_none() && !self.is_bare || !matches!(self.step, Step::Verdict))
+            && (self.format().is_covered || !matches!(self.step, Step::Verdict))
         {
             return Err(String::from(
                 "error: only a verdict with an `--image`, `--bare` or `--efi` takes an `--axiom` for foreign code",
@@ -604,27 +599,38 @@ impl<'a> Arguments<'a> {
             .with_search_depth(self.search_depth, self.limits)
     }
 
-    pub fn runtime(&self) -> RuntimeConfig {
-        let (stack, tables) = if self.is_bare {
-            (limits::DEFAULT_BARE_STACK_BYTES, limits::DEFAULT_BARE_TABLE_SPACE_BYTES)
-        } else {
-            (limits::DEFAULT_STACK_BYTES, limits::DEFAULT_TABLE_SPACE_BYTES)
-        };
-        codegen::runtime_config()
-            .with_stack_size(self.stack_size.unwrap_or(stack))
-            .with_table_space(self.table_space.unwrap_or(tables))
+    /// What the link is for.
+    pub fn platform(&self) -> &'static Platform {
+        targets::platform_of(self.linked_for.unwrap_or(self.target))
     }
 
-    /// How much stack foreign code can count on, in a program that libc starts.
-    pub fn foreign_stack(&self) -> u64 {
-        self.named_foreign_stack.unwrap_or(limits::DEFAULT_FOREIGN_STACK_BYTES)
+    /// What the link writes.
+    pub fn format(&self) -> &'static Format {
+        let platform = self.platform();
+        let file = if self.image.is_some() { Some(File::Joined) } else { self.file };
+        match file.and_then(|it| platform.format_with(it)) {
+            Some(format) => format,
+            None => &platform.format,
+        }
+    }
+
+    pub fn runtime(&self) -> RuntimeConfig {
+        let sizes = self.platform().sizes;
+        codegen::runtime_config()
+            .with_stack_size(self.stack_size.unwrap_or(sizes.stack))
+            .with_table_space(self.table_space.unwrap_or(sizes.tables))
+    }
+
+    /// How much stack foreign code can count on, unless nobody has said.
+    pub fn foreign_stack(&self) -> Option<u64> {
+        self.named_foreign_stack.or(self.platform().sizes.foreign_stack)
     }
 
     /// What may lie below the stack's limit in a program with nothing under it: the room that
     /// `--foreign-stack` gives firmware, or that of the runtime's own routines if that is more. The
     /// code is compiled as for Linux, and keeps values below `rsp`.
     pub fn bare_stack(&self) -> Result<tables::Stack, String> {
-        let foreign = u32::try_from(self.named_foreign_stack.unwrap_or(0)).ok();
+        let foreign = u32::try_from(self.foreign_stack().unwrap_or(0)).ok();
         match foreign.and_then(|it| tables::Stack::metal(it, 0)) {
             // The stack's size is known here, where on Linux such a program traps as it starts.
             Some(with_room) if with_room.reserve as u64 >= self.runtime().stack_size() => Err(
