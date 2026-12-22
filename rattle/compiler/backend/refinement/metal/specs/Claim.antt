@@ -1,0 +1,121 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for a flat image to keep `main`'s contract. `refinement/linux`'s `Claim` says the
+-- same of an executable.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.String use String
+from Rattle.metal.specs.Executable use
+    AllowsApart, IsHost, KeepsCode, MayShow, labels_until, metal, sends_none
+from Rattle.metal.specs.Loaded use Image, IsCode, IsLoaded, Launch
+from Rattle.metal.specs.Observe use observe
+from Rattle.metal.specs.Passed use ArePassed
+from Rattle.metal.specs.Subset use KeepsToSubset
+from RattleBehavior.Behavior use
+    HangingCalls, Snapshot, Source, crashed, exited, panicked, running as still_running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use Builtin, abort
+from RattleDenotation.Platform use Exchange, replied
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count, is_of_report
+from RattleGuarantees.Guarantee use
+    Assumptions, Claim, apart_from_reports as apart_from_a_panic, main_call
+from RattleGuarantees.Limit use RequestsOnly
+from RattleGuarantees.Verified use Loader, loaded
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleMetal.Calls use metal_calls
+use X86.Base.Lts
+from X86.Config.Config use Config
+from X86.Machine.Fair use Fair
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Lts-Defined
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What shows of `KeepsWithin`, as on Linux.
+abbrev pub ShowsOnly : (limit : Option (Builtin → Type 0)) → Snapshot → Type 0
+ShowsOnly none _ = Unit {0}
+ShowsOnly (some Allowed) seen =
+    (may : Builtin → Bool)
+    → ((operation : Builtin) → Allowed operation → may operation ≡ true)
+    → ∥ RequestsOnly metal_calls (λ operation. may operation ≡ true) seen.trace ∥₁
+      × (seen.status ≡ panicked → may (abort user_abort) ≡ true)
+
+pub record KeepsClaim {κ μ} (claim : Claim {κ, μ}) (seen : Snapshot) : Type (κ ⊔ μ) where
+  pub has_not_crashed : ¬ (seen.status ≡ crashed)
+  pub may_panic : seen.status ≡ panicked → claim.may_panic ≡ true
+  pub always : ∥ claim.always seen.trace ∥₁
+  pub ensures : (code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁
+  pub limit : ShowsOnly claim.limit seen
+
+pub record RunsWell {κ μ} {n : ℕ} (source : Source) (claim : Claim {κ, μ}) (cfg : Config n)
+    (boot : Fin n) (IsCode : _ → Type 0) (may_hang : HangingCalls) (start : X86Machine n)
+    : Type (κ ⊔ μ) where
+  pub is_defined : Lts-Defined (metal cfg sends_none) start
+  pub keeps_to_subset :
+      (now : X86Machine n) → Lts.Reachable (metal cfg sends_none) start now → KeepsToSubset cfg now
+  pub keeps_code : (labels : List (Label n)) (now : X86Machine n)
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → (label : Label n) → label ∈ labels
+      → KeepsCode IsCode label
+  -- Whatever the order of the steps, fair or not.
+  pub keeps : (labels : List (Label n)) (now : X86Machine n)
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → KeepsClaim claim (observe boot labels now)
+  pub is_explained : (labels : List (Label n)) (now : X86Machine n)
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → MayShow source (observe boot labels now)
+  pub has_cause : (run : Lts.Run (metal cfg sends_none))
+      → run.state 0 ≡ start
+      → Fair run.state run.label
+      → AllowsApart source may_hang
+          λ time. observe boot (labels_until run.label time) (run.state time)
+  -- A fair run ends if the calls that the claim assumes to return do, and those it counts stop. One
+  -- that may panic can't count reports, since an image shows none.
+  pub ends : (assumed : Assumptions)
+      → claim.total ≡ some assumed
+      → ((name : String) (arguments : List ℕ)
+          → assumed.returns name arguments ≡ true
+          → may_hang name arguments ≡ false)
+      → (claim.may_panic ≡ true
+          → (call : Exchange) → is_of_report (replied 0 call) ≡ true
+          → assumed.finitely_many call ≡ false)
+      → (run : Lts.Run (metal cfg sends_none)) → run.state 0 ≡ start
+      → Fair run.state run.label
+      → (since : ℕ)
+      → let shown = λ (time : ℕ). observe boot (labels_until run.label time) (run.state time) in
+        ((time : ℕ)
+          → since ≤ time
+          → count assumed.finitely_many (calls_of (shown time).trace)
+            ≡ count assumed.finitely_many (calls_of (shown since).trace))
+        → ¬ ((time : ℕ) → (shown time).status ≡ still_running)
+
+-- An image shows no panic's report. A program that never panics makes none, and a claim that may panic
+-- doesn't see them. So the claim holds of just what the image shows. Each claim that the compiler
+-- writes is apart from reports already.
+pub record MeetsClaim {κ μ} {Input : Type 0} (loader : Loader Input) (defaults : RuntimeConfig)
+    (program : Program) (main : FunctionId) (claim : Input → Claim {κ, μ}) (image : Image)
+    : Type (κ ⊔ μ) where
+  pub runs : (input : Input)
+      → loader.may_give input ≡ true
+      → {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch) (may_hang : HangingCalls)
+        (start : X86Machine n)
+      → let source : Source = record {
+        program = loaded loader program main input;
+        main = main_call main;
+        config = record defaults { inputs = none };
+      } in
+        ArePassed source.program (loader.statics input) launch.input
+        → launch.usable ≡ source.program.usable
+        → IsHost cfg
+        → IsLoaded cfg boot image launch start
+        → RunsWell source
+            (apart_from_a_panic (claim input))
+            cfg boot
+            (IsCode image launch)
+            may_hang start

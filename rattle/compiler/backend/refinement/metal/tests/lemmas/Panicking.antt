@@ -1,0 +1,129 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An image that ends as a panic does keeps no claim that says it never panics. It is `OneImage`,
+-- started with 1 in `rax`: it halts with that, which is how the runtime says that it panicked.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal.specs.Claim use KeepsClaim, RunsWell
+from Rattle.metal.specs.Lemmas.Clean use fresh_is_clean
+from Rattle.metal.specs.Loaded use IsCode, IsLoaded, IsOwn
+from Rattle.metal.specs.Observe use observe
+use Rattle.metal_example.specs.Lemmas.OneImage
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg, image, launch
+from Rattle.metal_example.specs.Lemmas.OneStep use follow, follow_sound, schedule
+from RattleBehavior.Behavior use HangingCalls, Snapshot, Source, panicked
+from RattleGuarantees.Guarantee use Claim
+use X86.Base.Table
+from X86.Init use false, ◌#◌
+from X86.Machine.Fresh use Machine-Fresh
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use Processor
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.Fin
+from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves, plainVendor
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from std.Bool use false≢true
+from std.List use List
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub processor : Processor
+processor = record OneImage.processor {
+  regs.user.gpr = Table.set OneImage.registers.gpr Gpr.rax (1 # 64);
+}
+
+abbrev pub start : X86Machine 1
+start = record OneImage.start { processors = Table.const processor }
+
+is_fresh : Machine-Fresh start
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+is_fresh = record {
+  processors = λ _. record {
+    notRunning = λ entry rest same. absurd (cc same);
+    consistent = refl;
+    hidden = refl;
+    tlb = refl;
+    readAhead = refl;
+    guestTlb = refl;
+    virt = (refl, refl);
+    timer = refl;
+  };
+  mem = refl;
+  inFlight = refl;
+  shootdowns = refl;
+}
+
+-- A loader may leave anything in `rax`.
+pub is_loaded : IsLoaded cfg boot image launch start
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves
+is_loaded = record {
+  holds_file = OneImage.is_loaded.holds_file;
+  is_aligned = refl;
+  is_memory = OneImage.is_loaded.is_memory;
+  is_supervisor = record {
+    is_long_mode = refl;
+    in_ring_0 = refl;
+    no_breakpoints = refl;
+    no_single_step = refl;
+    no_pending_trap = refl;
+    no_interrupt_shadow = refl;
+    no_pointer_masking = refl;
+    no_address_split = refl;
+    no_branch_tracking = refl;
+    no_shadow_stack = refl;
+    runs_plainly = refl;
+  };
+  caches_are_on = refl;
+  is_quiet = record {
+    interrupts_are_off = refl;
+    none_is_requested = (refl, refl);
+    none_is_forced = (refl, refl);
+    none_was_masked = refl;
+    timer_is_silent = refl;
+  };
+  maps_itself = OneImage.is_loaded.maps_itself;
+  is_low = OneImage.is_loaded.is_low;
+  tables_in_memory = OneImage.is_loaded.tables_in_memory;
+  tables_apart = OneImage.is_loaded.tables_apart;
+  is_ready = refl;
+  is_at_start = refl;
+  stack_has_room = OneImage.is_loaded.stack_has_room;
+  stack_is_apart = OneImage.is_loaded.stack_is_apart;
+  has_stack = refl;
+  holds_input = OneImage.is_loaded.holds_input;
+  input_is_memory = OneImage.is_loaded.input_is_memory;
+  input_is_mapped = OneImage.is_loaded.input_is_mapped;
+  passes_input = (refl, refl);
+  usable_is_memory = OneImage.is_loaded.usable_is_memory;
+  usable_is_apart = refl;
+  usable_is_mapped = OneImage.is_loaded.usable_is_mapped;
+  given_is_apart = OneImage.is_loaded.given_is_apart;
+  is_alone = λ other differs. absurd (differs (Fin.ext other boot omega));
+  others_stay_stopped = λ other differs. absurd (differs (Fin.ext other boot omega));
+  starts_clean = fresh_is_clean cfg boot (IsOwn image launch) start is_fresh;
+  input_reads = tt;
+}
+
+abbrev end : List (Label 1) × X86Machine 1
+end = follow cfg schedule 0 30 start
+
+pub ends_as_a_panic : (observe boot end.0 end.1).status ≡ panicked
+unfolding X86.Proofs.Unfold.all plainHost UserConfig-systemRegs plainCpu plainLeaves plainVendor
+ends_as_a_panic = refl
+
+-- By the clause on the end alone, whatever the traces are.
+pub a_panic_breaks_it {κ μ} : (claim : Claim {κ, μ}) (seen : Snapshot)
+    → claim.may_panic ≡ false
+    → seen.status ≡ panicked
+    → KeepsClaim claim seen
+    → ⊥
+a_panic_breaks_it claim seen never ends keeps = false≢true (sym never ∙ keeps.may_panic ends)
+
+pub no_such_claim_holds {κ μ} : (source : Source) (claim : Claim {κ, μ}) (may_hang : HangingCalls)
+    → claim.may_panic ≡ false
+    → RunsWell source claim cfg boot (IsCode image launch) may_hang start
+    → ⊥
+no_such_claim_holds source claim may_hang never runs =
+    a_panic_breaks_it claim _ never ends_as_a_panic
+      (runs.keeps end.0 end.1 (follow_sound cfg schedule 0 30 start))

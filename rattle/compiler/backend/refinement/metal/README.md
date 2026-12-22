@@ -10,6 +10,8 @@ The image also runs nothing but its own code, and never writes any of it (`Keeps
 
 It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says. A loader promises that the image's address is a multiple of 4,096, so no static may ask for more. The compiler refuses such a type in source.
 
+[`Claim.antt`](specs/Claim.antt) says the same of a program's own contract: it holds of what the image shows, as on Linux. An image shows no panic's report, so reports are taken out of a claim that may panic, and a program that never panics makes none. **No proof takes a program's verdict to that yet.**
+
 ## Limits
 
 - **A PE image isn't covered.** What starts it may leave interrupts on, and what it calls by Microsoft's convention is foreign code that the model doesn't follow. Its verdict stops at MIR, as for any program with foreign code, with each such import as an axiom. An image is covered only if it has no foreign code, such as a kernel that such an image loads.
@@ -43,6 +45,7 @@ These definitions are trusted, with [the model's](../model/README.md) that they 
 | [`Subset.antt`](specs/Subset.antt) | The instructions that an image may run in ring 0 |
 | [`Passed.antt`](specs/Passed.antt) | What the bytes that a loader passes say to the program |
 | [`Executable.antt`](specs/Executable.antt) | `RunsAs` and `IsCompiledFrom` |
+| [`Claim.antt`](specs/Claim.antt) | `MeetsClaim`, what an image keeps of its program's contract |
 | [`Built.antt`](specs/Built.antt) | `IsFlatImageOf`, the same of the bytes that the compiler writes |
 | [`Calls.antt`](../../../../logic/metal/calls/src/Calls.antt) | The calls that a program may make |
 | [`Launch.antt`](../../../../logic/metal/inputs/src/Launch.antt) | How a program sees what the loader passes |
