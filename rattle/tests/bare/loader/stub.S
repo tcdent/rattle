@@ -4,7 +4,8 @@
    first GiB, enters long mode, copies the image to 2 MiB over memory that it has dirtied, and jumps to
    the image's first byte with a stack that ends at 4 MiB and a number in rdi. With LAUNCH_SIZE, it passes
    a value of 13 bytes instead, says that it has that size, and leaves DF and MXCSR as no program wants them. With INTERRUPTED,
-   an interrupt arrives after each of the image's instructions, and `taken` counts them. */
+   an interrupt arrives after each of the image's instructions, and `taken` counts them. With CALLED, the
+   stack ends that many bytes lower, as a call leaves it 8 lower. */
 .code32
 .section .text
 .globl _start
@@ -50,6 +51,9 @@ long:
     mov $kernel_end - kernel, %ecx
     rep movsb
     mov $0x400000, %esp
+#ifdef CALLED
+    sub $CALLED, %esp
+#endif
 #ifdef LAUNCH_SIZE
     /* A value, at an odd address outside the image, and a pattern below the stack pointer. */
     mov $0x3fff00, %edi
