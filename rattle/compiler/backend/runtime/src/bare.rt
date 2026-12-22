@@ -45,6 +45,21 @@ const ENTRY_REGISTERS: i32 = 32;
 /// `cli`, `hlt`, and a jump back to the `hlt` in case an interrupt that can't be masked wakes it.
 const HALT: [u8; 4] = [0xfa, 0xf4, 0xeb, 0xfd];
 
+/// What `main` returns to. A program that ends well leaves 0 in `rax`, where one that doesn't leaves why,
+/// and its status in `rdx`. That is a byte, and nothing says what a register has above one.
+const RETURNED: [u8; 9] = [
+    0x0f, 0xb6, 0xd0, // movzx edx, al
+    0x31, 0xc0, // xor eax, eax
+    0xfa, 0xf4, 0xeb, 0xfd, // as `HALT`
+];
+
+/// `fn(status: u8) -> !`, which ends the program as a return from `main` does.
+const HALT_WITH: [u8; 10] = [
+    0x40, 0x0f, 0xb6, 0xd7, // movzx edx, dil
+    0x31, 0xc0, // xor eax, eax
+    0xfa, 0xf4, 0xeb, 0xfd, // as `HALT`
+];
+
 /// The most of a panic's message that the block has room for, which is all that `core` sends.
 const MESSAGE_BYTES: i32 = 1024;
 
@@ -66,16 +81,22 @@ const WRONG_LAUNCH: i32 = 3;
 /// The start code's own routine that stops the processor for good.
 const STOP: &str = "stop";
 
+/// The one that `main` returns to.
+const RETURN: &str = "returned";
+
 /// Compiled code uses AVX2, which faults until the system turns it on. This clears `CR0.EM` and
 /// `CR0.TS`, sets `CR0.MP` and `CR4`'s `OSFXSR`, `OSXMMEXCPT` and `OSXSAVE`, and adds the x87, SSE and
 /// AVX states to `XCR0`. It changes `rax`, `rcx` and `rdx`.
-const ENABLE_VECTORS: [u8; 37] = [
+///
+/// It also clears the bits of `CR0` that mean nothing, since a loader may have left some set, and a
+/// processor may fault on a write that has them.
+const ENABLE_VECTORS: [u8; 38] = [
     0x0f, 0x20, 0xc0, // mov rax, cr0
-    0x66, 0x83, 0xe0, 0xf3, // and ax, ~0xc
-    0x66, 0x83, 0xc8, 0x02, // or ax, 2
+    0x25, 0x33, 0x00, 0x05, 0xe0, // and eax, 0xe0050033
+    0x83, 0xc8, 0x02, // or eax, 2
     0x0f, 0x22, 0xc0, // mov cr0, rax
     0x0f, 0x20, 0xe0, // mov rax, cr4
-    0x0d, 0x00, 0x06, 0x04, 0x00, // or eax, 0x40600
+    0x48, 0x0d, 0x00, 0x06, 0x04, 0x00, // or rax, 0x40600
     0x0f, 0x22, 0xe0, // mov cr4, rax
     0x31, 0xc9, // xor ecx, ecx
     0x0f, 0x01, 0xd0, // xgetbv
@@ -180,8 +201,8 @@ const STOP_OTHERS: [u8; 77] = [
 /// What an import's `link_name` can be, with the routine's code. Only `call_win64` uses the stack.
 /// [`ENTRY_REGISTER`] is a routine too.
 const ROUTINES: &[(&str, &[u8])] = &[
-    // fn() -> !
-    ("halt", &HALT),
+    // fn() -> !, as `xor edx, edx`, `xor eax, eax` and then `HALT`: the status is 0.
+    ("halt", &[0x31, 0xd2, 0x31, 0xc0, 0xfa, 0xf4, 0xeb, 0xfd]),
     // fn()
     (INTERRUPTS_OFF, &[0xfa, 0xc3]),
     ("call_win64", &CALL_WIN64),
@@ -249,7 +270,7 @@ const CALLS: &[(&str, &[u8])] = &[
     ),
     ("stop_others", &STOP_OTHERS),
     // This ends the program, so it answers nothing.
-    ("halt", &HALT),
+    ("halt", &HALT_WITH),
 ];
 
 const ENTRY_REGISTER: &str = "entry_register";
@@ -293,6 +314,12 @@ pub fn launch_declaration() -> Declaration {
     Declaration::new(launch_symbol(), Name::new("_launch_value"), Vec::new())
 }
 
+/// The block of that static, which is linked beside the code that names it. The start code fills it.
+pub fn launch_object(launch: Launch) -> Object {
+    let block = Definition::new(launch_declaration(), launch.block());
+    Object::new(vec![block], Vec::new())
+}
+
 /// `launch_value_id` in `logic/metal/inputs/src/Launch.antt`.
 const LAUNCH_VALUE: u64 = 2010;
 
@@ -300,7 +327,8 @@ const LAUNCH_VALUE: u64 = 2010;
 const REFUSE_LAUNCH: &str = "refuse_launch";
 
 /// An object that calls `main` and halts when it returns. `zeros_start` and `memory_end` are where
-/// the image's first page keeps those two offsets. A program with imports needs [`routines`] too.
+/// the image's first page keeps those two offsets. A program with imports needs [`routines`] too, and
+/// one that takes a `launch` value needs its [block](launch_object).
 ///
 /// The start code takes nothing from the loader that it can set itself. If the image has its own stack,
 /// it never writes the loader's, so that all of that can be memory that the program claims.
@@ -340,6 +368,7 @@ pub fn object(
         // `core` gives a panic's message to this before it aborts.
         own("report", report()),
         own(STOP, plain(&HALT)),
+        own(RETURN, plain(&RETURNED)),
         ending(),
         crate::settings(tables),
         inputs::bounds(),
@@ -349,13 +378,13 @@ pub fn object(
         let block = Contents::Zeroed(defaults.stack_size().max(4096), 4096);
         definitions.push(Definition::new(declaration, block));
     }
+    let mut imports = crate::imports(main, fills);
     if let Some(launch) = launch {
-        definitions.push(Definition::new(launch_declaration(), launch.block()));
+        imports.push(launch_declaration());
         if let Launch::Copied { .. } = launch {
             definitions.push(own(REFUSE_LAUNCH, stop_for(WRONG_LAUNCH)));
         }
     }
-    let mut imports = crate::imports(main, fills);
     imports.push(Declaration::new(
         Symbol::Runtime(Runtime::Copy),
         Name::new("rattle_copy"),
@@ -518,6 +547,7 @@ fn start(
 
     // The loader's registers are safe from this call, which only pushes its return address.
     asm.refer(Call, own_symbol(INTERRUPTS_OFF));
+    prepare_processor(&mut asm);
     clear_zeros(&mut asm, zeros_start, memory_end);
     record_entry(&mut asm);
     match launch {
@@ -533,8 +563,6 @@ fn start(
     asm.emit(Alu(Add, R13, Imm(15)));
     asm.emit(Alu(And, R13, Imm(-16)));
     asm.emit(Alu(And, Rsp, Imm(-16)));
-    asm.refer(Call, own_symbol(ENABLE_VECTORS_NAME));
-    asm.refer(Call, own_symbol(RESET_FLOATS_NAME));
     thread::record_settings(&mut asm, tables);
     thread::fill_in_pointers(&mut asm);
 
@@ -547,7 +575,7 @@ fn start(
     fills.make_tables(&mut asm);
 
     asm.refer(Call, main);
-    asm.refer(Jump, own_symbol(STOP));
+    asm.refer(Jump, own_symbol(RETURN));
     asm.finish_short()
 }
 
@@ -556,6 +584,20 @@ fn count_up(asm: &mut Assembler)
     ensures settles { SettlesWithin asm.old asm.new 16 }
 {
     asm.append(&Code::new(vec![0xfc], Vec::new()));
+}
+
+/// Sets the processor up as compiled code needs it, before anything else runs, so that all of the code
+/// after this runs in the same state. It keeps the loader's `rcx` and `rdx`, and changes `rax`, `r13`
+/// and `r14`.
+fn prepare_processor(asm: &mut Assembler)
+    ensures settles { SettlesWithin asm.old asm.new 128 }
+{
+    asm.emit(Mov(R13, Reg(Rcx)));
+    asm.emit(Mov(R14, Reg(Rdx)));
+    asm.refer(Call, own_symbol(ENABLE_VECTORS_NAME));
+    asm.refer(Call, own_symbol(RESET_FLOATS_NAME));
+    asm.emit(Mov(Rcx, Reg(R13)));
+    asm.emit(Mov(Rdx, Reg(R14)));
 }
 
 /// Where the start code keeps the loader's stack pointer, since it may leave that stack at once.
