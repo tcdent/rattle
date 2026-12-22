@@ -1,0 +1,307 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- If a trace has a reply to a report, it has a report's request too.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Operations use
+    Call, Invocation, Op, Request, RequestAnswer, await_reply, on_world, plain
+from RattleDenotation.Platform use Event, OpenCall, map_refused, replied, requested, spawn_refused
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Options use any
+from RattleLanguage.Target use is_report
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use
+    Outcome, Starts, State, Step, StepBy, Steps, calls_platform, cleans_up, exhausts, first_step,
+    halted, halts, misuses_platform, moves, no_steps, pauses, performs, running, schedules,
+    spawn_fails, spawns, start, stopped, trace_of, violates, wakes_up
+from RattleMachine.Statics use initial_memory
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use RequestChoice, World, perform
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleReordering.Proofs.Actions use IsOrdinary
+from RattleReordering.Proofs.Basics use its_trace
+from RattleReordering.Proofs.Retraced use
+    IsNoReply, exchange, performing, replying, requesting, trace_after
+from RattleReordering.Proofs.Trees ⊥ use AtNode, NeverAwaits, a_callee, at_root, ends, is_ordinary
+from RattleReordering.Reports use IsPanic
+from RattleTrees.Node use Node, choose, op, ◌⊕◌
+from RattleTrees.Tree use pure, root
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Traces
+
+abbrev pub asks_report : Event → Bool
+asks_report (requested _ it) = is_report it.name
+asks_report _ = false
+
+abbrev pub answers_report : Event → Bool
+answers_report (replied _ call) = is_report call.request.name
+answers_report _ = false
+
+abbrev pub Asked : List Event → Type 0
+Asked trace = any asks_report trace ≡ true
+
+abbrev pub IsAnswered : List Event → Type 0
+IsAnswered trace = any answers_report trace ≡ true → Asked trace
+
+with_last : (test : Event → Bool) (trace : List Event) (last : Event)
+    → any test (trace ++ [ last ]) ≡ (any test trace || test last)
+with_last test [] last = grind
+with_last test (first ∷ rest) last = rw (with_last test rest last) grind
+
+still_asked : (trace : List Event) (last : Event) → Asked trace → Asked (trace ++ [ last ])
+still_asked trace last was = with_last asks_report trace last ∙ rw was refl
+
+unanswered : (trace : List Event) (last : Event)
+    → answers_report last ≡ false
+    → IsAnswered trace
+    → IsAnswered (trace ++ [ last ])
+unanswered trace last is_not was has =
+    still_asked trace last
+      (was (grind_qf only (sym (with_last answers_report trace last) ∙ has, is_not)))
+
+-- ## Threads
+
+abbrev AllCallers : List Caller → Type 0
+AllCallers [] = Unit {0}
+AllCallers (first ∷ rest) = ((value : Value) → NeverAwaits (first value)) × AllCallers rest
+
+abbrev Below : Node (Op ⊕ Call) Value Computation → Type 0
+Below (op _ next) = (answer : _) → NeverAwaits (next answer)
+Below (choose _ next) = (choice : _) → NeverAwaits (next choice)
+Below _ = Unit {0}
+
+abbrev IsSound : Thread → Type 0
+IsSound (at_node it callers) = Below it × AllCallers callers
+
+abbrev Waits : List Event → Thread → Type 0
+Waits trace (at_node (op (inl (on_world (await_reply call))) _) _) =
+    is_report call.request.name ≡ true → Asked trace
+Waits _ _ = Unit {0}
+
+abbrev Fits : List Event → Thread → Type 0
+Fits trace thread = IsSound thread × Waits trace thread
+
+resuming : {tree : Computation} (trace : List Event) (callers : List Caller)
+    → NeverAwaits tree
+    → AllCallers callers
+    → Fits trace (at_node (root tree) callers)
+resuming {tree} trace callers code all = of_node (root tree) (at_root code)
+  where
+    waits_for_none : (it : (Op ⊕ Call).Operation) (next : _)
+        → IsOrdinary it
+        → Waits trace (at_node (op it next) callers)
+    waits_for_none (inl (on_world (await_reply _))) _ never = absurd never
+    waits_for_none _ _ _ = tt
+
+    of_node : (it : Node (Op ⊕ Call) Value Computation)
+        → AtNode NeverAwaits it
+        → Fits trace (at_node it callers)
+    of_node (op it next) (may, each) = ((each, all),
+        waits_for_none it next
+          (is_ordinary {P = (answer : _) → IsPanic (root (next answer))} it may))
+    of_node (choose _ _) each = ((each, all), tt)
+    of_node _ _ = ((tt, all), tt)
+
+waits_on : (old new : List Event) (thread : Thread)
+    → (Asked old → Asked new)
+    → Waits old thread
+    → Waits new thread
+waits_on _ _ (at_node (op (inl (on_world (await_reply _))) _) _) grows was = λ is. grows (was is)
+waits_on _ _ _ _ _ = tt
+
+abbrev AllFit : List Event → List Thread → Type 0
+AllFit _ [] = Unit {0}
+AllFit trace (first ∷ rest) = Fits trace first × AllFit trace rest
+
+fits_at : (trace : List Event) (threads : List Thread) (me : ℕ) {thread : Thread}
+    → get_elem? threads me ≡ some thread
+    → AllFit trace threads
+    → Fits trace thread
+fits_at _ [] _ found _ = absurd (cc only found)
+fits_at trace (first ∷ _) zero {thread} found each =
+    let is : first ≡ thread = cc only found in subst (Fits trace) is each.0
+fits_at trace (_ ∷ rest) (suc me) found each = fits_at trace rest me found each.1
+
+all_on : (old new : List Event) (threads : List Thread)
+    → (Asked old → Asked new)
+    → AllFit old threads
+    → AllFit new threads
+all_on _ _ [] _ _ = tt
+all_on old new (first ∷ rest) grows each =
+    (((each.0).0, waits_on old new first grows (each.0).1), all_on old new rest grows each.1)
+
+replacing : (trace : List Event) (threads : List Thread) (me : ℕ) (new : Thread)
+    → Fits trace new
+    → AllFit trace threads
+    → AllFit trace (set threads me new)
+replacing _ [] _ _ _ _ = tt
+replacing _ (_ ∷ _) zero _ own each = (own, each.1)
+replacing trace (_ ∷ rest) (suc me) new own each = (each.0, replacing trace rest me new own each.1)
+
+with_child : (trace : List Event) (threads : List Thread) (it : Invocation)
+    → AllFit trace threads
+    → AllFit trace (threads ++ [ new_thread it ])
+with_child _ [] _ _ = (((ends, tt), tt), tt)
+with_child trace (_ ∷ rest) it each = (each.0, with_child trace rest it each.1)
+
+-- ## Runs
+
+abbrev Holds : State → Type 0
+Holds (running threads world) = IsAnswered world.trace × AllFit world.trace threads
+Holds (halted _ trace) = IsAnswered trace
+
+mod _ (program : Program) (is_own : no_foreign_code ≡ program.foreign) where
+  moved : (trace : List Event) {a b : Thread} → ThreadStep program a b → IsSound a → Fits trace b
+  moved trace (chooses _ _ callers choice) sound = resuming trace callers (sound.0 choice) sound.1
+  moved trace (reserves _ _ callers) sound = resuming trace callers (sound.0 tt) sound.1
+  moved trace (calls it next callers) sound =
+      resuming trace (next ∷ callers) (a_callee program is_own (λ never. absurd never) it) sound
+  moved trace (returns value _ callers) sound =
+      resuming trace callers ((sound.1).0 value) (sound.1).1
+
+  mod _ (threads : List Thread) (world : World) (me : ℕ)
+      (holds : Holds (running threads world)) where
+    -- The trace is as it was, or has one more event that is neither.
+    others : (request : Request) (answer : RequestAnswer request) (new : List Event)
+        → trace_after request world.trace answer ≡ new
+        → IsAnswered new × (Asked world.trace → Asked new)
+    others (plain (map_pages size)) none _ is =
+        let last = map_refused size in
+        subst (λ new. IsAnswered new × (Asked world.trace → Asked new)) is
+          (unanswered world.trace last refl holds.0, still_asked world.trace last)
+    others _ _ _ is =
+        subst (λ new. IsAnswered new × (Asked world.trace → Asked new)) is (holds.0, λ was. was)
+
+    after_other : (request : Request)
+        → IsNoReply request
+        → (next : RequestAnswer request → Computation) (callers : List Caller)
+          (choice : RequestChoice request) (answer : RequestAnswer request) (after : World)
+        → perform program.declarations.target me request choice world ≡ done (answer, after)
+        → IsSound (at_node (op (inl (on_world request)) next) callers)
+        → Holds (running (set threads me (at_node (root (next answer)) callers)) after)
+    after_other request is_none next callers choice answer after is sound =
+        let (answered, grows) = others request answer after.trace (
+          its_trace is (trace_after request world.trace)
+            (performing program.declarations.target me world.trace request is_none choice world)) in
+        (answered,
+          replacing after.trace threads me _ (resuming after.trace callers (sound.0 answer) sound.1)
+            (all_on world.trace after.trace threads grows holds.1))
+
+    after_reply :
+        (call : OpenCall) (next : ℤ → Computation) (callers : List Caller)
+        (reply : RequestChoice (await_reply call)) (answer : ℤ) (after : World)
+        → perform program.declarations.target me (await_reply call) reply world
+          ≡ done (answer, after)
+        → Fits world.trace (at_node (op (inl (on_world (await_reply call))) next) callers)
+        → Holds (running (set threads me (at_node (root (next answer)) callers)) after)
+    after_reply call next callers reply answer after is (sound, waits) =
+        let last = replied me (exchange call reply) in
+        let grows : world.trace ++ [ last ] ≡ after.trace =
+          its_trace is (λ (_ : ℤ). world.trace ++ [ last ])
+            (replying program.declarations.target me world.trace call reply world refl) in
+        let answered : IsAnswered (world.trace ++ [ last ]) = λ has. still_asked world.trace last (
+          by_which (any answers_report world.trace) refl
+            (sym (with_last answers_report world.trace last) ∙ has)) in
+        (subst IsAnswered grows answered,
+          replacing after.trace threads me _ (resuming after.trace callers (sound.0 answer) sound.1)
+            (all_on world.trace after.trace threads
+              (λ was. subst Asked grows (still_asked world.trace last was)) holds.1))
+      where
+        by_which : (old : Bool)
+            → any answers_report world.trace ≡ old
+            → (any answers_report world.trace || is_report call.request.name) ≡ true
+            → Asked world.trace
+        by_which true was _ = holds.0 was
+        by_which false was either = waits (grind_qf only (was, either))
+
+    by_one_thread : {thread : Thread} {after : State}
+        → StepBy program threads world me thread after
+        → Fits world.trace thread
+        → Holds after
+    by_one_thread (moves {after} step) fits =
+        (holds.0, replacing world.trace threads me after (moved world.trace step fits.0) holds.1)
+    by_one_thread (halts _ _ _) _ = holds.0
+    by_one_thread (performs (await_reply call) next callers choice answer after is) fits =
+        after_reply call next callers choice answer after is fits
+    by_one_thread (performs request next callers choice answer after is) fits =
+        after_other request tt next callers choice answer after is fits.0
+    by_one_thread (violates _ _ _ _ _) _ = holds.0
+    by_one_thread (calls_platform name operands next callers junk it after is) (sound, _) =
+        let target = program.declarations.target in
+        let last = requested me it.request in
+        let grows : world.trace ++ [ last ] ≡ after.trace =
+          its_trace is (λ (call : OpenCall). world.trace ++ [ requested me call.request ])
+            (requesting target me world.trace (program.system_calls name) name operands junk
+              world) in
+        let answered = subst IsAnswered grows (unanswered world.trace last refl holds.0) in
+        let asks : is_report it.request.name ≡ true → Asked after.trace = λ is_one.
+          subst Asked grows (with_last asks_report world.trace last ∙ grind_qf only is_one) in
+        by_exit it.row.exits after answered (
+          replacing after.trace threads me
+            (at_node (op (inl (on_world (await_reply it))) next) callers) (sound, asks)
+            (all_on world.trace after.trace threads
+              (λ was. subst Asked grows (still_asked world.trace last was)) holds.1))
+      where
+        by_exit : {others : List Thread} (exits : Bool) (after : World)
+            → IsAnswered after.trace
+            → AllFit after.trace others
+            → Holds (cond exits (halted stopped after.trace) (running others after))
+        by_exit true _ answered _ = answered
+        by_exit false _ answered each = (answered, each)
+    by_one_thread (misuses_platform _ _ _ _ _ _) _ = holds.0
+    by_one_thread (exhausts _ _) _ = holds.0
+    by_one_thread (cleans_up value _ _ _) _ =
+        (holds.0, replacing world.trace threads me _ ((λ _. ends value, tt), tt) holds.1)
+    by_one_thread (spawns it next callers) (sound, _) = (holds.0,
+        with_child world.trace _ it (
+          replacing world.trace threads me _ (resuming world.trace callers (sound.0 true) sound.1)
+            holds.1))
+    by_one_thread (spawn_fails {stack_size} _ next callers) (sound, _) =
+        let last = spawn_refused stack_size in
+        (unanswered world.trace last refl holds.0,
+          replacing (world.trace ++ [ last ]) threads me _
+            (resuming (world.trace ++ [ last ]) callers (sound.0 false) sound.1)
+            (all_on world.trace (world.trace ++ [ last ]) threads (still_asked world.trace last)
+              holds.1))
+
+  one_step : {a b : State} → Step program a b → Holds a → Holds b
+  one_step (schedules threads world me _ found _ step) holds =
+      by_one_thread threads world me holds step (fits_at world.trace threads me found holds.1)
+  one_step (wakes_up _ _ _ _) holds = holds
+  one_step (pauses _) holds = holds
+
+  all_steps : {a b : State} → Steps program a b → Holds a → Holds b
+  all_steps (no_steps _) holds = holds
+  all_steps (first_step step rest) holds = all_steps rest (one_step step holds)
+
+  abbrev IfItStarts : Option State → Type 0
+  IfItStarts none = Unit {0}
+  IfItStarts (some first) = Holds first
+
+  at_first : (main : Invocation) (memory : Result Memory) → IfItStarts (start main memory)
+  at_first main (done _) = (λ never. absurd (cc never), with_child [] [] main tt)
+  at_first _ undefined = λ never. absurd (cc never)
+  at_first _ impossible = tt
+
+  only_trace : (last : State) → Holds last → IsAnswered (trace_of last)
+  only_trace (running _ _) holds = holds.0
+  only_trace (halted _ _) holds = holds
+
+  pub answers_were_asked : {main : Invocation} {first last : State}
+      → Starts program main first
+      → Steps program first last
+      → IsAnswered (trace_of last)
+  answers_were_asked {main} {last} (placement, starts) steps =
+      only_trace last (
+        all_steps steps
+          (subst IfItStarts starts (at_first main (initial_memory program placement))))

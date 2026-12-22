@@ -1,0 +1,401 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A verified program whose claim says that it never panics makes no report. So its trace is what a reader
+-- sees who isn't shown reports.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    Invocation, Request, RequestAnswer, abort, await_reply, on_world, system_call
+from RattleDenotation.Platform use Event, OpenCall, SystemCall, replied, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use is_of_report
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs, main_call
+from RattleGuarantees.Proofs.Endings use bad_ending
+from RattleGuarantees.Typed use AreTyped
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use any, without
+from RattleLanguage.Syntax use FunctionId, Static, user_abort
+from RattleLanguage.Target use Target, is_report
+from RattleMachine.Machine use
+    MayEnd, MayHaveTrace, Outcome, Starts, State, Step, StepBy, Steps, aborted, awaken,
+    calls_platform, cleans_up, exhausts, faulted, first_step, halted, halts, is_asleep,
+    misuses_platform, moves, no_steps, pauses, performs, running, schedules, spawn_fails, spawns,
+    start, stopped, trace_of, violates, wakes_up
+from RattleMachine.Proofs.Progress use Goes, reply_goes
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use RequestChoice, Sleeper, World, perform
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleReordering.Proofs.Basics use Gives, Started, its_trace, joined, started
+from RattleReordering.Proofs.Replies use
+    Asked, IsAnswered, answers_report, answers_were_asked, asks_report
+from RattleReordering.Proofs.Reports use panics_after_reporting, the_program
+from RattleReordering.Proofs.Retraced use requesting
+from RattleReordering.Reports use HasReported, IsPanic, IsReportBy, PanicsNext
+from RattleTrees.Node use Node, op
+from RattleTrees.Tree use root
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a claim that never panics rules out.
+abbrev IsBad : Outcome → Type 0
+IsBad (aborted user_abort) = Unit {0}
+IsBad faulted = Unit {0}
+IsBad _ = ⊥
+
+abbrev EndsBadly : Program → State → Type 0
+EndsBadly program state =
+    (outcome : Outcome) × (trace : List Event) × IsBad outcome
+    × Steps program state (halted outcome trace)
+
+then_step :
+    {program : Program} {a b : State} → Step program a b → EndsBadly program b → EndsBadly program a
+then_step step (outcome, trace, bad, steps) = (outcome, trace, bad, first_step step steps)
+
+ends_now : {program : Program} {a : State} (outcome : Outcome) (trace : List Event)
+    → IsBad outcome
+    → Step program a (halted outcome trace)
+    → EndsBadly program a
+ends_now outcome trace bad step = (outcome, trace, bad, first_step step (no_steps _))
+
+is_awake : (id : ℕ) (sleepers : List Sleeper)
+    → any
+        (λ (it : Sleeper). eqb it.thread id)
+        (without (λ (it : Sleeper). eqb it.thread id) sleepers)
+      ≡ false
+is_awake _ [] = refl
+is_awake id (first ∷ rest) =
+    elim (eqb first.thread id)
+        as (λ b.
+          eqb first.thread id ≡ b
+          → any (λ (it : Sleeper). eqb it.thread id)
+              (cond b (without (λ (it : Sleeper). eqb it.thread id) rest)
+                (first ∷ without (λ (it : Sleeper). eqb it.thread id) rest))
+            ≡ false) [
+              | true ↦ λ _. is_awake id rest
+              | false ↦ λ other.
+                  let is_it = λ (it : Sleeper). eqb it.thread id in
+                  ap (λ b. b || any is_it (without is_it rest)) other ∙ is_awake id rest
+            ]
+      refl
+
+found_again : (threads : List Thread) (id : ℕ) {old : Thread} (new : Thread)
+    → get_elem? threads id ≡ some old
+    → get_elem? (set threads id new) id ≡ some new
+found_again [] _ _ found = absurd (cc only found)
+found_again (_ ∷ _) zero _ _ = refl
+found_again (_ ∷ rest) (suc id) new found = found_again rest id new found
+
+mod _ (program : Program) (id : ℕ) where
+  -- A sleeping thread may wake up for no reason, so it is enough to look at those that are awake.
+  once_awake : (threads : List Thread) (world : World)
+      → ((now : World) → is_asleep now id ≡ false → EndsBadly program (running threads now))
+      → EndsBadly program (running threads world)
+  once_awake threads world each =
+      elim (is_asleep world id)
+          as (λ b. is_asleep world id ≡ b → EndsBadly program (running threads world)) [
+            | true ↦ λ asleep.
+                then_step (wakes_up threads world id asleep)
+                  (each (awaken id world) (is_awake id world.sleepers))
+            | false ↦ each world
+          ]
+        refl
+
+  -- Its next step ends the program.
+  at_a_panic : (threads : List Thread) (world : World) (node : Node _ _ _) (callers : List Caller)
+      → get_elem? threads id ≡ some (at_node node callers)
+      → IsPanic node
+      → EndsBadly program (running threads world)
+  at_a_panic threads world node callers found panics = once_awake threads world λ now awake.
+      (elim node
+          as (λ node.
+            get_elem? threads id ≡ some (at_node node callers)
+            → IsPanic node
+            → EndsBadly program (running threads now)) [
+              | op (inl (abort user_abort)) next ↦ λ found _.
+                  ends_now (aborted user_abort) now.trace tt
+                    (schedules threads now id _ found awake (halts _ _ refl))
+              | Node.fault ↦ λ found _.
+                  ends_now faulted now.trace tt
+                    (schedules threads now id _ found awake (halts _ _ refl))
+              | _ ↦ λ _ never. absurd never
+            ])
+        found panics
+
+  -- It has asked for the report, or has its answer. The platform always has an answer to give.
+  after_a_report : (threads : List Thread) (world : World) (thread : Thread)
+      → get_elem? threads id ≡ some thread
+      → PanicsNext thread
+      → EndsBadly program (running threads world)
+  after_a_report threads world (at_node (op (inl (on_world (await_reply it))) next) callers) found
+        panics =
+      once_awake threads world λ now awake.
+        let choice : RequestChoice (await_reply it) =
+          ([], (it.row.can_answer now.trace it.request).0) in
+        let target = program.declarations.target in
+        (elim (perform target id (await_reply it) choice now)
+            as (λ result.
+              perform target id (await_reply it) choice now ≡ result
+              → Goes result
+              → EndsBadly program (running threads now)) [
+                | done answered ↦ λ is _.
+                    then_step
+                      (schedules threads now id _ found awake
+                        (performs (await_reply it) next callers choice answered.0 answered.1 is))
+                      (at_a_panic (set threads id (at_node (root (next answered.0)) callers))
+                        answered.1 (root (next answered.0)) callers (found_again threads id _ found)
+                        (panics answered.0))
+                | undefined ↦ λ is _. ends_now faulted now.trace tt (
+                    schedules threads now id _ found awake
+                      (violates (await_reply it) next callers choice is))
+                | impossible ↦ λ _ stuck. absurd stuck.is_possible
+              ])
+          refl (reply_goes target id it now)
+  after_a_report threads world (at_node (op (inl (abort user_abort)) next) callers) found _ =
+      at_a_panic threads world (op (inl (abort user_abort)) next) callers found tt
+  after_a_report threads world (at_node Node.fault callers) found _ =
+      at_a_panic threads world Node.fault callers found tt
+  after_a_report _ _ _ _ never = absurd never
+
+-- ---- Back to where the program was still running
+
+abbrev RunsWith : (id : ℕ) → State → Type 0
+RunsWith id (running _ world) = HasReported world.trace id
+RunsWith _ (halted _ _) = ⊥
+
+abbrev HaltedWith : (id : ℕ) → State → Type 0
+HaltedWith _ (running _ _) = ⊥
+HaltedWith id (halted _ trace) = HasReported trace id
+
+abbrev WasRunning : Program → State → (id : ℕ) → Type 0
+WasRunning program first id =
+    (threads : List Thread) × (world : World) × Steps program first (running threads world)
+    × HasReported world.trace id
+
+with_last : (trace : List Event) (last : Event) (id : ℕ)
+    → HasReported (trace ++ [ last ]) id
+    → HasReported trace id ⊎ IsReportBy id last
+with_last [] _ _ (inl own) = inr own
+with_last [] _ _ (inr never) = absurd never
+with_last (_ ∷ _) _ _ (inl here) = inl (inl here)
+with_last (_ ∷ rest) last id (inr later) = elim (with_last rest last id later) [
+  | inl old ↦ inl (inr old)
+  | inr own ↦ inr own
+]
+
+mod _ (program : Program)
+    (goes_on : (name : String) (row : SystemCall)
+      → is_report name ≡ true
+      → program.system_calls name ≡ some row
+      → row.exits ≡ false)
+    (id : ℕ) where
+  -- Only an exit adds to the trace as it halts, and a report is none.
+  by_one_thread : (threads : List Thread) (world : World) (me : ℕ) {thread : Thread} {after : State}
+      → StepBy program threads world me thread after
+      → HaltedWith id after
+      → HasReported world.trace id
+  by_one_thread threads world me (calls_platform name operands next callers junk it after is) has =
+      let target = program.declarations.target in
+      let row = program.system_calls name in
+      let grows =
+        its_trace is (λ (call : OpenCall). world.trace ++ [ requested me call.request ])
+          (requesting target me world.trace row name operands junk world) in
+      let known =
+        subst (Gives (Started row name operands world)) is
+          (started target me junk row name operands world) in
+      let running_on =
+        running (set threads me (at_node (op (inl (on_world (await_reply it))) next) callers))
+          after in
+      (elim it.row.exits
+          as (λ b.
+            it.row.exits ≡ b
+            → HaltedWith id (cond b (halted stopped after.trace) running_on)
+            → HasReported world.trace id) [
+              | true ↦ λ exits has.
+                  elim (with_last world.trace (requested me it.request) id
+                    (subst (λ trace. HasReported trace id) (sym grows) has)) [
+                      | inl old ↦ old
+                      | inr own ↦
+                          let on =
+                            goes_on name it.row (ap is_report known.its_name ∙ own.1)
+                              known.its_row in
+                          absurd (cc only (exits, on))
+                    ]
+              | false ↦ λ _ never. absurd never
+            ])
+        refl has
+  by_one_thread _ _ _ (halts _ _ _) has = has
+  by_one_thread _ _ _ (violates _ _ _ _ _) has = has
+  by_one_thread _ _ _ (misuses_platform _ _ _ _ _ _) has = has
+  by_one_thread _ _ _ (exhausts _ _) has = has
+  by_one_thread _ _ _ (moves _) never = absurd never
+  by_one_thread _ _ _ (performs _ _ _ _ _ _ _) never = absurd never
+  by_one_thread _ _ _ (cleans_up _ _ _ _) never = absurd never
+  by_one_thread _ _ _ (spawns _ _ _) never = absurd never
+  by_one_thread _ _ _ (spawn_fails _ _ _) never = absurd never
+
+  before_it_halted :
+      {a b : State} → Step program a b → HaltedWith id b → RunsWith id a ⊎ HaltedWith id a
+  before_it_halted (schedules threads world me _ _ _ step) has =
+      inl (by_one_thread threads world me step has)
+  before_it_halted (wakes_up _ _ _ _) never = absurd never
+  before_it_halted (pauses _) has = inr has
+
+  was_running : {first last : State}
+      → Steps program first last
+      → HasReported (trace_of last) id
+      → WasRunning program first id ⊎ HaltedWith id first
+  was_running (no_steps (running threads world)) has = inl (threads, world, no_steps _, has)
+  was_running (no_steps (halted _ _)) has = inr has
+  was_running (first_step {a} step rest) has = elim (was_running rest has) [
+    | inl it ↦ inl (it.0, it.1, first_step step it.2, it.3)
+    | inr halted_so ↦ elim (before_it_halted step halted_so) [
+      | inl then ↦ inl (from_here a then)
+      | inr earlier ↦ inr earlier
+    ]
+  ]
+    where
+      from_here : (a : State) → RunsWith id a → WasRunning program a id
+      from_here (running threads world) has = (threads, world, no_steps _, has)
+      from_here (halted _ _) never = absurd never
+
+-- A program that can't start has done nothing.
+no_report_at_first : (id : ℕ) (main : Invocation) (memory : Result Memory) (first : State)
+    → start main memory ≡ some first
+    → ¬ (HaltedWith id first)
+no_report_at_first _ _ _ (running _ _) _ never = never
+no_report_at_first id main memory (halted outcome trace) is has =
+    (elim memory as (λ memory. start main memory ≡ some (halted outcome trace) → ⊥) [
+      | done _ ↦ λ is. cc only is
+      | undefined ↦ λ is.
+          let empty : [] ≡ trace = cc only is in
+          subst (λ trace. HasReported trace id) (sym empty) has
+      | impossible ↦ λ is. cc only is
+    ])
+      is
+
+-- ---- A trace with no request of a report has nothing of one
+
+asked_by : (trace : List Event) → Asked trace → (id : ℕ) × HasReported trace id
+asked_by [] never = absurd (cc never)
+asked_by (first ∷ rest) asked = by_first (asks_report first) refl (asked_by rest)
+  where
+    its_own : (event : Event) → asks_report event ≡ true → (id : ℕ) × IsReportBy id event
+    its_own (requested own it) is = (own, (refl, is))
+    its_own _ never = absurd (cc never)
+
+    by_first : (is : Bool)
+        → asks_report first ≡ is
+        → (Asked rest → (id : ℕ) × HasReported rest id)
+        → (id : ℕ) × HasReported (first ∷ rest) id
+    by_first true is _ = let own = its_own first is in (own.0, inl own.1)
+    by_first false is deeper =
+        let later = deeper (grind_qf only (is, asked)) in (later.0, inr later.1)
+
+either_one : (trace : List Event)
+    → any is_of_report trace ≡ true
+    → (any asks_report trace ≡ true) ⊎ (any answers_report trace ≡ true)
+either_one [] never = absurd (cc never)
+either_one (first ∷ rest) has =
+    by_first (asks_report first) (answers_report first) refl refl (either_one rest)
+  where
+    parts : (event : Event) → is_of_report event ≡ (asks_report event || answers_report event)
+    parts (requested _ _) = grind
+    parts (replied _ _) = refl
+    parts _ = refl
+
+    by_first : (a b : Bool)
+        → asks_report first ≡ a
+        → answers_report first ≡ b
+        → (any is_of_report rest ≡ true
+            → (any asks_report rest ≡ true) ⊎ (any answers_report rest ≡ true))
+        → (any asks_report (first ∷ rest) ≡ true) ⊎ (any answers_report (first ∷ rest) ≡ true)
+    by_first true _ is _ _ = inl (rw is refl)
+    by_first false true _ is _ = inr (rw is refl)
+    by_first false false one other deeper =
+        elim (deeper (grind_qf only (has, parts first, one, other))) [
+          | inl it ↦ inl (rw one it)
+          | inr it ↦ inr (rw other it)
+        ]
+
+kept_whole :
+    (trace : List Event) → any is_of_report trace ≡ false → without is_of_report trace ≡ trace
+kept_whole [] _ = refl
+kept_whole (first ∷ rest) none_is =
+    let own : is_of_report first ≡ false = grind_qf only none_is in
+    let later : any is_of_report rest ≡ false = grind_qf only none_is in
+    rw own (ap (λ it. first ∷ it) (kept_whole rest later))
+
+-- ---- The theorem
+
+mod _ {κ μ} {target : Target} {limits : CompilationConfig} {crates : List CrateCode}
+    (typed : AreTyped target limits crates) (system_calls : String → Option SystemCall)
+    (more : List Static) (usable : List Range) (main : FunctionId) (claim : Claim {κ, μ}) where
+  abbrev P : Program
+  P = the_program typed system_calls more usable (main_call main)
+
+  -- `goes_on` says that a report's row doesn't exit. `RattleMetal.Proofs` has it for Metal's tables.
+  pub makes_no_report :
+      ((name : String) (row : SystemCall)
+        → is_report name ≡ true
+        → system_calls name ≡ some row
+        → row.exits ≡ false)
+      → IsCorrect P main claim
+      → claim.may_panic ≡ false
+      → (trace : List Event) → MayHaveTrace P (main_call main) trace
+      → (id : ℕ) → ¬ (HasReported trace id)
+  makes_no_report goes_on correct never trace (first, last, starts, steps, is) id has =
+      elim (was_running P goes_on id steps (subst (λ trace. HasReported trace id) (sym is) has)) [
+        | inl (threads, world, there, reported) ↦
+            let thread =
+              panics_after_reporting typed system_calls more usable (main_call main) id starts there
+                reported in
+            let bad = after_a_report P id threads world thread.0 thread.1 thread.2 in
+            bad_ending correct bad.0 bad.1 (first, starts, joined there bad.3)
+              (rules_out bad.0 bad.1 bad.2)
+        | inr halted_so ↦ no_report_at_first id (main_call main) _ first starts.1 halted_so
+      ]
+    where
+      rules_out : (outcome : Outcome) (trace : List Event)
+          → IsBad outcome
+          → MayEndAs claim outcome trace
+          → ⊥
+      rules_out (aborted user_abort) _ _ may = let clash = sym never ∙ may.lower in cc only clash
+      rules_out faulted _ _ may = may.lower
+      rules_out _ _ bad _ = absurd bad
+
+  -- So whoever is shown the trace without its reports sees all of it.
+  pub shows_all :
+      ((name : String) (row : SystemCall)
+        → is_report name ≡ true
+        → system_calls name ≡ some row
+        → row.exits ≡ false)
+      → IsCorrect P main claim
+      → claim.may_panic ≡ false
+      → (trace : List Event) → MayHaveTrace P (main_call main) trace
+      → without is_of_report trace ≡ trace
+  shows_all goes_on correct never trace run =
+      kept_whole trace (by_test (any is_of_report trace) refl)
+    where
+      no_request : ¬ (Asked trace)
+      no_request asked =
+          let own = asked_by trace asked in
+          makes_no_report goes_on correct never trace run own.0 own.1
+
+      was_asked : IsAnswered trace
+      was_asked = subst IsAnswered run.4 (answers_were_asked P refl run.2 run.3)
+
+      by_test : (is : Bool) → any is_of_report trace ≡ is → is ≡ false
+      by_test false _ = refl
+      by_test true is = absurd (elim (either_one trace is) [
+        | inl asked ↦ no_request asked
+        | inr answered ↦ no_request (was_asked answered)
+      ])
