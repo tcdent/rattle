@@ -8,11 +8,13 @@ from RattleLanguage.Bytes use Range, in_range, overlap
 from RattleLanguage.Options use all
 from X86.Base.Address use ByteUpdate, Bytes, Contents, Contents-read, PAddr
 use X86.Base.Bits
-from X86.Base.Bits use Bits, Byte
+from X86.Base.Bits use Bits, Byte, subsetOf
 use X86.Base.Table
 use X86.Config.Config
-from X86.Config.Config use Config, CpuModel
-from X86.Init use ◌#◌, ◌&&◌
+from X86.Config.Config use Config, CpuModel, CpuModel-asReported
+from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
+from X86.Init use !◌, ◌#◌, ◌&&◌, ◌||◌
+from X86.Insn.System.ControlReg use Cr4-implemented
 from X86.Machine.ApicRules use Timer-silent
 from X86.Machine.Machine use X86Machine
 from X86.Machine.Memory use Agent, Prefetched, Prefetched-bytes, eqAgent
@@ -23,7 +25,9 @@ from X86.Machine.ReadAhead use EarlyRead, ReadAhead
 from X86.Machine.Tlb use Tlb
 use X86.Machine.Walk
 from X86.Machine.Walk use Page, PhysFrame, Walk, WalkResult
+from X86.Msr.XsaveOffsets use CpuModel-reportedComponents, CpuModel-userComponents
 from X86.State.Apic use PreemptionTimer
+from X86.State.Control use Cr4-toBits, Xcr0-consistent, Xcr0-toBits
 from X86.State.Mode use
     Mode, Regs-consistent, Regs-mode, Regs-paging, Regs-runsPlainly, Regs-shadowActive,
     Regs-tracking, Regs-trapPending
@@ -231,6 +235,24 @@ pub record IsSupervisorState (regs : Regs) : Type 0 where
   -- No virtual machine is in use.
   pub runs_plainly : Regs-runsPlainly regs ≡ true
 
+-- What a processor's settings always meet, because a write of any others faults. The start code
+-- writes three of these registers back with a few bits changed, and the model lets a machine begin
+-- with values that no write could have left.
+pub record HasPossibleSettings (cpu : CpuModel) (regs : Regs) : Type 0 where
+  pub cr0 : (regs.cr0.nw && ! regs.cr0.cd) ≡ false
+  pub cet_needs_wp : (regs.cr4.cet && ! regs.cr0.wp) ≡ false
+  pub cr4 :
+      (subsetOf (Cr4-toBits regs.cr4) (Cr4-implemented cpu)
+        && subsetOf (Cr4-toBits regs.cr4) (Cr4-implemented (CpuModel-asReported cpu)))
+      ≡ true
+  -- The model follows FRED on Intel's processors only. So this one is a limit of the model.
+  pub fred : (! regs.cr4.fred || CpuModel-hasQuirk cpu Quirk.fredDocumented) ≡ true
+  pub xcr0 :
+      (Xcr0-consistent regs.xcr0
+        && subsetOf (Xcr0-toBits regs.xcr0) (CpuModel-userComponents cpu)
+        && subsetOf (Xcr0-toBits regs.xcr0) (CpuModel-reportedComponents cpu))
+      ≡ true
+
 -- ## The other processors
 
 -- Another processor, which `IsLoaded.is_alone` says is stopped, stays so. One that was halted has
@@ -283,6 +305,8 @@ pub record IsLoaded {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (l
   pub is_memory : (address : PAddr) → IsOwn image launch address → Config.isRam cfg address ≡ true
   -- 64-bit code in ring 0, where no setting makes an instruction trap or fault. Caches are on.
   pub is_supervisor : IsSupervisorState (Table.get machine.processors boot).regs
+  pub has_possible_settings :
+      HasPossibleSettings (cfg.cpu boot) (Table.get machine.processors boot).regs
   pub caches_are_on : (Table.get machine.processors boot).regs.cr0.cd ≡ false
   pub is_quiet : IsQuiet (Table.get machine.processors boot)
   -- Its own bytes are mapped where they are, to read, write and run.
