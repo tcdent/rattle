@@ -8,7 +8,7 @@ the memory map has a size
 the image has its protocol
 halting"
 
-found=$(tests/bare/boot_efi.sh tests/bare/firmware/firmware)
+found=$(tests/bare/boot_pe.sh tests/bare/pe/pe)
 if [ "$found" != "$expected" ]; then
   echo "the application wrote:" >&2
   echo "$found" >&2

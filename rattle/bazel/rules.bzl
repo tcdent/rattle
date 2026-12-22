@@ -277,10 +277,10 @@ def _hosted_binary_impl(ctx):
     executable = _link(ctx, "link", "unproved", _unproved_objects(ctx, crate), [ctx.executable.image])
     return [crate, DefaultInfo(executable = _publish(ctx, executable))]
 
-_BARE_OPTION = {False: "--bare", True: "--efi"}
+_BARE_OPTION = {False: "--bare", True: "--pe"}
 
 def _bare_options(ctx):
-    return [_BARE_OPTION[ctx.attr.efi]] + (["--own-stack"] if ctx.attr.own_stack else [])
+    return [_BARE_OPTION[ctx.attr.pe]] + (["--own-stack"] if ctx.attr.own_stack else [])
 
 def _check_axioms(ctx):
     """Foreign code can run with no import, as a constructor does."""
@@ -358,7 +358,7 @@ _RUNTIME_CONFIG = {
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
 _BARE = {
     "bare": attr.bool(doc = "Whether it is a flat image for x86-64 with nothing under it, which no theorem covers."),
-    "efi": attr.bool(doc = "Whether such a program is an application that UEFI firmware loads."),
+    "pe": attr.bool(doc = "Whether such a program is a PE32+ image."),
     "own_stack": attr.bool(doc = "Whether such a program's stack is a block of its own memory, of `stack_size` bytes."),
 }
 
@@ -492,11 +492,11 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     Any program's `axioms` may also have the logic's, like `Prim.Axiom.lem`, which that file lists too.
 
     With `target = "x86_64-metal"` it is instead a flat image for x86-64 with nothing under it (docs/BARE.md), whose
-    crates each list that target, and with `efi = True` too, an application that UEFI firmware loads. `bare = True`
+    crates each list that target, and with `pe = True` too, a PE32+ image. `bare = True`
     makes the same image of crates that list only Linux. Its `stack_size` is what it takes below its loader's stack pointer, and
     `scratch_space` is what the routine `scratch` hands out. With `own_stack = True` the stack is a block of the image's
-    own memory instead. A program that calls
-    firmware names the `foreign_stack` that firmware can count on, which comes out of `stack_size`. Its imports are routines
+    own memory instead. A program with an
+    `extern "win64"` import names the `foreign_stack` that its callee can count on, which comes out of `stack_size`. Its imports are routines
     of the runtime, so it has no `cc_deps`, and its verdict is conditional on the `axioms` for those.
     """
     _export_files(name)
@@ -505,8 +505,8 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     bare = {key: attributes.pop(key) for key in _BARE if key in attributes}
     if attributes.get("target", "") == "x86_64-metal":
         bare["bare"] = True
-    if bare.get("efi", False) and not bare.get("bare", False):
-        fail("%s is for `efi`, so it needs `target = \"x86_64-metal\"` or `bare = True`" % name)
+    if bare.get("pe", False) and not bare.get("bare", False):
+        fail("%s is for `pe`, so it needs `target = \"x86_64-metal\"` or `bare = True`" % name)
     if bare and (cc_deps != None or rust_deps != None):
         fail("%s is `bare`, so it has no `cc_deps` or `rust_deps`" % name)
     if scratch_space and not bare:
