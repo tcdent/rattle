@@ -4,7 +4,7 @@
 -- What other threads and the kernel leave true of a thread in user mode.
 
 from Prim.Native.Nat use ℕ
-from Rattle.x86_processor.specs.Instruction use Chip, process_on, Registers, grants, physical
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, grants, physical, process_on
 from Rattle.x86_processor.specs.Lemmas.Entry use clobber_is_harmless
 from Rattle.x86_processor.specs.Lemmas.User.Alone use granted_has_right
 from Rattle.x86_processor.specs.Lemmas.User.Executing use
@@ -36,8 +36,10 @@ with_frames :
     → ((address : ℕ)
         → grants image rights AccessKind.read address ≡ true
         → physical new address ≡ physical frame_of address)
-    → InAttempt machine image frame_of rights last current saved may_page rest has_accessed
-    → InAttempt machine image new rights last current saved may_page rest has_accessed
+    → InAttempt
+        (process_on machine)
+        image frame_of rights last current saved may_page rest has_accessed
+    → InAttempt (process_on machine) image new rights last current saved may_page rest has_accessed
 with_frames new same inside = record {
   attempt = inside.attempt;
   paging = inside.paging;
@@ -49,11 +51,11 @@ with_frames new same inside = record {
 }
 
 stable_pages :
-    (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) abi)) (frame_of : ℕ → ℕ)
-    (is_spare mapped : ℕ → Bool) {stable : ℕ → Bool}
-    → AreValid (pages_of machine abi host frame_of is_spare mapped)
+    (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) abi))
+    (frame_of : ℕ → ℕ) (is_spare mapped : ℕ → Bool) {stable : ℕ → Bool}
+    → AreValid (pages_of (process_on machine) abi host frame_of is_spare mapped)
     → ((address : ℕ) → stable address ≡ true → mapped address ≡ true)
-    → HasStablePages machine abi host frame_of is_spare mapped stable
+    → HasStablePages (process_on machine) abi host frame_of is_spare mapped stable
 stable_pages _ _ _ _ _ _ valid within = record { are_valid = valid; are_mapped = within }
 
 mod _ (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) abi)) where
@@ -96,9 +98,10 @@ mod _ (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) 
             λ rights bytes alone. retries rights bytes (alone_before alone)
 
       mod _ (is_spare : ℕ → Bool)
-          (valid : AreValid (pages_of machine abi host frame_of is_spare mapped))
+          (valid : AreValid (pages_of (process_on machine) abi host frame_of is_spare mapped))
           (new_spare : ℕ → Bool)
-          (new_valid : AreValid (pages_of machine abi host new_frame_of new_spare new_mapped))
+          (new_valid : AreValid
+            (pages_of (process_on machine) abi host new_frame_of new_spare new_mapped))
           (unmoved : (address : ℕ)
             → host.is_loaded address || mapped address ≡ true
             → host.is_loaded address || new_mapped address ≡ true
@@ -149,8 +152,8 @@ mod _ (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) 
             after_last_access ordinary in_user unchanged
 
         pub still_in_user_mode :
-            {I : Interface} {κ : Type 0} {thread : Thread I κ} {task : Task (x86 (process_on machine) abi)}
-            {has_retired : Bool}
+            {I : Interface} {κ : Type 0} {thread : Thread I κ}
+            {task : Task (x86 (process_on machine) abi)} {has_retired : Bool}
             → InUserMode machine abi host frame_of mapped stable thread task has_retired
             → InUserMode machine abi host new_frame_of new_mapped new_stable thread task has_retired
         still_in_user_mode (is_between between) = is_between (still_between between)
@@ -170,16 +173,20 @@ mod _ (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) 
         let kept = clobber_is_harmless u junk ordinary in
         before_retry kept.0 (kept.1 _ may) within retries
 
-  mod _ {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool} {now : Process (x86 (process_on machine) abi)} {id : ThreadId}
-      (sound : IsSound host now id)
-      (valid : AreValid (pages_of machine abi host frame_of is_spare now.mapped)) where
+  mod _ {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool} {now : Process (x86 (process_on machine) abi)}
+      {id : ThreadId} (sound : IsSound host now id)
+      (valid : AreValid (pages_of (process_on machine) abi host frame_of is_spare now.mapped)) where
     -- With `HasPages.looks_up`, the kernel finds the page that the thread faulted on.
     pub needed_is_mapped :
-        {u : UserRegs} {kind : AccessKind} {address : ℕ} (task : Task (x86 (process_on machine) abi))
+        {u : UserRegs} {kind : AccessKind} {address : ℕ}
+        (task : Task (x86 (process_on machine) abi))
         → now.tasks id ≡ task
         → Needs machine abi host (now.stable id) kind address task
         → IsBetween machine abi host frame_of now.mapped (now.stable id) u task
-        → has_right (pages_of machine abi host frame_of is_spare now.mapped) kind address ≡ true
+        → has_right
+            (pages_of (process_on machine) abi host frame_of is_spare now.mapped)
+            kind address
+          ≡ true
     needed_is_mapped {kind} {address} _ _ (for_entry may) _ =
         granted_has_right (code_has_rights valid) kind address may
     needed_is_mapped {kind} {address} _ is_task (for_instruction may) (before_retry _ _ within _) =

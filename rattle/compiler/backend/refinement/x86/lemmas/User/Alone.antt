@@ -5,8 +5,8 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.x86_processor.specs.Instruction use
-    Answers, GetsTo, Chip, process_on, IsAccess, IsAllowed, IsGranted, IsOrdinary, MayResume, ReadsGate,
-    Registers, grants, grants_write, is_access, is_code, location, physical, registers_with
+    Answers, GetsTo, Host, IsAccess, IsAllowed, IsGranted, MayResume, ReadsGate, Registers,
+    SuitsMode, grants, grants_write, is_access, is_code, location, physical, registers_with
 from Rattle.x86_processor.specs.Lemmas.User.Matches use
     AreValid, IsPatchFor, Pages, has_right, place_of
 from Rattle.x86_processor.specs.Lemmas.User.Memory use is_string, patch_is_written
@@ -39,8 +39,6 @@ from X86.State.Regs use Regs
 from X86.State.Translation use Access as PageAccess, AccessKind, PageFaultCause, TlbOp, Translation
 use X86.Std.BitVec
 use X86.Std.List as L
-from X86User.Machine.Entry use NothingPending
-from X86User.Machine.UserConfig use UserMode
 from native.Bool use eqb
 from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List
@@ -80,7 +78,7 @@ abbrev pub fence_action : Fence → Action
 fence_action (Fence.buffered _) = Action.stores (record { patch = no_patch; is_unordered = false })
 fence_action _ = nothing
 
-mod _ (machine : Chip) (pages : Pages) where
+mod _ (machine : Host) (pages : Pages) where
   -- The load found this value, whose bytes are the patch.
   pub record IsReading (loc : Loc) (value : Loc-Value loc) (patch : Patch) : Type 0 where
     pub seen : Contents
@@ -168,18 +166,18 @@ mod _ {pages : Pages} (valid : AreValid pages) where
 
   mod _ {rights : Rights} (fits : HasRights pages rights) where
     pub new_attempt :
-        (machine : Chip) (core : Fin (suc machine.config.lastCore)) (r : Regs) {resumes : Bool}
-        → IsOrdinary r.user × UserMode machine.config r.system × NothingPending r.hidden
+        (machine : Host) (core : Fin (suc machine.config.lastCore)) (r : Regs) {resumes : Bool}
+        (may_page : Bool)
+        → SuitsMode machine.mode machine.config r may_page
         → MayResume resumes r.user
         → (current : ℕ → ℕ) → ((address : ℕ) → current address < 256)
         → Holds current (code_bytes pages.image)
-        → (may_page : Bool)
         → InAttempt machine pages.image pages.frame_of rights
             (record { registers = registers_with resumes r.user; bytes = current })
             current r may_page
             (Sem.run instructionCycle (machine.config.cfg.cpu core) r)
             false
-    new_attempt machine core r ordinary may_resume current small has_image may_page =
+    new_attempt machine core r may_page ordinary may_resume current small has_image =
         let made = contents_for current small in
         record {
           attempt = record {
@@ -210,7 +208,7 @@ mod _ {pages : Pages} (valid : AreValid pages) where
           holds = λ address may. made.1 address (fits.to_read address may);
         }
 
-    mod _ {machine : Chip} {last : Cpu Registers} {current : ℕ → ℕ} {saved : Regs}
+    mod _ {machine : Host} {last : Cpu Registers} {current : ℕ → ℕ} {saved : Regs}
         {may_page has_accessed : Bool} {rest : Prog Regs}
         (inside : InAttempt machine pages.image pages.frame_of rights last current saved may_page
           rest has_accessed) where
@@ -457,7 +455,7 @@ mod _ {pages : Pages} (valid : AreValid pages) where
       atomic_is_permitted _ _ _ _ _ _ _ never = absurd never
 
     pub attempt_continues :
-        {machine : Chip} {last : Cpu Registers} {current : ℕ → ℕ} {saved new_saved : Regs}
+        {machine : Host} {last : Cpu Registers} {current : ℕ → ℕ} {saved new_saved : Regs}
         {may_page has_accessed : Bool} {request : Req} {next : Req-Ans request → Prog Regs}
         {answer : Req-Ans request} {action : Action}
         (inside : InAttempt machine pages.image pages.frame_of rights last current saved may_page
