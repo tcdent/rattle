@@ -23,6 +23,7 @@ ghost {
 ghost { from Rattle.to_mid.specs.TheConstants use shared-wrapper-CODE_ALIGN as CODE_ALIGN };
 ghost { from Rattle.x64_refinement.specs.Internal.Codegen use CheckStack, JumpWhen, LowerStack };
 ghost { from Rattle.x64_refinement.specs.Internal.Frame use above, below };
+ghost { from Rattle.x64_refinement.specs.Internal.Prologue use SaveBase };
 ghost { from RattleLemmas.Tests use IsTrue };
 ghost { from std.List use map };
 
@@ -78,6 +79,8 @@ pub struct Wrapper {
     /// These two say where the descriptor has each type.
     pub buffers: Vec<i32>,
     pub chains: Vec<Offsets>,
+    /// Whether nothing may lie below `rsp`, since an interrupt may arrive on the stack.
+    pub keeps_above: bool,
 }
 
 fn at(base: Register, offset: i32) -> Address
@@ -273,7 +276,7 @@ fn assemble(it: &Wrapper, padding: usize) -> Code
 
     asm.emit(Mov(R10, Reg(Rbp)));
     asm.jump(Call, to_body);
-    close_frame(&mut asm);
+    close_frame(&mut asm, it.keeps_above);
     asm.emit(Ret);
 
     pad(&mut asm, padding);
@@ -316,12 +319,33 @@ fn jump_when(asm: &mut Assembler, left: Register, test: Condition, right: Source
     asm.jump(JumpIf(test), to);
 }
 
-fn close_frame(asm: &mut Assembler)
-    ensures appends { Appends asm.old asm.new spec.CloseFrame }
-    ensures settles { SettlesWithin asm.old asm.new 32 }
+fn close_frame(asm: &mut Assembler, keeps_above: bool)
+    ensures appends { Appends asm.old asm.new (spec.CloseFrame keeps_above) }
+    ensures settles { SettlesWithin asm.old asm.new 64 }
 {
-    asm.emit(Lea(Rsp, at(Rbp, 8)));
-    asm.emit(Mov(Rbp, Mem(at(Rbp, 0))));
+    if keeps_above {
+        asm.emit(Lea(Rsp, at(Rbp, 0)));
+        asm.emit(Mov(Rbp, Mem(at(Rsp, 0))));
+        asm.emit(Lea(Rsp, at(Rsp, 8)));
+    } else {
+        asm.emit(Lea(Rsp, at(Rbp, 8)));
+        asm.emit(Mov(Rbp, Mem(at(Rbp, 0))));
+    }
+}
+
+/// Saves the caller's `rbp` in the word below the return address, and points `rbp` at it.
+fn save_base(asm: &mut Assembler, keeps_above: bool)
+    ensures appends { Appends asm.old asm.new (SaveBase keeps_above) }
+    ensures settles { SettlesWithin asm.old asm.new 64 }
+{
+    if keeps_above {
+        asm.emit(Lea(Rsp, at(Rsp, -8)));
+        asm.emit(Store(Bits64, at(Rsp, 0), Rbp));
+        asm.emit(Mov(Rbp, Reg(Rsp)));
+    } else {
+        asm.emit(Store(Bits64, at(Rsp, -8), Rbp));
+        asm.emit(Lea(Rbp, at(Rsp, -8)));
+    }
 }
 
 fn list_size(it: &Wrapper) -> u32
@@ -337,8 +361,7 @@ fn open_list(asm: &mut Assembler, it: &Wrapper)
     ensures appends { Appends asm.old asm.new (spec.OpenList (wrapper_of it.now)) }
     ensures settles { SettlesWithin asm.old asm.new 256 }
 {
-    asm.emit(Store(Bits64, at(Rsp, -8), Rbp));
-    asm.emit(Lea(Rbp, at(Rsp, -8)));
+    save_base(asm, it.keeps_above);
     asm.emit(Lea(Rax, in_list(list_size(it))));
     lower_stack(asm, Rax);
 }

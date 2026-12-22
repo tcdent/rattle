@@ -19,8 +19,8 @@ from Rattle.x64_refinement.specs.Instructions use
     CallIndirect, Lea, Mem, Mov, R10, R11, Rax, Rbp, Rsp
 from Rattle.x64_refinement.specs.Internal.Call use
     AreClosed, CallCode, CallDirectly, CallGeneric, CallThrough, FreeRoom, IsClosed, LocalAddress,
-    MakeCall, MakeRoom, PassDirectly, PassEach, PassWords, PointAtResult, callers_signature,
-    stack_room
+    MakeCall, MakeRoom, PassDirectly, PassEach, PassWords, PointAtResult, TakeRoom,
+    callers_signature, stack_room
 from Rattle.x64_refinement.specs.Internal.Codegen use CheckStack, argument_repr, operand_repr
 from Rattle.x64_refinement.specs.Internal.Frame use
     Plan, below, local_repr, local_ty, passing_of, result_home, returning_of
@@ -46,7 +46,8 @@ from Rattle.x64_refinement.specs.Lemmas.Invariant use
     IsFrame, Ready, Scope, bounds, kept, lent_destination, local_place, own_destination, own_type,
     result_part
 from Rattle.x64_refinement.specs.Lemmas.Operands use
-    constant_cases, effective-below, found_is_housed, run_check_stack, run_load_scalar
+    constant_cases, effective-below, found_is_housed, run_check_stack, run_load_scalar,
+    run_lower_stack
 from Rattle.x64_refinement.specs.Lemmas.Tables.Descriptors use
     points_to_function, run_descriptor, run_load_site
 from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
@@ -199,7 +200,7 @@ mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Com
       → At aim tree m.heap to t) where
   -- Both ways make room, pass each argument, and then may point at the result.
   pub run_passing : (passed pointed : ℕ)
-      → MakeRoom (length sources) at from passed
+      → MakeRoom this.plan.keeps_above (length sources) at from passed
       → length it.signature.parameters ≡ length sources
       → ((t : Core)
           → IsReadyFor m t
@@ -227,24 +228,49 @@ mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Com
         (λ is_long.
           let room = stack_room (length sources) in
           let order = frame_order begins.ready in
-          let code : (Is (Lea Rsp (below Rsp room)) ▹ CheckStack) at from passed =
-            rw is_long at makes_room.code in
-          let t = set_register Rsp (effective (below Rsp room) s) s in
-          let is_lowered : t.register Rsp ≡ wrap (m.scope.bottom + 2 ^ 64 - room) =
+          let is_lowered : effective (below Rsp room) s ≡ wrap (m.scope.bottom + 2 ^ 64 - room) =
             omega only (lowered room s (omega only makes_room.fact), order.8) in
-          go code.first tt tt refl (
-            run_check_stack at passed {s = t} m.scope.bottom room code.rest
-              (ap (λ others. get_or others 4 0) begins.ready.keeps_others, omega only order,
-                omega only makes_room.fact, is_lowered)
-              (λ _. may_stop)
-              λ flags has_room.
-                with_room_made (set_flags flags t) refl refl (omega only (has_room, begins.is_rsp))
-                  (record {
-                    frame = begins.ready.frame;
-                    has_rsp = omega only (is_lowered, has_room, begins.is_rsp, order);
-                    has_rbp = begins.ready.has_rbp;
-                    keeps_others = begins.ready.keeps_others;
-                  })))
+          let taking : (keeps_above : Bool)
+              → TakeRoom keeps_above room at from passed
+              → At aim tree m.heap from s =
+            elim [
+              | false ↦ λ code. go code.first tt tt refl (
+                  run_check_stack at passed
+                    {s = set_register Rsp (effective (below Rsp room) s) s} m.scope.bottom room
+                    code.rest
+                    (ap (λ others. get_or others 4 0) begins.ready.keeps_others, omega only order,
+                      omega only makes_room.fact, is_lowered)
+                    (λ _. may_stop)
+                    λ flags has_room.
+                      with_room_made
+                        (set_flags flags (set_register Rsp (effective (below Rsp room) s) s)) refl
+                        refl (omega only (has_room, begins.is_rsp))
+                        (record {
+                          frame = begins.ready.frame;
+                          has_rsp = omega only (is_lowered, has_room, begins.is_rsp, order);
+                          has_rbp = begins.ready.has_rbp;
+                          keeps_others = begins.ready.keeps_others;
+                        }))
+              | true ↦ λ code. go code.first tt tt refl (
+                  run_lower_stack at passed
+                    {s = set_register R11 (effective (below Rsp room) s) s} R11 m.scope.bottom room
+                    code.rest
+                    (ap (λ others. get_or others 4 0) begins.ready.keeps_others, omega only order,
+                      omega only makes_room.fact, is_lowered)
+                    (λ _. may_stop)
+                    λ flags has_room.
+                      with_room_made
+                        (set_register Rsp (effective (below Rsp room) s)
+                          (set_flags flags (set_register R11 (effective (below Rsp room) s) s)))
+                        refl refl (omega only (has_room, begins.is_rsp))
+                        (record {
+                          frame = begins.ready.frame;
+                          has_rsp = omega only (is_lowered, has_room, begins.is_rsp, order);
+                          has_rbp = begins.ready.has_rbp;
+                          keeps_others = begins.ready.keeps_others;
+                        }))
+            ] in
+          taking this.plan.keeps_above (rw is_long at makes_room.code))
         λ is_short.
           let is_bottom : m.rsp ≡ m.scope.bottom = grind_qf only (is_short, begins.is_rsp) in
           at_address (rw is_short at makes_room.code) (
