@@ -1,0 +1,121 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The port calls of Metal's table, at every width, against what a run shows. If a row takes the
+-- operands, the processor makes the access in one step, and the call that shows is the one that the
+-- row describes, with an answer that it allows.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal.specs.Observe use events_of, in_name, out_name
+from Rattle.metal_example.specs.Lemmas.OneImage use boot
+from RattleDenotation.Platform use Event, Exchange, Footprint, SystemCall, replied, requested
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use u32, u8
+from RattleLanguage.Value use Value, int
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleMetal.Calls use
+    metal_calls, port_in16, port_in32, port_in8, port_out16, port_out32, port_out8
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Size
+from X86.Base.Size use Size32Down
+from X86.Insn.General.PortInstr use Port-aligned, Port-bytes
+from X86.Machine.Label use Label
+from X86.Machine.Processor use ProcessorEvent
+from X86.Machine.Request use PlatformReq, Port, Port-Value
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev pub in_row : Size32Down → SystemCall
+in_row Size32Down.b8 = port_in8
+in_row Size32Down.b16 = port_in16
+in_row Size32Down.b32 = port_in32
+
+abbrev pub out_row : Size32Down → SystemCall
+out_row Size32Down.b8 = port_out8
+out_row Size32Down.b16 = port_out16
+out_row Size32Down.b32 = port_out32
+
+pub rows_have_the_names : (width : Size32Down)
+    → (metal_calls (in_name width) ≡ some (in_row width))
+      × (metal_calls (out_name width) ≡ some (out_row width))
+rows_have_the_names Size32Down.b8 = (refl, refl)
+rows_have_the_names Size32Down.b16 = (refl, refl)
+rows_have_the_names Size32Down.b32 = (refl, refl)
+
+-- The value of an `out` is a byte or a 32-bit number to MIR.
+abbrev pub value_operand : Size32Down → ℕ → Value
+value_operand Size32Down.b8 value = int u8 (pos value)
+value_operand _ value = int u32 (pos value)
+
+mod _ (header list : Bytes) (number : Bits 16) where
+  abbrev pub port_of : Size32Down → Port
+  port_of width = record { number = number; width = width }
+
+  abbrev pub reads : (width : Size32Down) → Port-Value (port_of width) → Exchange
+  reads width value = record {
+    request = record { name = in_name width; arguments = [ Bits.toNat number ]; sent = [] };
+    received = [];
+    result = pos (Bits.toNat value);
+  }
+
+  pub read_shows : (width : Size32Down) (value : Port-Value (port_of width)) (adjust : Bits 64)
+      → events_of adjust (
+          Label.processor boot (ProcessorEvent.platform (PlatformReq.portIn (port_of width)) value))
+        ≡ [ requested 0 (reads width value).request, replied 0 (reads width value) ]
+  read_shows _ _ _ = refl
+
+  -- What the processor does in one step is what a row takes, and the other way around.
+  pub read_is_taken : (width : Size32Down)
+      → Port-aligned (port_of width) ≡ true
+      → (in_row width).footprint header list [ int u32 (pos (Bits.toNat number)) ]
+        ≡ some (record { arguments = [ Bits.toNat number ]; sent = []; filled = [] })
+  unfolding Port-aligned Port-bytes BitVec.toNat X86.Base.Size.bytes
+  read_is_taken Size32Down.b8 _ = rw (ltb_of_lt _ _ (toNat_lt number)) refl
+  read_is_taken Size32Down.b16 aligned = rw (ltb_of_lt _ _ (toNat_lt number), aligned) refl
+  read_is_taken Size32Down.b32 aligned = rw (ltb_of_lt _ _ (toNat_lt number), aligned) refl
+
+  pub answer_is_allowed :
+      (width : Size32Down) (value : Port-Value (port_of width)) (trace : List Event)
+      → (in_row width).allows trace (reads width value) ≡ true
+  answer_is_allowed Size32Down.b8 value _ = ltb_of_lt _ _ (toNat_lt value)
+  answer_is_allowed Size32Down.b16 value _ = ltb_of_lt _ _ (toNat_lt value)
+  answer_is_allowed Size32Down.b32 value _ = ltb_of_lt _ _ (toNat_lt value)
+
+  pub write_is_taken : (width : Size32Down) (value : Port-Value (port_of width))
+      → Port-aligned (port_of width) ≡ true
+      → (out_row width).footprint header list
+          [ int u32 (pos (Bits.toNat number)), value_operand width (Bits.toNat value) ]
+        ≡ some
+            (record { arguments = [ Bits.toNat number, Bits.toNat value ]; sent = []; filled = [] })
+  unfolding Port-aligned Port-bytes BitVec.toNat X86.Base.Size.bytes
+  write_is_taken Size32Down.b8 _ _ = rw (ltb_of_lt _ _ (toNat_lt number)) refl
+  write_is_taken Size32Down.b16 value aligned =
+      rw (ltb_of_lt _ _ (toNat_lt number), aligned, ltb_of_lt _ _ (toNat_lt value)) refl
+  write_is_taken Size32Down.b32 value aligned =
+      rw (ltb_of_lt _ _ (toNat_lt number), aligned, ltb_of_lt _ _ (toNat_lt value)) refl
+
+-- ## A row takes no more than that
+
+mod _ (header list : Bytes) (number : Bits 16) (footprint : Footprint) where
+  pub taken_is_one_step : (width : Size32Down)
+      → (in_row width).footprint header list [ int u32 (pos (Bits.toNat number)) ] ≡ some footprint
+      → Port-aligned (record { number = number; width = width }) ≡ true
+  unfolding Port-aligned Port-bytes BitVec.toNat X86.Base.Size.bytes
+  taken_is_one_step Size32Down.b8 _ = grind_qf
+  taken_is_one_step Size32Down.b16 taken = grind_qf only taken
+  taken_is_one_step Size32Down.b32 taken = grind_qf only taken
+
+  pub written_is_one_step : (width : Size32Down) (value : ℕ)
+      → (out_row width).footprint header list
+          [ int u32 (pos (Bits.toNat number)), value_operand width value ]
+        ≡ some footprint
+      → Port-aligned (record { number = number; width = width }) ≡ true
+  unfolding Port-aligned Port-bytes BitVec.toNat X86.Base.Size.bytes
+  written_is_one_step Size32Down.b8 _ _ = grind_qf
+  written_is_one_step Size32Down.b16 _ taken = grind_qf only taken
+  written_is_one_step Size32Down.b32 _ taken = grind_qf only taken
