@@ -7,14 +7,16 @@
 from Rattle.metal.specs.Lemmas.Lists use mem_of_parts
 from RattleX86Process.Proofs.Memory use after_all, after_twice, overtakes
 from RattleX86Words.Proofs.Lists use mem_of_contains
-from X86.Base.Address use Bytes, Bytes-loc, Contents, Contents-write, PAddr, byteAfter
+from X86.Base.Address use
+    ByteUpdate, Bytes, Bytes-loc, Contents, Contents-holds, Contents-write, PAddr, byteAfter,
+    newBytes, oldBytes
 use X86.Base.Table
 from X86.Config.Profile use Profile
-from X86.Init use DecidableEq, List, [], eqNat, false, ◌++◌, ◌==◌, ◌∷◌
+from X86.Init use DecidableEq, List, [], eqNat, false, true, ◌++◌, ◌==◌, ◌∷◌
 use X86.Machine.Memory
 from X86.Machine.Memory use
-    Agent, BufferEntry, BufferEntry-bytes, BufferedFence, Fence, MemEvent, Memory, StoreKind,
-    eqAgent
+    Agent, BufferEntry, BufferEntry-bytes, BufferedFence, Fence, MemEvent, Memory, RmwKind,
+    StoreKind, eqAgent
 from X86.Proofs.Basics use by_cases, get_set_other, get_set_same, mem_split
 from X86.Proofs.Bytes use Contents-get_write, seenBy_eq, written_outside
 use X86.Std.List
@@ -133,12 +135,15 @@ same_seen _ _ _ place same_buffer same_byte =
 
 -- ## Joining the buffer
 
--- An entry has joined the end of the buffer. Its processor sees its bytes at once.
+-- These bytes have joined the end of the buffer, or gone past it to memory. Their processor sees
+-- them at once.
 pub record Joins {π : Type 0} ⦃eqπ : DecidableEq π⦄ (Fact : PAddr → Type 0) (before : Memory π)
     (agent : Agent π) (bytes : Bytes) (now : Memory π) : Type 0 where
   pub view : Memory.view now agent ≡ Contents-write (Memory.view before agent) bytes
   pub still_for : AreFor Fact (Table.get now.buffer agent)
-  pub contents : now.contents ≡ before.contents
+  pub elsewhere : (place : PAddr)
+      → (Fact place → ⊥)
+      → Table.get now.contents place ≡ Table.get before.contents place
   pub others : (other : Agent π)
       → (other == agent) ≡ false
       → Table.get now.buffer other ≡ Table.get before.buffer other
@@ -156,7 +161,7 @@ mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {Fact : PAddr → Type 0} {befor
     still_for =
         subst (AreFor Fact) (sym (get_set_same before.buffer agent _))
           (added (Table.get before.buffer agent) are_for);
-    contents = refl;
+    elsewhere = λ _ _. refl;
     others = λ other differs. get_set_other before.buffer agent other _ differs;
   }
     where
@@ -188,7 +193,7 @@ mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {Fact : PAddr → Type 0} {befor
       record {
         view = joined.view;
         still_for = joined.still_for;
-        contents = joined.contents;
+        elsewhere = joined.elsewhere;
         others = joined.others;
       }
 
@@ -199,3 +204,50 @@ mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {Fact : PAddr → Type 0} {befor
   unfolding BufferEntry-bytes Bytes-loc
   fence_joins (Memory.Serve.buffered which) =
       joins (BufferEntry.fence which) λ _ among. elim among [ ]
+
+  empty_of : (entries : List BufferEntry) → List.isEmpty entries ≡ true → entries ≡ []
+  empty_of [] _ = refl
+  empty_of (_ ∷ _) is_empty = absurd (cc is_empty)
+
+  nothing_held : Memory.drained before agent ≡ true → Table.get before.buffer agent ≡ []
+  unfolding Memory.drained
+  nothing_held = empty_of (Table.get before.buffer agent)
+
+  sees_memory : Memory.drained before agent ≡ true → Memory.view before agent ≡ before.contents
+  unfolding Memory.pending
+  sees_memory is_empty =
+      seenBy_eq before agent
+      ∙ ap
+          (λ entries.
+            List.foldl Contents-write before.contents (List.map BufferEntry-bytes entries))
+          (nothing_held is_empty)
+
+  -- A locked exchange waits until its processor has no store waiting. It finds what its processor
+  -- sees, and is in memory at once.
+  pub swaps : {profile : Profile} {changes : List ByteUpdate} {now : Memory π}
+      → ((place : PAddr) → place ∈ Bytes-loc (newBytes changes) → Fact place)
+      → Memory.Serve profile before agent (MemEvent.rmw RmwKind.lock changes) now
+      → Joins Fact before agent (newBytes changes) now
+  unfolding Memory.noteWrites Memory.setPrefetched Memory.land Memory.overwrite Memory.canRmw
+      Memory.pending Contents-write
+  swaps where_to (Memory.Serve.rmw who changes ready current) = record {
+    view =
+        seenBy_eq _ agent
+        ∙ ap
+            (λ entries.
+              List.foldl Contents-write (Contents-write before.contents (newBytes changes))
+                (List.map BufferEntry-bytes entries))
+            (nothing_held ready)
+        ∙ ap (λ it. Contents-write it (newBytes changes)) (sym (sees_memory ready));
+    still_for = are_for;
+    elsewhere = λ place missed.
+        unwritten before.contents (newBytes changes) place λ among. missed (where_to place among);
+    others = λ _ _. refl;
+  }
+
+  pub swap_finds : {profile : Profile} {changes : List ByteUpdate} {now : Memory π}
+      → Memory.Serve profile before agent (MemEvent.rmw RmwKind.lock changes) now
+      → Contents-holds (Memory.view before agent) (oldBytes changes) ≡ true
+  unfolding Memory.canRmw
+  swap_finds (Memory.Serve.rmw who changes ready current) =
+      subst (λ it. Contents-holds it (oldBytes changes) ≡ true) (sym (sees_memory ready)) current

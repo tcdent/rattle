@@ -10,6 +10,7 @@ from Rattle.metal.specs.Lemmas.Aligned use entry_aligned
 from Rattle.metal.specs.Lemmas.Buffered use nothing_waits
 from Rattle.metal.specs.Lemmas.EarlyReads use Trusts, right_is_own
 from Rattle.metal.specs.Lemmas.Fetching use IsCode as Runs
+from Rattle.metal.specs.Lemmas.Kept use Keeps, keeps_fetched, keeps_itself
 from Rattle.metal.specs.Lemmas.Lists use get?_bound
 from Rattle.metal.specs.Lemmas.LongMode use is_long, is_paging
 from Rattle.metal.specs.Lemmas.Marks use marked_not_yet
@@ -18,9 +19,8 @@ from Rattle.metal.specs.Lemmas.Quiet use IsUndisturbed
 from Rattle.metal.specs.Lemmas.Running use
     AlwaysShows, IsStill, IsUnderWay, Others, Stage, UnderWay, follows, shown
 from Rattle.metal.specs.Lemmas.Stepping use Asks, Exactly, IsCalm, Setting, Written
-from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
 use Rattle.metal.specs.Loaded
-from Rattle.metal.specs.Loaded use HeldAlike, Image, IsCode, IsLoaded, IsOwn, Launch, WalksTo
+from Rattle.metal.specs.Loaded use Image, IsCode, IsLoaded, IsOwn, Launch, WalksTo
 from Rattle.metal.specs.Observe use trace_of
 from RattleX86Instructions.Cycle use after_fetch
 from RattleX86Words.Proofs.Equality use beq_of_eq
@@ -60,10 +60,11 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 -- What is left of the instruction is a request or its end, which isn't stuck.
 runs_on :
-    {profile : Profile} {Code Own Data : PAddr → Type 0} {Then : Regs → Contents → Type 0}
-    {seen : Contents} {left : List Written} {rest : Prog Regs} (processor : Processor)
+    {profile : Profile} {one : Regs} {Code Own Data : PAddr → Type 0}
+    {Then : Regs → Contents → Type 0} {seen : Contents} {left : List Written} {rest : Prog Regs}
+    (processor : Processor)
     → processor.status ≡ Status.running EntryPoint.instruction rest
-    → Asks profile Code Own Data Then seen left rest
+    → Asks profile one Code Own Data Then seen left rest
     → Processor-outcome processor ≡ Outcome.running
 unfolding Processor-outcome
 runs_on processor running (Asks.returns _) = rw running
@@ -73,6 +74,8 @@ runs_on processor running (Asks.translates _ _ _ _) = rw running
 runs_on processor running (Asks.fetches _ _) = rw running
 runs_on processor running (Asks.loads _ _) = rw running
 runs_on processor running (Asks.stores _ _) = rw running
+runs_on processor running (Asks.swaps _ _) = rw running
+runs_on processor running (Asks.persists _ _) = rw running
 runs_on processor running (Asks.fences _ _) = rw running
 runs_on processor running (Asks.drops _) = rw running
 runs_on processor running (Asks.sends _ _ _) = rw running
@@ -146,7 +149,7 @@ never_stuck :
         aligned one Then seen left processor processors memory platform
     → (reason : Unmodelled) → Processor-outcome processor ≢ Outcome.stuck reason
 never_stuck {processor} way reason stuck = elim way.stage [
-  | Stage.begins ready _ ↦ absurd (cc (waits_ready processor ready, stuck))
+  | Stage.begins ready _ _ ↦ absurd (cc (waits_ready processor ready, stuck))
   | Stage.runs rest running asks ↦ absurd (cc (runs_on processor running asks, stuck))
 ]
 
@@ -338,49 +341,6 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     no_shootdown = loaded.starts_clean.no_shootdown;
   }
 
-  -- The instruction moves only the instruction pointer.
-  setting_after : (next : Bits 64)
-      → Setting
-          (cfg.cpu boot)
-          (Config.isRam cfg)
-          start.mem.contents Own IsEntry
-          (after_fetch first.regs next)
-  setting_after next = record {
-    is_supervisor = IsSupervisorState-after_fetch loaded.is_supervisor next;
-    is_bare = setting.is_bare;
-    is_long = setting.is_long;
-    is_paging = setting.is_paging;
-    maps_itself = setting.maps_itself;
-    tables_in_memory = setting.tables_in_memory;
-    reads_entries = setting.reads_entries;
-  }
-
-  leaves : (next : Bits 64) {seen : Contents} (processor : Processor)
-      → IsCalm (cfg.cpu boot) (Config.isRam cfg) start.mem.contents seen Code Own IsEntry processor
-      → processor.regs ≡ first.regs
-      → IsCalm
-          (cfg.cpu boot)
-          (Config.isRam cfg)
-          start.mem.contents seen Code Own IsEntry
-          (record processor { regs = after_fetch first.regs next; status = Status.ready })
-  leaves next processor calm same = record {
-    setting = setting_after next;
-    holds_tables =
-        subst
-          (λ regs.
-            HeldAlike (cfg.cpu boot) (Regs-paging regs) (Config.isRam cfg) start.mem.contents
-              processor.tlb)
-          same calm.holds_tables;
-    trusts = calm.trusts;
-    undisturbed = record {
-      interrupts_are_off = undisturbed.interrupts_are_off;
-      no_nmi = calm.undisturbed.no_nmi;
-      no_init = calm.undisturbed.no_init;
-      timer_is_silent = calm.undisturbed.timer_is_silent;
-      guest_timer_is_off = calm.undisturbed.guest_timer_is_off;
-    };
-  }
-
   -- ## The code that it is at
 
   pub starts_at : 1 ≤ image.code_end → toNat first.regs.rip ≡ launch.base
@@ -411,7 +371,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   -- ## Its first instruction
 
   mod _ (next : Bits 64) (final : Contents) (writes : List Written)
-      (asks : Asks cfg.profile Code Own Data
+      (asks : Asks cfg.profile first.regs Code Own Data
         (Exactly (after_fetch first.regs next) final)
         start.mem.contents writes
         (x86Isa (cfg.cpu boot) first.regs EntryPoint.instruction)) where
@@ -445,8 +405,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     way = record {
       calm = calm;
       still = still;
-      regs = refl;
-      stage = Stage.begins loaded.is_ready asks;
+      kept = keeps_itself loaded.is_supervisor;
+      stage = Stage.begins loaded.is_ready refl asks;
       others = others;
     }
 
@@ -456,12 +416,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     first_instruction {now} steps =
         elim (follows cfg boot start.mem.contents Code Own Data IsEntry code_is_own data_is_own
           not_data apart aligned first.regs (Exactly (after_fetch first.regs next) final)
-          (λ last seen ended processor calm same.
-            subst
-              (λ regs.
-                IsCalm (cfg.cpu boot) (Config.isRam cfg) start.mem.contents seen Code Own IsEntry
-                  (record processor { regs = regs; status = Status.ready }))
-              (sym ended.0) (leaves next processor calm same))
+          (λ _ _ ended.
+            subst (Keeps first.regs) (sym ended.0) (keeps_fetched next loaded.is_supervisor))
           way steps) [
             | inl stays ↦ inl (record {
               left = stays.left;

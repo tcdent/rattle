@@ -6,14 +6,12 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.metal.specs.Executable use metal, sends_none
-from Rattle.metal.specs.Lemmas.ClearDirection use IsSupervisorState-upward, upward
+from Rattle.metal.specs.Lemmas.Kept use Keeps, keeps_itself
 from Rattle.metal.specs.Lemmas.Running use AlwaysShows, IsStill, Others, Stage, follows, shown
 from Rattle.metal.specs.Lemmas.Starting use under_way_not_stuck
-from Rattle.metal.specs.Lemmas.Stepping use Asks, Exactly, IsCalm, Setting, Written
-from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
-from Rattle.metal.specs.Loaded use HeldAlike, IsSupervisorState, MapsItself, WalksTo
+from Rattle.metal.specs.Lemmas.Stepping use Asks, Exactly, IsCalm, Written
+from Rattle.metal.specs.Loaded use IsSupervisorState
 from Rattle.metal.specs.Observe use events_of, trace_of
-from RattleX86Instructions.Cycle use after_fetch
 from X86.Base.Address use Contents, PAddr
 from X86.Base.Bits use Bits
 use X86.Base.Lts
@@ -25,9 +23,7 @@ from X86.Isa use x86Isa
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 from X86.Machine.Outcome use Machine-NotStuck
-from X86.Machine.Processor use EntryPoint, Processor, Status
-from X86.State.Mode use Regs-paging
-from X86.State.Paging use Paging
+from X86.Machine.Processor use EntryPoint, Status
 from X86.State.Regs use Regs
 from X86.Std.Fin use Fin
 from std.Logic use inl, inr, ◌⊎◌
@@ -87,82 +83,6 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         Others cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
           machine.processors
 
-  -- What an instruction may not change: how addresses are looked up, and that nothing interrupts.
-  pub record Keeps (one last : Regs) : Type 0 where
-    pub is_supervisor : IsSupervisorState last
-    pub same_paging : Regs-paging last ≡ Regs-paging one
-    pub same_virt : last.virt ≡ one.virt
-    pub same_flag : last.systemFlags.ie ≡ one.systemFlags.ie
-
-  pub keeps_fetched :
-      {one : Regs} (next : Bits 64) → IsSupervisorState one → Keeps one (after_fetch one next)
-  keeps_fetched next is_supervisor = record {
-    is_supervisor = IsSupervisorState-after_fetch is_supervisor next;
-    same_paging = refl;
-    same_virt = refl;
-    same_flag = refl;
-  }
-
-  pub keeps_upward : {one : Regs} (next : Bits 64)
-      → IsSupervisorState one
-      → Keeps one (upward (after_fetch one next))
-  keeps_upward next is_supervisor = record {
-    is_supervisor = IsSupervisorState-upward (IsSupervisorState-after_fetch is_supervisor next);
-    same_paging = refl;
-    same_virt = refl;
-    same_flag = refl;
-  }
-
-  Set : Regs → Type 0
-  Set = Setting (cfg.cpu boot) (Config.isRam cfg) contents Own Entry
-
-  setting_moves : {one last : Regs} → Set one → Keeps one last → Set last
-  unfolding Set
-  setting_moves {one} {last} setting keeps = record {
-    is_supervisor = keeps.is_supervisor;
-    is_bare = keeps.same_virt ∙ setting.is_bare;
-    is_long = ap (λ (it : Paging). it.efer.lma) keeps.same_paging ∙ setting.is_long;
-    is_paging = ap (λ (it : Paging). it.cr0.pg) keeps.same_paging ∙ setting.is_paging;
-    maps_itself = λ address access is_own is_kernel is_plain.
-        subst (λ it. MapsItself (cfg.cpu boot) it (Config.isRam cfg) contents address access)
-          (sym keeps.same_paging) (setting.maps_itself address access is_own is_kernel is_plain);
-    tables_in_memory = λ address walk table gives. setting.tables_in_memory address walk table (
-        subst (λ it. WalksTo (cfg.cpu boot) it (Config.isRam cfg) contents address walk)
-          keeps.same_paging gives);
-    reads_entries = λ address walk table gives. setting.reads_entries address walk table (
-        subst (λ it. WalksTo (cfg.cpu boot) it (Config.isRam cfg) contents address walk)
-          keeps.same_paging gives);
-  }
-
-  leaves : {one last : Regs} {seen : Contents}
-      → Keeps one last
-      → (processor : Processor)
-      → IsCalm (cfg.cpu boot) (Config.isRam cfg) contents seen Code Own Entry processor
-      → processor.regs ≡ one
-      → IsCalm
-          (cfg.cpu boot)
-          (Config.isRam cfg)
-          contents seen Code Own Entry
-          (record processor { regs = last; status = Status.ready })
-  unfolding Set
-  leaves {one} {last} keeps processor calm same = record {
-    setting = setting_moves (subst Set same calm.setting) keeps;
-    holds_tables =
-        subst (λ it. HeldAlike (cfg.cpu boot) it (Config.isRam cfg) contents processor.tlb)
-          (ap Regs-paging same ∙ sym keeps.same_paging) calm.holds_tables;
-    trusts = calm.trusts;
-    undisturbed = record {
-      interrupts_are_off =
-          keeps.same_flag
-          ∙ ap (λ (it : Regs). it.systemFlags.ie) (sym same)
-          ∙ calm.undisturbed.interrupts_are_off;
-      no_nmi = calm.undisturbed.no_nmi;
-      no_init = calm.undisturbed.no_init;
-      timer_is_silent = calm.undisturbed.timer_is_silent;
-      guest_timer_is_off = calm.undisturbed.guest_timer_is_off;
-    };
-  }
-
   -- ## A row
 
   -- From the registers `one`, and with `seen` at the image's own addresses, these instructions run
@@ -174,7 +94,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     then :
         {one : Regs} {seen : Contents} {writes later : List Written}
         (Then : Regs → Contents → Type 0)
-        → Asks cfg.profile Code Own Data Then seen writes
+        → Asks cfg.profile one Code Own Data Then seen writes
             (x86Isa (cfg.cpu boot) one EntryPoint.instruction)
         → ((between : Regs) (seen_between : Contents)
             → Then between seen_between
@@ -188,7 +108,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
   pub then_exactly :
       {Goal : Regs → Contents → Type 0} {one between : Regs} {seen seen_between : Contents}
       {writes later : List Written}
-      → Asks cfg.profile Code Own Data
+      → Asks cfg.profile one Code Own Data
           (Exactly between seen_between)
           seen writes
           (x86Isa (cfg.cpu boot) one EntryPoint.instruction)
@@ -246,13 +166,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
   })
   row_runs {now} {labels} (Row.then {one} {seen} {writes} {later} Then asks keeps rest) stands
         steps =
+      let is_supervisor = stands.calm.setting.is_supervisor in
       elim (follows cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
-        aligned one Then (λ last final ended. leaves (keeps last final ended))
+        aligned one Then keeps
         (record {
           calm = stands.calm;
           still = stands.still;
-          regs = stands.same_regs;
-          stage = Stage.begins stands.ready asks;
+          kept =
+              subst (Keeps one) (sym stands.same_regs)
+                (keeps_itself (subst IsSupervisorState stands.same_regs is_supervisor));
+          stage = Stage.begins stands.ready stands.same_regs asks;
           others = stands.others;
         })
         steps) [
