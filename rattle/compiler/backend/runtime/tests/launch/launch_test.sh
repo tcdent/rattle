@@ -9,7 +9,7 @@ set -euo pipefail
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# check LAUNCH_IMAGE START SIZE OUTPUT REASON [words]
+# check LAUNCH_IMAGE KIND SIZE OUTPUT REASON [words]
 check() {
   local output reason
   "$1" "$work/image" "$2" "${6:-}"
@@ -23,11 +23,10 @@ check() {
   fi
 }
 
-check "$1" metal 13 "launch value!..." 0
-check "$1" metal 12 "" 3
-check "$1" metal 14 "" 3
+check "$1" plain 13 "launch value!..." 0
+check "$1" plain 12 "" 3
+check "$1" plain 14 "" 3
 # In two registers it has no size to be wrong.
-check "$1" metal 12 "launch value!..." 0 words
-check "$1" bare 13 "launch value!!dr" 0 words
-# The other start code sets none of this, which shows that the last three are real tests.
-check "$1" bare 13 "launch value!!dr" 0
+check "$1" plain 12 "launch value!..." 0 words
+# The last three can go wrong.
+check "$1" spoiled 13 "launch value!!dr" 0

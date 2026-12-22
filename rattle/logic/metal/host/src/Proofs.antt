@@ -3,8 +3,8 @@
 -- Metal has what crates ask of a host, for each of its two kinds of image.
 
 mod Proofs {𝓁} where
-from Prim.Native.Nat use ℕ
-from Prim.Native.String use String
+from Prim.Native.Nat use Ordering, ℕ
+from Prim.Native.String use String, compare
 from RattleDenotation.Platform use Exchange, Footprint, SystemCall
 from RattleDescriptions.Io.Started use nothing_given
 from RattleDescriptions.Linking.HostFacts {𝓁} use
@@ -13,7 +13,7 @@ from RattleDescriptions.Linking.HostFacts {𝓁} use
 from RattleDescriptions.Use {𝓁} use Host
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Limits use CompilationConfig
-from RattleLanguage.Target use Target
+from RattleLanguage.Target use Target, is_report
 from RattleMetal.Calls use
     halt, halt_operands, is_below, its_text, launching_calls, metal_calls, no_operands, port_in16,
     port_in32, port_in8, port_out16, port_out32, port_out8, read_operands, read_tsc, report,
@@ -27,7 +27,7 @@ from RattleSpecs.Proofs.SepAssertion {𝓁} use second
 from RattleSpecs.Proofs.SepScript {𝓁} use entailed
 from RattleSpecs.SystemCalls use
     Argument, HasCallAs, IsAnswer, footprint_of, is_defined, operands_of, parameter_of,
-    returns_count, returns_number, sending, sends_bytes, stops_program, takes_u32, takes_u8,
+    returns_below, returns_count, sending, sends_bytes, stops_program, takes_u32, takes_u8,
     with_u32, with_u8
 from RattleSpecs.ThisTarget use targeting
 from RattleStatements.Linking.Launching {𝓁} use KnownLoader, no_loader
@@ -35,7 +35,8 @@ from RattleStatements.Linking.Programs {𝓁} use HostFact, KnownHost, nothing_f
 from std.Bool use Bool, false, true
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
 
 -- ---- Each row has the footprint that its signature gives
 
@@ -55,9 +56,7 @@ writes_a_port _ _ fits _ = absurd (cc only fits)
 
 reads_wide : (size : ℕ) (target : Target) (arguments : List Argument)
     → map parameter_of arguments ≡ [ takes_u32 ]
-    → is_defined
-        (returns_number [ takes_u32 ] (on_an_aligned_port size) none)
-        (footprint_of arguments)
+    → is_defined (returns_below [ takes_u32 ] (on_an_aligned_port size) 0) (footprint_of arguments)
       ≡ true
     → wide_read_operands size (operands_of target arguments) ≡ some (footprint_of arguments)
 reads_wide _ _ [ with_u32 port ] _ defined = rw defined refl
@@ -66,7 +65,7 @@ reads_wide _ _ _ fits _ = absurd (cc only fits)
 writes_wide : (size limit : ℕ) (target : Target) (arguments : List Argument)
     → map parameter_of arguments ≡ [ takes_u32, takes_u32 ]
     → is_defined
-        (returns_number [ takes_u32, takes_u32 ] (fits_the_port size limit) none)
+        (returns_below [ takes_u32, takes_u32 ] (fits_the_port size limit) 0)
         (footprint_of arguments)
       ≡ true
     → wide_write_operands size limit (operands_of target arguments) ≡ some (footprint_of arguments)
@@ -101,7 +100,7 @@ answers_a_byte _ (negsuc _) never = let clash : false ≡ true = never in absurd
 
 answers_below : (limit : ℕ) (call : Exchange) (result : ℤ)
     → is_below limit result ≡ true
-    → IsAnswer (returns_number [ takes_u32 ] (λ _. true) (some limit)) call result
+    → IsAnswer (returns_below [ takes_u32 ] (λ _. true) limit) call result
 answers_below _ _ (pos _) it = (grind only it, tt)
 answers_below _ _ (negsuc _) never = let clash : false ≡ true = never in absurd (cc only clash)
 
@@ -388,3 +387,37 @@ known_launching limits = record {
       ++ return_facts launching_calls limits
       ++ [ return_fact launching_calls limits "stop_others" (record { it = λ _. refl }) ];
 }
+
+-- ---- Panics
+
+-- A report doesn't end the program, in either table. The panic after it does.
+reports_go_on : (table : (name : String) → Option SystemCall)
+    → table "report" ≡ some report
+    → (name : String) (row : SystemCall) → is_report name ≡ true
+    → table name ≡ some row
+    → row.exits ≡ false
+reports_go_on table has name row is found =
+    let same : "report" ≡ name =
+      path_by_compare "report" name (was_equal (compare "report" name) is) in
+    let one : some report ≡ some row = sym has ∙ ap table same ∙ found in
+    ap (λ (it : Option SystemCall). elim it as (λ _. Bool) [ some row ↦ row.exits | none ↦ false ])
+      (sym one)
+  where
+    was_equal : (it : Ordering)
+        → elim it as (λ _. Bool) [ Ordering.eq ↦ true | _ ↦ false ] ≡ true
+        → it ≡ Ordering.eq
+    was_equal Ordering.eq _ = refl
+    was_equal Ordering.lt never = absurd (cc only never)
+    was_equal Ordering.gt never = absurd (cc only never)
+
+pub metal_reports_go_on : (name : String) (row : SystemCall)
+    → is_report name ≡ true
+    → metal_calls name ≡ some row
+    → row.exits ≡ false
+metal_reports_go_on = reports_go_on metal_calls refl
+
+pub launching_reports_go_on : (name : String) (row : SystemCall)
+    → is_report name ≡ true
+    → launching_calls name ≡ some row
+    → row.exits ≡ false
+launching_reports_go_on = reports_go_on launching_calls refl

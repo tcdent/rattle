@@ -1,9 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# How many instructions of each image keep a value below `rsp`. Compiled code and the tables' runtime
-# do so on Linux, where a signal's handler spares 128 bytes there. An image with nothing under it
-# can't, once it takes interrupts.
+# No instruction of an image with nothing under it may keep a value below `rsp`, where an interrupt would
+# overwrite it. interrupted_test.sh has the interrupts.
 
 set -euo pipefail
 
@@ -16,7 +15,7 @@ check() {
   fi
 }
 
-check hello 2783
-check kernel 2785
-check panics 2780
-check overflows 2780
+check hello 0
+check kernel 0
+check panics 0
+check overflows 0

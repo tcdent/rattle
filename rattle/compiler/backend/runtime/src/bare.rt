@@ -12,10 +12,9 @@
 //! A loader can pass a [`Launch`] value. The start code copies it into the image, so the program needs
 //! none of the loader's memory once it runs.
 //!
-//! Interrupts stay off, since compiled code keeps values in the 128 bytes below `rsp`. A program that
-//! turns them on has to give every vector its own stack first, through the interrupt stack table.
-//! There is one thread, no heap and no way to stop but to halt, which a panic and a stack overflow
-//! do too, after they leave why in [a block of the image](ending_symbol). A program that needs pages, threads or a futex doesn't link.
+//! Interrupts stay off, since the image has no table of handlers. There is one thread, no heap and no
+//! way to stop but to halt, which a panic and a stack overflow do too, after they leave why in
+//! [a block of the image](ending_symbol). A program that needs pages, threads or a futex doesn't link.
 //!
 //! A crate reaches a routine as it would a C function, by an `extern "C"` block whose `link_name` is the
 //! routine's name, and [`library/bare`](../../../../library/bare) has one for most. So each use of a
@@ -25,7 +24,7 @@ ghost { from Rattle.assembler.specs.Labels use SettlesWithin };
 ghost { from Rattle.runtime.specs.Routines use AreFew };
 
 use crate::thread;
-use crate::{Fills, RuntimeConfig, at, inputs};
+use crate::{Calls, Fills, RuntimeConfig, at, inputs};
 use assembler::AluOp::{Add, And, Cmp, Sub};
 use assembler::Instruction::{Alu, Cmov, Lea, Load, Mov, MovAbs, Ret, ShiftImm, Store};
 use assembler::Register::{
@@ -100,10 +99,9 @@ const RESET_FLOATS_NAME: &str = "reset_floats";
 const ENABLE_VECTORS_NAME: &str = "enable_vectors";
 
 /// `fn(function: usize, ..) -> usize`, which calls an address with up to five words as Microsoft's
-/// convention for x86-64 says. A caller that passes fewer leaves the other
-/// registers as they are, and the callee ignores them. The callee runs on this stack, below the limit
-/// that compiled code keeps to. The callee may turn interrupts on, so this turns them off again before
-/// it returns: compiled code keeps values below `rsp`, where an interrupt would overwrite them.
+/// convention for x86-64 says. A caller that passes fewer leaves the other registers as they are, and
+/// the callee ignores them. The callee runs on this stack, below the limit that compiled code keeps to.
+/// It may turn interrupts on, so this turns them off again before it returns.
 const CALL_WIN64: [u8; 37] = [
     0x55, // push rbp
     0x48, 0x89, 0xe5, // mov rbp, rsp
@@ -143,6 +141,42 @@ const JUMP: [u8; 25] = [
 /// `cli`, which the start code calls too.
 const INTERRUPTS_OFF: &str = "interrupts_off";
 
+/// `fn() -> usize`, which sends an INIT to every other processor and gives 1. Without an x2APIC, or on
+/// another processor than the one that the machine started with, it gives 0 and has changed nothing. It
+/// tests for the first before it reads or writes a register that only an x2APIC has. The rest of
+/// `IA32_APIC_BASE` stays as it was. The controller has to be on before its mode can be set.
+///
+/// A write of the command register may overtake this processor's stores, so the fences come first, as
+/// both vendors' manuals ask.
+const STOP_OTHERS: [u8; 77] = [
+    0x49, 0x89, 0xd8, // mov r8, rbx
+    0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+    0x0f, 0xa2, // cpuid
+    0x4c, 0x89, 0xc3, // mov rbx, r8
+    0x0f, 0xba, 0xe1, 0x15, // bt ecx, 21: it has an x2APIC
+    0x73, 0x37, // jnc to the end
+    0xb9, 0x1b, 0x00, 0x00, 0x00, // mov ecx, IA32_APIC_BASE
+    0x0f, 0x32, // rdmsr
+    0x0f, 0xba, 0xe0, 0x08, // bt eax, 8: the machine started with this one
+    0x73, 0x2a, // jnc to the end
+    0x0f, 0xba, 0xe8, 0x0b, // bts eax, 11: the controller is on
+    0x72, 0x02, // jc past the next
+    0x0f, 0x30, // wrmsr
+    0x0f, 0xba, 0xe8, 0x0a, // bts eax, 10: x2APIC mode
+    0x72, 0x02, // jc past the next
+    0x0f, 0x30, // wrmsr
+    0x0f, 0xae, 0xf0, // mfence
+    0x0f, 0xae, 0xe8, // lfence
+    0xb9, 0x30, 0x08, 0x00, 0x00, // mov ecx, the command register
+    0xb8, 0x00, 0x45, 0x0c, 0x00, // mov eax, an INIT to all but this one
+    0x31, 0xd2, // xor edx, edx
+    0x0f, 0x30, // wrmsr
+    0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+    0xc3, // ret
+    0x31, 0xc0, // xor eax, eax
+    0xc3, // ret
+];
+
 /// What an import's `link_name` can be, with the routine's code. Only `call_win64` uses the stack.
 /// [`ENTRY_REGISTER`] is a routine too.
 const ROUTINES: &[(&str, &[u8])] = &[
@@ -153,7 +187,10 @@ const ROUTINES: &[(&str, &[u8])] = &[
     ("call_win64", &CALL_WIN64),
     ("jump", &JUMP),
     // fn(address: usize, into: *mut u8, count: usize), as `mov rcx, rdx`, `xchg rdi, rsi`, `rep movsb`.
-    ("copy_from", &[0x48, 0x89, 0xd1, 0x48, 0x87, 0xf7, 0xf3, 0xa4, 0xc3]),
+    (
+        "copy_from",
+        &[0x48, 0x89, 0xd1, 0x48, 0x87, 0xf7, 0xf3, 0xa4, 0xc3],
+    ),
     // fn(first: usize, second: usize) -> (usize, usize), in `rax` and `rdx`. An import gives the words
     // a type, such as a reference for an address, or a struct of a slice for an address and a length.
     ("identity", &[0x48, 0x89, 0xf8, 0x48, 0x89, 0xf2, 0xc3]),
@@ -169,6 +206,50 @@ const ROUTINES: &[(&str, &[u8])] = &[
     ("port_out16", &[0x89, 0xfa, 0x89, 0xf0, 0x66, 0xef, 0xc3]),
     // fn(port: u16, value: u32)
     ("port_out32", &[0x89, 0xfa, 0x89, 0xf0, 0xef, 0xc3]),
+    // fn() -> u64, as `rdtsc`, `shl rdx, 32`, `or rax, rdx`. The processor may read its clock before
+    // earlier instructions are done.
+    (
+        "read_tsc",
+        &[0x0f, 0x31, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3],
+    ),
+    ("stop_others", &STOP_OTHERS),
+];
+
+/// The routines behind the rows of Metal's table of calls, `logic/metal/calls/src/Calls.antt`, but for
+/// `report`, which every image has. Compiled code calls one as it calls a system call's on Linux, with a
+/// word for each operand. What it answers is all of `rax`, and has to be what the row allows.
+const CALLS: &[(&str, &[u8])] = &[
+    // `mov edx, edi`, `in al, dx`, `movzx eax, al`.
+    ("port_in8", &[0x89, 0xfa, 0xec, 0x0f, 0xb6, 0xc0, 0xc3]),
+    // The same with `in ax, dx` and `movzx eax, ax`.
+    (
+        "port_in16",
+        &[0x89, 0xfa, 0x66, 0xed, 0x0f, 0xb7, 0xc0, 0xc3],
+    ),
+    // `in eax, dx` clears the upper half of `rax` itself.
+    ("port_in32", &[0x89, 0xfa, 0xed, 0xc3]),
+    // `mov edx, edi`, `mov eax, esi`, `out dx, al`, `xor eax, eax`.
+    (
+        "port_out8",
+        &[0x89, 0xfa, 0x89, 0xf0, 0xee, 0x31, 0xc0, 0xc3],
+    ),
+    // With `out dx, ax`.
+    (
+        "port_out16",
+        &[0x89, 0xfa, 0x89, 0xf0, 0x66, 0xef, 0x31, 0xc0, 0xc3],
+    ),
+    // With `out dx, eax`.
+    (
+        "port_out32",
+        &[0x89, 0xfa, 0x89, 0xf0, 0xef, 0x31, 0xc0, 0xc3],
+    ),
+    (
+        "read_tsc",
+        &[0x0f, 0x31, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3],
+    ),
+    ("stop_others", &STOP_OTHERS),
+    // This ends the program, so it answers nothing.
+    ("halt", &HALT),
 ];
 
 const ENTRY_REGISTER: &str = "entry_register";
@@ -216,9 +297,8 @@ const REFUSE_LAUNCH: &str = "refuse_launch";
 /// An object that calls `main` and halts when it returns. `zeros_start` and `memory_end` are where
 /// the image's first page keeps those two offsets. A program with imports needs [`routines`] too.
 ///
-/// With `is_metal`, the start code is the one for Metal. It takes nothing from the loader that it can
-/// set itself. If the image has its own stack, it never writes the loader's, so that all of that can
-/// be memory that the program claims.
+/// The start code takes nothing from the loader that it can set itself. If the image has its own stack,
+/// it never writes the loader's, so that all of that can be memory that the program claims.
 pub fn object(
     main: Declaration,
     fills: &Fills,
@@ -228,7 +308,6 @@ pub fn object(
     memory_end: i32,
     config: BareConfig,
     launch: Option<Launch>,
-    is_metal: bool,
 ) -> Object
     requires fits { reserve < 2 ^ 31 }
     requires few { AreFew fills.now.ids fills.now.holes }
@@ -244,7 +323,6 @@ pub fn object(
         memory_end,
         config.own_stack,
         launch,
-        is_metal,
     );
 
     let mut definitions = vec![
@@ -252,6 +330,7 @@ pub fn object(
         crate::routine(Runtime::Overflow, "_overflow", stop_for(RAN_OUT)),
         crate::routine(Runtime::Panic, "_panic", stop_for(PANICKED)),
         own(ENABLE_VECTORS_NAME, plain(&ENABLE_VECTORS)),
+        own(RESET_FLOATS_NAME, plain(&RESET_FLOATS)),
         own(INTERRUPTS_OFF, plain(&[0xfa, 0xc3])),
         // `core` gives a panic's message to this before it aborts.
         own("report", report()),
@@ -271,9 +350,6 @@ pub fn object(
         if let Launch::Copied { .. } = launch {
             definitions.push(own(REFUSE_LAUNCH, stop_for(WRONG_LAUNCH)));
         }
-    }
-    if is_metal {
-        definitions.push(own(RESET_FLOATS_NAME, plain(&RESET_FLOATS)));
     }
     let mut imports = crate::imports(main, fills);
     imports.push(Declaration::new(
@@ -330,14 +406,18 @@ fn own_stack_symbol() -> Symbol {
     Symbol::Static(foreign_id("_own_stack"))
 }
 
-/// What a program's imports can name, as C functions. They need the settings, which any runtime has.
-pub fn routines() -> Object {
-    let mut definitions = vec![
-        foreign(ENTRY_REGISTER, entry_register()),
-        enter(),
-    ];
+/// Those of the routines that a program imports, as C functions. `imported` has the ids of the imports,
+/// as [`foreign_id`] makes them. An import of anything else is left to the linker, which refuses it. They
+/// need the settings, which any runtime has.
+pub fn routines(imported: &[ItemId]) -> Object {
+    let mut definitions = vec![enter()];
+    if imported.contains(&foreign_id(ENTRY_REGISTER)) {
+        definitions.push(foreign(ENTRY_REGISTER, entry_register()));
+    }
     for routine in ROUTINES {
-        definitions.push(foreign(routine.0, plain(routine.1)));
+        if imported.contains(&foreign_id(routine.0)) {
+            definitions.push(foreign(routine.0, plain(routine.1)));
+        }
     }
     let settings = Declaration::new(
         Symbol::Runtime(Runtime::Settings),
@@ -345,6 +425,27 @@ pub fn routines() -> Object {
         Vec::new(),
     );
     Object::new(definitions, vec![settings])
+}
+
+/// Those of the routines for the table's calls that a program makes. A call of anything else is left to
+/// the linker, which refuses it.
+pub fn calls(made: &Calls) -> Object {
+    let mut definitions = Vec::new();
+    for call in CALLS {
+        if made.has(ItemId::root(call.0)) {
+            definitions.push(own(call.0, plain(call.1)));
+        }
+    }
+    Object::new(definitions, Vec::new())
+}
+
+/// The names that Metal's table of calls has a routine for.
+pub fn call_names() -> Vec<String> {
+    let mut names = vec![String::from("report")];
+    for call in CALLS {
+        names.push(String::from(call.0));
+    }
+    names
 }
 
 /// The names that an import's `link_name` can have in a program for this machine.
@@ -362,7 +463,11 @@ fn own_symbol(name: &str) -> Symbol {
 
 /// A routine that the start code or `core` calls.
 fn own(name: &str, code: Code) -> Definition {
-    let declaration = Declaration::new(own_symbol(name), Name::new(&format!("_{name}")), Vec::new());
+    let declaration = Declaration::new(
+        own_symbol(name),
+        Name::new(&format!("_{name}")),
+        Vec::new(),
+    );
     Definition::new(declaration, Contents::Code(code))
 }
 
@@ -394,28 +499,23 @@ fn start(
     memory_end: i32,
     own_stack: bool,
     launch: Option<Launch>,
-    is_metal: bool,
 ) -> Code
     requires few { AreFew fills.now.ids fills.now.holes }
 {
     let mut asm = Assembler::new();
-    if is_metal {
-        count_up(&mut asm);
-    }
-    let switches_first = own_stack && is_metal;
-    if switches_first {
+    count_up(&mut asm);
+    asm.emit(Mov(LOADER_STACK, Reg(Rsp)));
+    asm.emit(MovAbs(R12, stack));
+    if own_stack {
         // Interrupts are still off, as the loader left them. The call below writes this stack, and has
         // returned before the zeros are cleared, which the stack is among.
-        asm.emit(Mov(LOADER_STACK, Reg(Rsp)));
-        asm.emit(MovAbs(R12, stack));
         take_own_stack(&mut asm);
     }
 
-    // Compiled code keeps values below `rsp`, where an interrupt on this stack would overwrite them.
     // The loader's registers are safe from this call, which only pushes its return address.
     asm.refer(Call, own_symbol(INTERRUPTS_OFF));
     clear_zeros(&mut asm, zeros_start, memory_end);
-    record_entry(&mut asm, if switches_first { LOADER_STACK } else { Rsp });
+    record_entry(&mut asm);
     match launch {
         Some(Launch::Copied { size, .. }) => copy_launch(&mut asm, size),
         Some(Launch::Words) => keep_words(&mut asm),
@@ -425,14 +525,7 @@ fn start(
     // A loader that called has left the stack pointer 8 short of a multiple of 16.
     asm.emit(Alu(And, Rsp, Imm(-16)));
     asm.refer(Call, own_symbol(ENABLE_VECTORS_NAME));
-    if is_metal {
-        asm.refer(Call, own_symbol(RESET_FLOATS_NAME));
-    }
-    asm.emit(MovAbs(R12, stack));
-    if own_stack && !switches_first {
-        // The loader's stack is left where it was, and `entry_register` still gives its pointer.
-        take_own_stack(&mut asm);
-    }
+    asm.refer(Call, own_symbol(RESET_FLOATS_NAME));
     asm.emit(Mov(R13, Reg(Rsp)));
     asm.emit(Alu(Sub, R13, Reg(R12)));
     thread::record_settings(&mut asm, tables);
@@ -458,7 +551,7 @@ fn count_up(asm: &mut Assembler)
     asm.append(&Code::new(vec![0xfc], Vec::new()));
 }
 
-/// Where the start code keeps the loader's stack pointer, if it leaves that stack at once.
+/// Where the start code keeps the loader's stack pointer, since it may leave that stack at once.
 const LOADER_STACK: Register = Rbx;
 
 /// Points `rsp` at the end of the image's own stack, whose size `r12` has. It changes `rax`.
@@ -531,8 +624,7 @@ fn clear_zeros(asm: &mut Assembler, zeros_start: i32, memory_end: i32)
     asm.bind(done);
 }
 
-/// `stack` has the loader's stack pointer.
-fn record_entry(asm: &mut Assembler, stack: Register)
+fn record_entry(asm: &mut Assembler)
     ensures settles { SettlesWithin asm.old asm.new 256 }
 {
     thread::load_settings(asm, Rax);
@@ -542,7 +634,7 @@ fn record_entry(asm: &mut Assembler, stack: Register)
     asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 24), Rcx));
     asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 32), R8));
     asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 40), R9));
-    asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 48), stack));
+    asm.emit(Store(Width::Bits64, at(Rax, ENTRY_REGISTERS + 48), LOADER_STACK));
 }
 
 /// `fn(index: usize) -> usize`, for an index below 7. Nothing checks that.

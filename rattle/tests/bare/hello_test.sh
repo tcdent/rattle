@@ -9,6 +9,7 @@ rsp 0000000000400000
 zeroed
 relocated
 frame 000000000000005a
+clock moves
 again
 hello from nothing
 rdi 0000000000000077
@@ -16,6 +17,7 @@ rsp 0000000000400000
 zeroed
 relocated
 frame 000000000000005a
+clock moves
 rsi 0000000000000088
 halting'
 
