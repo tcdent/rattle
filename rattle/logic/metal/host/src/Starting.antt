@@ -1,0 +1,182 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program's threads share its launch value, at the type that `main` names, and `main` reads from it
+-- the value that its run started with.
+
+mod Starting {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use never
+from RattleAssertions.Quantifiers use exists
+from RattleDenotation.Program use Program
+from RattleDescriptions.Crate {𝓁} use AnyStatic, StartsWith
+from RattleDescriptions.Io.Launched use started_in
+from RattleDescriptions.Use {𝓁} use Law, a_static
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Syntax use Constant, Ty
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use Pointer, ptr
+from RattleMachine.Statics use Placement
+from RattleMetalHost.Loading {𝓁} use launch_fits, load_with_launch
+from RattleMetalInputs.Launch use launch_static, launch_value_id, typed_loader
+from RattleOwnership.Formula {𝓁} use Definition, Formula, fshared, ◌⋆◌
+from RattleOwnership.Formula.Binders use fobservation, fsome
+from RattleOwnership.Formula.Forms {𝓁} use ffalse, flent_place
+from RattleOwnership.Meaning {𝓁} use mean, shared
+from RattleOwnership.Model use Model, nil
+from RattleOwnership.Name {𝓁} use Name, item, nothing
+from RattleOwnership.Observations.Observing use observed
+from RattleOwnership.Proofs.Lifetime use ⊑_static
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use Defines
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Values use HasType
+from RattleSep.Derived {𝓁} use anything
+from RattleSep.Script {𝓁} use both_twice, ◌▸◌
+from RattleSep.State.Initial {𝓁} use statics_bytes
+from RattleSpecs.Ambient {𝓁} use fstatic, fstatics
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use itself, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleStatements.Linking.Launching {𝓁} use KnownLoader
+from RattleStatements.Linking.Statics {𝓁} use starts_as_denoted
+from RattleTriples.Memory {𝓁} use static_at
+from RattleTypes.Builtin.Frozen {𝓁} use alive_forever, forever
+from RattleTypes.Builtin.Shared {𝓁} use borrow_peek, some_twice
+from RattleTypes.Observing use observed_twice
+from RattleTypes.Rules.Ownership {𝓁} use look, pack_shared_unit, shared_twice, unpack
+from RattleTypes.Tracking {𝓁} use ended_with
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use refl, ◌≡◌
+
+-- Its model is some value of the launch type: the one that this run started with. A static's model is
+-- the same in every run, so this can't be the static's own model.
+abbrev pub flaunch : Name → Pointer → Formula
+flaunch T p = fsome Model λ m. fobservation (λ π. started_in π ≡ m) ⋆ fshared T [] m p
+
+abbrev pub launch_type : (T : Name) → Name → Definition
+launch_type T _ = record { owned = λ _ _. ffalse; lent = λ _ _. flaunch T; pinned = none }
+
+abbrev pub LaunchValue : Name
+LaunchValue = item (scalar Ty.unit) launch_value_id nothing
+
+-- The launch value, described as a program's own static would be if it had this value.
+abbrev pub given_static : (T : Name) (launch : Ty) (model : Constant → Model) → Constant → AnyStatic
+given_static T launch model value = record {
+  mir = launch_static launch value;
+  type = λ _. T;
+  model = model value;
+  value = none;
+  constant = none;
+}
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  is_shared_at : (p : (p : Pointer) × HasType (scalar Ty.non_null) (ptr p))
+      → static_at launch_value_id p.0 ∗ shared LaunchValue [] nil p.0
+        ⊢ mean (fstatic launch_value_id LaunchValue nil)
+  is_shared_at p = choosing _ p itself
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (T : Name) (launch : Ty) (Keeps : Constant → Type 0)
+    (model : Constant → Model) where
+  -- What the compiler proves of the launch type: any such value can be shared for ever, with the type's
+  -- invariant.
+  abbrev pub EachStarts : Type (𝓁 + 1)
+  EachStarts =
+      (value : Constant) → Keeps value → StartsWith (given_static T launch model value) none
+
+  pub launch_starts : (P : Program) (placement : Placement P.declarations.target)
+      → P.declarations ≡ S.declarations
+      → Defines launch_value_id (launch_type T)
+      → EachStarts
+      → (value : Constant) → Keeps value
+      → ended_with 1 (model value) ∗ statics_bytes P placement [ launch_static launch value ]
+        ⇛ mean (fstatics [ (launch_value_id, LaunchValue, nil) ])
+  launch_starts P placement same_types is_defined each value kept = by do
+    begin [ "seen", "statics" ]
+    have [ "statics" ] [ "bytes", "rest" ] itself
+    update [ "bytes" ] [ "static" ] (
+        starts_as_denoted P placement same_types (given_static T launch model value)
+          (each value kept))
+    p ← obtain "static" itself
+    have [ "static" ] [ "at", "shared" ] itself
+    update [ "seen", "shared" ] [ "shared" ] (
+        entailed (choosing _ (model value) itself)
+        ▸ pack_shared_unit emp is_defined nothing [] nil p.0)
+    have [ "at", "shared" ] [ "static" ] (is_shared_at p)
+    finish [ "static", "rest" ] itself
+
+-- What `main` reads: the value that this run started with, shared for ever at the launch type.
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (T : Name)
+    (is_defined : Defines launch_value_id (launch_type T)) where
+  pub launch_value_read : (p : Pointer)
+      → shared LaunchValue [] nil p
+        ⇛ exists λ (m : Model). observed (λ π. started_in π ≡ m) ∗ shared T [] m p
+  launch_value_read p = by do
+    begin [ "shared" ]
+    have [] [ "alive" ] alive_forever
+    update [ "shared", "alive" ] [ "lent", "alive" ] (
+        look (scalar Ty.unit) forever nil p (mean (flaunch T p)) is_defined nothing ⊑_static
+          λ b β _. record {
+            begins = λ r G σ lasts _. by do
+              begin [ "both" ]
+              let U = item (scalar Ty.unit) launch_value_id b
+              update [ "both" ] [ "never", "_" ] (
+                  borrow_peek G never σ (flent_place U r nil p) lasts (
+                    for_each
+                      λ v. second _ ⨾ unpack (scalar Ty.unit) nil v is_defined b λ _ _. anything))
+              clash ← obtain "never" itself
+              absurd clash;
+            begins_pinned = tt;
+            twice = some_twice λ m. both_twice (observed_twice _) (shared_twice T [] m p);
+            shortens = second _;
+          })
+    m ← obtain "lent" itself
+    have [ "lent" ] [ "seen", "value" ] itself
+    finish [ "seen", "value" ] (choosing _ m itself)
+
+-- ---- What the link knows of the loader
+
+-- A start with usable memory isn't proved yet.
+abbrev pub no_memory : Constant → List Range
+no_memory _ = []
+
+-- `main`'s crate exports this. It defines the static's type, as it does its own types, and proves that
+-- any value that keeps the launch type's invariant can start there.
+abbrev pub launch_law :
+    (T : Name) (launch : Ty) (Keeps : Constant → Type 0) (model : Constant → Model) → Law
+launch_law T launch Keeps model = record {
+  Holds = λ ⦃R⦄ ⦃S⦄ _. Defines launch_value_id (launch_type T) × EachStarts T launch Keeps model;
+}
+
+-- `declarations` are the program's, and `example` is a value that the loader may give, which shows that
+-- the program can start at all.
+abbrev pub known_launch :
+    (declarations : Declarations) (T : Name) (launch : Ty) (Keeps : Constant → Type 0)
+    (model : Constant → Model) (example : (value : Constant) × Keeps value)
+    → (typed_loader declarations launch Keeps no_memory).may_give example ≡ true
+    → KnownLoader
+known_launch declarations T launch Keeps model example gives = record {
+  launcher = record {
+    Input = (value : Constant) × Keeps value;
+    loader = typed_loader declarations launch Keeps no_memory;
+    model = λ input. model input.0;
+  };
+  sharing = record { definitions = []; entries = [ (launch_value_id, LaunchValue, nil) ] };
+  uses = [ a_static launch_value_id (λ _. LaunchValue) nil ];
+  asks = [ (launch_value_id, launch_law T launch Keeps model) ];
+  gives_no_body = λ ⦃R⦄ ⦃S⦄ _ _ _. (tt, tt);
+  fits = launch_fits launch example.0;
+  laid_out_by = λ _. declarations;
+  no_usable = λ _. refl;
+  loads = load_with_launch launch Keeps no_memory (λ _. refl) example declarations gives;
+  starts = λ _ _ _ asked P placement input _ same_types _.
+      launch_starts T launch Keeps model P placement same_types (asked.0).0 (asked.0).1 input.0
+        input.1;
+  uses_hold = λ _ _ _ _ found. (record { found = found.0 }, tt);
+  uses_are_listed = λ _. (tt, tt);
+}

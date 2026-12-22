@@ -1,0 +1,188 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first two instructions of `StoringImage`, `mov [rsp - 8], rax` and `cld`, over every run. The
+-- store may still wait when the second one runs, or reach memory at any time in it.
+
+from Prim.Native.Nat use suc, zero, ◌+◌
+from Rattle.metal.specs.Executable use metal, sends_none
+from Rattle.metal.specs.Lemmas.ClearDirection use cld_cycle, upward
+from Rattle.metal.specs.Lemmas.Fetching use IsCode as Runs, TreeLeadsTo
+from Rattle.metal.specs.Lemmas.FirstStore use asks, moves_on, next_rip, stores_it
+from Rattle.metal.specs.Lemmas.Rows use
+    Between, Inside, Past, Row, keeps_fetched, keeps_upward, row_runs
+from Rattle.metal.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, calm, code_is_own, data_is_own, low_code, not_data,
+    others, still
+from Rattle.metal.specs.Lemmas.Stepping use Asks, asks_of_tree
+from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
+from Rattle.metal.specs.Loaded use IsSupervisorState
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.StoringImage use
+    below_rsp, bytes_of_it, code_fits, decodes, image, is_data, is_loaded, launch, start,
+    starts_with
+from RattleX86Execution.User use IsFlat
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Instructions.Operands use offset_of
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Lts
+from X86.Base.Size use Size
+use X86.Base.Table
+from X86.Init use List, [], eqFin, false, ◌#◌, ◌∷◌
+from X86.Isa use x86Isa
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Prog
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Regs
+from std.Logic use ◌⊎◌
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub at_start : Regs
+at_start = (Table.get start.processors boot).regs
+
+abbrev IsRun : PAddr → Type 0
+IsRun = Code cfg boot image launch start is_loaded code_fits
+
+abbrev IsKnown : PAddr → Type 0
+IsKnown = Own cfg boot image launch start is_loaded code_fits
+
+abbrev IsWritten : PAddr → Type 0
+IsWritten = Data cfg boot image launch start is_loaded code_fits
+
+-- ## After the store
+
+abbrev next : Bits 64
+next =
+    next_rip cfg boot image launch start is_loaded code_fits bytes_of_it Size.b64 below_rsp Gpr.rax
+      decodes omega omega starts_with IsFlat.ss is_data
+
+abbrev pub stored : Contents
+stored =
+    stores_it cfg boot image launch start is_loaded code_fits bytes_of_it Size.b64 below_rsp Gpr.rax
+      decodes omega omega starts_with IsFlat.ss is_data
+
+abbrev after_store : Regs
+after_store = after_fetch at_start next
+
+is_at_cld : toNat after_store.rip ≡ 0x4005
+unfolding X86.Proofs.Unfold.all
+is_at_cld =
+    moves_on cfg boot image launch start is_loaded code_fits bytes_of_it Size.b64 below_rsp Gpr.rax
+      decodes omega omega starts_with IsFlat.ss is_data
+
+-- The store left the code of the next instruction alone.
+still_cld : Table.get stored 0x4005 ≡ 0xFC # 8
+unfolding X86.Proofs.Unfold.all stores_it offset_of
+still_cld = refl
+
+is_code : Runs IsRun stored (toNat after_store.rip) [ 0xFC # 8 ]
+is_code zero byte listed =
+    subst (λ place. IsRun (place + 0) × (Table.get stored (place + 0) ≡ byte)) (sym is_at_cld)
+      ((omega, omega), still_cld ∙ some-injective _ _ listed)
+is_code (suc _) byte listed = absurd (cc listed)
+
+is_supervisor : IsSupervisorState after_store
+is_supervisor = IsSupervisorState-after_fetch is_loaded.is_supervisor next
+
+cycle :
+    (last : Bits 64) × (toNat last ≡ toNat after_store.rip + 1)
+    × TreeLeadsTo IsRun IsKnown stored
+        (Prog.ret (upward (after_fetch after_store last)))
+        (x86Isa (cfg.cpu boot) after_store EntryPoint.instruction)
+cycle =
+    cld_cycle (low_code cfg boot image launch start is_loaded code_fits)
+      (code_is_own cfg boot image launch start is_loaded code_fits) (cfg.cpu boot) is_supervisor
+      is_code
+
+pub at_end : Regs
+at_end = upward (after_fetch after_store cycle.0)
+
+pub goes_upward : at_end.flags.df ≡ false
+unfolding at_end
+goes_upward = refl
+
+pub is_past_both : toNat at_end.rip ≡ 0x4006
+unfolding at_end
+is_past_both = cycle.1 ∙ ap (λ at. at + 1) is_at_cld
+
+-- ## Both, over every run
+
+row :
+    Row cfg boot start.mem.contents IsRun IsKnown IsWritten
+      (IsEntry cfg boot image launch start is_loaded code_fits)
+      (code_is_own cfg boot image launch start is_loaded code_fits)
+      (data_is_own cfg boot image launch start is_loaded code_fits)
+      (not_data cfg boot image launch start is_loaded code_fits)
+      (apart cfg boot image launch start is_loaded code_fits)
+      (aligned cfg boot image launch start is_loaded code_fits)
+      at_end stored at_start start.mem.contents []
+unfolding at_end
+row =
+    Row.then
+      (asks cfg boot image launch start is_loaded code_fits bytes_of_it Size.b64 below_rsp Gpr.rax
+        decodes omega omega starts_with IsFlat.ss is_data)
+      (keeps_fetched cfg boot start.mem.contents IsRun IsKnown IsWritten
+        (IsEntry cfg boot image launch start is_loaded code_fits)
+        (code_is_own cfg boot image launch start is_loaded code_fits)
+        (data_is_own cfg boot image launch start is_loaded code_fits)
+        (not_data cfg boot image launch start is_loaded code_fits)
+        (apart cfg boot image launch start is_loaded code_fits)
+        (aligned cfg boot image launch start is_loaded code_fits) next is_loaded.is_supervisor)
+      (Row.then (asks_of_tree (Asks.returns refl) cycle.2)
+        (keeps_upward cfg boot start.mem.contents IsRun IsKnown IsWritten
+          (IsEntry cfg boot image launch start is_loaded code_fits)
+          (code_is_own cfg boot image launch start is_loaded code_fits)
+          (data_is_own cfg boot image launch start is_loaded code_fits)
+          (not_data cfg boot image launch start is_loaded code_fits)
+          (apart cfg boot image launch start is_loaded code_fits)
+          (aligned cfg boot image launch start is_loaded code_fits) cycle.0 is_supervisor)
+        (Row.ends refl refl))
+
+begins :
+    Between cfg boot start.mem.contents IsRun IsKnown IsWritten
+      (IsEntry cfg boot image launch start is_loaded code_fits)
+      (code_is_own cfg boot image launch start is_loaded code_fits)
+      (data_is_own cfg boot image launch start is_loaded code_fits)
+      (not_data cfg boot image launch start is_loaded code_fits)
+      (apart cfg boot image launch start is_loaded code_fits)
+      (aligned cfg boot image launch start is_loaded code_fits)
+      at_start start.mem.contents start
+begins = record {
+  calm = calm cfg boot image launch start is_loaded code_fits;
+  still = still cfg boot image launch start is_loaded code_fits;
+  same_regs = refl;
+  ready = is_loaded.is_ready;
+  others = others cfg boot image launch start is_loaded code_fits;
+}
+
+-- Nothing shows while the two run, and the model isn't stuck. After them the direction flag is
+-- clear, and the processor sees the word on the stack.
+pub every_run_does_both : {now : X86Machine 1} {labels : List (Label 1)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → Inside cfg boot start.mem.contents IsRun IsKnown IsWritten
+        (IsEntry cfg boot image launch start is_loaded code_fits)
+        (code_is_own cfg boot image launch start is_loaded code_fits)
+        (data_is_own cfg boot image launch start is_loaded code_fits)
+        (not_data cfg boot image launch start is_loaded code_fits)
+        (apart cfg boot image launch start is_loaded code_fits)
+        (aligned cfg boot image launch start is_loaded code_fits)
+        [] labels now
+      ⊎ Past cfg boot start.mem.contents IsRun IsKnown IsWritten
+          (IsEntry cfg boot image launch start is_loaded code_fits)
+          (code_is_own cfg boot image launch start is_loaded code_fits)
+          (data_is_own cfg boot image launch start is_loaded code_fits)
+          (not_data cfg boot image launch start is_loaded code_fits)
+          (apart cfg boot image launch start is_loaded code_fits)
+          (aligned cfg boot image launch start is_loaded code_fits)
+          at_end stored [] start labels now
+every_run_does_both steps =
+    row_runs cfg boot start.mem.contents IsRun IsKnown IsWritten
+      (IsEntry cfg boot image launch start is_loaded code_fits)
+      (code_is_own cfg boot image launch start is_loaded code_fits)
+      (data_is_own cfg boot image launch start is_loaded code_fits)
+      (not_data cfg boot image launch start is_loaded code_fits)
+      (apart cfg boot image launch start is_loaded code_fits)
+      (aligned cfg boot image launch start is_loaded code_fits) row begins steps

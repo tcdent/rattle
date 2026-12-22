@@ -16,7 +16,7 @@ from Rattle.metal.specs.Lemmas.Marks use marked_not_yet
 from Rattle.metal.specs.Lemmas.Parked use IsStopped, Walker
 from Rattle.metal.specs.Lemmas.Quiet use IsUndisturbed
 from Rattle.metal.specs.Lemmas.Running use
-    IsStill, IsUnderWay, Others, Stage, UnderWay, follows, shown
+    AlwaysShows, IsStill, IsUnderWay, Others, Stage, UnderWay, follows, shown
 from Rattle.metal.specs.Lemmas.Stepping use Asks, IsCalm, Setting, Written
 from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
 use Rattle.metal.specs.Loaded
@@ -145,6 +145,30 @@ never_stuck {processor} way reason stuck = elim way.stage [
   | Stage.runs rest running asks ↦ absurd (cc (runs_on processor running asks, stuck))
 ]
 
+-- While an instruction is under way, no processor is where the model has nothing to say.
+pub under_way_not_stuck :
+    {n : ℕ} {cfg : Config n} {boot : Fin n} {contents seen final : Contents}
+    {Code Own Data Entry : PAddr → Type 0} {code_is_own : (place : PAddr) → Code place → Own place}
+    {data_is_own : (place : PAddr) → Data place → Own place}
+    {not_data : (place : PAddr) → Code place → Data place → ⊥}
+    {apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place)}
+    {aligned : (start : PAddr) → Entry start → start % 8 ≡ 0} {one last : Regs}
+    {left : List Written} (now : X86Machine n)
+    → UnderWay cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+        one last final seen left now
+    → Machine-NotStuck now
+under_way_not_stuck {boot} now way i reason =
+    by_cases (i == boot)
+      (λ here.
+        subst (λ at. Processor-outcome (Table.get now.processors at) ≢ Outcome.stuck reason)
+          (sym (eq_of_beq i boot here)) (never_stuck way reason))
+      λ elsewhere.
+        parked_not_stuck _
+          (way.others i λ same. absurd (cc (elsewhere, beq_of_eq i boot same))).stopped reason
+
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
     (code_fits : image.code_end ≤ image.memory_size) where
@@ -218,7 +242,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           ((loaded.others_stay_stopped other differs).is_in_long_mode is_on) (Config.isRam cfg)
           start.mem.contents address walk table gives reached
 
-  others :
+  pub others :
       Others cfg boot start.mem.contents Code Own Data IsEntry code_is_own data_is_own not_data
         apart aligned start.processors
   others other differs =
@@ -389,7 +413,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     -- The run is still inside the instruction, and has made some of its writes to ports.
     pub record Inside (labels : List (Label n)) (now : X86Machine n) : Type 0 where
       pub left : List Written
-      pub showed : trace_of labels ++ shown left ≡ shown writes
+      pub showed : (adjust : Bits 64) → trace_of adjust labels ++ shown left ≡ shown writes
       pub not_stuck : Machine-NotStuck now
 
     -- It has gone past. By then it had made them all, and the processor saw `final` at the image's
@@ -400,7 +424,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       pub splits : labels ≡ before ++ after
       pub between : X86Machine n
       pub gets_there : Lts.Steps (metal cfg sends_none) start before between
-      pub showed : trace_of before ≡ shown writes
+      pub showed : AlwaysShows before (shown writes)
       pub ready : (Table.get between.processors boot).status ≡ Status.ready
       pub regs : (Table.get between.processors boot).regs ≡ after_fetch first.regs next
       pub sees : (place : PAddr)
@@ -431,18 +455,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             | inl stays ↦ inl (record {
               left = stays.left;
               showed = stays.showed;
-              not_stuck = λ i reason.
-                  by_cases (i == boot)
-                    (λ here.
-                      subst
-                        (λ at.
-                          Processor-outcome (Table.get now.processors at) ≢ Outcome.stuck reason)
-                        (sym (eq_of_beq i boot here)) (never_stuck stays.under_way reason))
-                    λ elsewhere.
-                      parked_not_stuck _
-                        (stays.under_way.others i
-                          λ same. absurd (cc (elsewhere, beq_of_eq i boot same))).stopped
-                        reason;
+              not_stuck = under_way_not_stuck now stays.under_way;
             })
             | inr passes ↦ inr (record {
               before = passes.before;

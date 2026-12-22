@@ -6,8 +6,11 @@ from Prim.Native.Nat use ℕ
 from Prim.Native.String use String
 from RattleBehavior.Behavior use Snapshot, Status, crashed, exited, overflowed, panicked, running
 from RattleDenotation.Platform use Event, SystemRequest, replied, requested
-from RattleIntegers.Integer use pos
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
 use X86.Base.Bits
+from X86.Base.Bits use Bits
 from X86.Base.Size use Size32Down
 use X86.Base.Table
 from X86.Machine.Label use Label
@@ -16,12 +19,13 @@ from X86.Machine.Outcome use Machine-outcome, Outcome
 from X86.Machine.Processor use ProcessorEvent
 from X86.Machine.Request use PlatformReq
 from X86.State.Regs use Gpr
+from X86.Std.BitVec use add
 from X86.Std.Fin use Fin
 from native.Bool use eqb
 from std.Bool use cond
 from std.List use List, [], ◌++◌, ◌∷◌
 
--- ## Ports
+-- ## Calls
 
 abbrev pub out_name : Size32Down → String
 out_name Size32Down.b8 = "port_out8"
@@ -33,25 +37,31 @@ in_name Size32Down.b8 = "port_in8"
 in_name Size32Down.b16 = "port_in16"
 in_name Size32Down.b32 = "port_in32"
 
-abbrev pub call : (name : String) (arguments : List ℕ) (result : ℕ) → List Event
+abbrev pub call : (name : String) (arguments : List ℕ) (result : ℤ) → List Event
 call name arguments result =
     let request : SystemRequest = record { name = name; arguments = arguments; sent = [] } in
     [ requested 0 request,
-      replied 0 (record { request = request; received = []; result = pos result }) ]
+      replied 0 (record { request = request; received = []; result = result }) ]
 
--- The machine answers a port in the step that asks, so a call shows with its reply. There is one
--- thread. No other step shows.
-abbrev pub events_of : {n : ℕ} → Label n → List Event
-events_of (Label.processor _ (ProcessorEvent.platform (PlatformReq.portOut port value) _)) =
-    call (out_name port.width) [ Bits.toNat port.number, Bits.toNat value ] 0
-events_of (Label.processor _ (ProcessorEvent.platform (PlatformReq.portIn port) value)) =
-    call (in_name port.width) [ Bits.toNat port.number ] (Bits.toNat value)
-events_of _ = []
+-- The machine answers in the step that asks, so a call shows with its reply. There is one thread. No
+-- other step shows.
+--
+-- A read of the time-stamp counter shows the processor's own clock. The program gets that and
+-- `adjust`, a constant of the processor that no instruction of an image changes. As any reply in MIR,
+-- the 64 bits stand for a signed number.
+abbrev pub events_of : (adjust : Bits 64) {n : ℕ} → Label n → List Event
+events_of adjust (Label.processor _ (ProcessorEvent.platform PlatformReq.clock time)) =
+    call "read_tsc" [] (from_bits i64 (Bits.toNat (add (Bits.ofNat 64 time) adjust)))
+events_of _ (Label.processor _ (ProcessorEvent.platform (PlatformReq.portOut port value) _)) =
+    call (out_name port.width) [ Bits.toNat port.number, Bits.toNat value ] (pos 0)
+events_of _ (Label.processor _ (ProcessorEvent.platform (PlatformReq.portIn port) value)) =
+    call (in_name port.width) [ Bits.toNat port.number ] (pos (Bits.toNat value))
+events_of _ _ = []
 
 -- Oldest first.
-abbrev pub trace_of : {n : ℕ} → List (Label n) → List Event
-trace_of [] = []
-trace_of (first ∷ rest) = events_of first ++ trace_of rest
+abbrev pub trace_of : (adjust : Bits 64) {n : ℕ} → List (Label n) → List Event
+trace_of _ [] = []
+trace_of adjust (first ∷ rest) = events_of adjust first ++ trace_of adjust rest
 
 -- ## A snapshot
 
@@ -74,6 +84,6 @@ observe boot labels machine = record {
       status_of (Machine-outcome machine)
         (Bits.toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rax))
         (Bits.toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rdx));
-  trace = trace_of labels;
+  trace = trace_of (Table.get machine.processors boot).regs.tscAdjust labels;
   ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
 }

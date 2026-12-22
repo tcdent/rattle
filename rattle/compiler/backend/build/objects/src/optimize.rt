@@ -7,7 +7,7 @@ use crate::declaring::to_declare;
 use crate::{Compiled, object_of};
 use backend::{GivenUp, Retry, compile_crate_noting, rewrite_crate_by, take_outgrown};
 use base::ItemId;
-use codegen::{BuildError, check_compiled};
+use codegen::{BuildError, Stack, check_compiled};
 use limits::CompilationConfig;
 use mir_library::Bodies;
 use mir_optimizer::{Budget, Outgrown};
@@ -20,10 +20,11 @@ pub(crate) fn compile(
     crates: &[Bodies],
     budget: Budget,
     limits: CompilationConfig,
+    stack: Stack,
     workers: &mut Vec<Worker>,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
-    let error = match attempt(crate_id, crates, budget, limits, workers, pool) {
+    let error = match attempt(crate_id, crates, budget, limits, stack, workers, pool) {
         Ok(compiled) => return Ok(compiled),
         Err(error) => error,
     };
@@ -32,7 +33,7 @@ pub(crate) fn compile(
         specializes_pointers: false,
         ..budget
     };
-    if let Ok(mut compiled) = attempt(crate_id, crates, smaller, limits, workers, pool) {
+    if let Ok(mut compiled) = attempt(crate_id, crates, smaller, limits, stack, workers, pool) {
         compiled.retries.push(Retry {
             without: GivenUp::ExposedCopies,
             error,
@@ -46,7 +47,7 @@ pub(crate) fn compile(
         free_copies: 0,
         ..smaller
     };
-    let mut compiled = attempt(crate_id, crates, shared, limits, workers, pool)?;
+    let mut compiled = attempt(crate_id, crates, shared, limits, stack, workers, pool)?;
     compiled.retries.push(Retry {
         without: GivenUp::Copies,
         error,
@@ -60,12 +61,15 @@ fn attempt(
     crates: &[Bodies],
     budget: Budget,
     limits: CompilationConfig,
+    stack: Stack,
     workers: &mut Vec<Worker>,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
     let (mut notes, mut outgrown) = (Vec::new(), Outgrown::none());
     loop {
-        let mut compiled = attempt_once(crate_id, crates, budget, &outgrown, limits, workers, pool)?;
+        let mut compiled = attempt_once(
+            crate_id, crates, budget, &outgrown, limits, stack, workers, pool,
+        )?;
         let mut more = take_outgrown(&mut compiled.fallbacks, &mut outgrown);
         if more.is_empty() {
             compiled.fallbacks.append(&mut notes);
@@ -81,6 +85,7 @@ fn attempt_once(
     budget: Budget,
     outgrown: &Outgrown,
     limits: CompilationConfig,
+    stack: Stack,
     workers: &mut Vec<Worker>,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
@@ -90,7 +95,15 @@ fn attempt_once(
     let rewrite = rewrite.ok_or(BuildError::NoMain)?;
 
     let mut fallbacks = Vec::new();
-    let pieces = compile_crate_noting(crates, &rewrite, true, &mut fallbacks, workers, pool)?;
+    let pieces = compile_crate_noting(
+        crates,
+        &rewrite,
+        stack,
+        true,
+        &mut fallbacks,
+        workers,
+        pool,
+    )?;
     let pieces = pieces.into_vec();
     for piece in &pieces {
         check_compiled(piece)?;
@@ -103,6 +116,7 @@ fn attempt_once(
             own,
             below,
             limits,
+            stack,
         )?,
         fallbacks,
         retries: Vec::new(),
