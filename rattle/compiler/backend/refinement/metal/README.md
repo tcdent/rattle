@@ -10,7 +10,7 @@ The image also runs nothing but its own code, and never writes any of it (`Keeps
 
 It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says. A loader promises that the image's address is a multiple of 4,096, so no static may ask for more. The compiler refuses such a type in source.
 
-[`Claim.antt`](specs/Claim.antt) says the same of a program's own contract: it holds of what the image shows, as on Linux. An image shows no panic's report, so reports are taken out of a claim that may panic, and a program that never panics makes none. **No proof takes a program's verdict to that yet.**
+[`Claim.antt`](specs/Claim.antt) says the same of a program's own contract: it holds of what the image shows, as on Linux. An image shows no panic's report, so reports are taken out of a claim that may panic, and a program that never panics makes none. So a claim that may panic can't say anything about reports: one such as "it reports before anything else" holds of no image that shows a call, not even of a program that does report. **No proof takes a program's verdict to that yet.**
 
 ## Limits
 
