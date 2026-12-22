@@ -8,7 +8,7 @@ hello: ok
 hello: ok
 hello: ok"
 
-found=$(tests/bare/boot_efi.sh tests/bare/conventions/conventions)
+found=$(tests/bare/boot_pe.sh tests/bare/conventions/conventions)
 if [ "$found" != "$expected" ]; then
   echo "the application wrote:" >&2
   echo "$found" >&2

@@ -15,7 +15,7 @@ fn main() -> u8 {
 
 Building it prints the axioms, and writes them to `kernel.verdict.axioms` beside the image. So the target has two files, and a rule that wants the image has to pick it. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --bare --axiom bare`, or `rattle build --unproved --bare`, or `rattle link --unproved --bare` over the crates' objects. `build --bare` takes no `-O3` yet. [`tests/bare`](../tests/bare) boots three such programs under QEMU.
 
-With `efi = True` too, or `--efi` by hand, the same program is [an application for UEFI](#under-uefi).
+With `pe = True` too, or `--pe` by hand, the same program is [a PE32+ image](#a-pe-image).
 
 A crate that is written for such a machine says so, with `#![targets("x86_64-metal")]` in its root, or with both targets if it also runs on Linux. A program of such crates is built with `target = "x86_64-metal"` in its rule, or `--target x86_64-metal` by hand, in place of `bare = True` and `--bare`. Each of its crates then has to list that target, down to `core`. The image is the same either way, but the verdict isn't: with the target, it is stated of a machine with nothing under the program, and not of Linux.
 
@@ -61,32 +61,32 @@ The block lies in the memory after the file, which the start code clears. So an 
 
 ## The stack
 
-A frame that doesn't fit below the stack's limit ends the program, so the size matters, and a dev build's frames differ from a baseline build's. [`tools/stack-depth`](../tools/stack-depth/README.md) bounds the deepest chain of calls of a proved program with `baseline = True`, and works on these. A loader's stack is seldom large enough for that bound: UEFI promises 128 KiB. So give the image its own, with `own_stack = True` and a `stack_size` that the tool accepts. The block is part of the image's memory, after the file.
+A frame that doesn't fit below the stack's limit ends the program, so the size matters, and a dev build's frames differ from a baseline build's. [`tools/stack-depth`](../tools/stack-depth/README.md) bounds the deepest chain of calls of a proved program with `baseline = True`, and works on these. A loader's stack is seldom large enough for that bound, so give the image its own, with `own_stack = True` and a `stack_size` that the tool accepts. The block is part of the image's memory, after the file.
 
 ## Interrupts
 
 Compiled code keeps values in the 128 bytes below `rsp`, and an interrupt that arrives on the same stack overwrites them. So interrupts are off while a program runs. One that turns them on has to give every vector a stack of its own first, by a nonzero index into the interrupt stack table in each gate of its IDT. No routine turns them on.
 
-## Under UEFI
+## A PE image
 
-`--efi` writes a PE32+ application with the same contents. Firmware loads it anywhere and calls it with its image handle in `rcx` and its system table in `rdx`, which `entry_register` gives. The program runs on firmware's stack, and takes `--stack-size` bytes below where firmware's stack pointer was. UEFI promises 128 KiB there. With `--own-stack`, the program and the firmware that it calls run on the image's block instead.
+`--pe` writes the same contents as a PE32+ image. Its loader may put it anywhere, and calls it by Microsoft's convention for x86-64, so its first two arguments are in `rcx` and `rdx`, which `entry_register` gives. The program runs on its caller's stack, and takes the `--stack-size` bytes below. With `--own-stack`, the program and what it calls run on the image's block instead.
 
-- **An `extern "efiapi"` block declares firmware's functions.** Firmware has no symbols, so each function takes the address to call as its first parameter, a `usize`, and then the function's own. The link writes [an adapter](../compiler/backend/abi/ffi/README.md#firmware) to Microsoft's convention for each, as it does to C's for an `extern "C"` block. Firmware may turn interrupts on while it runs, and they are off again when the call returns.
+- **An `extern "win64"` block declares functions that follow that convention.** Each is called by its address, which is its first parameter, a `usize`, and then come the function's own. The link writes [an adapter](../compiler/backend/abi/ffi/README.md#microsofts-convention) for each, as it does for an `extern "C"` block. The callee may turn interrupts on while it runs, and they are off again when the call returns.
 
   ```rattle
-  unsafe extern "efiapi" {
-      /// Assumed: `function` is firmware's, and writes only what it is given.
-      unsafe fn exit_boot_services(function: usize, image: usize, key: usize) -> usize
-          requires { specs.IsExitBootServices function };
+  unsafe extern "win64" {
+      /// Assumed: `function` writes the time to `into`, and nothing else of the program's.
+      unsafe fn read_time(function: usize, into: &mut u64) -> usize
+          requires { specs.IsReadTime function };
   }
   ```
 
-- **Firmware can count on `--foreign-stack` bytes,** `foreign_stack` in a rule. It runs on the program's stack and checks no limit, so the link keeps that much room below the limit that compiled code checks. The room comes out of `--stack-size`. There is no default: the link refuses a program that has such an import and names no size. UEFI promises an application 128 KiB, which is a fair measure of what its functions may use.
+- **Such a callee can count on `--foreign-stack` bytes,** `foreign_stack` in a rule. It runs on the program's stack and checks no limit, so the link keeps that much room below the limit that compiled code checks. The room comes out of `--stack-size`. There is no default: the link refuses a program that has such an import and names no size.
 - **The routine `call_win64` does the same for up to five words,** and is older. It has no place for a float, a struct or a sixth argument, and nothing asks for a `--foreign-stack` on its account, so leave the callee room.
-- **[Why it ended](#why-it-ended) is found in the same way.** The first page is a PE header there, and its bytes 8 to 39 hold what they do in a flat image, in a part that no loader reads. Firmware picks the load address, so a debugger has to ask it for that.
-- **`main` can't return to firmware.** The processor halts if it does.
+- **[Why it ended](#why-it-ended) is found in the same way.** The first page is a PE header there, and its bytes 8 to 39 hold what they do in a flat image, in a part that no loader reads. The loader picks the address, so a debugger has to ask it for that.
+- **`main` can't return to its caller.** The processor halts if it does.
 - **The routine `jump` leaves for other code,** such as a kernel that the program has put in memory, with a new stack and two arguments, such as the address and the size of what it hands over.
-- **The file's one section is writable and executable,** and firmware that forbids that won't load it. It has been run only on OVMF, in [`tests/bare/firmware`](../tests/bare/firmware).
+- **The header's subsystem is 10,** and the file's one section is writable and executable. A loader that forbids that won't take it. [`tests/bare/pe`](../tests/bare/pe) runs one.
 
 ## Routines
 
@@ -137,6 +137,6 @@ A program can also use `core`, and crates that need no more. There are no pages 
 
 - A theorem about the image. The verdict stops at MIR, as it does for a program that calls C, and the start code, the routines, the code that keeps why a program ended, and the two link steps are trusted.
 - Interrupt handlers, control registers and model-specific registers.
-- A way to return to firmware, and an ELF file.
+- A way for a PE image to return to its caller.
 - A way for a program to show a panic's message. `core` gives it to the call `report`, which only keeps it for a debugger here.
 - Formatting. `fmt` and `derive(Debug)` are in `std`.

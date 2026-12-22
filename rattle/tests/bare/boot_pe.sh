@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# boot_efi.sh APPLICATION [SECONDS]: starts an application for UEFI under QEMU with OVMF, and prints what
+# boot_pe.sh IMAGE [SECONDS]: starts a PE32+ image under QEMU with OVMF, and prints what
 # firmware's console shows of it. OVMF_CODE names the firmware, if it isn't where Debian puts it.
 #
 # As in boot.sh, this waits for the time to pass, and fails if the machine reset first.

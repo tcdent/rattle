@@ -55,7 +55,7 @@ pub struct Import {
 #[never_panics]
 fn symbol_of(crossing: &Crossing) -> Option<Option<Name>> {
     match (crossing.role(), crossing.symbol()) {
-        (Role::FirmwareCall, _) => Some(None),
+        (Role::Win64Call, _) => Some(None),
         (_, Some(symbol)) => Some(Some(symbol.clone())),
         (_, None) => None,
     }
@@ -103,7 +103,7 @@ impl Import {
         &self.crossing
     }
 
-    /// The name that the image knows it by. A call of firmware has none, since it calls an address.
+    /// The name that the image knows it by. An import by `win64` has none, since it calls an address.
     #[total]
     pub fn symbol(&self) -> Option<&Name> {
         self.symbol.as_ref()
@@ -349,6 +349,12 @@ fn define_axioms(
     limits: CompilationConfig,
 ) {
     let host = || cited(platform.host.host).apply(staged::quote_limits(limits));
+    let keeps = || {
+        verified("Keeps")
+            .apply(host())
+            .apply(own("contents"))
+            .apply(Term::Innermost(0))
+    };
     let (mut contracts, mut fields, mut each) = (
         Vec::new(),
         Fields::Empty,
@@ -360,15 +366,19 @@ fn define_axioms(
             format!("{krate}-{name}"),
             || { Term::global(&foreign_library(krate), &name) },
         );
-        let keeps = verified("Keeps")
-            .apply(host())
-            .apply(own("contents"))
-            .apply(Term::Innermost(0))
-            .apply(contract());
         contracts.insert(0, contract());
-        fields = Fields::cons(&field, keeps, fields);
+        fields = Fields::cons(&field, keeps().apply(contract()), fields);
         each = Term::pair(Term::project(Term::Innermost(0), &field), each);
     }
+
+    // A record with no field would be at the lowest level.
+    let given = if imports.is_empty() {
+        cite("RattleDescriptions", "Crate", "Every")
+            .apply(keeps())
+            .apply(list(Vec::new()))
+    } else {
+        Term::RecordType(Box::new(fields))
+    };
 
     let linked: Vec<&Theorem> = theorems.iter().collect();
     let contents = linking("contents_of").apply(staged::staged_crates(stacked));
@@ -376,7 +386,7 @@ fn define_axioms(
     let axioms = staged::with_all_parts(
         &linked,
         added,
-        Term::lambda("foreign", Term::RecordType(Box::new(fields))),
+        Term::lambda("foreign", given),
     );
     program.define("Axioms", verified("Assumption"), axioms, None);
 

@@ -1,6 +1,6 @@
 # Calling C and Rust
 
-An `extern` block declares functions that the program calls in its own process, and foreign code can call an `extern "C" fn`. The link writes [an adapter](adapters/src/plan.rt) between the two calling conventions for each. [Firmware's functions](#firmware) have a block and a convention of their own.
+An `extern` block declares functions that the program calls in its own process, and foreign code can call an `extern "C" fn`. The link writes [an adapter](adapters/src/plan.rt) between the two calling conventions for each. [Functions that follow Microsoft's convention](#microsofts-convention) have a block of their own.
 
 ## C
 
@@ -26,20 +26,20 @@ Rattle masks a `bool` that comes from foreign code, but not an enum. If the othe
 
 A slice parameter is two of C's: its address and its length. The other side has to declare two as well, since a struct of both can be passed differently. C may pass null for an empty one, but not for a slice in a field. To call a variadic function, declare it once for each list of arguments, with a `link_name` and with the types that C promotes them to.
 
-## Firmware
+## Microsoft's convention
 
 ```rattle
-unsafe extern "efiapi" {
+unsafe extern "win64" {
     unsafe fn output_string(function: usize, this: usize, text: &[u16; 64]) -> usize
         requires { .. };
 }
 ```
 
-UEFI's firmware has no symbols. A program reads a function's address from a table that firmware gives it, so each function of an `extern "efiapi"` block takes that address as its first parameter, which has to be a `usize`. It takes no `link_name`. The rest of its signature is the firmware function's, with the types that C's functions can have, and its contract is an axiom like any import's.
+Each function of an `extern "win64"` block is called by its address and not by a symbol, so it takes the address as its first parameter, which has to be a `usize`. It takes no `link_name`. The rest of its signature is the callee's, with the types that C's functions can have, and its contract is an axiom like any import's.
 
 The adapter follows Microsoft's convention for x86-64. The first four arguments go in `rcx`, `rdx`, `r8` and `r9`, or in `xmm0` to `xmm3` for a float in that place, and the rest on the stack. A struct of 1, 2, 4 or 8 bytes is passed as a word, and any other as the address of a copy. A result of another size is written where `rcx` says. [This program](../../../../tests/bare/conventions/src/main.rt) calls its own machine code with each.
 
-Only a program with nothing under it links one, since the adapter turns interrupts off again when firmware returns. Firmware runs on the program's stack, so [the link needs a `--foreign-stack`](../../../../docs/BARE.md#under-uefi) for it. There is no `extern "efiapi" fn` yet, so firmware can't call the program.
+Only a program with nothing under it links one, since the adapter turns interrupts off again when the callee returns. The callee runs on the program's stack, so [the link needs a `--foreign-stack`](../../../../docs/BARE.md#a-pe-image) for it. There is no `extern "win64" fn` yet, so such code can't call the program.
 
 ## Callbacks and exports
 

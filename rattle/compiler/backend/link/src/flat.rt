@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Writes a flat image, for a machine with nothing under the program, or the same as an application
-//! for UEFI. No theorem covers either.
+//! Writes a flat image, for a machine with nothing under the program, or the same as a PE32+
+//! image. No theorem covers either.
 //!
 //! The image is laid out as the executable is in memory, with a page of our own in place of ELF's
 //! headers. Whoever loads it copies the file to any address that is a multiple of a page, leaves
@@ -16,10 +16,10 @@
 //! | 32     | Where the block is that says why the program ended, or 0         |
 
 //!
-//! An application has a PE32+ header in that page instead, around the same four words, which lie
+//! A PE32+ image has that format's header in that page instead, around the same four words, which lie
 //! in the part of the DOS header that no loader reads. Its one section is the rest of the image,
-//! which firmware may load anywhere. A last page holds an empty list of relocations, since some
-//! firmware refuses a file without one.
+//! which may be loaded anywhere. A last page holds an empty list of relocations, since some
+//! loaders refuse a file without one.
 
 ghost { use Rattle.link.specs.Internal.Elf as spec };
 
@@ -96,9 +96,8 @@ const IMAGE_SECTION_FLAGS: u32 = 0xe000_0060;
 /// Data that can be read, and dropped once the image is loaded.
 const RELOCATION_SECTION_FLAGS: u32 = 0x4200_0040;
 
-/// The same image as an application for UEFI, which starts at `entry`, or nothing if it is 4 GiB
-/// or more.
-pub fn write_efi(sizes: &Sizes, entry: u64, ending: u64, body: Rope) -> Option<Rope>
+/// The same as a PE32+ image, which starts at `entry`, or nothing if it is 4 GiB or more.
+pub fn write_pe(sizes: &Sizes, entry: u64, ending: u64, body: Rope) -> Option<Rope>
     requires { spec.CanWrite sizes.now entry body }
 {
     let (file_end, memory_end) = (sizes.start(Section::Bss), sizes.locals_end());
@@ -107,14 +106,14 @@ pub fn write_efi(sizes: &Sizes, entry: u64, ending: u64, body: Rope) -> Option<R
     }
 
     let mut file = Rope::new();
-    file.push(efi_header(file_end, memory_end, entry, ending));
+    file.push(pe_header(file_end, memory_end, entry, ending));
     file.append(body);
     file.push(relocations());
     Some(file)
 }
 
 /// The page of headers, for a file that ends at `file_end` and an image that ends at `memory_end`.
-fn efi_header(file_end: u64, memory_end: u64, entry: u64, ending: u64) -> Vec<u8>
+fn pe_header(file_end: u64, memory_end: u64, entry: u64, ending: u64) -> Vec<u8>
     ensures len { length result ≡ 4096 }
 {
     let page = PAGE_BYTES as u32;
@@ -142,7 +141,7 @@ fn efi_header(file_end: u64, memory_end: u64, entry: u64, ending: u64) -> Vec<u8
     put_u16s(&mut header, &[0, 0, 0, 0, 0, 0]);
     put_u32s(&mut header, &[0, memory_end.saturating_add(page), page, 0]);
     put_u16s(&mut header, &[SUBSYSTEM_EFI_APPLICATION, 0]);
-    // Firmware gives the stack and has no heap of this kind.
+    // The sizes of a stack and a heap, which no loader of such an image gives it.
     put_u64s(&mut header, &[0, 0, 0, 0]);
     put_u32s(&mut header, &[0, DIRECTORY_COUNT]);
     // Five directories that it doesn't have, the relocations, and ten more.
