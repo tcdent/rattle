@@ -12,11 +12,17 @@
 #![total]
 #![never_panics]
 
+ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
+ghost { from Rattle.link.specs.Image use CanLinkFlat, HasImage };
 ghost { from Rattle.link.specs.Internal.Layout use IsLayoutOf };
+ghost { from Rattle.link.specs.Internal.Measure use IsInAPage };
+ghost { from Rattle.link.specs.Internal.Sections use padded_total };
 ghost { from Rattle.link.specs.Link use CanLink, definitions_of, image_size };
 ghost { from Rattle.link.specs.Loading use FitsIn, IsStaticPie, WhenLoaded };
 ghost { from Rattle.link.specs.Memory use HasProgram };
 ghost { from Rattle.link.specs.Stubs use as_linked };
+ghost { from Rattle.link.types use Image };
+ghost { from RattleLemmas.Quantifiers use All };
 ghost { from RattleLemmas.Results use IfOk, IsOk };
 
 mod align;
@@ -107,7 +113,10 @@ pub fn link_flat(
     format: Flat,
     ending: Symbol,
     pool: &Pool,
-) -> Result<Rope, Error> {
+) -> Result<Rope, Error>
+    ensures succeeds { format ≡ Image → (IsOk result ↔ CanLinkFlat objects.now) }
+    ensures image { format ≡ Image → IfOk result (HasImage objects.now ending) }
+{
     let layout = Layout::new_in(objects, pool)?;
     if !reach::is_small(&layout) {
         return Err(Error::TooLarge);
@@ -116,7 +125,9 @@ pub fn link_flat(
     write_flat(objects, &layout, format, ending, pool)
 }
 
-fn check_alignments(layout: &Layout<'_>) -> Result<(), Error> {
+fn check_alignments(layout: &Layout<'_>) -> Result<(), Error>
+    ensures { IsOk result ↔ All IsInAPage layout.now.items }
+{
     for item in layout.items() {
         if item.definition.contents().align() > PAGE_BYTES {
             return Err(Error::AlignedToMore(item.definition.declaration().name().clone()));
@@ -133,7 +144,11 @@ fn write_flat(
     ending: Symbol,
     pool: &Pool,
 ) -> Result<Rope, Error>
-    requires { IsLayoutOf layout.now (definitions_of objects.now) }
+    requires is_layout { IsLayoutOf layout.now (definitions_of objects.now) }
+    requires is_small { padded_total layout.now.sizes ≤ MAX_OFFSET }
+    requires is_small_align { layout.now.sizes.align ≤ 4096 }
+    ensures succeeds { format ≡ Image → (IsOk result ↔ CanLinkFlat objects.now) }
+    ensures image { format ≡ Image → IfOk result (HasImage objects.now ending) }
 {
     if !layout.defines(Symbol::Runtime(Runtime::Start)) {
         return Err(Error::NoStart);
@@ -144,7 +159,6 @@ fn write_flat(
         text,
         variables,
     } = Parts::new(objects, layout, pool)?;
-    reach::check(objects, layout)?;
 
     let body = elf::join_sections(
         layout.sizes(),
