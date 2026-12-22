@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- What a write of CR0 or CR4 asks of the machine in ring 0, by itself, where paging stays on. The
+-- What a move to or from CR0 or CR4 asks of the machine in ring 0, by itself, where paging stays on. The
 -- start code writes both back with a few bits changed.
 
 from Rattle.metal_image.specs.Lemmas.Kept use Keeps
@@ -36,11 +36,12 @@ use X86.Sem.PageRoot
 use X86.Sem.Registers
 use X86.Sem.Sem
 from X86.Sem.Sem use ◌>>=◌, ◌>>◌
-from X86.State.Control use Cr0-ofBits, Cr0-unused, Cr4, Cr4-ofBits, Flags, Flags-set
+from X86.State.Control use
+    Cr0-ofBits, Cr0-toBits, Cr0-unused, Cr4, Cr4-ofBits, Cr4-toBits, Flags, Flags-set
 from X86.State.Mode use
     Regs-addressWidth, Regs-awaitsEndbranch, Regs-in64BitMode, Regs-inUserMode, is64Bit
 use X86.State.Paging
-from X86.State.Regs use Gpr, Regs
+from X86.State.Regs use Gpr, Regs, eqGpr
 from X86.State.Translation use TlbOp
 use X86.Std.BitVec
 from X86.Syntax.Instr use Instr
@@ -286,3 +287,63 @@ mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
           (Asks.fences Fence.drain (
             Asks.persists keeps
               (Asks.drops (settled (to_control ControlReg.cr4) is.no_single_step goes))))
+
+-- ## A read of either
+
+abbrev pub from_control : ControlReg → Instr
+from_control register = Instr.privileged (Privileged.movFromCr Gpr.rax register)
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) where
+  abbrev pub with_read : Bits 64 → Regs
+  with_read word = record regs { user.gpr = Table.set regs.gpr Gpr.rax word }
+
+  pub shows_cr0 : Moves.shown ControlReg.cr0 context regs ≡ Prog.ret (Cr0-toBits regs.cr0, regs)
+  unfolding Moves.shown Moves.read ◌>>=◌ Sem.regs Sem.pure Prog.bind
+  shows_cr0 = refl
+
+  pub shows_cr4 : Moves.shown ControlReg.cr4 context regs ≡ Prog.ret (Cr4-toBits regs.cr4, regs)
+  unfolding Moves.shown Moves.read ◌>>=◌ Sem.regs Sem.pure Prog.bind
+  shows_cr4 = refl
+
+  -- The read, then the flags, and then whether to trap.
+  moves_from : (register : ControlReg) (word : Bits 64)
+      → Moves.shown register context regs ≡ Prog.ret (word, regs)
+      → Prog.bind
+          ((do run (from_control register); singleStep (from_control register) context.start)
+            context regs)
+          (λ result. Prog.ret result.1)
+        ≡ Prog.bind (Moves.clobberFlags Gpr.rax context (with_read word)) λ clobbered.
+          Prog.bind
+            (singleStep (from_control register) context.start context clobbered.1)
+            λ result. Prog.ret result.1
+  unfolding run isBranchTarget checkEndbranch dispatch exec Instr-unit ExecUnit.enter ◌>>=◌ Sem.when
+      Sem.regs Sem.startRegs Sem.pure Sem.raiseIf Sem.modifyRegs Prog.bind Ring0.run Ring0.runWith
+      Ring0.require Ring0.raisesUd Ring0.execWith Ring0.SystemAccess-direct Ring0.writeNative
+      Registers.setGpr Regs-addressWidth Regs-in64BitMode is64Bit Fault.udIf Fault.requireCpl0
+      Fault.gpIf BitVec.toNat BitVec.ofNat
+  moves_from register word reads =
+      simp (reads, is.in_ring_0, is.is_long_mode, no_tracking, wrap-b64, bind_assoc)
+
+  mod _ {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} {Then : End}
+      {saved : Regs} {seen : Contents} {told : Story} where
+    pub reads_control : (register : ControlReg) (word : Bits 64)
+        → Moves.shown register context regs ≡ Prog.ret (word, regs)
+        → ((flags : Flags)
+            → flags.df ≡ regs.flags.df
+            → Asks profile one IsCode IsOwn IsData Then saved seen told
+                (Prog.ret (with_flags (with_read word) flags)))
+        → Asks profile one IsCode IsOwn IsData Then saved seen told (
+            Prog.bind
+              ((do run (from_control register); singleStep (from_control register) context.start)
+                context regs)
+              λ result. Prog.ret result.1)
+    reads_control register word reads goes =
+        subst⁻¹ (Asks profile one IsCode IsOwn IsData Then saved seen told)
+          (moves_from register word reads)
+          (clobbers Gpr.rax context (with_read word) λ flags same.
+            subst⁻¹ (Asks profile one IsCode IsOwn IsData Then saved seen told)
+              (untrapped context regs is no_tracking no_step (from_control register)
+                (with_flags (with_read word) flags) is.no_single_step)
+              (goes flags same))
