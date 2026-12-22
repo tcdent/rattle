@@ -16,3 +16,4 @@ if [ "$found" != "$expected" ]; then
 fi
 grep -q '^axiom kernel::ram, of the symbol `identity`$' tests/bare/kernel/kernel.verdict.axioms
 grep -q 'each `kernel::Counted` keeps `ghost small: { count < 4 }`' tests/bare/kernel/kernel.verdict.axioms
+head -1 tests/bare/kernel/kernel.verdict.axioms | grep -q 'MIR for x86_64-metal keeps'
