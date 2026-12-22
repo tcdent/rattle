@@ -29,7 +29,7 @@ The image is position independent, and fills in its own pointers.
 
 1. Copy the file to any address that is a multiple of 4,096.
 2. Leave the memory after it free, up to the size that the first page gives. The start code clears that, so it may hold anything.
-3. Be in long mode and ring 0, with those pages mapped at the same addresses, writable and executable.
+3. Be in long mode and ring 0, with those pages mapped at the same addresses, writable and executable. What the control registers hold has to be something that the processor can hold, which hardware sees to by itself. On AMD's processors, FRED has to be off. That is a limit of [the processor's model](../compiler/backend/refinement/metal/README.md), and rules out no processor for having it.
 4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory.
 5. Jump or call to the first byte.
 
@@ -73,7 +73,13 @@ Compiled code keeps nothing below `rsp`, so an interrupt that arrives on the pro
 
 ## A PE image
 
-`--format pe` writes the same contents as a PE32+ image. Its loader may put it anywhere, and calls it by Microsoft's convention for x86-64, so its first two arguments are in `rcx` and `rdx`, which `entry_register` gives. The program runs on its caller's stack, and takes the `--stack-size` bytes below. With `--own-stack`, the program and what it calls run on the image's block instead.
+`--format pe` writes the same contents as a PE32+ image. Its loader may put it anywhere, and calls it by Microsoft's convention for x86-64, so its first two arguments are in `rcx` and `rdx`. A `main` takes them if it says that it is called so, and its crate depends on [`metal`](../library/metal):
+
+```rattle
+extern "win64" fn main(first: usize, second: usize) -> u8 { .. }
+```
+
+Its verdict then holds for any two words, and its clauses can name them. A flat image has none, so the link refuses such a `main` there. `entry_register` gives them too, with nothing said of their values. The program runs on its caller's stack, and takes the `--stack-size` bytes below. With `--own-stack`, the program and what it calls run on the image's block instead.
 
 - **An `extern "win64"` block declares functions that follow that convention.** Each is called by its address, which is its first parameter, a `usize`, and then come the function's own. The link writes [an adapter](../compiler/backend/abi/ffi/README.md#microsofts-convention) for each, as it does for an `extern "C"` block. The callee may turn interrupts on while it runs, and they are off again when the call returns.
 
