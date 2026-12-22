@@ -17,6 +17,7 @@ An x86-64 processor with nothing under it, as a platform for a program's theorem
 - **A device may answer anything.** A read's row allows every byte, whatever the trace so far.
 - **A port access returns.** On Linux a call may wait for ever, so the compiler's total claims assume that none returns. Here a call is an instruction or a few, and `calls` says which ones a total claim takes to return. A crate asks for that of each such call that it makes, as it asks for the call, so its total functions may make it.
 - **The time-stamp counter is a call.** `read_tsc` answers any word, whatever the trace so far. So a loop that waits for it to move isn't total, and a program has to learn its rate elsewhere.
+- **There are two tables.** `launching_calls` is `metal_calls` and `stop_others`, for an image that launches another. The verdict names the table, and the link refuses any other program that reaches that call. A crate names no table, so one proof of it links into both kinds of image.
 - **`halt` is the exit.** It takes a status, since a call that ends a program has one, and nothing reads it.
 - **The target has no mapping, threads or thread locals.** It has system calls, which the ports are.
 
