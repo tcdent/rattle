@@ -1,0 +1,374 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ends of a program that panics or runs out of stack, `stop_for` in `runtime/src/bare.rt`, from
+-- the `cli` on. Each keeps why it ends in the ending block and halts. A process takes all of that for
+-- one service, so here is what it does on the machine: which bytes it writes, and that it halts.
+--
+-- Where the block and the last jump lead depends on the link. So the instructions are given with bytes
+-- that decode to them, whatever those are.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Width
+from Rattle.metal_image.specs.Lemmas.Compiled use then_compiled
+from Rattle.metal_image.specs.Lemmas.Layout use permission_at
+from Rattle.metal_image.specs.Lemmas.Routines use
+    Holds, Leaves, Reads, Row, Stand, behind, front, is_low_at, on_either, reg, stops_there,
+    turns_off, with_gprs
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story, Way
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.Observe use status_of
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.Needs use state
+from Rattle.x64.specs.Operand use addr, segment
+from Rattle.x64.specs.Places use distance
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Op-Type as Op, Rel
+from Rattle.x64_performs.specs.Lemmas.Performs use Spelled
+from RattleBehavior.Behavior use Status, overflowed, panicked
+from RattleIntegers.Integer use pos, ℤ
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_fetch, can_write, store_bytes, update
+from RattleLemmas.Proofs.Memory use allowed_of_each
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Words use displace
+from RattleX86Execution.Proofs.Places use allowed_within
+from RattleX86Execution.User use IsEnabled
+from RattleX86Instructions.Proofs.Registers use IsRegister-rax, Represents-IsRegister
+from X86.Base.Address use Contents
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use Bool, List, [], false, some, true, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Outcome
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.Std.Fin use Fin
+use X86.Std.List
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ## The block
+
+abbrev pub reason_offset : ℕ
+reason_offset = 1032
+
+abbrev pub block_size : ℕ
+block_size = 1040
+
+-- Memory is as it was, but for the ending block.
+abbrev pub KeepsOutside : (block : ℕ) (old new : ℕ → ℕ) → Type 0
+KeepsOutside block old new =
+    (address : ℕ) → (address < block) ⊎ (block + block_size ≤ address) → new address ≡ old address
+
+pub store_keeps : (mem : ℕ → ℕ) (block size offset value : ℕ)
+    → offset + size ≤ block_size
+    → KeepsOutside block mem (store_bytes mem size (block + offset) value)
+unfolding store_bytes
+store_keeps mem block size offset value fits address outside = grind_qf (fits, outside)
+
+-- No byte may be both run and written.
+pub runs_or_writes : (it : Permission) → can_fetch it ≡ true → can_write it ≡ true → true ≡ false
+runs_or_writes Permission.executable _ never = absurd (cc never)
+runs_or_writes _ never _ = absurd (cc never)
+
+-- ## The instructions
+
+abbrev gives : (value : ℕ) → Inst
+gives value = Inst.Op Coding.Plain (Op.Const (reg 0) value)
+
+-- `mov [rdx + 1032], eax`.
+abbrev keeps_reason : Inst
+keeps_reason =
+    Inst.Op Coding.Plain (Op.Store Width.W32 (Mem.Base (reg 2) (pos reason_offset)) (reg 0))
+
+abbrev pub gives_bytes : (value : ℕ) → List Byte
+gives_bytes value = [ 0xB8 # 8, value # 8, 0 # 8, 0 # 8, 0 # 8 ]
+
+reads_one : Reads (gives_bytes 1) (gives 1)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_one =
+    on_either (gives_bytes 1) (gives 1) (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+reads_two : Reads (gives_bytes 2) (gives 2)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_two =
+    on_either (gives_bytes 2) (gives 2) (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+reads_reason : Reads [ 0x89 # 8, 0x82 # 8, 0x08 # 8, 0x04 # 8, 0 # 8, 0 # 8 ] keeps_reason
+unfolding X86.Proofs.Unfold.all Parser-feed addr segment
+reads_reason =
+    on_either _ keeps_reason (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+gives_it : (core : Core) (value : ℕ)
+    → value < 2 ^ 64
+    → Leaves (gives value) core (with_gprs core (update core.gpr 0 value))
+unfolding exec meaning perform
+gives_it core value small next =
+    let same : value % 2 ^ 64 ≡ value = omega in
+    ap (λ it. some (record { core = with_gprs core (update core.gpr 0 it); pc = next })) same
+
+stores_reason : (core : Core)
+    → core.gpr 2 + reason_offset < 2 ^ 64
+    → allowed can_write core.perm 4 (core.gpr 2 + reason_offset) ≡ true
+    → Leaves keeps_reason core (record core {
+      mem = store_bytes core.mem 4 (core.gpr 2 + reason_offset) (core.gpr 0 % 2 ^ 32);
+    })
+unfolding exec meaning perform
+stores_reason core small may_write next =
+    let same : displace (core.gpr 2) (pos reason_offset) ≡ core.gpr 2 + reason_offset = omega in
+    rw (same, may_write) refl
+
+-- `lea rdx, [rip + there]`, at the address before `next`.
+points_at : (core : Core) (there : ℤ) (next : ℕ)
+    → exec (Inst.LeaRip (reg 2) there) next core
+      ≡ some (record { core = with_gprs core (update core.gpr 2 (displace next there)); pc = next })
+unfolding exec
+points_at core there next = refl
+
+jumps : (core : Core) (there : Rel) (next : ℕ)
+    → displace next (distance there) < 2 ^ 47
+    → exec (Inst.Jmp there) next core
+      ≡ some (record { core = core; pc = displace next (distance there) })
+unfolding exec
+jumps core there next low = grind_qf only low
+
+pub part_allowed :
+    (test : Permission → Bool) (permissions : ℕ → Permission) (size first part at : ℕ)
+    → allowed test permissions size first ≡ true
+    → first ≤ at
+    → at + part ≤ first + size
+    → allowed test permissions part at ≡ true
+part_allowed test permissions size first part at all from to =
+    it_holds (allowed test permissions part at) (
+      allowed_of_each test permissions part at λ i below.
+        subst Passes (sym (allowed_within test permissions size first all (at + i) omega omega)) tt)
+  where
+    it_holds : (it : Bool) → Passes it → it ≡ true
+    it_holds true _ = refl
+    it_holds false passes = absurd passes
+
+-- ## An end
+
+abbrev reason_bytes : List Byte
+reason_bytes = [ 0x89 # 8, 0x82 # 8, 0x08 # 8, 0x04 # 8, 0 # 8, 0 # 8 ]
+
+-- The core as it halts: why in `rax` and in the block, and the block's address in `rdx`.
+abbrev pub ended : Core → (block value : ℕ) → Core
+ended core block value = record core {
+  gpr = update (update core.gpr 0 value) 2 block;
+  mem = store_bytes core.mem 4 (block + reason_offset) (value % 2 ^ 32);
+}
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) where
+  abbrev Stands : Core → ℕ → Regs → Contents → Type 0
+  Stands = Stand cfg boot image launch start loaded code_fits
+
+  abbrev RowTo : Goal → Regs → Contents → Story → Type 1
+  RowTo = Row cfg boot image launch start loaded code_fits
+
+  abbrev HasCode : Core → ℕ → List Byte → Type 0
+  HasCode = Holds cfg boot image launch start loaded code_fits
+
+  -- A store to what may be written leaves the code as it was.
+  code_stays : (core : Core) {pc : ℕ} {bytes : List Byte} (size address value : ℕ)
+      → allowed can_write (permission_at image launch) size address ≡ true
+      → HasCode core pc bytes
+      → HasCode (record core { mem = store_bytes core.mem size address value }) pc bytes
+  unfolding store_bytes
+  code_stays core {pc} size address value may_write has_code index byte listed =
+      let (may_run, same) = has_code index byte listed in
+      let apart : (address ≤ pc + index) × (pc + index < address + size) → ⊥ = λ inside.
+        let written =
+          allowed_within can_write (permission_at image launch) size address may_write (pc + index)
+            inside.0 inside.1 in
+        cc (runs_or_writes (permission_at image launch (pc + index)) may_run written) in
+      (may_run, grind_qf only (same, apart))
+
+  -- One of the compiler's instructions that may lead anywhere, by what it does here.
+  leads :
+      {Aim : Goal} {told : Story} {core after : Core} {pc to : ℕ} {regs : Regs} {seen : Contents}
+      {it : Inst} {bytes : List Byte}
+      → Reads bytes it
+      → Spelled it
+      → IsEnabled regs (state it)
+      → exec it (pc + List.length bytes) core ≡ some (record { core = after; pc = to })
+      → to < 2 ^ 47
+      → Stands core pc regs seen
+      → HasCode core pc bytes
+      → ((last : Regs) (final : Contents) → Stands after to last final → RowTo Aim last final told)
+      → RowTo Aim regs seen told
+  leads {bytes} reads spelled is_enabled ran is_low stands has_code goes_on =
+      then_compiled cfg boot image launch start loaded code_fits spelled stands is_enabled bytes
+        (reads (cfg.cpu boot)) has_code ran is_low goes_on
+
+  -- What the link chose: the block's address, by the `lea`, and where the program halts, by the `jmp`.
+  pub record IsEnd (core : Core) (pc value : ℕ) (points leaves : List Byte) (block stop : ℕ)
+      : Type 0 where
+    pub there : ℤ
+    pub far : Rel
+    pub reads_points : Reads points (Inst.LeaRip (reg 2) there)
+    pub reads_leaves : Reads leaves (Inst.Jmp far)
+    pub to_block : displace (pc + 1 + 5 + List.length points) there ≡ block
+    pub to_stop :
+        displace
+          (pc + 1 + 5 + List.length points + List.length reason_bytes + List.length leaves)
+          (distance far)
+        ≡ stop
+    pub is_real : Spelled (Inst.LeaRip (reg 2) there) × Spelled (Inst.Jmp far)
+    pub is_short : List.length points ≤ 15 × List.length leaves ≤ 15
+    pub has_code :
+        HasCode core pc
+          ([ 0xFA # 8 ] ++ (gives_bytes value ++ (points ++ (reason_bytes ++ leaves))))
+    pub has_stop : HasCode core stop ([ 0xFA # 8 ] ++ [ 0xF4 # 8 ])
+    pub may_write : allowed can_write (permission_at image launch) block_size block ≡ true
+    pub is_low : block + block_size < 2 ^ 47
+
+  -- From the `cli` to the halt. It shows nothing.
+  end_runs :
+      {Aim : Goal} {core : Core} {pc value block stop : ℕ} {points leaves : List Byte} {regs : Regs}
+      {seen : Contents}
+      → value < 2 ^ 32
+      → Reads (gives_bytes value) (gives value)
+      → Spelled (gives value)
+      → Stands core pc regs seen
+      → IsEnd core pc value points leaves block stop
+      → stop < 2 ^ 47 - 64
+      → pc < 2 ^ 47 - 64
+      → ((last : Regs) (final : Contents)
+          → Stands (ended core block value) (stop + 1 + 1) last final
+          → Aim Way.halts last final)
+      → RowTo Aim regs seen Story.done
+  unfolding update
+  end_runs {core} {pc} {value} {block} {stop} {points} {leaves} small reads_value spelled stands is
+        low_stop low_pc halted =
+      let third = reason_bytes ++ leaves in
+      let second = points ++ third in
+      let first = gives_bytes value ++ second in
+      let at_value =
+        behind cfg boot image launch start loaded code_fits core [ 0xFA # 8 ] first is.has_code in
+      let at_points =
+        behind cfg boot image launch start loaded code_fits core (gives_bytes value) second
+          at_value in
+      let at_reason =
+        behind cfg boot image launch start loaded code_fits core points third at_points in
+      let at_leaves =
+        behind cfg boot image launch start loaded code_fits core reason_bytes leaves at_reason in
+      let may_store : allowed can_write (permission_at image launch) 4 (block + reason_offset)
+          ≡ true =
+        part_allowed can_write (permission_at image launch) block_size block 4
+          (block + reason_offset) is.may_write omega omega in
+      turns_off cfg boot image launch start loaded code_fits stands
+        (front cfg boot image launch start loaded code_fits core [ 0xFA # 8 ] first is.has_code)
+        λ _ _ here.
+          leads reads_value spelled tt (gives_it core value omega _) omega here
+            (front cfg boot image launch start loaded code_fits core (gives_bytes value) second
+              at_value)
+            λ _ _ here.
+              leads is.reads_points is.is_real.0 tt
+                (points_at _ is.there _
+                  ∙ ap
+                      (λ it. some (record {
+                        core = with_gprs core (update (update core.gpr 0 value) 2 it);
+                        pc = pc + 1 + 5 + List.length points;
+                      }))
+                      is.to_block)
+                (omega is.is_short) here
+                (front cfg boot image launch start loaded code_fits core points third at_points)
+                λ _ _ here.
+                  leads reads_reason (record { fit = tt; real = (omega, omega) }) tt
+                    (stores_reason _ (omega is.is_low)
+                      (subst
+                        (λ permissions.
+                          allowed can_write permissions 4 (block + reason_offset) ≡ true)
+                        (sym here.represents.perm) may_store)
+                      _)
+                    (omega is.is_short) here
+                    (front cfg boot image launch start loaded code_fits core reason_bytes leaves
+                      at_reason)
+                    λ _ _ here.
+                      leads is.reads_leaves is.is_real.1 tt
+                        (jumps _ is.far _ (rw is.to_stop omega)
+                          ∙ ap (λ it. some (record { core = ended core block value; pc = it }))
+                              is.to_stop)
+                        omega here
+                        (code_stays core 4 (block + reason_offset) (value % 2 ^ 32) may_store
+                          at_leaves)
+                        λ _ _ here.
+                          let stop_code =
+                            code_stays core {bytes = [ 0xFA # 8 ] ++ [ 0xF4 # 8 ]} 4
+                              (block + reason_offset) (value % 2 ^ 32) may_store is.has_stop in
+                          turns_off cfg boot image launch start loaded code_fits here
+                            (front cfg boot image launch start loaded code_fits
+                              (ended core block value) [ 0xFA # 8 ] [ 0xF4 # 8 ] stop_code)
+                            λ _ final here.
+                              stops_there cfg boot image launch start loaded code_fits here
+                                (behind cfg boot image launch start loaded code_fits
+                                  (ended core block value) [ 0xFA # 8 ] [ 0xF4 # 8 ] stop_code)
+                                λ last. halted last final
+
+  -- `rax` as `Observe` reads it, and what `Services` calls these two.
+  says_why : {core : Core} {block value pc : ℕ} {last : Regs} {final : Contents}
+      → Stands (ended core block value) pc last final
+      → toNat (Table.get last.gpr Gpr.rax) ≡ value
+  unfolding update
+  says_why stands = Represents-IsRegister stands.represents IsRegister-rax
+
+  -- How it halts: with this status, whatever `rdx` has, and with no byte changed but the block's.
+  pub record HasEnded (status : Status) (core : Core) (block pc : ℕ) (last : Regs)
+      (final : Contents) : Type 0 where
+    pub left : Core
+    pub stands : Stands left pc last final
+    pub keeps : KeepsOutside block core.mem left.mem
+    pub shows :
+        (rdx : ℕ) → status_of Outcome.halted (toNat (Table.get last.gpr Gpr.rax)) rdx ≡ status
+
+  pub panic_runs :
+      {Aim : Goal} {core : Core} {pc block stop : ℕ} {points leaves : List Byte} {regs : Regs}
+      {seen : Contents}
+      → Stands core pc regs seen
+      → IsEnd core pc 1 points leaves block stop
+      → ((last : Regs) (final : Contents)
+          → HasEnded panicked core block (stop + 2) last final
+          → Aim Way.halts last final)
+      → RowTo Aim regs seen Story.done
+  panic_runs {core} {pc} {block} {stop} {points} {leaves} stands is halted =
+      end_runs omega reads_one (record { fit = omega; real = omega }) stands is
+        (is_low_at cfg boot image launch start loaded code_fits core (0xFA # 8) [ 0xF4 # 8 ]
+          is.has_stop)
+        (is_low_at cfg boot image launch start loaded code_fits core (0xFA # 8)
+          (gives_bytes 1 ++ (points ++ (reason_bytes ++ leaves))) is.has_code)
+        λ last final there. halted last final (record {
+          left = ended core block 1;
+          stands = subst (λ at. Stands (ended core block 1) at last final) omega there;
+          keeps = store_keeps core.mem block 4 reason_offset _ omega;
+          shows = λ rdx. ap (λ rax. status_of Outcome.halted rax rdx) (says_why there);
+        })
+
+  pub overflow_runs :
+      {Aim : Goal} {core : Core} {pc block stop : ℕ} {points leaves : List Byte} {regs : Regs}
+      {seen : Contents}
+      → Stands core pc regs seen
+      → IsEnd core pc 2 points leaves block stop
+      → ((last : Regs) (final : Contents)
+          → HasEnded overflowed core block (stop + 2) last final
+          → Aim Way.halts last final)
+      → RowTo Aim regs seen Story.done
+  overflow_runs {core} {pc} {block} {stop} {points} {leaves} stands is halted =
+      end_runs omega reads_two (record { fit = omega; real = omega }) stands is
+        (is_low_at cfg boot image launch start loaded code_fits core (0xFA # 8) [ 0xF4 # 8 ]
+          is.has_stop)
+        (is_low_at cfg boot image launch start loaded code_fits core (0xFA # 8)
+          (gives_bytes 2 ++ (points ++ (reason_bytes ++ leaves))) is.has_code)
+        λ last final there. halted last final (record {
+          left = ended core block 2;
+          stands = subst (λ at. Stands (ended core block 2) at last final) omega there;
+          keeps = store_keeps core.mem block 4 reason_offset _ omega;
+          shows = λ rdx. ap (λ rax. status_of Outcome.halted rax rdx) (says_why there);
+        })
