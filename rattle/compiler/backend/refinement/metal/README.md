@@ -4,7 +4,7 @@ What a backend has to prove of a flat image that runs with no operating system, 
 
 ## The theorem
 
-Every fair run of the image corresponds to a fair run of its MIR. A read or a write of a port shows as a call, in the same order, and both runs end the same way. A panic ends the run, and shows nothing else: MIR's trace has its text as a call to `report`, which does nothing on this platform, so the traces are compared apart from it.
+Every fair run of the image corresponds to a fair run of its MIR. A read or a write of a port shows as a call, and so does a read of the time-stamp counter, in the same order, and both runs end the same way. A panic ends the run, and shows nothing else: MIR's trace has its text as a call to `report`, which does nothing on this platform, so the traces are compared apart from it.
 
 The image also runs nothing but its own code, and never writes any of it (`KeepsCode`). On Linux the file shows that, since its segments say what can't be written. A flat image has no segments, and a loader maps all of it to be written, so here it is a part of what is proved of each run. `Image.code_end` says where the code ends. The first page, whose jump is the first instruction to run, and the constants lie before that.
 
