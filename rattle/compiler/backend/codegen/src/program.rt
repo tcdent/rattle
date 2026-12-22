@@ -21,7 +21,7 @@ use link::{Relinker, Rope, Update};
 use mir::{BodyBuf, Entry, Function, Generics, IntTy, List, PackedFunction, Ty};
 use object::{Contents, Declaration, Definition, Object, Runtime, Symbol};
 use pool::Pool;
-use runtime::{BareConfig, Calls, Fills, RuntimeConfig, Starter};
+use runtime::{BareConfig, Calls, Fills, Launch, RuntimeConfig, Starter};
 pub use seen::Seen;
 use std::sync::Arc;
 
@@ -118,7 +118,8 @@ pub(crate) fn link_calling(
 /// Like [`link_program`], for a machine with nothing under the program. The result is a flat image,
 /// which its loader copies to memory and enters at the first byte, or an application for UEFI.
 /// `objects` has the adapters of any imports, which the runtime's routines define. `stack` says how
-/// much room lies below the stack's limit, for firmware among others.
+/// much room lies below the stack's limit, for firmware among others. `launch` is what the loader passes,
+/// if `main` takes a value.
 #[never_panics]
 pub fn link_bare(
     objects: Vec<Object>,
@@ -127,13 +128,14 @@ pub fn link_bare(
     limits: CompilationConfig,
     config: RuntimeConfig,
     bare: BareConfig,
+    launch: Option<Launch>,
     stack: tables::Stack,
     pool: &Pool,
 ) -> Result<Rope, BuildError> {
     let fills = fills::unproved(&[fills::holders(&objects, pool)])?;
     let (main, mut objects) = (declare_main(main_crate), objects);
     objects.push(runtime::bare_routines(bare.scratch));
-    link_on_nothing(objects, main, &fills, format, limits, config, bare, stack, pool)
+    link_on_nothing(objects, main, &fills, format, limits, config, bare, launch, stack, pool)
 }
 
 #[never_panics]
@@ -145,6 +147,7 @@ pub(crate) fn link_on_nothing(
     limits: CompilationConfig,
     config: RuntimeConfig,
     bare: BareConfig,
+    launch: Option<Launch>,
     stack: tables::Stack,
     pool: &Pool,
 ) -> Result<Rope, BuildError>
@@ -162,6 +165,9 @@ pub(crate) fn link_on_nothing(
         link::ZEROS_START_OFFSET,
         link::MEMORY_END_OFFSET,
         bare,
+        launch,
+        // Only Metal's stack spares nothing.
+        stack.spared == 0,
     ));
     objects.push(tables::object(limits, tables::Stack::linux()));
     objects.push(byte_routines());

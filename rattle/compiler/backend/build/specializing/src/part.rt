@@ -19,7 +19,7 @@ use crate::threads::{self, Work};
 use crate::units::{self, Left};
 use crate::{copies, direct, fallbacks, order};
 use base::ItemId;
-use codegen::{BuildError, Piece, Unit, Wanted};
+use codegen::{BuildError, Piece, Stack, Unit, Wanted};
 use fallback::Fallback;
 use lanes::context::Context;
 use lanes::parts_of;
@@ -144,6 +144,7 @@ pub fn compile_crate<level l>(
     main: Option<ItemId>,
     library: &Library<'_, '_>,
     fuel: u32,
+    stack: Stack,
     pool: &Pool,
 ) -> Result<Part, BuildError>
 where
@@ -154,6 +155,7 @@ where
     let scope = Scope {
         crate_id,
         policy: Policy::new(fuel),
+        stack,
         main: None,
         declared: Mutex::new(HashSet::new()),
         is_last: false,
@@ -185,6 +187,7 @@ pub fn compile_rest<level l>(
     library: &Library<'_, '_>,
     earlier: &[Part],
     fuel: u32,
+    stack: Stack,
     pool: &Pool,
 ) -> Result<Part, BuildError>
 where
@@ -194,7 +197,7 @@ where
 {
     let policy = policy_after(earlier, fuel);
     let (mut unread, mut workers) = (Vec::new(), Vec::new());
-    let scope = scope_after(earlier, main, policy, Offers::none());
+    let scope = scope_after(earlier, main, policy, stack, Offers::none());
     match compile_rest_under(
         main,
         library,
@@ -207,7 +210,13 @@ where
         Err(_) if copies::may_be_bought(policy) => {}
         outcome => return outcome,
     }
-    let fewer = scope_after(earlier, main, copies::without(policy), Offers::none());
+    let fewer = scope_after(
+        earlier,
+        main,
+        copies::without(policy),
+        stack,
+        Offers::none(),
+    );
     compile_rest_under(
         main,
         library,
@@ -269,10 +278,17 @@ fn exports_of(library: &Library<'_, '_>) -> Vec<ItemId> {
     roots
 }
 
-pub(crate) fn scope_after(earlier: &[Part], main: ItemId, policy: Policy, offers: Offers) -> Scope {
+pub(crate) fn scope_after(
+    earlier: &[Part],
+    main: ItemId,
+    policy: Policy,
+    stack: Stack,
+    offers: Offers,
+) -> Scope {
     let mut scope = Scope {
         crate_id: ItemId::root("the whole program"),
         policy,
+        stack,
         main: Some(main),
         declared: Mutex::new(HashSet::new()),
         is_last: true,
@@ -340,9 +356,9 @@ where
     order::arrange(&roots, &mut made);
 
     let Left { units, needed } = units::left_by(&made, &reached, library, scope)?;
-    let context = units::context_for(&units, library, pool);
+    let context = units::context_for(&units, library, scope.stack, pool);
     let offered = units::offered(&made, &units, &scope.offers);
-    let mut backends = Flat::for_threads(pool.threads(), workers, &offered);
+    let mut backends = Flat::for_threads(pool.threads(), workers, &offered, scope.stack);
     let declared = copies::to_declare(scope, &made, library);
     let for_copies = copies::wanted_by(&made, &declared);
     let compiled = pieces_of(
@@ -358,7 +374,7 @@ where
     copies::check_compiled(scope.policy, &pieces, &for_copies)?;
 
     let settled = direct::settle_all(made, &wanted, &declared);
-    let placed = direct::place_all(&settled, library, pool)?;
+    let placed = direct::place_all(&settled, library, scope.stack, pool)?;
     let Placed {
         code,
         declarations: mut for_thunks,

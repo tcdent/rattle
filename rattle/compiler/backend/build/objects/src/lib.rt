@@ -27,7 +27,7 @@ mod worker;
 
 use backend::{Config, Generator, Retry};
 use base::{ItemId, Name};
-use codegen::{BuildError, Named, Piece};
+use codegen::{BuildError, Named, Piece, Stack};
 use fallback::Fallback;
 pub use kept::{Kept, Settings};
 use limits::CompilationConfig;
@@ -50,18 +50,28 @@ pub struct Compiled {
     pub retries: Vec<Retry>,
 }
 
-/// Compiles the first crate, which may copy bodies from those after it. Every level has one ABI.
+/// Compiles the first crate, which may copy bodies from those after it. Every level has one ABI. The
+/// code is for stacks like `stack`.
 pub fn compile(
     crate_name: &str,
     crates: &[Bodies],
     config: Config,
     limits: CompilationConfig,
+    stack: Stack,
     workers: &mut Vec<o3_worker::Worker>,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
     if let Some(optimizer) = config.optimizer() {
         let crate_id = ItemId::root(crate_name);
-        return optimize::compile(crate_id, crates, optimizer.budget, limits, workers, pool);
+        return optimize::compile(
+            crate_id,
+            crates,
+            optimizer.budget,
+            limits,
+            stack,
+            workers,
+            pool,
+        );
     }
 
     let (own, below) = crates.split_first().ok_or(BuildError::NoMain)?;
@@ -70,7 +80,7 @@ pub fn compile(
         // With no fuel, the baseline generator compiles every function.
         Generator::Baseline | Generator::Optimizing => Policy::with_exposed(0),
     };
-    specialize(crate_name, own, below, policy, limits, pool)
+    specialize(crate_name, own, below, policy, limits, stack, pool)
 }
 
 /// `below` has what each crate under this one exports.
@@ -80,6 +90,7 @@ pub fn specialize<'a>(
     below: &'a [Bodies],
     policy: Policy,
     limits: CompilationConfig,
+    stack: Stack,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
     specialize_crate(
@@ -88,6 +99,7 @@ pub fn specialize<'a>(
         below,
         policy,
         limits,
+        stack,
         Afterward::Exits,
         pool,
     )
@@ -107,6 +119,7 @@ pub fn specialize_crate<'a>(
     below: &'a [Bodies],
     policy: Policy,
     limits: CompilationConfig,
+    stack: Stack,
     afterward: Afterward,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
@@ -122,6 +135,7 @@ pub fn specialize_crate<'a>(
         None,
         policy,
         limits,
+        stack,
         afterward,
         pool,
     )
@@ -134,6 +148,7 @@ pub fn specialize_program<'a>(
     below: &'a [Bodies],
     policy: Policy,
     limits: CompilationConfig,
+    stack: Stack,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
     let afterward = Afterward::Exits;
@@ -145,6 +160,7 @@ pub fn specialize_program<'a>(
         below,
         policy,
         limits,
+        stack,
         afterward,
         pool,
     )
@@ -159,12 +175,13 @@ pub fn compile_reached<'a>(
     below: &'a [Bodies],
     policy: Policy,
     limits: CompilationConfig,
+    stack: Stack,
     afterward: Afterward,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
     let shelved = Shelved::new(own, pool);
     compile_shelved(
-        main_crate, imported, shelved, below, policy, limits, afterward, pool,
+        main_crate, imported, shelved, below, policy, limits, stack, afterward, pool,
     )
 }
 
@@ -176,6 +193,7 @@ pub fn compile_shelved<'a>(
     below: &'a [Bodies],
     policy: Policy,
     limits: CompilationConfig,
+    stack: Stack,
     afterward: Afterward,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
@@ -188,6 +206,7 @@ pub fn compile_shelved<'a>(
         below,
         policy,
         limits,
+        stack,
         afterward,
         pool,
     )
@@ -201,6 +220,7 @@ fn compile_from<'a>(
     below: &'a [Bodies],
     policy: Policy,
     limits: CompilationConfig,
+    stack: Stack,
     afterward: Afterward,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
@@ -218,6 +238,7 @@ fn compile_from<'a>(
         entries.as_ref(),
         policy,
         limits,
+        stack,
         afterward,
         pool,
     );
@@ -235,11 +256,20 @@ fn object_of<'a>(
     own: &'a Bodies,
     below: &'a [Bodies],
     limits: CompilationConfig,
+    stack: Stack,
 ) -> Result<Object, BuildError> {
     let own_shelf = shelves::of_one(&*own);
     let lower_shelf = shelves::below(vec![&*own], &*below);
     let foreign = foreign_functions(own.foreign().to_vec(), &*below);
-    object_of_shelves(pieces, copies, &own_shelf, &lower_shelf, &foreign, limits)
+    object_of_shelves(
+        pieces,
+        copies,
+        &own_shelf,
+        &lower_shelf,
+        &foreign,
+        limits,
+        stack,
+    )
 }
 
 fn object_of_shelves<'s, 'a>(
@@ -249,12 +279,13 @@ fn object_of_shelves<'s, 'a>(
     below: &'s Shelf<'a>,
     foreign: &[Name],
     limits: CompilationConfig,
+    stack: Stack,
 ) -> Result<Object, BuildError> {
     let library = Library::new(own, vec![below], limits);
     if let Some(id) = library.clash().or(foreign_clash(&library, foreign)) {
         return Err(BuildError::SameId(id));
     }
-    Ok(linking::with_foreign(linking::of_pieces(&library, pieces, copies), foreign))
+    Ok(linking::with_foreign(linking::of_pieces(&library, pieces, copies, stack), foreign))
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +347,7 @@ fn compile_shelves<'s, 'a>(
     entries: Option<&HashSet<ItemId>>,
     policy: Policy,
     limits: CompilationConfig,
+    stack: Stack,
     afterward: Afterward,
     pool: &Pool,
 ) -> Result<Compiled, BuildError> {
@@ -327,6 +359,7 @@ fn compile_shelves<'s, 'a>(
     let goal = Goal {
         crate_id,
         scope,
+        stack,
         afterward,
     };
     let mut compiled = tries::compile(goal, &library, &ids, policy, pool)?;
