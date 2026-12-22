@@ -26,7 +26,7 @@ from X86.Base.Address use Contents, PAddr
 from X86.Base.Bits use Byte, ofNat, toNat
 use X86.Base.Table
 from X86.Config.Config use Config
-from X86.Init use List, some, true, ◌≡◌
+from X86.Init use List, false, some, true, ◌≡◌
 from X86.Insn.ExecUnit use Instr-unit
 from X86.Isa use x86Isa
 from X86.Machine.Processor use EntryPoint
@@ -39,7 +39,7 @@ from X86.Syntax.Instr use Instr
 from X86.Syntax.Operand use Encoding
 from native.Nat use mod-eq_of_lt
 from std.Logic use ◌⊎◌
-from std.Path use ap, refl, subst, sym
+from std.Path use ap, refl, subst, sym, ◌∙◌
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr → Type 0)
     (permissions : ℕ → Permission)
@@ -62,6 +62,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
   pub record Stands (core : Core view.isa) (pc : ℕ) (regs : Regs) (seen : Contents) : Type 0 where
     pub is_supervisor : IsSupervisorState regs
     pub is_program : ProgramState regs
+    pub interrupts_are_off : regs.systemFlags.ie ≡ false
     pub represents : Represents view (environment_at regs is_program) core pc regs seen
 
   -- The registers that an instruction left are those that the next one begins with.
@@ -69,10 +70,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
       {one : Regs} (is_program : ProgramState one) {core : Core view.isa} {pc : ℕ} {last : Regs}
       {final : Contents}
       → IsSupervisorState one
+      → one.systemFlags.ie ≡ false
       → Represents view (environment_at one is_program) core pc last final
       → Keeps one last × Stands core pc last final
   unfolding fixed_part
-  stands_on {one} is_program {last} is_supervisor represents =
+  stands_on {one} is_program {last} is_supervisor is_off represents =
       let keeps = keeps_fixed is_supervisor represents.same_fixed in
       let same_ac : last.systemFlags.ac ≡ one.systemFlags.ac =
         ap (λ (it : Regs). it.systemFlags.ac) represents.same_fixed in
@@ -83,6 +85,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
           is_program =
               subst (λ ac. IsProgramState (Privilege.supervisor ac) last) (sym same_ac)
                 (Represents_is_program represents);
+          interrupts_are_off = keeps.same_flag ∙ is_off;
           represents = record {
             same_fixed = refl;
             rip = represents.rip;
@@ -111,11 +114,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
   pub stands_for_itself : {regs : Regs} {seen : Contents} {flags : view.isa.Flags}
       → IsSupervisorState regs
       → ProgramState regs
+      → regs.systemFlags.ie ≡ false
       → view.Known regs.flags flags
       → Stands (core_of flags regs seen) (toNat regs.rip) regs seen
-  stands_for_itself {regs} {seen} is_supervisor is_program is_known = record {
+  stands_for_itself {regs} {seen} is_supervisor is_program is_off is_known = record {
     is_supervisor = is_supervisor;
     is_program = is_program;
+    interrupts_are_off = is_off;
     represents = record {
       same_fixed = refl;
       rip = refl;
@@ -172,8 +177,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
     core_asks =
         asks_weaken
           (elim [
-            | Way.goes_on ↦
-                λ _ _ _ ended. (stands_on stands.is_program stands.is_supervisor ended.0, ended.1)
+            | Way.goes_on ↦ λ _ _ _ ended.
+                (stands_on stands.is_program stands.is_supervisor stands.interrupts_are_off ended.0,
+                  ended.1)
             | Way.halts ↦ λ _ _ _ never. absurd never.0
           ])
           (cycle_asks cfg.profile regs IsCode IsOwn IsData (cfg.cpu boot) stands.is_program
