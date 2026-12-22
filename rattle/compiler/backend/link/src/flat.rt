@@ -13,9 +13,10 @@
 //! | 8      | `MAGIC`                                                          |
 //! | 16     | Where the zeros start, from the load address. The file ends here |
 //! | 24     | Where the image ends in memory, from the load address            |
+//! | 32     | Where the block is that says why the program ended, or 0         |
 
 //!
-//! An application has a PE32+ header in that page instead, around the same three words, which lie
+//! An application has a PE32+ header in that page instead, around the same four words, which lie
 //! in the part of the DOS header that no loader reads. Its one section is the rest of the image,
 //! which firmware may load anywhere. A last page holds an empty list of relocations, since some
 //! firmware refuses a file without one.
@@ -40,23 +41,24 @@ const JUMP: u8 = 0xe9;
 const JUMP_BYTES: u64 = 5;
 
 /// `body` is what `elf::join_sections` gives, and `entry` is within 2 GiB of the first byte.
-pub fn write(sizes: &Sizes, entry: u64, body: Rope) -> Rope
+/// `ending` is where that block is.
+pub fn write(sizes: &Sizes, entry: u64, ending: u64, body: Rope) -> Rope
     requires { spec.CanWrite sizes.now entry body }
 {
     let mut file = Rope::new();
-    file.push(first_page(sizes, entry));
+    file.push(first_page(sizes, entry, ending));
     file.append(body);
     file
 }
 
-fn first_page(sizes: &Sizes, entry: u64) -> Vec<u8>
+fn first_page(sizes: &Sizes, entry: u64, ending: u64) -> Vec<u8>
     ensures len { length result ≡ 4096 }
 {
     let mut page = Vec::with_capacity(PAGE_BYTES as usize);
     page.push(JUMP);
     put_u32s(&mut page, &[low_half(entry.wrapping_sub(JUMP_BYTES))]);
     page.resize(8, 0);
-    put_u64s(&mut page, &[MAGIC, sizes.start(Section::Bss), sizes.locals_end()]);
+    put_u64s(&mut page, &[MAGIC, sizes.start(Section::Bss), sizes.locals_end(), ending]);
     page.resize(PAGE_BYTES as usize, 0);
     page
 }
@@ -96,7 +98,7 @@ const RELOCATION_SECTION_FLAGS: u32 = 0x4200_0040;
 
 /// The same image as an application for UEFI, which starts at `entry`, or nothing if it is 4 GiB
 /// or more.
-pub fn write_efi(sizes: &Sizes, entry: u64, body: Rope) -> Option<Rope>
+pub fn write_efi(sizes: &Sizes, entry: u64, ending: u64, body: Rope) -> Option<Rope>
     requires { spec.CanWrite sizes.now entry body }
 {
     let (file_end, memory_end) = (sizes.start(Section::Bss), sizes.locals_end());
@@ -105,14 +107,14 @@ pub fn write_efi(sizes: &Sizes, entry: u64, body: Rope) -> Option<Rope>
     }
 
     let mut file = Rope::new();
-    file.push(efi_header(file_end, memory_end, entry));
+    file.push(efi_header(file_end, memory_end, entry, ending));
     file.append(body);
     file.push(relocations());
     Some(file)
 }
 
 /// The page of headers, for a file that ends at `file_end` and an image that ends at `memory_end`.
-fn efi_header(file_end: u64, memory_end: u64, entry: u64) -> Vec<u8>
+fn efi_header(file_end: u64, memory_end: u64, entry: u64, ending: u64) -> Vec<u8>
     ensures len { length result ≡ 4096 }
 {
     let page = PAGE_BYTES as u32;
@@ -121,7 +123,7 @@ fn efi_header(file_end: u64, memory_end: u64, entry: u64) -> Vec<u8>
 
     let mut header = vec![b'M', b'Z'];
     header.resize(8, 0);
-    put_u64s(&mut header, &[MAGIC, file_end as u64, memory_end as u64]);
+    put_u64s(&mut header, &[MAGIC, file_end as u64, memory_end as u64, ending]);
     header.resize(PE_OFFSET_FIELD, 0);
     put_u32s(&mut header, &[PE_OFFSET]);
 

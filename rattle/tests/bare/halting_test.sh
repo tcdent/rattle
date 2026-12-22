@@ -1,20 +1,28 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# A panic and a stack overflow each stop the program where they happen. boot.sh checks that the
-# processor halts there.
+# A panic and a stack overflow each stop the program where they happen, and leave why in the image. boot.sh
+# checks that the processor halts there.
 
 set -euo pipefail
 
+block=$(mktemp)
+trap 'rm -f "$block"' EXIT
+
+# check PROGRAM OUTPUT REASON MESSAGE
 check() {
-  local found
-  found=$(tests/bare/boot.sh "tests/bare/$1/$1")
-  if [ "$found" != "$2" ]; then
-    echo "$1 wrote:" >&2
-    echo "$found" >&2
+  local output reason length message
+  output=$(tests/bare/boot.sh "tests/bare/$1/$1" 3 "$block")
+  length=$(od -An -tu8 -N8 "$block" | tr -d ' ')
+  # `tail` reads all that `head` writes, so neither fails.
+  message=$(head -c "$((8 + length))" "$block" | tail -c +9)
+  reason=$(od -An -tu4 -j1032 -N4 "$block" | tr -d ' ')
+  if [ "$output" != "$2" ] || [ "$reason" != "$3" ] || [ "$message" != "$4" ]; then
+    echo "$1 wrote '$output', and left the reason $reason and the message '$message'" >&2
     exit 1
   fi
 }
 
-check panics a
-check overflows a
+check panics a 1 "panicked: the loader's word wasn't zero"
+check overflows a 2 ""
+check returns a 0 ""

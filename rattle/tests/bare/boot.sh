@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# boot.sh IMAGE [SECONDS]: boots a flat image under QEMU, and prints what it writes to the first serial port.
+# boot.sh IMAGE [SECONDS [FILE]]: boots a flat image under QEMU, and prints what it writes to the first serial
+# port. FILE gets the block that says why the program ended, as a debugger would read it.
 #
 # After that time it asks QEMU's monitor about the processor, and fails unless that has halted with interrupts
 # off, as every image here does in the end. With -no-reboot QEMU exits when the machine resets, as a fault with
@@ -17,8 +18,11 @@ cp "$1" "$work/image.bin"
 gcc -m32 -c -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
 ld -m elf_i386 -Ttext=0x100000 -o "$work/stub.elf" "$work/stub.o"
 
-# `quit` can overtake the answer to what comes before it.
-{ sleep "${2:-3}"; echo 'info registers'; sleep 0.5; echo quit; } |
+# The loader puts the image at 2 MiB, and byte 32 of its first page has the block's offset.
+ending=$((0x200000 + $(od -An -tu8 -j32 -N8 "$1")))
+
+# `quit` can overtake the answers to what comes before it.
+{ sleep "${2:-3}"; echo 'info registers'; echo "pmemsave $ending 1040 \"$work/ending\""; sleep 0.5; echo quit; } |
   timeout "$((${2:-3} + 20))" qemu-system-x86_64 -kernel "$work/stub.elf" -cpu max -m 64 -display none \
     -no-reboot -monitor stdio -serial "file:$work/serial" > "$work/monitor" 2> "$work/errors" || true
 cat "$work/serial"
@@ -30,3 +34,4 @@ if ! grep -q 'HLT=1' "$work/monitor" || (( 0x${flags:-200} & 0x200 )); then
   echo "error: the machine reset or QEMU failed, or the processor hasn't halted with interrupts off" >&2
   exit 1
 fi
+[ -z "${3:-}" ] || cp "$work/ending" "$3"

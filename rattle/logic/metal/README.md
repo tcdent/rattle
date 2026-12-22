@@ -31,5 +31,5 @@ An x86-64 processor with nothing under it, as a platform for a program's theorem
 - `host` still uses the loader that adds nothing, so no program has a launch value yet. `inputs/src/Launch.antt` has the one that will give it, and `Proofs` there shows that it judges a value as MIR's start does. `host/src/Loading.antt` shows that a program with no usable memory starts with every such value. That its threads then own it at its type isn't proved yet.
 - Only bytes: there is no `port_in16`, `port_out16` or wider.
 - A signature that returns a number allows a negated error number, which no row here gives. So code that reads a port has a branch that never runs.
-- `report` answers how many bytes it showed, which is at most what it was sent. The runtime shows none and answers 0, and a program can't yet say otherwise.
+- `report` answers how many bytes it showed, which is at most what it was sent. The runtime keeps the text for a debugger, shows none and answers 0, and a program can't yet say otherwise.
 - Interrupts are off, as `../semantics/README.md` says of a target without threads.
