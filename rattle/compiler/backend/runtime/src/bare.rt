@@ -71,12 +71,12 @@ const REASON: i32 = MESSAGE + MESSAGE_BYTES;
 
 const ENDING_BYTES: u64 = REASON as u64 + 8;
 
-const PANICKED: i32 = 1;
+const PANICKED: u8 = 1;
 
-const RAN_OUT: i32 = 2;
+const RAN_OUT: u8 = 2;
 
 /// The loader's value isn't of the launch type's size, so `main` never ran.
-const WRONG_LAUNCH: i32 = 3;
+const WRONG_LAUNCH: u8 = 3;
 
 /// The start code's own routine that stops the processor for good.
 const STOP: &str = "stop";
@@ -366,11 +366,6 @@ pub fn object(
             definitions.push(own(REFUSE_LAUNCH, stop_for(WRONG_LAUNCH)));
         }
     }
-    imports.push(Declaration::new(
-        Symbol::Runtime(Runtime::Copy),
-        Name::new("rattle_copy"),
-        Vec::new(),
-    ));
     Object::new(definitions, imports)
 }
 
@@ -391,26 +386,47 @@ fn ending() -> Definition {
 
 /// `fn(text: *const u8, size: u64) -> i64`, which keeps what fits of the text in that block. It
 /// shows none of it to anyone, so it returns 0. What a panic shows is the program's business.
+///
+/// For the proof, all of it stands for one step of the platform, from its `cli` to its `ret`: a routine's
+/// own code may write only its stack. So it calls nothing, and its size is fixed. The `cli` marks that
+/// step, and changes nothing, since interrupts are off. The text is copied by plain instructions, which
+/// the proof has rules for, and not by a string instruction, which may stop after any byte.
 fn report() -> Code {
     let mut asm = Assembler::new();
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    asm.append(&Code::new(vec![0xfa], Vec::new()));
     asm.refer(LoadAddress(Rax), ending_symbol());
-    asm.emit(Mov(Rdx, Imm(MESSAGE_BYTES)));
-    asm.emit(Alu(Cmp, Rsi, Reg(Rdx)));
-    asm.emit(Cmov(Condition::Below, Rdx, Rsi));
-    asm.emit(Store(Width::Bits64, at(Rax, 0), Rdx));
-    asm.emit(Mov(Rsi, Reg(Rdi)));
-    asm.emit(Lea(Rdi, at(Rax, MESSAGE)));
-    asm.refer(Call, Symbol::Runtime(Runtime::Copy));
+    asm.emit(Mov(Rcx, Imm(MESSAGE_BYTES)));
+    asm.emit(Alu(Cmp, Rsi, Reg(Rcx)));
+    asm.emit(Cmov(Condition::Below, Rcx, Rsi));
+    asm.emit(Store(Width::Bits64, at(Rax, 0), Rcx));
+
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Load(R10, Width::Bits8, at(Rdi, 0)));
+    asm.emit(Store(Width::Bits8, at(Rax, MESSAGE), R10));
+    asm.emit(Alu(Add, Rdi, Imm(1)));
+    asm.emit(Alu(Add, Rax, Imm(1)));
+    asm.emit(Alu(Sub, Rcx, Imm(1)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+
     asm.emit(Mov(Rax, Imm(0)));
     asm.emit(Ret);
     asm.finish_short()
 }
 
 /// Leaves why the program ended there and in `rax`, and stops. It uses no stack, since there may be none left.
-fn stop_for(reason: i32) -> Code {
+///
+/// The proof takes all of it for the end of the program, and tells which end by the first two instructions.
+/// So those are these bytes: `cli`, which changes nothing, and `mov eax, reason`.
+fn stop_for(reason: u8) -> Code {
     let mut asm = Assembler::new();
+    asm.append(&Code::new(vec![0xfa, 0xb8, reason, 0, 0, 0], Vec::new()));
     asm.refer(LoadAddress(Rdx), ending_symbol());
-    asm.emit(Mov(Rax, Imm(reason)));
     asm.emit(Store(Width::Bits32, at(Rdx, REASON), Rax));
     asm.refer(Jump, own_symbol(STOP));
     asm.finish_short()
