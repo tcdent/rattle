@@ -17,7 +17,7 @@ use crate::link::routines::{STAND_INS, stand_in_theorem};
 use crate::link::slices::{add_slices, cut_to_slices};
 use crate::link::{code_module, code_of};
 use crate::select::find_missing;
-use crate::target::{all_for_the_build, for_the_build};
+use crate::target::{all_for_the_build, cited, for_the_build};
 use crate::theorem::foreign::foreign_library;
 use crate::{Error, Prover, Theorem};
 use antt::{Fields, Module, Project, StoredInterface, Term};
@@ -30,6 +30,7 @@ use mir::{BodyBuf, Function, List, PackedFunction, Statement};
 use quote::{cite, quote_id};
 use statements::list;
 use std::collections::BTreeSet;
+use targets::Platform;
 
 /// MIR that meets `main`'s contract, if each import meets its own.
 #[derive(Drop)]
@@ -122,6 +123,7 @@ impl Prover {
         mut theorems: Vec<Theorem>,
         proved: &[StoredInterface],
         main_crate: &str,
+        platform: &'static Platform,
         limits: CompilationConfig,
     ) -> Result<ConditionalVerdict, Vec<Error>>
         panics_only_if { AnttMayPanic }
@@ -146,13 +148,13 @@ impl Prover {
         let stand_ins = add_stand_ins(&mut project, &theorems, &imports);
         let mut typed: Vec<&Theorem> = theorems.iter().collect();
         typed.push(&stand_ins);
-        add_typing(&mut project, &typed, limits);
+        add_typing(&mut project, &typed, platform, limits);
 
         let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
         let layers = layers_of(&stacked);
         quoting::add_all(&mut project, &layers);
         let program = program_theorem(
-            &theorems, added, &stacked, &layers, &imports, main_crate, limits,
+            &theorems, added, &stacked, &layers, &imports, main_crate, platform, limits,
         );
         project.add_module(program_path(), program);
 
@@ -302,30 +304,33 @@ fn program_theorem(
     layers: &[Layer],
     imports: &[Import],
     main_crate: &str,
+    platform: &'static Platform,
     limits: CompilationConfig,
 ) -> Module {
     let mut program = Module::new();
     program.take_level();
 
-    define_axioms(&mut program, theorems, &added, stacked, imports, limits);
+    define_axioms(&mut program, theorems, &added, stacked, imports, platform, limits);
 
     let host = Host {
+        platform,
         limits,
         has_routines: false,
         has_imports: true,
     };
     staged::define_crates(&mut program, theorems, added);
     let proof = staged::is_verified(&mut program, stacked, main_crate, &host);
-    let about = Term::lambda("code", statement(Term::Innermost(2), main_crate, limits));
+    let about = Term::lambda("code", statement(Term::Innermost(2), main_crate, platform, limits));
     let proof = Term::lambda("foreign", Term::lambda("axioms", proof));
     let carried = quoting::carry(&mut program, layers, about, proof);
-    all_for_the_build(&mut program);
+    let target = platform.terms.target;
+    all_for_the_build(target, &mut program);
 
-    let stated = statement(quoting::code(layers), main_crate, limits);
+    let stated = statement(quoting::code(layers), main_crate, platform, limits);
     program.define_opaque(
         "theorem",
-        for_the_build(stated),
-        for_the_build(carried),
+        for_the_build(target, stated),
+        for_the_build(target, carried),
         None,
     );
     program
@@ -339,9 +344,10 @@ fn define_axioms(
     added: &[Added],
     stacked: &[&Theorem],
     imports: &[Import],
+    platform: &'static Platform,
     limits: CompilationConfig,
 ) {
-    let host = || cite("RattleLinuxHost", "Host", "linux_host").apply(staged::quote_limits(limits));
+    let host = || cited(platform.host.host).apply(staged::quote_limits(limits));
     let (mut contracts, mut fields, mut each) = (
         Vec::new(),
         Fields::Empty,
@@ -396,14 +402,19 @@ fn define_axioms(
 
 /// `(foreign : ForeignCode) → Axioms foreign → IsVerifiedBeside foreign`, of `IsVerified`'s arguments.
 #[never_panics]
-fn statement(code: Term, main_crate: &str, limits: CompilationConfig) -> Term {
+fn statement(
+    code: Term,
+    main_crate: &str,
+    platform: &Platform,
+    limits: CompilationConfig,
+) -> Term {
     let contracts = statements::Library::Contracts.path(main_crate);
     let is_verified = verified("IsVerifiedBeside")
         .apply(Term::Innermost(1))
-        .apply(staged::target())
+        .apply(cited(platform.terms.target))
         .apply(staged::quote_limits(limits))
-        .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
-        .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))
+        .apply(cited(platform.host.calls))
+        .apply(cited(platform.host.loader))
         .apply(code)
         .apply(quote_id(main_of(main_crate)))
         .apply(Term::global(&contracts, "main-guarantee"));

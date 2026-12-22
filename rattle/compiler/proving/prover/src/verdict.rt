@@ -30,7 +30,7 @@ use crate::layouts::{Shown, crate_is_typed, explain_untyped};
 use crate::link::routines::Routines;
 use crate::link::slices::{add_slices, cut_to_slices};
 use crate::select::find_missing;
-use crate::target::{all_for_the_build, for_the_build};
+use crate::target::{all_for_the_build, cited, for_the_build};
 use crate::verdict::staged::{Host, define_crates, is_verified, program_path, quote_limits};
 use crate::{Error, Prover, Theorem};
 use antt::{Interface, Later, Module, Project, StoredInterface, Term};
@@ -41,6 +41,7 @@ pub use layer::Assembled;
 use layer::{Layer, layers_of};
 use limits::CompilationConfig;
 use quote::{cite, quote_id};
+use targets::Platform;
 
 /// MIR that antt has found to meet `main`'s contract, on x86-64 Linux with these limits.
 #[derive(Drop)]
@@ -88,7 +89,7 @@ impl Prover {
 
         let routines = Routines::of(&theorems);
         routines.check_processor(allows_avx512)?;
-        add_typing_with(&mut project, &theorems, &routines, limits);
+        add_typing_with(&mut project, &theorems, &routines, &targets::LINUX, limits);
 
         let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
         let (layers, assembled) = (layers_of(&stacked), routines.assembled());
@@ -233,6 +234,7 @@ fn add_typing_with<level l>(
     project: &mut Project,
     theorems: &[Theorem],
     routines: &Routines,
+    platform: &Platform,
     limits: CompilationConfig,
 )
     logic l
@@ -241,16 +243,22 @@ fn add_typing_with<level l>(
 {
     if routines.is_empty() {
         let typed: Vec<&Theorem> = theorems.iter().collect();
-        return add_typing(project, &typed, limits);
+        return add_typing(project, &typed, platform, limits);
     }
     let stand_ins = routines.add_stand_ins(project);
     let mut typed: Vec<&Theorem> = theorems.iter().collect();
     typed.push(&stand_ins);
-    add_typing(project, &typed, limits);
+    add_typing(project, &typed, platform, limits);
 }
 
-/// A slice, or a crate whose typing step was skipped or ran with other limits, is checked here.
-fn add_typing<level l>(project: &mut Project, theorems: &[&Theorem], limits: CompilationConfig)
+/// A slice, or a crate whose typing step was skipped or ran for another target or with other limits,
+/// is checked here.
+fn add_typing<level l>(
+    project: &mut Project,
+    theorems: &[&Theorem],
+    platform: &Platform,
+    limits: CompilationConfig,
+)
     logic l
     ensures { (StaysDirect {l}) ((libraries_of {l}) project.old) ((libraries_of {l}) project.new) }
     panics_only_if { AnttMayPanic }
@@ -259,7 +267,7 @@ fn add_typing<level l>(project: &mut Project, theorems: &[&Theorem], limits: Com
 
     let mut number: u32 = 0;
     for &it in theorems {
-        add_typing_of(project, it, number, &all, limits);
+        add_typing_of(project, it, number, &all, platform, limits);
         number = number.saturating_add(1);
     }
 }
@@ -269,16 +277,21 @@ fn add_typing_of<level l>(
     theorem: &Theorem,
     number: u32,
     all: &[Shown<'_>],
+    platform: &Platform,
     limits: CompilationConfig,
 )
     logic l
     ensures { (StaysDirect {l}) ((libraries_of {l}) project.old) ((libraries_of {l}) project.new) }
     panics_only_if { AnttMayPanic }
 {
-    if !matches!(theorem.typed_with, Some(own) if own.is_same(limits)) {
+    let is_typed = matches!(
+        theorem.typed_with,
+        Some((target, own)) if target == platform.name && own.is_same(limits)
+    );
+    if !is_typed {
         project.add_module(
             theorem.place().path(Library::Typing),
-            crate_is_typed(theorem, number, all, limits),
+            crate_is_typed(theorem, number, all, platform.terms.target, limits),
         );
     } else if theorem.lower.is_none() {
         project.add_interface(&Interface::from_bytes(theorem.typing.as_slice().to_vec()));
@@ -320,6 +333,7 @@ fn program_theorem<level l>(
     let mut program = Module::new();
     program.take_level();
     let host = Host {
+        platform: &targets::LINUX,
         limits,
         has_routines: !routines.is_empty(),
         has_imports: false,
@@ -329,10 +343,11 @@ fn program_theorem<level l>(
     define_crates(&mut program, theorems, added);
     let proof = is_verified(&mut program, stacked, main_crate, &host);
     let carried = quoting::carry(&mut program, layers, Term::lambda("code", about), proof);
-    all_for_the_build(&mut program);
+    let target = targets::LINUX.terms.target;
+    all_for_the_build(target, &mut program);
 
     let stated = statement(routines, quoting::code(layers), main_crate, limits);
-    let (stated, proof) = (for_the_build(stated), for_the_build(carried));
+    let (stated, proof) = (for_the_build(target, stated), for_the_build(target, carried));
     assembling::define(&mut program, routines, uses_avx512);
     program.define_opaque("theorem", stated, proof, None);
     program
@@ -366,10 +381,10 @@ fn statement<level l>(
         .child(main_crate)
         .child("contracts");
     claim(routines)
-        .apply(cite("RattleLanguage", "Target", "x86_64"))
+        .apply(cited(targets::LINUX.terms.target))
         .apply(quote_limits(limits))
-        .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
-        .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))
+        .apply(cited(targets::LINUX.host.calls))
+        .apply(cited(targets::LINUX.host.loader))
         .apply(code)
         .apply(quote_id(main_of(main_crate)))
         .apply(Term::global(&contracts, "main-guarantee"))
