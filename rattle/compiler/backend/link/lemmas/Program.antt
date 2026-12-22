@@ -6,6 +6,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.base.specs.Text use Bytes
 from Rattle.limits.specs.TheConstants use MAX_NAME_BYTES, MAX_OFFSET
+from Rattle.link.specs.Image use CanLinkFlat, HasImage, IsInImage, first_words, is_in_file
 from Rattle.link.specs.Internal.Bytes use HasAt
 from Rattle.link.specs.Internal.Contents use IsContentsOf
 from Rattle.link.specs.Internal.Elf use CanWrite, MapsBody, body_of, padded
@@ -24,12 +25,15 @@ from Rattle.link.specs.Lemmas.Contents use contents_have_item, contents_size
 from Rattle.link.specs.Lemmas.Lists use zeros-index
 from Rattle.link.specs.Lemmas.References use AllTargets-weaken, has_near-item
 from Rattle.link.specs.Lemmas.Sections use
-    first_local-aligned, first_local-near, inside_or_apart, is_cache-section, is_code-section,
-    is_thread_local-section, rights_in-own, same_section-iff, start_of-first
+    code_is_in_text, end_of-last, first_local-aligned, first_local-near, inside_or_apart,
+    is_cache-section, is_code-section, is_thread_local-section, rights_in-own, same_section-iff,
+    start_of-first
 from Rattle.link.specs.Link use
-    CanLink, Defines, MayUse, all_relocations, declared_symbols, definitions_of, is_cache, is_code,
-    is_from_runtime, locals_footprint, name_size, slot_size
-from Rattle.link.specs.Memory use HasProgram, bytes_at, initial_bytes
+    AllTargets, CanLink, Defines, IsDefined, MayUse, all_relocations, declared_symbols,
+    definitions_of, is_cache, is_code, is_from_runtime, locals_footprint, name_size, slot_size,
+    suits
+from Rattle.link.specs.Loading use read_only, writable
+from Rattle.link.specs.Memory use HasProgram, bytes_at, initial_bytes, rights_of
 from Rattle.link.specs.Placement use AreTogether, IsInRange
 from Rattle.link.specs.Types.Layout use Layout
 from Rattle.link.types use
@@ -44,6 +48,7 @@ from Rattle.object.types use
 from RattleLemmas.Lists use get_or_zero, sum_by
 from RattleLemmas.Options use IsSome
 from RattleLemmas.Quantifiers use All, Contains
+from RattleLemmas.Tests use IsTrue
 from X86User.Linux.Execve.Loaded use ProcessImage
 from native.Bool use eqb
 from native.List use get_or, get_or-eq_default, length, length-append, length-replicate, replicate
@@ -73,16 +78,33 @@ mod _ {layout : Layout} (objects : List Object)
           ]
   MayUse-iff _ _ = (λ it. it, λ it. it)
 
-  pub has_references : CanLink objects → All (HasReferences layout) objects
-  has_references can k d inside =
+  pub has_references :
+      All (λ object. All (IsDefined objects) object.imports) objects
+      → All (λ object. All (AllTargets (MayUse objects object)) object.definitions) objects
+      → All (HasReferences layout) objects
+  has_references has_imports has_targets k d inside =
       let object = get_or objects k d in
       record {
         has_imports =
-            λ j e within. (Provides-iff is_layout _).1 (can.has_imports k d inside j e within);
+            λ j e within. (Provides-iff is_layout _).1 (has_imports k d inside j e within);
         has_targets =
             AllTargets-weaken (MayUse objects object) (IsKnownIn object)
-              (λ it. (MayUse-iff object it).1) object.definitions (can.has_targets k d inside);
+              (λ it. (MayUse-iff object it).1) object.definitions (has_targets k d inside);
       }
+
+  defines_imports :
+      All (HasReferences layout) objects
+      → All (λ object. All (IsDefined objects) object.imports) objects
+  defines_imports references k d inside j e within =
+      (Provides-iff is_layout _).0 ((references k d inside).has_imports j e within)
+
+  may_use_targets :
+      All (HasReferences layout) objects
+      → All (λ object. All (AllTargets (MayUse objects object)) object.definitions) objects
+  may_use_targets references k d inside =
+      let object = get_or objects k d in
+      AllTargets-weaken (IsKnownIn object) (MayUse objects object)
+        (λ it. (MayUse-iff object it).0) object.definitions (references k d inside).has_targets
 
   pub can_link :
       IsSome (find layout (Runtime Start))
@@ -96,12 +118,24 @@ mod _ {layout : Layout} (objects : List Object)
     reaches = λ near. omega only (reaches near, is_layout.sizes_of.in_total);
     can_lay_out = is_layout.can_lay_out;
     has_start = (find-iff is_layout (Runtime Start)).0 has_start;
-    has_imports = λ k d inside j e within.
-        (Provides-iff is_layout _).0 ((references k d inside).has_imports j e within);
-    has_targets = λ k d inside.
-        let object = get_or objects k d in
-        AllTargets-weaken (IsKnownIn object) (MayUse objects object)
-          (λ it. (MayUse-iff object it).0) object.definitions (references k d inside).has_targets;
+    has_imports = defines_imports references;
+    has_targets = may_use_targets references;
+  }
+
+  pub can_link_flat :
+      IsSome (find layout (Runtime Start))
+      → All (HasReferences layout) objects
+      → padded_total layout.sizes ≤ MAX_OFFSET
+      → layout.sizes.align ≤ 4096
+      → CanLinkFlat objects
+  can_link_flat has_start references is_small is_small_align = record {
+    can_lay_out = is_layout.can_lay_out;
+    are_aligned = λ k d inside.
+        omega only ((is_layout.sizes_of.are_counted k d inside).in_align, is_small_align);
+    has_start = (find-iff is_layout (Runtime Start)).0 has_start;
+    has_imports = defines_imports references;
+    has_targets = may_use_targets references;
+    is_small = omega only (is_small, is_layout.sizes_of.in_total);
   }
 
 -- ## The loaded program
@@ -112,6 +146,22 @@ is_in_range : (layout : Layout) (start end : ℕ) (contents : Contents)
     → IsInRange (address_in layout) start end contents
 unfolding address_in
 is_in_range layout start end contents in_section = grind_qf
+
+start_is_code : (it : Definition)
+    → symbol_of it ≡ Runtime Start
+    → IsTrue (suits (symbol_of it) it.contents)
+    → IsTrue (is_code it.contents)
+start_is_code it is_start fits = rw is_start at fits
+
+pub start_is_near : {layout : Layout} (objects : List Object)
+    → IsLayoutOf layout (definitions_of objects)
+    → Defines objects (Runtime Start)
+    → (4096 ≤ address_in layout (Runtime Start))
+      × (address_in layout (Runtime Start) < start_of layout.sizes Data)
+start_is_near _ is_layout (k, it, inside, is_it, is_start) =
+    let own = rw is_it at (is_layout.can_lay_out.are_placeable k it inside).0.0 in
+    let is_in_text = (code_is_in_text it.contents (start_is_code it is_start own)).0 in
+    omega only (rw (is_it, is_in_text, is_start) at (item_is_in_section is_layout k it inside))
 
 mod _ {layout : Layout} {pointers rodata text variables : Bytes} (objects : List Object)
     (is_layout : IsLayoutOf layout (definitions_of objects))
@@ -256,6 +306,164 @@ mod _ {layout : Layout} {pointers rodata text variables : Bytes} (objects : List
             (item_is_in_section is_layout k d inside));
   }
 
+  locals_room :
+      locals_footprint (definitions_of objects) ≡ room_for_all ThreadLocals (definitions_of objects)
+  locals_room = λ i.
+      sum_by
+        (λ (it : Definition).
+          cond (is_thread_local-section it.contents i) (slot_size it.contents) 0)
+        (definitions_of objects)
+
+  -- An item of a section that is in the file, by the body's bytes at its place.
+  in_file : (file : Bytes) (section : Section) (start size : ℕ) (bytes : Bytes)
+      → HasAt file 4096 body
+      → end_of layout.sizes section ≤ start_of layout.sizes Bss
+      → length bytes ≡ size
+      → (start_of layout.sizes section ≤ start) × (start + size ≤ end_of layout.sizes section)
+      → ((i : ℕ) → i < length bytes → get_or_zero body (start - 4096 + i) ≡ get_or_zero bytes i)
+      → HasAt file start bytes × (start + size ≤ start_of layout.sizes Bss)
+  in_file file section start size bytes has_body is_early has_size in_section same =
+      let is_after = start_of-first layout.sizes section in
+      let in_body : HasAt body (start - 4096) bytes = record {
+        fits = omega only (has_size, in_section, is_early, is_after, body_has_sections.4);
+        byte = same;
+      } in
+      (HasAt-move (HasAt-trans has_body in_body) (omega only (in_section, is_after)),
+        omega only (in_section, is_early))
+
+  is_kept : (file : Bytes) (contents : Contents) (start : ℕ) (bytes : Bytes)
+      → HasAt file 4096 body
+      → length bytes ≡ size_of contents
+      → (start_of layout.sizes (section_of contents) ≤ start)
+        × (start + size_of contents ≤ end_of layout.sizes (section_of contents))
+      → ((i : ℕ) → i < length bytes → get_or_zero body (start - 4096 + i) ≡ get_or_zero bytes i)
+      → cond (is_in_file contents)
+          (HasAt file start bytes × (start + size_of contents ≤ start_of layout.sizes Bss))
+          ((start_of layout.sizes Bss ≤ start)
+            × (start + size_of contents ≤ locals_end layout.sizes))
+  is_kept file (Code _) start bytes has_body size in_section same =
+      in_file file Text start _ bytes has_body omega size in_section same
+  is_kept file (Constant value) start bytes has_body size in_section same =
+      either (eqb (length value.pointers) 0) size in_section same
+    where
+      either : (test : Bool)
+          → length bytes ≡ size_of (Constant value)
+          → (start_of layout.sizes (cond test Rodata Data) ≤ start)
+            × (start + size_of (Constant value) ≤ end_of layout.sizes (cond test Rodata Data))
+          → ((i : ℕ)
+              → i < length bytes
+              → get_or_zero body (start - 4096 + i) ≡ get_or_zero bytes i)
+          → HasAt file start bytes
+            × (start + size_of (Constant value) ≤ start_of layout.sizes Bss)
+      either true = in_file file Rodata start _ bytes has_body omega
+      either false = in_file file Data start _ bytes has_body omega
+  is_kept file (Variable _) start bytes has_body size in_section same =
+      in_file file Data start _ bytes has_body omega size in_section same
+  is_kept _ (Zeroed _ _) _ _ _ _ in_section _ = omega only in_section
+  is_kept _ (Cache _ _) _ _ _ _ in_section _ = omega only in_section
+  is_kept _ (ThreadLocal _ _) _ _ _ _ in_section _ =
+      omega only (in_section, end_of-last layout.sizes ThreadLocals)
+
+  is_apart : (contents : Contents) (start : ℕ)
+      → (start_of layout.sizes (section_of contents) ≤ start)
+        × (start + size_of contents ≤ end_of layout.sizes (section_of contents))
+      → cond (rights_of contents).may_write (start_of layout.sizes Data ≤ start)
+          (start + size_of contents ≤ start_of layout.sizes Data)
+  is_apart (Code _) _ in_section = omega only in_section
+  is_apart (Constant value) start in_section =
+      either (eqb (length value.pointers) 0) in_section
+    where
+      either : (test : Bool)
+          → (start_of layout.sizes (cond test Rodata Data) ≤ start)
+            × (start + size_of (Constant value) ≤ end_of layout.sizes (cond test Rodata Data))
+          → cond (cond test read_only writable).may_write (start_of layout.sizes Data ≤ start)
+              (start + size_of (Constant value) ≤ start_of layout.sizes Data)
+      either true in_section = omega only in_section
+      either false in_section = in_section.0
+  is_apart (Variable _) _ in_section = in_section.0
+  is_apart (Zeroed _ _) _ in_section = omega only in_section
+  is_apart (Cache _ _) _ in_section = omega only in_section
+  is_apart (ThreadLocal _ _) _ in_section = omega only in_section
+
+  -- What a flat image has of all this, but for its first page. `write` puts the body after that.
+  pub has_image_items : (file : Bytes)
+      → layout.sizes.align ≤ 4096
+      → HasAt file 4096 (body_of layout.sizes pointers rodata text variables)
+      → All
+          (IsInImage (address_in layout) file
+            (start_of layout.sizes Bss)
+            (locals_end layout.sizes)
+            (start_of layout.sizes Data))
+          (definitions_of objects)
+  has_image_items file is_small_align has_body k d inside =
+      let it = get_or (definitions_of objects) k d in
+      let offset = address_in layout in
+      let in_section = item_is_in_section is_layout k d inside in
+      let (size, same) = body_has_item k d inside in
+      let is_page : layout.sizes.align ≡ 4096 =
+        omega only (is_small_align, layout.sizes.aligns.1, layout.sizes.widest.fits.1) in
+      record {
+        has_bytes =
+            is_kept file it.contents (offset (symbol_of it)) (initial_bytes offset it) has_body size
+              in_section same;
+        has_size = size;
+        is_aligned = item_is_aligned is_layout k d inside;
+        divides_a_page = base_is_aligned is_layout k d inside 4096 (rw is_page refl);
+        starts_a_slot = item_starts_a_slot is_layout k d inside;
+        fits_each_copy = fits_each_copy is_layout k d inside;
+        is_in_range = is_in_range layout _ _ it.contents in_section;
+        is_apart = is_apart it.contents (offset (symbol_of it)) in_section;
+      }
+
+  -- `write` makes such a file, whose first page starts with those words.
+  pub has_image : (ending : Symbol) (ending_offset : ℕ) (file : Bytes)
+      → layout.sizes.align ≤ 4096
+      → padded_total layout.sizes ≤ MAX_OFFSET
+      → Defines objects (Runtime Start)
+      → ((ending_offset ≡ address_in layout ending) × Defines objects ending) ⊎ (ending_offset ≡ 0)
+      → HasAt file 0
+          (first_words (address_in layout (Runtime Start)) (start_of layout.sizes Bss)
+            (locals_end layout.sizes) ending_offset)
+      → HasAt file 4096 (body_of layout.sizes pointers rodata text variables)
+      → length file ≡ start_of layout.sizes Bss
+      → HasImage objects ending file
+  unfolding address_in
+  has_image ending ending_offset file is_small_align is_small has_start has_ending has_page has_body
+        file_ends =
+      let is_page : (layout.sizes.widest.align ≡ 4096) × (layout.sizes.align ≡ 4096) =
+        omega only (is_small_align, layout.sizes.aligns.1, layout.sizes.widest.fits.1) in
+      record {
+        offset = address_in layout;
+        zeros_start = start_of layout.sizes Bss;
+        memory_size = locals_end layout.sizes;
+        code_end = start_of layout.sizes Data;
+        ending_offset = ending_offset;
+        has_ending = has_ending;
+        has_first_page = has_page;
+        file_ends = file_ends;
+        is_in_order = omega only is_small;
+        are_pages = omega;
+        starts_in_code = start_is_near objects is_layout has_start;
+        first = (refl, omega);
+        last = λ symbol _. address_in-last is_layout symbol;
+        ends = refl;
+        has_locals = omega;
+        has_first_local = (is_page.0, omega only (is_page.0, first_local-near layout.sizes));
+        locals_are_tight = omega only (locals_room, is_layout.sizes_of.each ThreadLocals);
+        has_items = has_image_items file is_small_align has_body;
+        are_disjoint = items_are_disjoint is_layout;
+        has_labels = empty_code_labels is_layout;
+        has_text = are_together is_code Text is_code-section omega;
+        has_cache = are_together is_cache Tables is_cache-section omega;
+        ranges_are_zeros = omega;
+        has_pointers =
+            let size = contents_size is_layout is_pointers in
+            let in_body = body_has_sections.0 in
+            let has = rw (in_body.is_contents.bytes, ← is_pointers.bytes) at in_body.has in
+            rw (← is_pointers.bytes)
+              (HasAt-move (HasAt-trans has_body has) refl, omega only size, omega only size);
+      }
+
   pub has_program : {process : ProcessImage}
       → (has_near (all_relocations (definitions_of objects)) ≡ true
           → padded_total layout.sizes ≤ MAX_OFFSET)
@@ -318,15 +526,7 @@ mod _ {layout : Layout} {pointers rodata text variables : Bytes} (objects : List
         maps.has_part ThreadLocals start (replicate size 0) omega (rw length-replicate omega) λ i _.
           get_or-eq_default body 0 {n = start - 4096 + i} (omega only body_has_sections.4)
           ∙ sym (zeros-index size i);
-    locals_are_tight =
-        let same : locals_footprint (definitions_of objects)
-            ≡ room_for_all ThreadLocals (definitions_of objects) =
-          λ i.
-            sum_by
-              (λ (it : Definition).
-                cond (is_thread_local-section it.contents i) (slot_size it.contents) 0)
-              (definitions_of objects) in
-        omega only (same, is_layout.sizes_of.each ThreadLocals);
+    locals_are_tight = omega only (locals_room, is_layout.sizes_of.each ThreadLocals);
     is_small = omega only layout.sizes.fits;
     has_pointers =
         let size = contents_size is_layout is_pointers in
