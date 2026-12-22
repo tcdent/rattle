@@ -1,26 +1,29 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- The start code of any loaded image that takes its loader's stack: what the run relies on follows
--- from the loader's contract, the host's, and where the link put the code.
+-- The start code of any loaded image: what the run relies on follows from the loader's contract, the
+-- host's, and where the link put the code. An image takes its loader's stack, or has one of its own.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.metal_image.specs.Executable use IsHost
 from Rattle.metal_image.specs.Lemmas.Baseline use reports
-from Rattle.metal_image.specs.Lemmas.Branches use slot_of
+from Rattle.metal_image.specs.Lemmas.Branches use IsSlot, slot_of
 from Rattle.metal_image.specs.Lemmas.Compiled use Instructions
 from Rattle.metal_image.specs.Lemmas.DefaultFloats use default_bytes
 from Rattle.metal_image.specs.Lemmas.Early use IsThere
 from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes, needs_met
 from Rattle.metal_image.specs.Lemmas.Fetching use IsCode as HasBytesAt
 from Rattle.metal_image.specs.Lemmas.Moves use size_bytes
-from Rattle.metal_image.specs.Lemmas.StartCode use
-    HasStartCode, Leads, MayStart, Places, below, below_is, gpr_started, has_started, starts
+from Rattle.metal_image.specs.Lemmas.OwnStart use
+    HasOwnStart, MayStartOwn, own_started, own_top, starts_own
+from Rattle.metal_image.specs.Lemmas.Preparing use
+    HasCalls, Leads, MayPrepare, Places, aligned_down, below, below_is, has_started, is_a_slot
+from Rattle.metal_image.specs.Lemmas.StartCode use HasStartCode, MayStart, gpr_started, starts
 from Rattle.metal_image.specs.Lemmas.Started use HasStarted
 from Rattle.metal_image.specs.Lemmas.Starting use
     Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, low_code, not_data
 from Rattle.metal_image.specs.Lemmas.Story use Goal, Story
 from Rattle.metal_image.specs.Lemmas.TurnsOn use turning_on
-from Rattle.metal_image.specs.Loaded use Image, IsCode, IsLoaded, IsStack, Launch
+from Rattle.metal_image.specs.Loaded use Image, IsCode, IsLoaded, IsOwn, IsStack, Launch
 from Rattle.parts.specs.Lay use little
 from Rattle.x64.specs.Needs use Needs
 from Rattle.x64.specs.Operand use word
@@ -28,16 +31,18 @@ from Rattle.x64.types use Inst
 from RattleIntegers.Integer use pos, ℤ
 from RattleLemmas.Widths use FitsSigned, of_ℤ, w32, w64
 from RattleLemmas.Words use displace
-from RattleX86Words.Proofs.Words use toNat-add
+from RattleX86Words.Proofs.Words use toNat-add, toNat-zext
 from X86.Base.Address use Contents, PAddr
-from X86.Base.Bits use Byte, toNat
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
 use X86.Base.Table
 from X86.Config.Config use Config, CpuModel, CpuModel-has
 use X86.Config.Feature as Feature
-from X86.Init use List, [], some, true, ◌#◌, ◌∷◌, ◌≡◌
+from X86.Init use List, [], addBits, addNat, some, true, ◌#◌, ◌+◌, ◌∷◌, ◌≡◌
 from X86.Machine.Machine use X86Machine
 from X86.State.Regs use Gpr, Regs
-from X86.Std.BitVec use toNat_ofNat
+use X86.Std.BitVec
+from X86.Std.BitVec use ext, toNat_ofNat
 from X86.Std.Fin use Fin
 from X86.Std.List use all, get?, head, range', tail, ◌∈◌
 from native.List use get_elem?
@@ -60,19 +65,13 @@ HasInFile image offset bytes =
     → get? bytes index ≡ some byte
     → (offset + index < image.code_end) × (get_elem? image.file (offset + index) ≡ some byte)
 
--- The offsets are from the image's first byte.
-pub record IsLinkedStart (image : Image) (it : Places) : Type 0 where
-  pub is_first : it.entry ≡ 0
-  pub jumps : HasInFile image 0 (0xE9 # 8 ∷ distance_bytes it.f0)
-  pub counts_up : HasInFile image it.at [ 0xFC # 8 ]
-  pub saves_stack : HasInFile image (it.at + 1) [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ]
-  pub sizes : HasInFile image (it.at + 4) (size_bytes image.stack_size)
-  pub aligns : HasInFile image (it.at + 10) [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ]
-  pub calls_off : HasInFile image (it.at + 14) (0xE8 # 8 ∷ distance_bytes it.f1)
-  pub saves_rcx : HasInFile image (it.at + 19) [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ]
-  pub saves_rdx : HasInFile image (it.at + 22) [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ]
-  pub calls_vectors : HasInFile image (it.at + 25) (0xE8 # 8 ∷ distance_bytes it.f2)
-  pub calls_floats : HasInFile image (it.at + 30) (0xE8 # 8 ∷ distance_bytes it.f3)
+-- The offsets are from the image's first byte. What both kinds of image have from the first call on.
+pub record IsLinkedCalls (image : Image) (from : ℕ) (it : Places) : Type 0 where
+  pub calls_off : HasInFile image from (0xE8 # 8 ∷ distance_bytes it.f1)
+  pub saves_rcx : HasInFile image (from + 5) [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ]
+  pub saves_rdx : HasInFile image (from + 8) [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ]
+  pub calls_vectors : HasInFile image (from + 11) (0xE8 # 8 ∷ distance_bytes it.f2)
+  pub calls_floats : HasInFile image (from + 16) (0xE8 # 8 ∷ distance_bytes it.f3)
   pub turns_off : HasInFile image it.off [ 0xFA # 8 ]
   pub off_returns : HasInFile image (it.off + 1) [ 0xC3 # 8 ]
   pub turns_on : HasInFile image it.vectors turning_on
@@ -80,14 +79,52 @@ pub record IsLinkedStart (image : Image) (it : Places) : Type 0 where
   pub resets : HasInFile image it.floats default_bytes
   pub floats_return : HasInFile image (it.floats + 7) [ 0xC3 # 8 ]
   pub has_default : HasInFile image (it.floats + 8) [ 0x80 # 8, 0x1F # 8, 0 # 8, 0 # 8 ]
-  -- How far the jump and the calls go.
-  pub to_start : (displace 5 it.f0 ≡ it.at) × FitsSigned w32 it.f0
-  pub to_off : (displace (it.at + 19) it.f1 ≡ it.off) × FitsSigned w32 it.f1
-  pub to_vectors : (displace (it.at + 30) it.f2 ≡ it.vectors) × FitsSigned w32 it.f2
-  pub to_floats : (displace (it.at + 35) it.f3 ≡ it.floats) × FitsSigned w32 it.f3
+  -- How far the calls go.
+  pub to_off : (displace (from + 5) it.f1 ≡ it.off) × FitsSigned w32 it.f1
+  pub to_vectors : (displace (from + 16) it.f2 ≡ it.vectors) × FitsSigned w32 it.f2
+  pub to_floats : (displace (from + 21) it.f3 ≡ it.floats) × FitsSigned w32 it.f3
   pub floats_are_aligned : it.floats % 4 ≡ 0
+
+-- An image that takes its loader's stack.
+pub record IsLinkedStart (image : Image) (it : Places) : Type 0 where
+  pub is_first : it.entry ≡ 0
+  pub jumps : HasInFile image 0 (0xE9 # 8 ∷ distance_bytes it.f0)
+  pub counts_up : HasInFile image it.at [ 0xFC # 8 ]
+  pub saves_stack : HasInFile image (it.at + 1) [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ]
+  pub sizes : HasInFile image (it.at + 4) (size_bytes image.stack_size)
+  pub aligns : HasInFile image (it.at + 10) [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ]
+  pub calls : IsLinkedCalls image (it.at + 14) it
+  -- How far the jump goes.
+  pub to_start : (displace 5 it.f0 ≡ it.at) × FitsSigned w32 it.f0
   -- The loader's stack has room for a call, and its size fits its instruction.
   pub has_room : 32 ≤ image.stack_size × image.stack_size < 2 ^ 32
+
+-- One that has a stack of its own, `size` bytes from `bottom` on, past its code. `far` is how far
+-- the bottom lies from the instruction after the one that finds it.
+pub record IsLinkedOwnStart (image : Image) (size bottom : ℕ) (far : ℤ) (it : Places) : Type 0 where
+  pub is_first : it.entry ≡ 0
+  pub jumps : HasInFile image 0 (0xE9 # 8 ∷ distance_bytes it.f0)
+  pub counts_up : HasInFile image it.at [ 0xFC # 8 ]
+  pub saves_stack : HasInFile image (it.at + 1) [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ]
+  pub sizes : HasInFile image (it.at + 4) (size_bytes size)
+  pub finds_bottom :
+      HasInFile image (it.at + 10) (0x48 # 8 ∷ 0x8D # 8 ∷ 0x05 # 8 ∷ distance_bytes far)
+  pub adds_size : HasInFile image (it.at + 17) [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ]
+  pub takes_it : HasInFile image (it.at + 20) [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ]
+  pub aligns : HasInFile image (it.at + 23) [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ]
+  pub calls : IsLinkedCalls image (it.at + 27) it
+  -- How far the jump goes.
+  pub to_start : (displace 5 it.f0 ≡ it.at) × FitsSigned w32 it.f0
+  pub to_bottom : (displace (it.at + 17) far ≡ bottom) × FitsSigned w32 far
+  pub has_room : 32 ≤ size × size < 2 ^ 32
+  pub is_past_code : image.code_end ≤ bottom
+  pub is_inside : bottom + size ≤ image.memory_size
+
+-- The first byte of an image is code.
+inside_code : {image : Image} {far : ℤ}
+    → HasInFile image 0 (0xE9 # 8 ∷ distance_bytes far)
+    → 0 < image.code_end
+inside_code jumps = omega only (jumps 0 _ refl).0
 
 -- The same places in memory.
 abbrev pub placed : (base : ℕ) → Places → Places
@@ -123,8 +160,7 @@ has_xsave has = grind_qf only has
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
-    (code_fits : image.code_end ≤ image.memory_size) (it : Places)
-    (linked : IsLinkedStart image it) where
+    (code_fits : image.code_end ≤ image.memory_size) where
   abbrev regs : Regs
   regs = (Table.get start.processors boot).regs
 
@@ -139,9 +175,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       ((omega only is_at, omega only (is_at, inside)),
         ap (Table.get start.mem.contents) (sym same) ∙ loaded.holds_file (offset + index) byte held)
 
-  has_code :
-      HasStartCode (IsCode image launch) image.stack_size (placed launch.base it) start.mem.contents
-  has_code =
+  has_calls : {from at : ℕ} {it : Places}
+      → at ≡ launch.base + from
+      → IsLinkedCalls image from it
+      → HasCalls (IsCode image launch) at (placed launch.base it) start.mem.contents
+  has_calls {from} {at} {it} is_at linked =
       let word =
         in_memory [ 0x80 # 8, 0x1F # 8, 0 # 8, 0 # 8 ] (it.floats + 8) refl linked.has_default in
       let byte =
@@ -150,20 +188,19 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             (same : launch.base + (it.floats + 8) + index ≡ place).
           ap (Table.get start.mem.contents) (sym same) ∙ (word index value found).1 in
       record {
-        jumps = in_memory (0xE9 # 8 ∷ distance_bytes it.f0) 0 omega linked.jumps;
-        counts_up = in_memory [ 0xFC # 8 ] it.at omega linked.counts_up;
-        saves_stack =
-            in_memory [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ] (it.at + 1) omega linked.saves_stack;
-        sizes = in_memory (size_bytes image.stack_size) (it.at + 4) omega linked.sizes;
-        aligns =
-            in_memory [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ] (it.at + 10) omega linked.aligns;
-        calls_off = in_memory (0xE8 # 8 ∷ distance_bytes it.f1) (it.at + 14) omega linked.calls_off;
-        saves_rcx = in_memory [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ] (it.at + 19) omega linked.saves_rcx;
-        saves_rdx = in_memory [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ] (it.at + 22) omega linked.saves_rdx;
+        calls_off = in_memory (0xE8 # 8 ∷ distance_bytes it.f1) from is_at linked.calls_off;
+        saves_rcx =
+            in_memory [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ] (from + 5) (omega only is_at)
+              linked.saves_rcx;
+        saves_rdx =
+            in_memory [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ] (from + 8) (omega only is_at)
+              linked.saves_rdx;
         calls_vectors =
-            in_memory (0xE8 # 8 ∷ distance_bytes it.f2) (it.at + 25) omega linked.calls_vectors;
+            in_memory (0xE8 # 8 ∷ distance_bytes it.f2) (from + 11) (omega only is_at)
+              linked.calls_vectors;
         calls_floats =
-            in_memory (0xE8 # 8 ∷ distance_bytes it.f3) (it.at + 30) omega linked.calls_floats;
+            in_memory (0xE8 # 8 ∷ distance_bytes it.f3) (from + 16) (omega only is_at)
+              linked.calls_floats;
         turns_off = in_memory [ 0xFA # 8 ] it.off omega linked.turns_off;
         off_returns = in_memory [ 0xC3 # 8 ] (it.off + 1) omega linked.off_returns;
         turns_on = in_memory turning_on it.vectors omega linked.turns_on;
@@ -186,75 +223,62 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   is_low_at : (offset : ℕ) → offset + 0 < image.code_end → launch.base + offset < 2 ^ 47
   is_low_at offset inside = omega only (code_is_low offset (omega only inside))
 
-  is_at_base : toNat regs.rip ≡ launch.base
-  is_at_base =
-      let small = code_is_low 0 (linked.jumps 0 _ refl).0 in
-      ap toNat loaded.is_at_start ∙ toNat_ofNat 64 launch.base ∙ omega only small
+  mod _ (has_code_there : 0 < image.code_end) where
+    is_at_base : toNat regs.rip ≡ launch.base
+    is_at_base =
+        let small = code_is_low 0 has_code_there in
+        ap toNat loaded.is_at_start ∙ toNat_ofNat 64 launch.base ∙ omega only small
 
-  first_state : IsThere regs regs.system regs.gpr launch.base regs
-  first_state = record {
-    is_supervisor = loaded.is_supervisor;
-    is_at = is_at_base;
-    same_system = refl;
-    same_gpr = refl;
-    same_code = refl;
-    same_flags = refl;
-    not_yet = λ _. refl;
-    same_hidden = refl;
-    same_direction = refl;
-    same_floats = refl;
-  }
-
-  top_is_low : toNat launch.stack_top ≤ 2 ^ 47
-  top_is_low =
-      let last = loaded.is_low (toNat launch.stack_top - 1) (
-        inr (omega only (loaded.stack_has_room, linked.has_room.0),
-          omega only (loaded.stack_has_room, linked.has_room.0))) in
-      omega only last
-
-  slot_is : (place : PAddr)
-      → place ∈ slot_of (below (Table.get regs.gpr Gpr.rsp))
-      → (toNat launch.stack_top - image.stack_size ≤ place) × (place < toNat launch.stack_top)
-  slot_is place here =
-      let has_room = linked.has_room.0 in
-      let room = loaded.stack_has_room in
-      let there = below_is launch.stack_top (omega only (has_room, room)) in
-      let (from, to) =
-        in_row _ 8 place (subst (λ at. place ∈ slot_of (below at)) loaded.has_stack here) in
-      (omega only (from, there, has_room, room), omega only (to, there, has_room, room))
-
-  not_code : (place : PAddr) → IsStack image launch place → IsCode image launch place → ⊥
-  not_code place is_stack is_code = elim (loaded.stack_is_apart place is_stack) [
-    | inl under ↦ absurd (omega only (under, is_code.0))
-    | inr over ↦ absurd (omega only (over, is_code.1, code_fits))
-  ]
+    first_state : IsThere regs regs.system regs.gpr launch.base regs
+    first_state = record {
+      is_supervisor = loaded.is_supervisor;
+      is_at = is_at_base;
+      same_system = refl;
+      same_gpr = refl;
+      same_code = refl;
+      same_flags = refl;
+      not_yet = λ _. refl;
+      same_hidden = refl;
+      same_direction = refl;
+      same_floats = refl;
+    }
 
   mod _ (host : IsHost cfg) where
     has_baseline : Needs (cfg.cpu boot) (Inst.Call (pos 0))
     has_baseline = needs_met boot host.is_modeled
 
-    pub may_start :
-        MayStart cfg boot start.mem.contents
-          (Code cfg boot image launch start loaded code_fits)
-          (Own cfg boot image launch start loaded code_fits)
-          (Data cfg boot image launch start loaded code_fits)
-          (IsEntry cfg boot image launch start loaded code_fits)
-          (code_is_own cfg boot image launch start loaded code_fits)
-          (data_is_own cfg boot image launch start loaded code_fits)
-          (not_data cfg boot image launch start loaded code_fits)
-          (apart cfg boot image launch start loaded code_fits)
-          (aligned cfg boot image launch start loaded code_fits)
-          (low_code cfg boot image launch start loaded code_fits)
-          image.stack_size
-          (placed launch.base it)
-          regs
+    -- What the shared part relies on, for a stack whose first slot is the image's data.
+    may_prepare : {from at : ℕ} {it : Places} (stack : Bits 64)
+        → at ≡ launch.base + from
+        → IsLinkedCalls image from it
+        → IsSlot (stack + BitVec.neg (8 # 64))
+        → ((place : PAddr)
+            → place ∈ slot_of (stack + BitVec.neg (8 # 64))
+            → IsOwn image launch place)
+        → ((place : PAddr)
+            → place ∈ slot_of (stack + BitVec.neg (8 # 64))
+            → IsCode image launch place
+            → ⊥)
+        → MayPrepare cfg boot start.mem.contents
+            (Code cfg boot image launch start loaded code_fits)
+            (Own cfg boot image launch start loaded code_fits)
+            (Data cfg boot image launch start loaded code_fits)
+            (IsEntry cfg boot image launch start loaded code_fits)
+            (code_is_own cfg boot image launch start loaded code_fits)
+            (data_is_own cfg boot image launch start loaded code_fits)
+            (not_data cfg boot image launch start loaded code_fits)
+            (apart cfg boot image launch start loaded code_fits)
+            (aligned cfg boot image launch start loaded code_fits)
+            (low_code cfg boot image launch start loaded code_fits)
+            at
+            (placed launch.base it)
+            stack regs
     unfolding little
-    may_start =
-        let same_stack = ap toNat loaded.has_stack in
+    may_prepare {from} {it = it} stack is_at linked is_slot are_own not_in_code =
         let word_is = λ (place : PAddr) (here : place ∈ range' (launch.base + it.floats + 8) 4).
           in_row _ 4 place here in
         let last_of_word = code_is_low (it.floats + 8 + 3) (linked.has_default 3 _ refl).0 in
-        let last_call = code_is_low (it.at + 30 + 4) (linked.calls_floats 4 _ refl).0 in
+        let last_call = code_is_low (from + 16 + 4) (linked.calls_floats 4 _ refl).0 in
         let modeled = host.is_modeled in
         let said = reports (cfg.cpu boot) (modeled.covered boot) in
         record {
@@ -269,27 +293,19 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           };
           has_sse = modeled.reportedWorks boot _ said.1;
           interrupts_are_off = loaded.is_quiet.interrupts_are_off;
-          has_room = omega only (same_stack, loaded.stack_has_room, linked.has_room.0);
-          stack_is_low = omega only (same_stack, top_is_low);
-          in_data = λ place here.
-              let is_stack = slot_is place here in (inr is_stack, not_code place is_stack);
-          fits = linked.has_room.1;
-          needs_size = has_baseline;
-          needs_jump = has_baseline;
+          is_slot = is_slot;
+          in_data = λ place here. (are_own place here, not_in_code place here);
           needs_calls = λ _. has_baseline;
-          to_start =
-              leads_there linked.to_start.0 (is_low_at it.at (linked.counts_up 0 _ refl).0)
-                linked.to_start.1 _ omega;
           to_off =
               leads_there linked.to_off.0 (is_low_at it.off (linked.turns_off 0 _ refl).0)
-                linked.to_off.1 _ omega;
+                linked.to_off.1 _ (omega only is_at);
           to_vectors =
               leads_there linked.to_vectors.0 (is_low_at it.vectors (linked.turns_on 0 _ refl).0)
-                linked.to_vectors.1 _ omega;
+                linked.to_vectors.1 _ (omega only is_at);
           to_floats =
               leads_there linked.to_floats.0 (is_low_at it.floats (linked.resets 0 _ refl).0)
-                linked.to_floats.1 _ omega;
-          code_is_low = omega only last_call;
+                linked.to_floats.1 _ (omega only is_at);
+          code_is_low = omega only (last_call, is_at);
           word_is_aligned =
               (omega only (loaded.is_aligned, linked.floats_are_aligned), omega only last_of_word);
           word_is_own = λ place here.
@@ -297,37 +313,249 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
               inl (omega only from, omega only (to, (linked.has_default 3 _ refl).0, code_fits));
           word_is_apart = λ place here stack.
               let (from, to) = word_is place here in
-              not_code place (slot_is place stack)
+              not_in_code place stack
                 (omega only from, omega only (to, (linked.has_default 3 _ refl).0));
         }
 
-    -- The image's first instructions lead to registers as compiled code needs them, with the stack
-    -- at the multiple of 16 below the loader's. All of the image is as it was loaded, since the calls
-    -- write only the stack.
-    pub image_starts : {Aim : Goal} {told : Story}
-        → ((last : Regs) (final : Contents)
-            → HasStarted regs last
-            → toNat last.rip ≡ launch.base + it.at + 35
-            → last.gpr ≡ gpr_started image.stack_size regs
-            → HasStartCode (IsCode image launch) image.stack_size (placed launch.base it) final
-            → ((place : PAddr)
-                → (IsStack image launch place → ⊥)
-                → Table.get final place ≡ Table.get start.mem.contents place)
-            → Instructions cfg boot image launch start loaded code_fits Aim last final told)
-        → Instructions cfg boot image launch start loaded code_fits Aim regs start.mem.contents told
-    image_starts goes_on =
-        starts cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
-          (Own cfg boot image launch start loaded code_fits)
-          (Data cfg boot image launch start loaded code_fits)
-          (IsEntry cfg boot image launch start loaded code_fits)
-          (code_is_own cfg boot image launch start loaded code_fits)
-          (data_is_own cfg boot image launch start loaded code_fits)
-          (not_data cfg boot image launch start loaded code_fits)
-          (apart cfg boot image launch start loaded code_fits)
-          (aligned cfg boot image launch start loaded code_fits)
-          (low_code cfg boot image launch start loaded code_fits) may_start first_state has_code
-          λ last final there still same_rest.
-            let moved : ¬ (launch.base + it.at + 35 ≡ toNat regs.rip) =
-              λ same. absurd (omega only (same, is_at_base)) in
-            goes_on last final (has_started there moved) there.is_at there.same_gpr still
-              λ place not_stack. same_rest place λ here. not_stack (slot_is place here)
+    -- ## On the loader's stack
+
+    mod _ (it : Places) (linked : IsLinkedStart image it) where
+      has_code :
+          HasStartCode
+            (IsCode image launch)
+            image.stack_size
+            (placed launch.base it)
+            start.mem.contents
+      has_code = record {
+        jumps = in_memory (0xE9 # 8 ∷ distance_bytes it.f0) 0 omega linked.jumps;
+        counts_up = in_memory [ 0xFC # 8 ] it.at omega linked.counts_up;
+        saves_stack =
+            in_memory [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ] (it.at + 1) omega linked.saves_stack;
+        sizes = in_memory (size_bytes image.stack_size) (it.at + 4) omega linked.sizes;
+        aligns =
+            in_memory [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ] (it.at + 10) omega linked.aligns;
+        calls = has_calls omega linked.calls;
+      }
+
+      top_is_low : toNat launch.stack_top ≤ 2 ^ 47
+      top_is_low =
+          let last = loaded.is_low (toNat launch.stack_top - 1) (
+            inr (omega only (loaded.stack_has_room, linked.has_room.0),
+              omega only (loaded.stack_has_room, linked.has_room.0))) in
+          omega only last
+
+      slot_is : (place : PAddr)
+          → place ∈ slot_of (below (Table.get regs.gpr Gpr.rsp))
+          → (toNat launch.stack_top - image.stack_size ≤ place) × (place < toNat launch.stack_top)
+      slot_is place here =
+          let has_room = linked.has_room.0 in
+          let room = loaded.stack_has_room in
+          let there = below_is launch.stack_top (omega only (has_room, room)) in
+          let (from, to) =
+            in_row _ 8 place (subst (λ at. place ∈ slot_of (below at)) loaded.has_stack here) in
+          (omega only (from, there, has_room, room), omega only (to, there, has_room, room))
+
+      not_code : (place : PAddr) → IsStack image launch place → IsCode image launch place → ⊥
+      not_code place is_stack is_code = elim (loaded.stack_is_apart place is_stack) [
+        | inl under ↦ absurd (omega only (under, is_code.0))
+        | inr over ↦ absurd (omega only (over, is_code.1, code_fits))
+      ]
+
+      pub may_start :
+          MayStart cfg boot start.mem.contents
+            (Code cfg boot image launch start loaded code_fits)
+            (Own cfg boot image launch start loaded code_fits)
+            (Data cfg boot image launch start loaded code_fits)
+            (IsEntry cfg boot image launch start loaded code_fits)
+            (code_is_own cfg boot image launch start loaded code_fits)
+            (data_is_own cfg boot image launch start loaded code_fits)
+            (not_data cfg boot image launch start loaded code_fits)
+            (apart cfg boot image launch start loaded code_fits)
+            (aligned cfg boot image launch start loaded code_fits)
+            (low_code cfg boot image launch start loaded code_fits)
+            image.stack_size
+            (placed launch.base it)
+            regs
+      unfolding little
+      may_start =
+          let same_stack = ap toNat loaded.has_stack in
+          let top = Table.get regs.gpr Gpr.rsp in
+          record {
+            fits = linked.has_room.1;
+            needs_size = has_baseline;
+            needs_jump = has_baseline;
+            to_start =
+                leads_there linked.to_start.0 (is_low_at it.at (linked.counts_up 0 _ refl).0)
+                  linked.to_start.1 _ omega;
+            may_prepare =
+                may_prepare (aligned_down top) omega linked.calls
+                  (is_a_slot top (omega only (same_stack, loaded.stack_has_room, linked.has_room.0))
+                    (omega only (same_stack, top_is_low)))
+                  (λ place here. inr (slot_is place here))
+                  λ place here. not_code place (slot_is place here);
+          }
+
+      -- The image's first instructions lead to registers as compiled code needs them, with the stack
+      -- at the multiple of 16 below the loader's. All of the image is as it was loaded, since the calls
+      -- write only the stack.
+      pub image_starts : {Aim : Goal} {told : Story}
+          → ((last : Regs) (final : Contents)
+              → HasStarted regs last
+              → toNat last.rip ≡ launch.base + it.at + 35
+              → last.gpr ≡ gpr_started image.stack_size regs
+              → HasStartCode (IsCode image launch) image.stack_size (placed launch.base it) final
+              → ((place : PAddr)
+                  → (IsStack image launch place → ⊥)
+                  → Table.get final place ≡ Table.get start.mem.contents place)
+              → Instructions cfg boot image launch start loaded code_fits Aim last final told)
+          → Instructions cfg boot image launch start loaded code_fits Aim regs start.mem.contents
+              told
+      image_starts goes_on =
+          starts cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+            (Own cfg boot image launch start loaded code_fits)
+            (Data cfg boot image launch start loaded code_fits)
+            (IsEntry cfg boot image launch start loaded code_fits)
+            (code_is_own cfg boot image launch start loaded code_fits)
+            (data_is_own cfg boot image launch start loaded code_fits)
+            (not_data cfg boot image launch start loaded code_fits)
+            (apart cfg boot image launch start loaded code_fits)
+            (aligned cfg boot image launch start loaded code_fits)
+            (low_code cfg boot image launch start loaded code_fits) may_start
+            (first_state (inside_code {image = image} {far = it.f0} linked.jumps)) has_code
+            λ last final there still same_rest.
+              let at_base = is_at_base (inside_code {image = image} {far = it.f0} linked.jumps) in
+              let moved : ¬ (launch.base + it.at + 35 ≡ toNat regs.rip) =
+                λ same. absurd (omega only (same, at_base)) in
+              goes_on last final (has_started there moved) there.is_at there.same_gpr still
+                λ place not_stack. same_rest place λ here. not_stack (slot_is place here)
+
+    -- ## On a stack of its own
+
+    mod _ (size bottom : ℕ) (far : ℤ) (it : Places)
+        (linked : IsLinkedOwnStart image size bottom far it) where
+      has_own_code :
+          HasOwnStart (IsCode image launch) size far (placed launch.base it) start.mem.contents
+      has_own_code = record {
+        jumps = in_memory (0xE9 # 8 ∷ distance_bytes it.f0) 0 omega linked.jumps;
+        counts_up = in_memory [ 0xFC # 8 ] it.at omega linked.counts_up;
+        saves_stack =
+            in_memory [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ] (it.at + 1) omega linked.saves_stack;
+        sizes = in_memory (size_bytes size) (it.at + 4) omega linked.sizes;
+        finds_bottom =
+            in_memory (0x48 # 8 ∷ 0x8D # 8 ∷ 0x05 # 8 ∷ distance_bytes far) (it.at + 10) omega
+              linked.finds_bottom;
+        adds_size = in_memory [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ] (it.at + 17) omega linked.adds_size;
+        takes_it = in_memory [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ] (it.at + 20) omega linked.takes_it;
+        aligns =
+            in_memory [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ] (it.at + 23) omega linked.aligns;
+        calls = has_calls omega linked.calls;
+      }
+
+      abbrev pub IsOwnStack : PAddr → Type 0
+      IsOwnStack place = (launch.base + bottom ≤ place) × (place < launch.base + bottom + size)
+
+      abbrev pub own_bottom : Bits 64
+      own_bottom = Bits.ofNat 64 (launch.base + bottom)
+
+      -- The whole stack is in the lower half.
+      end_is_low : launch.base + bottom + size ≤ 2 ^ 47
+      end_is_low =
+          let last = loaded.is_low (launch.base + bottom + size - 1) (
+            inl (omega only linked.has_room.0, omega only (linked.has_room.0, linked.is_inside))) in
+          omega only last
+
+      own_top_is : toNat (own_top size own_bottom) ≡ launch.base + bottom + size
+      own_top_is =
+          toNat-add _ _
+          ∙ rw (toNat_ofNat 64 (launch.base + bottom), toNat-zext 64 (Bits.ofNat 32 size),
+                toNat_ofNat 32 size)
+              (omega only (end_is_low, linked.has_room.1))
+
+      own_slot_is :
+          (place : PAddr) → place ∈ slot_of (below (own_top size own_bottom)) → IsOwnStack place
+      own_slot_is place here =
+          let has_room = linked.has_room.0 in
+          let there = below_is (own_top size own_bottom) (omega only (own_top_is, has_room)) in
+          let (from, to) = in_row _ 8 place here in
+          (omega only (from, there, has_room, own_top_is),
+            omega only (to, there, has_room, own_top_is))
+
+      not_own_code : (place : PAddr) → IsOwnStack place → IsCode image launch place → ⊥
+      not_own_code place stack is_code =
+          absurd (omega only (stack.0, is_code.1, linked.is_past_code))
+
+      pub may_start_own :
+          MayStartOwn cfg boot start.mem.contents
+            (Code cfg boot image launch start loaded code_fits)
+            (Own cfg boot image launch start loaded code_fits)
+            (Data cfg boot image launch start loaded code_fits)
+            (IsEntry cfg boot image launch start loaded code_fits)
+            (code_is_own cfg boot image launch start loaded code_fits)
+            (data_is_own cfg boot image launch start loaded code_fits)
+            (not_data cfg boot image launch start loaded code_fits)
+            (apart cfg boot image launch start loaded code_fits)
+            (aligned cfg boot image launch start loaded code_fits)
+            (low_code cfg boot image launch start loaded code_fits)
+            size far own_bottom
+            (placed launch.base it)
+            regs
+      unfolding little
+      may_start_own =
+          let top = own_top size own_bottom in
+          let bottom_is_low : launch.base + bottom < 2 ^ 47 =
+            omega only (end_is_low, linked.has_room.0) in
+          record {
+            fits = linked.has_room.1;
+            needs_size = has_baseline;
+            needs_jump = has_baseline;
+            needs_bottom = has_baseline;
+            to_start =
+                leads_there linked.to_start.0 (is_low_at it.at (linked.counts_up 0 _ refl).0)
+                  linked.to_start.1 _ omega;
+            to_bottom = λ next is_next. ext _ _ (
+                (leads_there linked.to_bottom.0 bottom_is_low linked.to_bottom.1 _ omega).0 next
+                  is_next
+                ∙ sym (toNat_ofNat 64 (launch.base + bottom) ∙ omega only bottom_is_low));
+            fits_far = linked.to_bottom.1;
+            may_prepare =
+                may_prepare (aligned_down top) omega linked.calls
+                  (is_a_slot top (omega only (own_top_is, linked.has_room.0))
+                    (omega only (own_top_is, end_is_low)))
+                  (λ place here.
+                    let (from, to) = own_slot_is place here in
+                    inl (omega only from, omega only (to, linked.is_inside)))
+                  λ place here. not_own_code place (own_slot_is place here);
+          }
+
+      -- The same for an image with a stack of its own, at the multiple of 16 below its end. The rest
+      -- of the image is as it was loaded, and nothing is asked of the loader's stack.
+      pub image_starts_own : {Aim : Goal} {told : Story}
+          → ((last : Regs) (final : Contents)
+              → HasStarted regs last
+              → toNat last.rip ≡ launch.base + it.at + 48
+              → last.gpr ≡ own_started size own_bottom regs
+              → HasOwnStart (IsCode image launch) size far (placed launch.base it) final
+              → ((place : PAddr)
+                  → (IsOwnStack place → ⊥)
+                  → Table.get final place ≡ Table.get start.mem.contents place)
+              → Instructions cfg boot image launch start loaded code_fits Aim last final told)
+          → Instructions cfg boot image launch start loaded code_fits Aim regs start.mem.contents
+              told
+      image_starts_own goes_on =
+          starts_own cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+            (Own cfg boot image launch start loaded code_fits)
+            (Data cfg boot image launch start loaded code_fits)
+            (IsEntry cfg boot image launch start loaded code_fits)
+            (code_is_own cfg boot image launch start loaded code_fits)
+            (data_is_own cfg boot image launch start loaded code_fits)
+            (not_data cfg boot image launch start loaded code_fits)
+            (apart cfg boot image launch start loaded code_fits)
+            (aligned cfg boot image launch start loaded code_fits)
+            (low_code cfg boot image launch start loaded code_fits) may_start_own
+            (first_state (inside_code {image = image} {far = it.f0} linked.jumps)) has_own_code
+            λ last final there still same_rest.
+              let at_base = is_at_base (inside_code {image = image} {far = it.f0} linked.jumps) in
+              let moved : ¬ (launch.base + it.at + 48 ≡ toNat regs.rip) =
+                λ same. absurd (omega only (same, at_base)) in
+              goes_on last final (has_started there moved) there.is_at there.same_gpr still
+                λ place not_stack. same_rest place λ here. not_stack (own_slot_is place here)

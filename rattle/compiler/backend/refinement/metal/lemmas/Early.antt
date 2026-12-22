@@ -13,6 +13,7 @@ from Rattle.metal_image.specs.Lemmas.Controls use
 from Rattle.metal_image.specs.Lemmas.DefaultFloats use
     HoldsDefault, awaits_none, default_bytes, runs_ldmxcsr, with_default_floats
 from Rattle.metal_image.specs.Lemmas.Fetching use IsCode
+from Rattle.metal_image.specs.Lemmas.FindingStack use adds, adds_so, finds, finds_so, same_way
 from Rattle.metal_image.specs.Lemmas.Kept use
     Keeps, keeps_after, keeps_fetched, keeps_fixed, keeps_flags, keeps_upward
 from Rattle.metal_image.specs.Lemmas.Logic use
@@ -249,7 +250,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     then_writes :
         {instr : Instr} {bytes : List Byte} (after : Registers) (value_of : Regs → Registers)
         → value_of now ≡ after
-        → ((next : Bits 64) (Then : End)
+        → ((next : Bits 64)
+            → toNat next ≡ pc + length bytes
+            → (Then : End)
             → ((flags : Flags)
                 → flags.df ≡ now.flags.df
                 → Asks cfg.profile now Code Own Data Then now seen told
@@ -273,9 +276,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             × (final ≡ seen))
           there.is_supervisor decodes
           (subst⁻¹ (λ at. IsCode Code seen at bytes) there.is_at is_code)
-          (λ next ends. asks next _ λ flags same_direction. Asks.returns ((next, flags,
-              ends ∙ ap (λ at. at + length bytes) there.is_at, same_direction, refl, refl),
-            refl))
+          (λ next ends.
+            let is_next = ends ∙ ap (λ at. at + length bytes) there.is_at in
+            asks next is_next _ λ flags same_direction.
+              Asks.returns ((next, flags, is_next, same_direction, refl, refl), refl))
           λ last final (next, flags, ends, same_direction, is_last, is_final).
             let (kept, then_there) =
               goes_there there next ends (value_of now) flags same_direction in
@@ -313,7 +317,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             (λ it.
               Table.set it target (Bits.zext 64 (result_of it op (wide is_wide) target source)))
             there.same_gpr)
-          λ next _ goes.
+          λ next _ _ goes.
             logic_asks context (after_fetch now next) (fetched next) awaits
               there.is_supervisor.no_single_step op is_wide target source goes
 
@@ -327,11 +331,49 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         then_writes _
           (λ (it : Regs). Table.set it.gpr target (Bits.zext 64 (value_in it.gpr source)))
           (ap (λ it. Table.set it target (Bits.zext 64 (value_in it source))) there.same_gpr)
-          λ next _ goes.
+          λ next _ _ goes.
             subst⁻¹ (Asks cfg.profile now Code Own Data _ now seen told)
               (moves_so context (after_fetch now next) (fetched next) awaits
                 there.is_supervisor.no_single_step is_wide target source)
               (goes now.flags refl)
+
+    -- `rax` gets the address that lies this far past the next instruction.
+    pub then_finds : {bytes : List Byte} (far found : Bits 64)
+        → ((next : Bits 64) → toNat next ≡ pc + length bytes → next + far ≡ found)
+        → Decodes (cfg.cpu boot) bytes (finds far)
+        → IsCode Code seen pc bytes
+        → GoesOn (Table.set gpr Gpr.rax found) (pc + length bytes)
+        → RowTo Aim now seen told
+    then_finds far found leads =
+        then_writes _ (λ (it : Regs). Table.set it.gpr Gpr.rax found)
+          (ap (λ it. Table.set it Gpr.rax found) there.same_gpr)
+          λ next is_next _ goes.
+            subst⁻¹ (Asks cfg.profile now Code Own Data _ now seen told)
+              (finds_so context (after_fetch now next) (fetched next) awaits
+                  there.is_supervisor.no_single_step far
+                ∙ ap (λ it. Prog.ret (wrote now next (Table.set now.gpr Gpr.rax it) now.flags))
+                    (leads next is_next))
+              (goes now.flags refl)
+
+    -- `rax` gets its sum with `r12`.
+    pub then_adds : {bytes : List Byte}
+        → Decodes (cfg.cpu boot) bytes adds
+        → IsCode Code seen pc bytes
+        → GoesOn
+            (Table.set gpr Gpr.rax (Table.get gpr Gpr.rax + Table.get gpr Gpr.r12))
+            (pc + length bytes)
+        → RowTo Aim now seen told
+    then_adds =
+        then_writes _
+          (λ (it : Regs).
+            Table.set it.gpr Gpr.rax (Table.get it.gpr Gpr.rax + Table.get it.gpr Gpr.r12))
+          (ap (λ it. Table.set it Gpr.rax (Table.get it Gpr.rax + Table.get it Gpr.r12))
+            there.same_gpr)
+          λ next _ _ goes.
+            subst⁻¹ (Asks cfg.profile now Code Own Data _ now seen told)
+              (adds_so context (after_fetch now next) (fetched next) awaits
+                there.is_supervisor.no_single_step)
+              (goes _ (same_way _ _ _ now.flags))
 
     -- `rax` gets the control register.
     pub then_reads_cr0 : {bytes : List Byte}
@@ -342,7 +384,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     then_reads_cr0 =
         then_writes _ (λ (it : Regs). Table.set it.gpr Gpr.rax (Cr0-toBits it.cr0))
           (λ i. Table.set (there.same_gpr i) Gpr.rax (Cr0-toBits (there.same_system i).cr0))
-          λ next _ goes.
+          λ next _ _ goes.
             reads_control context (after_fetch now next) (fetched next) awaits
               there.is_supervisor.no_single_step ControlReg.cr0 _
               (shows_cr0 context (after_fetch now next) (fetched next) awaits
@@ -357,7 +399,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     then_reads_cr4 =
         then_writes _ (λ (it : Regs). Table.set it.gpr Gpr.rax (Cr4-toBits it.cr4))
           (λ i. Table.set (there.same_gpr i) Gpr.rax (Cr4-toBits (there.same_system i).cr4))
-          λ next _ goes.
+          λ next _ _ goes.
             reads_control context (after_fetch now next) (fetched next) awaits
               there.is_supervisor.no_single_step ControlReg.cr4 _
               (shows_cr4 context (after_fetch now next) (fetched next) awaits
@@ -478,7 +520,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     then_reads_states is_on first_one =
         then_writes _ (λ (it : Regs). halves_in it.gpr (Xcr0-toBits it.xcr0))
           (λ i. halves_in (there.same_gpr i) (Xcr0-toBits (there.same_system i).xcr0))
-          λ next Then goes.
+          λ next _ Then goes.
             subst⁻¹
               (λ tree.
                 Asks cfg.profile now Code Own Data Then now seen told
@@ -655,7 +697,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     then_cli off =
         let still_off : now.systemFlags.ie ≡ false = ap (λ it. it.ie) there.same_flags ∙ off in
         then_writes gpr (λ (it : Regs). it.gpr) there.same_gpr
-          λ next Then goes.
+          λ next _ Then goes.
             subst⁻¹
               (λ tree.
                 Asks cfg.profile now Code Own Data Then now seen told
