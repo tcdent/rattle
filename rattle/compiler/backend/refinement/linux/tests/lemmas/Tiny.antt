@@ -21,7 +21,8 @@ from Rattle.x64.specs.Exec use exec, meaning
 from Rattle.x64.specs.State use Core
 from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Op-Type as Op
 from Rattle.x64_performs.specs.Lemmas.Performs use Spelled, view
-from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers, registers_of
+from Rattle.x86_processor.specs.Instruction use
+    Chip, Host, MayRun, Registers, process_on, registers_of
 from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
 from Rattle.x86_processor.specs.Lemmas.Execute use
     CanRun, HasInst, core_of, executes, is_special, runs_baseline, shows_its_core
@@ -421,8 +422,8 @@ is_no_request : (chip : Host) (given : Rights) (cpu : Cpu Registers)
 unfolding MayRun
 is_no_request _ _ cpu may = no_service image cpu.registers may.0
 
-mod _ (chip : Host) (launch : Launch) (stack : Stack) where
-  abbrev host : Middle.Host (x86 chip abi)
+mod _ (chip : Chip) (launch : Launch) (stack : Stack) where
+  abbrev host : Middle.Host (x86 (process_on chip) abi)
   host = linux_host chip abi (loading stack)
 
   abbrev probe : ℕ
@@ -436,7 +437,7 @@ mod _ (chip : Host) (launch : Launch) (stack : Stack) where
   no_pages _ = grind_qf only (stack.is_aligned, stack.has_word)
 
   abbrev processor : Processor
-  processor = with_cache (x86 chip abi) (no_cache image)
+  processor = with_cache (x86 (process_on chip) abi) (no_cache image)
 
   abbrev build : Build processor
   build = record {
@@ -461,7 +462,7 @@ mod _ (chip : Host) (launch : Launch) (stack : Stack) where
         λ _. record { stack = range 0x403000 0; locals = 0x403000; first_local = 0x403000 };
     has_source = λ _. refl;
     has_host = λ _. refl;
-    has_same_code = λ _. has_same_code chip abi image image refl;
+    has_same_code = λ _. has_same_code (process_on chip) abi image image refl;
   }
 
   implements : (region : Region) (f : ℕ) → Implements processor (setting_of build region) f
@@ -482,7 +483,7 @@ mod _ (chip : Host) (launch : Launch) (stack : Stack) where
   is_linked fits = record {
     implements = λ region _. implements region;
     stubs = record {
-      are_not_run = is_no_request chip;
+      are_not_run = is_no_request (process_on chip);
       do_overflow = λ registers found. overflows registers (sym (some-injective _ _ found));
       do_panic = λ _ never. absurd (none-ne-some _ never);
       do_routines = λ _ _ _ _ _ _ _ is_routine called.
@@ -510,7 +511,7 @@ mod _ (chip : Host) (launch : Launch) (stack : Stack) where
   Starts = Prepares host (IsPreparedIn host layouts)
 
   then_runs : {pc next : ℕ} {values : ℕ → ℕ} {i : Inst} {given : Option Range} (target value : ℕ)
-      → HasInst chip image pc i next
+      → HasInst (process_on chip) image pc i next
       → ((core : Core)
           → core.gpr 4 ≡ values 4
           → exec i next core ≡ some (at next (set_gpr core target value)))
@@ -524,7 +525,7 @@ mod _ (chip : Host) (launch : Launch) (stack : Stack) where
       let may = rights_with host given in
       let ran =
         executes may inst
-          (subst (λ pc. Shows chip view (core_of cpu) pc cpu) it.rip (shows_its_core chip cpu)) tt
+          (subst (λ pc. Shows (process_on chip) view (core_of cpu) pc cpu) it.rip (shows_its_core (process_on chip) cpu)) tt
           (runs (record (core_of cpu) { perm = permissions image may }) (it.gpr 4 omega)) in
       prepares_more ran.0 λ after step.
         let shown = ran.1 after step in
@@ -535,7 +536,7 @@ mod _ (chip : Host) (launch : Launch) (stack : Stack) where
         })
 
   then_sets : {pc next target value : ℕ} {values : ℕ → ℕ} {given : Option Range}
-      → HasInst chip image pc (sets target value) next
+      → HasInst (process_on chip) image pc (sets target value) next
       → ((after : Cpu Registers)
           → IsAt stack next (λ n. cond (eqb n target) (value % 2 ^ 64) (values n)) after
           → Starts given after)
@@ -605,7 +606,7 @@ mod _ (chip : Host) (launch : Launch) (stack : Stack) where
         → (cpu : Cpu Registers) → IsAt stack 0x4000c5 values cpu
         → Starts none cpu
     then_claims values known cpu it =
-        let inst = has_code chip in
+        let inst = has_code (process_on chip) in
         let resumed : (given : Option Range) (result : ℤ) (next : Cpu Registers)
             → Resumes cpu.registers result next.registers
             → ((a : ℕ) → next.bytes a ≡ ram stack a)
@@ -641,7 +642,7 @@ mod _ (chip : Host) (launch : Launch) (stack : Stack) where
       → (cpu : Cpu Registers) → IsAt stack 0x4000b0 values cpu
       → Starts none cpu
   prepares _ kept =
-      let inst = has_code chip in
+      let inst = has_code (process_on chip) in
       then_sets inst.0 (
         then_sets inst.1 (
           then_runs 6 probe inst.2
@@ -649,7 +650,7 @@ mod _ (chip : Host) (launch : Launch) (stack : Stack) where
               runs_points _ _ core (is_at ∙ kept.1) (stack.has_word.1, stack.has_word.2))
             (then_sets inst.3 (then_claims _ (refl, refl, refl, refl, kept.0)))))
 
-meets_the_premises : (chip : Host) (loaded : ProcessImage) (boot : Boot) (launch : Launch)
+meets_the_premises : (chip : Chip) (loaded : ProcessImage) (boot : Boot) (launch : Launch)
     → ProcessImage-Valid loaded boot tiny launch
     → IsLinkedAt (plain_source (sized_for launch)) chip loaded boot launch
 meets_the_premises chip loaded _ launch valid =
@@ -691,7 +692,7 @@ meets_the_premises chip loaded _ launch valid =
         has_code = (loaded_as valid same).has_image;
         code_is_fixed = λ a h. grind_qf only h;
         writable_is_loaded = λ a h. grind_qf only h;
-        requests_are_not_run = is_no_request chip;
+        requests_are_not_run = is_no_request (process_on chip);
         placement = placement;
         statics = [];
         is_initial = refl;
