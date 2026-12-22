@@ -1,0 +1,281 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A row of instructions, one after another, over every run. Where one is over the next begins,
+-- with what the first left in the registers and in the image's own bytes. Whatever the order of a
+-- run's steps, the run is inside the row, or past it with what the last one left.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.metal.specs.Executable use metal, sends_none
+from Rattle.metal.specs.Lemmas.ClearDirection use IsSupervisorState-upward, upward
+from Rattle.metal.specs.Lemmas.Running use IsStill, Others, Stage, follows, shown
+from Rattle.metal.specs.Lemmas.Starting use under_way_not_stuck
+from Rattle.metal.specs.Lemmas.Stepping use Asks, IsCalm, Setting, Written
+from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
+from Rattle.metal.specs.Loaded use HeldAlike, IsSupervisorState, MapsItself, WalksTo
+from Rattle.metal.specs.Observe use events_of, trace_of
+from RattleX86Instructions.Cycle use after_fetch
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Config.Config
+from X86.Config.Config use Config
+from X86.Init use List, [], ◌++◌, ◌∷◌
+from X86.Isa use x86Isa
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-NotStuck
+from X86.Machine.Processor use EntryPoint, Processor, Status
+from X86.State.Mode use Regs-paging
+from X86.State.Paging use Paging
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What shows, in turn
+
+joined : {A : Type 0} (one two three : List A) → (one ++ two) ++ three ≡ one ++ (two ++ three)
+joined [] _ _ = refl
+joined (item ∷ one) two three = ap (λ it. item ∷ it) (joined one two three)
+
+shown_joined : (one two : List Written) → shown (one ++ two) ≡ shown one ++ shown two
+shown_joined [] _ = refl
+shown_joined (first ∷ one) two = ap (λ it. shown [ first ] ++ it) (shown_joined one two)
+
+trace_joined :
+    {n : ℕ} (one two : List (Label n)) → trace_of (one ++ two) ≡ trace_of one ++ trace_of two
+trace_joined [] _ = refl
+trace_joined (label ∷ one) two =
+    ap (λ it. events_of label ++ it) (trace_joined one two)
+    ∙ sym (joined (events_of label) (trace_of one) (trace_of two))
+
+steps_joined :
+    {n : ℕ} {cfg : Config n} {start between now : X86Machine n} {one two : List (Label n)}
+    → Lts.Steps (metal cfg sends_none) start one between
+    → Lts.Steps (metal cfg sends_none) between two now
+    → Lts.Steps (metal cfg sends_none) start (one ++ two) now
+steps_joined Lts.Steps.nil after = after
+steps_joined (Lts.Steps.cons step rest) after = Lts.Steps.cons step (steps_joined rest after)
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0) where
+  -- ## Between two instructions
+
+  -- The next instruction hasn't begun. The registers are `regs`, and the processor sees `seen` at
+  -- the image's own addresses.
+  pub record Between (regs : Regs) (seen : Contents) (machine : X86Machine n) : Type 0 where
+    pub calm :
+        IsCalm
+          (cfg.cpu boot)
+          (Config.isRam cfg)
+          contents seen Code Own Entry
+          (Table.get machine.processors boot)
+    pub still :
+        IsStill cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          seen machine.mem machine.platform
+    pub same_regs : (Table.get machine.processors boot).regs ≡ regs
+    pub ready : (Table.get machine.processors boot).status ≡ Status.ready
+    pub others :
+        Others cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          machine.processors
+
+  -- What an instruction may not change: how addresses are looked up, and that nothing interrupts.
+  pub record Keeps (one last : Regs) : Type 0 where
+    pub is_supervisor : IsSupervisorState last
+    pub same_paging : Regs-paging last ≡ Regs-paging one
+    pub same_virt : last.virt ≡ one.virt
+    pub same_flag : last.systemFlags.ie ≡ one.systemFlags.ie
+
+  pub keeps_fetched :
+      {one : Regs} (next : Bits 64) → IsSupervisorState one → Keeps one (after_fetch one next)
+  keeps_fetched next is_supervisor = record {
+    is_supervisor = IsSupervisorState-after_fetch is_supervisor next;
+    same_paging = refl;
+    same_virt = refl;
+    same_flag = refl;
+  }
+
+  pub keeps_upward : {one : Regs} (next : Bits 64)
+      → IsSupervisorState one
+      → Keeps one (upward (after_fetch one next))
+  keeps_upward next is_supervisor = record {
+    is_supervisor = IsSupervisorState-upward (IsSupervisorState-after_fetch is_supervisor next);
+    same_paging = refl;
+    same_virt = refl;
+    same_flag = refl;
+  }
+
+  Set : Regs → Type 0
+  Set = Setting (cfg.cpu boot) (Config.isRam cfg) contents Own Entry
+
+  setting_moves : {one last : Regs} → Set one → Keeps one last → Set last
+  unfolding Set
+  setting_moves {one} {last} setting keeps = record {
+    is_supervisor = keeps.is_supervisor;
+    is_bare = keeps.same_virt ∙ setting.is_bare;
+    is_long = ap (λ (it : Paging). it.efer.lma) keeps.same_paging ∙ setting.is_long;
+    is_paging = ap (λ (it : Paging). it.cr0.pg) keeps.same_paging ∙ setting.is_paging;
+    maps_itself = λ address access is_own is_kernel is_plain.
+        subst (λ it. MapsItself (cfg.cpu boot) it (Config.isRam cfg) contents address access)
+          (sym keeps.same_paging) (setting.maps_itself address access is_own is_kernel is_plain);
+    tables_in_memory = λ address walk table gives. setting.tables_in_memory address walk table (
+        subst (λ it. WalksTo (cfg.cpu boot) it (Config.isRam cfg) contents address walk)
+          keeps.same_paging gives);
+    reads_entries = λ address walk table gives. setting.reads_entries address walk table (
+        subst (λ it. WalksTo (cfg.cpu boot) it (Config.isRam cfg) contents address walk)
+          keeps.same_paging gives);
+  }
+
+  leaves : {one last : Regs} {seen : Contents}
+      → Keeps one last
+      → (processor : Processor)
+      → IsCalm (cfg.cpu boot) (Config.isRam cfg) contents seen Code Own Entry processor
+      → processor.regs ≡ one
+      → IsCalm
+          (cfg.cpu boot)
+          (Config.isRam cfg)
+          contents seen Code Own Entry
+          (record processor { regs = last; status = Status.ready })
+  unfolding Set
+  leaves {one} {last} keeps processor calm same = record {
+    setting = setting_moves (subst Set same calm.setting) keeps;
+    holds_tables =
+        subst (λ it. HeldAlike (cfg.cpu boot) it (Config.isRam cfg) contents processor.tlb)
+          (ap Regs-paging same ∙ sym keeps.same_paging) calm.holds_tables;
+    trusts = calm.trusts;
+    undisturbed = record {
+      interrupts_are_off =
+          keeps.same_flag
+          ∙ ap (λ (it : Regs). it.systemFlags.ie) (sym same)
+          ∙ calm.undisturbed.interrupts_are_off;
+      no_nmi = calm.undisturbed.no_nmi;
+      no_init = calm.undisturbed.no_init;
+      timer_is_silent = calm.undisturbed.timer_is_silent;
+      guest_timer_is_off = calm.undisturbed.guest_timer_is_off;
+    };
+  }
+
+  -- ## A row
+
+  -- From the registers `one`, and with `seen` at the image's own addresses, these instructions run
+  -- in turn. They make the writes to ports, and leave `last` and `final`.
+  pub data Row (last : Regs) (final : Contents)
+      : (one : Regs) (seen : Contents) → List Written → Type 0 where
+    ends : {one : Regs} {seen : Contents} → last ≡ one → final ≡ seen → Row last final one seen []
+    then : {one between : Regs} {seen seen_between : Contents} {writes later : List Written}
+        → Asks Code Own Data between seen_between seen writes
+            (x86Isa (cfg.cpu boot) one EntryPoint.instruction)
+        → Keeps one between
+        → Row last final between seen_between later
+        → Row last final one seen (writes ++ later)
+
+  -- The run is still inside the row, and has made some of its writes to ports.
+  pub record Inside (writes : List Written) (labels : List (Label n)) (now : X86Machine n)
+      : Type 0 where
+    pub left : List Written
+    pub showed : trace_of labels ++ shown left ≡ shown writes
+    pub not_stuck : Machine-NotStuck now
+
+  -- It has gone past the row, and had made all of them by then.
+  pub record Past (last : Regs) (final : Contents) (writes : List Written) (start : X86Machine n)
+      (labels : List (Label n)) (now : X86Machine n) : Type 0 where
+    pub before : List (Label n)
+    pub after : List (Label n)
+    pub splits : labels ≡ before ++ after
+    pub at_end : X86Machine n
+    pub gets_there : Lts.Steps (metal cfg sends_none) start before at_end
+    pub showed : trace_of before ≡ shown writes
+    pub stands : Between last final at_end
+    pub goes_on : Lts.Steps (metal cfg sends_none) at_end after now
+
+  pub row_runs :
+      {last : Regs} {final : Contents} {one : Regs} {seen : Contents} {writes : List Written}
+      {start now : X86Machine n} {labels : List (Label n)}
+      → Row last final one seen writes
+      → Between one seen start
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → Inside writes labels now ⊎ Past last final writes start labels now
+  row_runs {start} {labels} (Row.ends same_regs same_seen) stands steps = inr (record {
+    before = [];
+    after = labels;
+    splits = refl;
+    at_end = start;
+    gets_there = Lts.Steps.nil;
+    showed = refl;
+    stands =
+        subst (λ it. Between it _ start) (sym same_regs)
+          (subst (λ it. Between _ it start) (sym same_seen) stands);
+    goes_on = steps;
+  })
+  row_runs {now} {labels}
+        (Row.then {one} {between} {seen} {seen_between} {writes} {later} asks keeps rest) stands
+        steps =
+      elim (follows cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+        aligned one between seen_between (leaves keeps)
+        (record {
+          calm = stands.calm;
+          still = stands.still;
+          regs = stands.same_regs;
+          stage = Stage.begins stands.ready asks;
+          others = stands.others;
+        })
+        steps) [
+          | inl stays ↦ inl (record {
+            left = stays.left ++ later;
+            showed =
+                ap (λ it. trace_of labels ++ it) (shown_joined stays.left later)
+                ∙ sym (joined (trace_of labels) (shown stays.left) (shown later))
+                ∙ ap (λ it. it ++ shown later) stays.showed
+                ∙ sym (shown_joined writes later);
+            not_stuck = under_way_not_stuck now stays.under_way;
+          })
+          | inr passes ↦
+              elim (row_runs rest
+                (record {
+                  calm = passes.over.calm;
+                  still = passes.over.still;
+                  same_regs = passes.over.regs;
+                  ready = passes.over.ready;
+                  others = passes.over.others;
+                })
+                passes.goes_on) [
+                  | inl inside ↦ inl (record {
+                    left = inside.left;
+                    showed =
+                        ap (λ it. trace_of it ++ shown inside.left) passes.splits
+                        ∙ ap (λ it. it ++ shown inside.left)
+                            (trace_joined passes.before passes.after)
+                        ∙ joined (trace_of passes.before) (trace_of passes.after)
+                            (shown inside.left)
+                        ∙ ap (λ it. trace_of passes.before ++ it) inside.showed
+                        ∙ ap (λ it. it ++ shown later) passes.showed
+                        ∙ sym (shown_joined writes later);
+                    not_stuck = inside.not_stuck;
+                  })
+                  | inr past ↦ inr (record {
+                    before = passes.before ++ past.before;
+                    after = past.after;
+                    splits =
+                        passes.splits
+                        ∙ ap (λ it. passes.before ++ it) past.splits
+                        ∙ sym (joined passes.before past.before past.after);
+                    at_end = past.at_end;
+                    gets_there = steps_joined passes.gets_there past.gets_there;
+                    showed =
+                        trace_joined passes.before past.before
+                        ∙ ap (λ it. it ++ trace_of past.before) passes.showed
+                        ∙ ap (λ it. shown writes ++ it) past.showed
+                        ∙ sym (shown_joined writes later);
+                    stands = past.stands;
+                    goes_on = past.goes_on;
+                  })
+                ]
+        ]

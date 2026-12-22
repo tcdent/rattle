@@ -1,0 +1,114 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `cld` asks of the machine in ring 0: nothing once it is fetched. It clears the direction
+-- flag, so that string instructions go upward.
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌^◌
+from Rattle.metal.specs.Lemmas.Fetching use
+    IsCode, LeadsTo-instructionCycle, TreeLeadsTo, TreeLeadsTo-then
+from Rattle.metal.specs.Loaded use IsSupervisorState
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+from RattleX86Instructions.Cycle use after_fetch
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits, toNat
+from X86.Config.Config use CpuModel
+from X86.Cycle use instructionCycle, singleStep
+from X86.Decode.Decoder use decode
+from X86.Init use Bool, [], false, refl, some, true, ◌#◌, ◌∷◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+from X86.Insn.StepTrap use Instr-stepTrap
+use X86.Insn.System.FlagInstr as Flagging
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Proofs.Bare use x86Isa_plain
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.Sem.ControlFlow use checkEndbranch
+from X86.Sem.Registers use setFlags
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>=◌, ◌>>◌
+from X86.State.Mode use
+    Regs-awaitsEndbranch, Regs-cetControl, Regs-in8086Mode, Regs-inRealMode, Regs-inUserMode,
+    Regs-inV86Mode, Regs-mode, Regs-mutesBreakpoints, Regs-runsPlainly, Regs-tracking,
+    Regs-trapPending
+from X86.State.Regs use Regs
+from X86.Syntax.General use FlagInstr
+from X86.Syntax.Instr use Instr
+from std.Path use subst, subst⁻¹
+
+abbrev pub cld : Instr
+cld = Instr.flag FlagInstr.cld
+
+decodes_cld : (cpu : CpuModel) (has_apx : Bool)
+    → Parser-feed (decode (user_dialect cpu has_apx)) [ 0xFC # 8 ] ≡ some (cld, [])
+unfolding X86.Proofs.Unfold.all Parser-feed
+decodes_cld cpu true = refl
+decodes_cld cpu false = refl
+
+pub cld_decodes : (cpu : CpuModel) → Decodes cpu [ 0xFC # 8 ] cld
+cld_decodes cpu = record { out = decodes_cld cpu }
+
+abbrev pub upward : Regs → Regs
+upward regs = record regs { user.flags.df = false }
+
+pub IsSupervisorState-upward :
+    {regs : Regs} → IsSupervisorState regs → IsSupervisorState (upward regs)
+unfolding Regs-mode Regs-trapPending Regs-tracking Regs-runsPlainly Regs-cetControl Regs-in8086Mode
+    Regs-inRealMode Regs-inV86Mode Regs-inUserMode Regs-mutesBreakpoints
+IsSupervisorState-upward is_supervisor = record {
+  is_long_mode = is_supervisor.is_long_mode;
+  in_ring_0 = is_supervisor.in_ring_0;
+  no_breakpoints = is_supervisor.no_breakpoints;
+  no_pending_trap = is_supervisor.no_pending_trap;
+  no_interrupt_shadow = is_supervisor.no_interrupt_shadow;
+  no_pointer_masking = is_supervisor.no_pointer_masking;
+  no_address_split = is_supervisor.no_address_split;
+  no_single_step = is_supervisor.no_single_step;
+  no_branch_tracking = is_supervisor.no_branch_tracking;
+  runs_plainly = is_supervisor.runs_plainly;
+}
+
+cld_asks : {context : Sem.Env} {regs : Regs}
+    → Regs-awaitsEndbranch context.start ≡ false
+    → context.start.systemFlags.tf ≡ false
+    → regs.systemFlags.tf ≡ false
+    → (do run cld; singleStep cld context.start) context regs ≡ Prog.ret (tt, upward regs)
+unfolding run isBranchTarget checkEndbranch dispatch exec Instr-unit ExecUnit.enter Flagging.run
+    setFlags singleStep Instr-stepTrap Sem.modifyRegs ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure
+    Prog.bind
+cld_asks no_tracking no_step still_off = simp (no_tracking, no_step, still_off)
+
+mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
+    (is_low : (address : PAddr) → IsFetched address → address + 1 < 2 ^ 47)
+    (fetched_is_own : (address : PAddr) → IsFetched address → IsOwn address) (cpu : CpuModel)
+    {regs : Regs} (is_supervisor : IsSupervisorState regs)
+    (is_code : IsCode IsFetched memory (toNat regs.rip) [ 0xFC # 8 ]) where
+  not_awaited : Regs-awaitsEndbranch regs ≡ false
+  unfolding Regs-awaitsEndbranch
+  not_awaited = rw is_supervisor.no_branch_tracking
+
+  pub cld_cycle :
+      (next : Bits 64) × (toNat next ≡ toNat regs.rip + 1)
+      × TreeLeadsTo IsFetched IsOwn memory
+          (Prog.ret (upward (after_fetch regs next)))
+          (x86Isa cpu regs EntryPoint.instruction)
+  unfolding Sem.run Prog.bind
+  cld_cycle =
+      let context : Sem.Env = record { cpu = cpu; start = regs } in
+      let (next, ends, fetched) =
+        LeadsTo-instructionCycle {context = context} is_low fetched_is_own [ 0xFC # 8 ]
+          is_supervisor is_code (cld_decodes cpu) in
+      let runs =
+        cld_asks {context = context} {regs = after_fetch regs next} not_awaited
+          is_supervisor.no_single_step is_supervisor.no_single_step in
+      let whole =
+        TreeLeadsTo-then (λ result. Prog.ret result.1)
+          (subst (λ rest. TreeLeadsTo IsFetched IsOwn memory rest (instructionCycle context regs))
+            runs fetched.out) in
+      (next, ends,
+        subst⁻¹ (TreeLeadsTo IsFetched IsOwn memory _)
+          (x86Isa_plain regs is_supervisor.runs_plainly cpu) whole)
