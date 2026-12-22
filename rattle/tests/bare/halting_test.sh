@@ -32,14 +32,22 @@ check panics a 1 "panicked: the loader's word wasn't zero"
 check overflows a 2 ""
 check returns a 0 "" 1
 
-# The program takes no more below its loader's stack pointer than its size of stack, wherever that pointer is.
-limit() {
-  CALLED=$1 tests/bare/boot.sh tests/bare/returns/returns 2>&1 > /dev/null | sed -n 's/^limit: //p'
+# The program takes no more below its loader's stack pointer than its size of stack, wherever that pointer is. It
+# aligns the stack before it writes there, so the few bytes above the aligned one stay as they were.
+enter() {
+  CALLED=$1 tests/bare/boot.sh tests/bare/returns/returns 2>&1 > /dev/null
 }
 
-aligned=$(limit 0)
-called=$(limit 8)
-if [ -z "$called" ] || [ "$called" -lt "$((aligned - 8))" ]; then
-  echo "a stack that ends 8 bytes lower has the limit ${called:-unknown}, and an aligned one has $aligned" >&2
-  exit 1
-fi
+aligned=$(enter 0 | sed -n 's/^limit: //p')
+for lower in 8 3; do
+  said=$(enter $lower)
+  called=$(sed -n 's/^limit: //p' <<< "$said") above=$(sed -n 's/^above: //p' <<< "$said")
+  if [ -z "$called" ] || [ "$called" -lt "$((aligned - lower))" ]; then
+    echo "a stack that ends $lower bytes lower has the limit ${called:-unknown}, and an aligned one has $aligned" >&2
+    exit 1
+  fi
+  if [ -z "$above" ] || [ -n "$(tr -d ' ' <<< "${above//0x00/}")" ]; then
+    echo "a stack that ends $lower bytes lower was written before it was aligned: ${above:-unknown}" >&2
+    exit 1
+  fi
+done
