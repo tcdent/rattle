@@ -4,31 +4,38 @@
 -- through them. It is that of `OneImage`, but a loader left it with SSE and XSAVE off, and with SSE
 -- made to fault. So those lemmas say something.
 
-from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg, registers
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg, contents, registers
 use Rattle.metal_example.specs.Lemmas.Zen
 from Rattle.metal_image.specs.Lemmas.Controls use
     IsUsualCr0, IsUsualCr4, with_cr0, with_cr4, with_vector_bits
 from Rattle.metal_image.specs.Lemmas.Enabling use usual_cr0, usual_cr4
+from Rattle.metal_image.specs.Lemmas.Logic use Logical, Source, logic, logic_asks
 from Rattle.metal_image.specs.Lemmas.RingZero use it_follows
 from Rattle.metal_image.specs.Lemmas.Started use HasStarted, with_vectors
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use Goes, Story
 from Rattle.metal_image.specs.Lemmas.SystemBytes use xgetbv_decodes, xsetbv_decodes
 from Rattle.metal_image.specs.Lemmas.VectorState use
     low_word, states_after, usual_states, with_vector_state, xgetbv, xsetbv, xsetbv_asks
-from Rattle.metal_image.specs.Lemmas.Vectors use cr0_after, next_cr0, next_cr4
+from Rattle.metal_image.specs.Lemmas.Vectors use cr0_after, masked, next_cr0, next_cr4, steps_to_cr0
 from Rattle.metal_image.specs.Loaded use HasPossibleSettings, IsSupervisorState
 from Rattle.x86_processor.specs.Instruction use SuitsMode, in_ring_0
 from RattleX86Decoding.Decoding use Decodes
 use X86.Base.Bits
+use X86.Base.Size
+from X86.Base.Size use Size
 use X86.Base.Table
 from X86.Config.Config use CpuModel-has
 use X86.Config.Feature as Feature
+from X86.Config.Profile use Profile
 from X86.Cycle use singleStep
 from X86.Init use [], ◌#◌, ◌|||◌, ◌∷◌, ◌≡◌
 from X86.Insn.Instr use run
+use X86.Machine.Prog
 from X86.Machine.Prog use Prog
 use X86.Sem.Sem
 from X86.Sem.Sem use ◌>>◌
-from X86.State.Control use Cr0, Xcr0-toBits
+from X86.State.Control use Cr0, Cr0-toBits, Xcr0-toBits
 from X86.State.Mode use Regs-consistent
 use X86.State.Mxcsr
 from X86.State.Regs use Gpr, Regs, eqGpr
@@ -76,6 +83,46 @@ is_consistent = refl
 caches_are_on : loaded.cr0.cd ≡ false
 unfolding Zen.all
 caches_are_on = refl
+
+-- ## The word for CR0
+
+-- After `mov rax, cr0` and `and eax, 0xe0050033`.
+abbrev masked_there : Regs
+masked_there = record loaded {
+  user.gpr = Table.set loaded.gpr Gpr.rax (masked (Cr0-toBits loaded.cr0));
+}
+
+-- `or eax, 2` leaves the word that is written, and the arithmetic flags may be anything.
+gives_the_word : (profile : Profile)
+    → let instr = logic Logical.or Size.b32 Gpr.rax (Source.constant (2 # 32)) in
+      let here : Sem.Env = record { cpu = cfg.cpu boot; start = masked_there } in
+      Asks profile masked_there
+        (λ _. ⊥)
+        (λ _. ⊥)
+        (λ _. ⊥)
+        (Goes Story.done λ last _. Table.get last.gpr Gpr.rax ≡ next_cr0 loaded.cr0)
+        masked_there contents Story.done
+        (Prog.bind
+          ((do run instr; singleStep instr masked_there) here masked_there)
+          λ result. Prog.ret result.1)
+unfolding Zen.all
+gives_the_word profile =
+    logic_asks (record { cpu = cfg.cpu boot; start = masked_there }) masked_there
+      (record {
+        is_long_mode = refl;
+        in_ring_0 = refl;
+        no_breakpoints = refl;
+        no_single_step = refl;
+        no_pending_trap = refl;
+        no_interrupt_shadow = refl;
+        no_pointer_masking = refl;
+        no_address_split = refl;
+        no_branch_tracking = refl;
+        no_shadow_stack = refl;
+        runs_plainly = refl;
+      })
+      refl refl Logical.or false Gpr.rax (Source.constant (2 # 32))
+      λ _ _. Asks.returns (steps_to_cr0 loaded.cr0, refl)
 
 -- ## CR0, and then CR4
 

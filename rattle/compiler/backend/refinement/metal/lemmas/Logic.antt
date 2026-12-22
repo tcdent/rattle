@@ -1,0 +1,266 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The logical operations that the start code runs before compiled code's rules hold.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal_image.specs.Lemmas.Controls use bind_assoc, untrapped
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use End, Story
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+from RattleX86Execution.User use with_flags
+use X86.Arith.Scalar as Changes
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+from X86.Base.Size use Size, bits
+use X86.Base.Table
+from X86.Config.ChipResult use ChipResult
+from X86.Config.Config use CpuModel, Vendor
+from X86.Config.Profile use Profile
+from X86.Cycle use singleStep
+from X86.Decode.Decoder use decode
+from X86.Init use Bool, List, [], false, some, true, ◌#◌, ◌∷◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+use X86.Insn.General.Arithmetic as Sums
+use X86.Insn.General.FlagChange
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+use X86.Insn.ReadWrite
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>=◌, ◌>>◌
+from X86.State.Control use Flag, Flags, Flags-set
+from X86.State.Mode use Regs-awaitsEndbranch
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.Syntax.General use AluOp, Arithmetic, FlagEffect
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Ndd, Reg, RegMemImm, RmwOperands
+from std.Path use refl, subst⁻¹
+
+pub data Logical : Type 0 where
+  and or xor : Logical
+
+abbrev pub operation : Logical → AluOp
+operation Logical.and = AluOp.and
+operation Logical.or = AluOp.or
+operation Logical.xor = AluOp.xor
+
+-- A constant, or a register.
+pub data Source (size : Size) : Type 0 where
+  constant : (value : Bits (bits size)) → Source size
+  register : (it : Gpr) → Source size
+
+abbrev pub operand : {size : Size} → Source size → RegMemImm size
+operand (Source.constant value) = RegMemImm.imm value
+operand (Source.register it) = RegMemImm.reg (Reg.low it)
+
+abbrev pub value_in : {size : Size} → Regs → Source size → Bits (bits size)
+value_in _ (Source.constant value) = value
+value_in {size} regs (Source.register it) = Bits.zext (bits size) (Table.get regs.gpr it)
+
+-- A write of 32 bits clears the upper half.
+abbrev pub wide : Bool → Size
+wide true = Size.b64
+wide false = Size.b32
+
+abbrev pub logic : Logical → (size : Size) → Gpr → Source size → Instr
+logic op size target source = Instr.arithmetic (
+    Arithmetic.alu (operation op) size
+      (Ndd.inPlace (RmwOperands.reg (Reg.low target) (operand source))) FlagEffect.set)
+
+mod _ {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} {Then : End}
+    {saved : Regs} {seen : Contents} {told : Story} (context : Sem.Env) (regs : Regs)
+    (is : IsSupervisorState regs) (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) where
+  abbrev AsksThis : Prog Regs → Type 0
+  AsksThis = Asks profile one IsCode IsOwn IsData Then saved seen told
+
+  abbrev Whole : Instr → Prog Regs
+  Whole instr =
+      Prog.bind ((do run instr; singleStep instr context.start) context regs)
+        λ result. Prog.ret result.1
+
+  -- One flag may be anything, or what this processor makes of the operands.
+  undefines :
+      {n : ℕ} (result : ChipResult) (operands : List (Bits n)) (now : Regs)
+      {rest : Unit {0} × Regs → Prog Regs}
+      → ((flags : Flags) → flags.df ≡ now.flags.df → AsksThis (rest (tt, with_flags now flags)))
+      → AsksThis (Prog.bind (Registers.undefine result operands [ Flag.af ] context now) rest)
+  unfolding Sem.regs Sem.startRegs Sem.cpu Sem.pure Sem.ask Sem.lift Sem.shows Sem.anyBool
+      Sem.modifyRegs Sem.forM Prog.bind Prog.request Prog.shows Prog.anyBool Prog.anyUpTo Prog.pure
+      ◌>>=◌ Registers.undefine Registers.setFlag Registers.setFlags Flags-set
+  undefines result operands now goes =
+      Asks.chooses _
+        (elim [ true ↦ λ _. Asks.picks 1 λ _ _. goes _ refl | false ↦ λ _. goes _ refl ])
+
+  abbrev after_logic : (size : Size) (target : Gpr) (result : Bits (bits size)) → Regs
+  after_logic size target result = record regs {
+    user.gpr = Table.set regs.gpr target (Bits.zext 64 result);
+    user.flags = record (Changes.resultFlags result regs.flags) { cf = false; of = false };
+  }
+
+  abbrev result_of : Logical → (size : Size) → Gpr → Source size → Bits (bits size)
+  result_of op size target source =
+      Changes.AluOp-apply (Bits.zext (bits size) (Table.get regs.gpr target)) (value_in regs source)
+        (operation op)
+
+  unfolds : (op : Logical) (is_wide : Bool) (target : Gpr) (source : Source (wide is_wide))
+      → Whole (logic op (wide is_wide) target source)
+        ≡ Prog.bind
+            (Registers.undefine ChipResult.logic
+              [ result_of op (wide is_wide) target source ]
+              [ Flag.af ]
+              context
+              (after_logic (wide is_wide) target (result_of op (wide is_wide) target source)))
+            λ clobbered.
+              Prog.bind
+                (singleStep
+                  (logic op (wide is_wide) target source)
+                  context.start context clobbered.1)
+                λ result. Prog.ret result.1
+  unfolding run isBranchTarget checkEndbranch dispatch exec Instr-unit ExecUnit.enter ◌>>=◌ Sem.when
+      Sem.regs Sem.startRegs Sem.pure Sem.modifyRegs Prog.bind Sums.run Sums.AluOp-flags
+      Sums.logicFlags FlagChange.write FlagChange.FlagEffect-write Registers.setFlags Registers.gpr
+      Registers.setGpr ReadWrite.Ndd-readSource ReadWrite.Ndd-dest ReadWrite.Ndd-flagsFirst
+      ReadWrite.RmwDest-flagsFirst ReadWrite.Ndd-modify ReadWrite.RmwDest-modify
+      ReadWrite.RegMemImm-read ReadWrite.readReg ReadWrite.readGpr ReadWrite.writeReg
+      ReadWrite.writeGpr
+  unfolds Logical.and true _ (Source.constant _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.and true _ (Source.register _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.and false _ (Source.constant _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.and false _ (Source.register _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.or true _ (Source.constant _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.or true _ (Source.register _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.or false _ (Source.constant _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.or false _ (Source.register _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.xor true _ (Source.constant _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.xor true _ (Source.register _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.xor false _ (Source.constant _) = simp (no_tracking, bind_assoc)
+  unfolds Logical.xor false _ (Source.register _) = simp (no_tracking, bind_assoc)
+
+  -- The target holds the result, and the arithmetic flags may be anything.
+  pub logic_asks : (op : Logical) (is_wide : Bool) (target : Gpr) (source : Source (wide is_wide))
+      → ((flags : Flags)
+          → flags.df ≡ regs.flags.df
+          → AsksThis (Prog.ret (
+              with_flags
+                (record regs {
+                  user.gpr =
+                      Table.set regs.gpr target
+                        (Bits.zext 64 (result_of op (wide is_wide) target source));
+                })
+                flags)))
+      → AsksThis (Whole (logic op (wide is_wide) target source))
+  unfolding Changes.resultFlags
+  logic_asks op is_wide target source goes = subst⁻¹ AsksThis (unfolds op is_wide target source) (
+      undefines ChipResult.logic _ _ λ flags same.
+        subst⁻¹ AsksThis
+          (untrapped context regs is no_tracking no_step (logic op (wide is_wide) target source) _
+            is.no_single_step)
+          (goes flags same))
+
+-- ## The start code's
+
+abbrev ReadsLogic : List Byte → Instr → Type 0
+ReadsLogic bytes instr =
+    (cpu : CpuModel) (vendor : Vendor) (has_apx : Bool)
+    → Parser-feed (decode (user_dialect (record cpu { vendor = vendor }) has_apx)) bytes
+      ≡ some (instr, [])
+
+reads_masks_cr0 :
+    ReadsLogic
+      [ 0x25 # 8, 0x33 # 8, 0x00 # 8, 0x05 # 8, 0xE0 # 8 ]
+      (logic Logical.and Size.b32 Gpr.rax (Source.constant (0xE0050033 # 32)))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_masks_cr0 cpu Vendor.intel true = refl
+reads_masks_cr0 cpu Vendor.intel false = refl
+reads_masks_cr0 cpu Vendor.amd true = refl
+reads_masks_cr0 cpu Vendor.amd false = refl
+
+pub masks_cr0 : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x25 # 8, 0x33 # 8, 0x00 # 8, 0x05 # 8, 0xE0 # 8 ]
+        (logic Logical.and Size.b32 Gpr.rax (Source.constant (0xE0050033 # 32)))
+masks_cr0 cpu = record { out = reads_masks_cr0 cpu cpu.vendor }
+
+reads_sets_mp :
+    ReadsLogic
+      [ 0x83 # 8, 0xC8 # 8, 0x02 # 8 ]
+      (logic Logical.or Size.b32 Gpr.rax (Source.constant (2 # 32)))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_sets_mp cpu Vendor.intel true = refl
+reads_sets_mp cpu Vendor.intel false = refl
+reads_sets_mp cpu Vendor.amd true = refl
+reads_sets_mp cpu Vendor.amd false = refl
+
+pub sets_mp : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x83 # 8, 0xC8 # 8, 0x02 # 8 ]
+        (logic Logical.or Size.b32 Gpr.rax (Source.constant (2 # 32)))
+sets_mp cpu = record { out = reads_sets_mp cpu cpu.vendor }
+
+reads_sets_vectors :
+    ReadsLogic
+      [ 0x48 # 8, 0x0D # 8, 0x00 # 8, 0x06 # 8, 0x04 # 8, 0x00 # 8 ]
+      (logic Logical.or Size.b64 Gpr.rax (Source.constant (0x40600 # 64)))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_sets_vectors cpu Vendor.intel true = refl
+reads_sets_vectors cpu Vendor.intel false = refl
+reads_sets_vectors cpu Vendor.amd true = refl
+reads_sets_vectors cpu Vendor.amd false = refl
+
+pub sets_vectors : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x48 # 8, 0x0D # 8, 0x00 # 8, 0x06 # 8, 0x04 # 8, 0x00 # 8 ]
+        (logic Logical.or Size.b64 Gpr.rax (Source.constant (0x40600 # 64)))
+sets_vectors cpu = record { out = reads_sets_vectors cpu cpu.vendor }
+
+reads_sets_states :
+    ReadsLogic
+      [ 0x83 # 8, 0xC8 # 8, 0x07 # 8 ]
+      (logic Logical.or Size.b32 Gpr.rax (Source.constant (7 # 32)))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_sets_states cpu Vendor.intel true = refl
+reads_sets_states cpu Vendor.intel false = refl
+reads_sets_states cpu Vendor.amd true = refl
+reads_sets_states cpu Vendor.amd false = refl
+
+pub sets_states : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x83 # 8, 0xC8 # 8, 0x07 # 8 ]
+        (logic Logical.or Size.b32 Gpr.rax (Source.constant (7 # 32)))
+sets_states cpu = record { out = reads_sets_states cpu cpu.vendor }
+
+reads_clears_rcx :
+    ReadsLogic [ 0x31 # 8, 0xC9 # 8 ] (logic Logical.xor Size.b32 Gpr.rcx (Source.register Gpr.rcx))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_clears_rcx cpu Vendor.intel true = refl
+reads_clears_rcx cpu Vendor.intel false = refl
+reads_clears_rcx cpu Vendor.amd true = refl
+reads_clears_rcx cpu Vendor.amd false = refl
+
+pub clears_rcx : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x31 # 8, 0xC9 # 8 ]
+        (logic Logical.xor Size.b32 Gpr.rcx (Source.register Gpr.rcx))
+clears_rcx cpu = record { out = reads_clears_rcx cpu cpu.vendor }
+
+reads_clears_rax :
+    ReadsLogic [ 0x31 # 8, 0xC0 # 8 ] (logic Logical.xor Size.b32 Gpr.rax (Source.register Gpr.rax))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_clears_rax cpu Vendor.intel true = refl
+reads_clears_rax cpu Vendor.intel false = refl
+reads_clears_rax cpu Vendor.amd true = refl
+reads_clears_rax cpu Vendor.amd false = refl
+
+pub clears_rax : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x31 # 8, 0xC0 # 8 ]
+        (logic Logical.xor Size.b32 Gpr.rax (Source.register Gpr.rax))
+clears_rax cpu = record { out = reads_clears_rax cpu cpu.vendor }
