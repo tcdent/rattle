@@ -1,0 +1,69 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a loaded image's file says of memory. The linker speaks of the file as numbers, at offsets
+-- from its first byte, and a loader copies the file to `launch.base`. So bytes that are somewhere in
+-- the file are in memory that far from there.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.metal.specs.Lemmas.Fetching use IsCode as Runs
+from Rattle.metal.specs.Loaded use Image, IsCode, IsLoaded, Launch
+from RattleLemmas.Lists use get_or_zero
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use List, [], some, ◌∷◌
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+use X86.Std.List
+from native.List use get_elem?, length
+from std.List use map
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The file of an image, from the numbers that the linker gives.
+abbrev pub as_file : List ℕ → List Bits.Byte
+as_file numbers = map (Bits.ofNat 8) numbers
+
+gives : (numbers : List ℕ) (index : ℕ)
+    → index < length numbers
+    → get_elem? (as_file numbers) index ≡ some (Bits.ofNat 8 (get_or_zero numbers index))
+gives [] _ inside = elim inside [ ]
+gives (_ ∷ _) zero _ = refl
+gives (_ ∷ rest) (suc index) inside = gives rest index (omega inside)
+
+is_shorter : (numbers : List ℕ) (index : ℕ) {byte : Bits.Byte}
+    → List.get? (as_file numbers) index ≡ some byte
+    → (index < length numbers) × (byte ≡ Bits.ofNat 8 (get_or_zero numbers index))
+is_shorter [] _ found = absurd (cc found)
+is_shorter (_ ∷ _) zero found = (omega, sym (some-injective _ _ found))
+is_shorter (_ ∷ rest) (suc index) found =
+    let (inside, same) = is_shorter rest index found in (omega inside, same)
+
+mod _ {n : ℕ} {cfg : Config n} {boot : Fin n} {image : Image} {launch : Launch}
+    {machine : X86Machine n} (loaded : IsLoaded cfg boot image launch machine) (numbers : List ℕ)
+    (is_file : image.file ≡ as_file numbers) (offset : ℕ) (part : List ℕ)
+    -- `part` is in the file from `offset` on, as the linker's `HasAt` says it.
+    (fits : offset + length part ≤ length numbers)
+    (byte : (index : ℕ)
+      → index < length part
+      → get_or_zero numbers (offset + index) ≡ get_or_zero part index) where
+  pub is_in_memory : (index : ℕ)
+      → index < length part
+      → Table.get machine.mem.contents (launch.base + (offset + index))
+        ≡ Bits.ofNat 8 (get_or_zero part index)
+  is_in_memory index inside =
+      loaded.holds_file (offset + index) _ (
+        ap (λ file. get_elem? file (offset + index)) is_file
+        ∙ gives numbers (offset + index) (omega (fits, inside)))
+      ∙ ap (Bits.ofNat 8) (byte index inside)
+
+  -- Where the code is, it can run.
+  pub runs_there :
+      offset + length part ≤ image.code_end
+      → Runs (IsCode image launch) machine.mem.contents (launch.base + offset) (as_file part)
+  runs_there ends_in_code index byte_there found =
+      let (inside, same) = is_shorter part index found in
+      let there : launch.base + (offset + index) ≡ launch.base + offset + index = omega in
+      ((omega, omega (inside, ends_in_code)),
+        subst (λ place. Table.get machine.mem.contents place ≡ byte_there) there
+          (is_in_memory index inside ∙ sym same))
