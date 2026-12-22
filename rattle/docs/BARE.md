@@ -1,23 +1,25 @@
 # Programs with nothing under them
 
-A program for the target `x86_64-metal` runs on the processor itself, with no operating system, such as a kernel. The link writes it as a flat image. What such a program assumes of the machine, it imports as [routines](#routines), each with a contract. Its verdict is conditional, like that of a program that calls C: it is about the program's MIR, and it lists each contract as an axiom. No theorem covers the image, its start code or the routines.
+A program for the target `x86_64-metal` runs on the processor itself, with no operating system, such as a kernel. The link writes it as a flat image. What such a program asks of the machine is [a call of the platform](#calls-of-the-platform), such as a write to an I/O port. What it assumes beside that, it imports as [routines](#routines), each with a contract. Its verdict is about the program's MIR, and lists each of those contracts as an axiom. No theorem covers the image, its start code or the routines.
 
 ```starlark
-rattle_binary(name = "kernel", target = "x86_64-metal", axioms = ["bare"], own_stack = True, stack_size = 1 << 20, deps = ["@rattle//library/bare"])
+rattle_binary(name = "kernel", target = "x86_64-metal", own_stack = True, stack_size = 1 << 20, deps = ["@rattle//library/metal"])
 ```
 
 ```rattle
 #![targets("x86_64-metal")]
 
+/// Its processor halts when it returns.
+#[unconfined]
 fn main() -> u8 {
-    bare::port_out8(0x3f8, b'!');
-    bare::halt()
+    metal::port_out8(0x3f8, b'!');
+    0
 }
 ```
 
 Each crate of the program has to list the target in `#![targets(..)]`, down to `core`. One that also runs on Linux lists both.
 
-Building it prints the axioms, and writes them to `kernel.verdict.axioms` beside the image. So the target has two files, and a rule that wants the image has to pick it. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --target x86_64-metal --axiom bare`, or `rattle build --unproved --target x86_64-metal`, or `rattle link --unproved --target x86_64-metal` over the crates' objects. `build` takes no `-O3` for this target yet. [`tests/bare`](../tests/bare) boots such programs under QEMU.
+Building it prints the axioms, or that there is none, and writes that to `kernel.verdict.axioms` beside the image. So the target has two files, and a rule that wants the image has to pick it. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --target x86_64-metal`, with `--axiom` for each crate or function whose imports it may assume, or `rattle build --unproved --target x86_64-metal`, or `rattle link --unproved --target x86_64-metal` over the crates' objects. `build` takes no `-O3` for this target yet. [`tests/bare`](../tests/bare) boots such programs under QEMU.
 
 With `format = "pe"`, or `--format pe` by hand, the same program is [a PE32+ image](#a-pe-image).
 
@@ -90,25 +92,35 @@ Compiled code keeps nothing below `rsp`, so an interrupt that arrives on the pro
 - **The routine `jump` leaves for other code,** such as a kernel that the program has put in memory, with a new stack and two arguments, such as the address and the size of what it hands over.
 - **The header's subsystem is 10,** and the file's one section is writable and executable. A loader that forbids that won't take it. [`tests/bare/pe`](../tests/bare/pe) runs one.
 
+## Calls of the platform
+
+What a program asks of the machine is a call of the platform, as a system call is on Linux. So it shows in the program's trace, and a claim can name it. [`tests/bare/total`](../tests/bare/total/src/main.rt) claims which port it writes, and with what.
+
+| Crate | Calls |
+|---|---|
+| [`metal`](../library/metal/src/lib.rt) | `port_in8`, `port_in16`, `port_in32`, `port_out8`, `port_out16` and `port_out32` read and write I/O ports, `read_tsc` reads the time-stamp counter, and `halt` stops the processor for good |
+| [`launch`](../library/launch/src/lib.rt) | `stop_others` stops the other processors, for an image that starts another one |
+
+- **They return, all but `halt`,** so total code can make them.
+- **A function that makes one says what it does,** with `io` clauses, or it is `#[unconfined]`, as with Linux's calls.
+- **A port of 2 or 4 bytes has to be a multiple of that,** which is a `requires` of those functions.
+- **A program with the crate `launch` gets its verdict against a larger table of calls,** and a note says so. No other program's proof accepts `stop_others`.
+- **[The table](../logic/metal/calls/src/Calls.antt) says what each may answer.** What a device does with a write, such as with memory, is in no contract.
+
 ## Routines
 
 A routine is machine code in [the runtime](../compiler/backend/runtime/src/bare.rt), for what compiled code can't do. A program reaches one as it would a C function: an `extern "C"` block declares it, and the link binds it by its `link_name`. So [the rules for C](../compiler/backend/abi/ffi/README.md) say which types it can take, how a contract is read, and what a verdict refuses.
 
 | `link_name` | As a C function | What it does |
 |---|---|---|
-| `port_in8`, `port_in16`, `port_in32` | `fn(port: u16) -> u8` | Reads an I/O port |
-| `port_out8`, `port_out16`, `port_out32` | `fn(port: u16, value: u8)` | Writes one |
-| `read_tsc` | `fn() -> u64` | Reads the processor's time-stamp counter. It has no unit, and nothing says how a read is ordered with other accesses |
-| `halt` | `fn() -> !` | Stops the processor for good |
 | `interrupts_off` | `fn()` | `cli` |
 | `entry_register` | `fn(index: usize) -> usize` | What the loader left in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` or `rsp`, for 0 to 6 |
 | `identity` | `fn(first: usize, second: usize) -> (usize, usize)` | Returns its arguments, in `rax` and `rdx` |
 | `copy_from` | `fn(address: usize, into: *mut u8, count: usize)` | Copies bytes from an address |
 | `call_win64` | `fn(function: usize, ..) -> usize` | Calls an address with up to five words, by Microsoft's convention |
-| `stop_others` | `fn() -> usize` | Sends an INIT to every other processor, and gives 1. It gives 0 and changes nothing without an x2APIC, or on another processor than the one that the machine started with. [`launch`](../library/launch/src/lib.rt) imports it |
 | `jump` | `fn(entry: usize, stack: usize, argument: usize, size: usize) -> !` | Leaves for other code, with a new `rsp`, and with `argument` in `rdi` and `size` in `rsi` |
 
-[`bare`](../library/bare/src/lib.rt) imports the first five rows and `entry_register` as safe functions, with contracts that say nothing of a device. For the rest, a contract depends on the program, so write the import yourself. Any crate can, under any name, with the types and the clauses that fit one use:
+[`bare`](../library/bare/src/lib.rt) imports `interrupts_off` and `entry_register` as safe functions. For the rest, a contract depends on the program, so write the import yourself. Any crate can, under any name, with the types and the clauses that fit one use:
 
 ```rattle
 #[repr(C)]
