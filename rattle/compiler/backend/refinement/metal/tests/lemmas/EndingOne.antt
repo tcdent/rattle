@@ -1,0 +1,118 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The three ends in `Whole`'s file, by a process and by the machine at once: `cli; hlt`, a panic and an
+-- overflow, each from the real bytes. `rdx` holds the status that a halt gives.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.metal_example.specs.Lemmas.AskingToReport use is_block
+from Rattle.metal_example.specs.Lemmas.InRingZero use are_services, code, host
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+use Rattle.metal_example.specs.Lemmas.WalkingOne
+from Rattle.metal_example.specs.Lemmas.WalkingOne use has_code
+from Rattle.metal_example.specs.Lemmas.Whole use image, is_loaded, launch, start
+from Rattle.metal_example.specs.Lemmas.WholeParts use
+    core_at, halt_numbers, has_cmov, has_text, overflow_numbers, panic_numbers, regs_at,
+    same_overflow, same_panic, stands_at
+from Rattle.metal_example.specs.Lemmas.WholeRuns use
+    HasCode, as_loaded_there, block, code_at, code_fits, may_write_block
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions
+from Rattle.metal_image.specs.Lemmas.Ended use HaltsWith, halts, overflows, panics
+from Rattle.metal_image.specs.Lemmas.EndingBytes use end_bytes, is_end
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.Services use Asked, asked_at
+from Rattle.metal_image.specs.Lemmas.Story use Story
+from Rattle.metal_image.specs.Lemmas.Walked use Stands
+from Rattle.x86_processor.specs.Instruction use registers_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleIntegers.Integer use negsuc, pos
+from RattleThreads.Machine use Host as Executable, Process, Task, absent
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Std.BitVec use toNat_ofNat
+from native.Bool use eqb
+from std.Bool use false
+from std.List use []
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+mod _ (abi : Abi) (offset rdx rdi rsi : ℕ) where
+  abbrev its_host : Executable (x86 host abi)
+  its_host = metal_host image launch block host.toChip abi 63 code
+
+  abbrev tasks : ℕ → Task (x86 host abi)
+  tasks zero = Task.ready (registers_of (regs_at offset rdx rdi rsi).user)
+  tasks (suc _) = absent
+
+  abbrev now : Process (x86 host abi)
+  now = record (WalkingOne.now abi) { tasks = tasks }
+
+  elsewhere : (other : ℕ) → eqb other 0 ≡ false → tasks other ≡ absent
+  elsewhere zero never = absurd (cc never)
+  elsewhere (suc _) _ = refl
+
+  stands :
+      Stands its_host start.mem.contents [] now
+        (Task.ready (registers_of (regs_at offset rdx rdi rsi).user))
+  stands =
+      let first = WalkingOne.stands abi in
+      record {
+        is_task = refl;
+        no_others = elsewhere;
+        none_waits = refl;
+        none_mapped = λ _. refl;
+        goes_on = refl;
+        same_trace = refl;
+        agrees = λ address _.
+            let there : address / 4096 * 4096 + address % 4096 ≡ address = omega in
+            ap (λ at. toNat (Table.get start.mem.contents at)) there ∙ as_loaded_there address;
+        has_image = first.has_image;
+      }
+
+  -- The machine halts, and the process has ended with what its registers say.
+  abbrev Ends : Type 1
+  Ends =
+      Instructions cfg boot image launch start is_loaded code_fits
+        (HaltsWith cfg boot image launch start is_loaded code_fits block code host.toChip abi 63 []
+          now)
+        (regs_at offset rdx rdi rsi) start.mem.contents Story.done
+
+asked_there : (offset rdx rdi rsi : ℕ) {it : Asked}
+    → offset < 288
+    → asked_at code (0xE000 + offset) ≡ some it
+    → asked_at code (toNat (regs_at offset rdx rdi rsi).rip) ≡ some it
+asked_there offset _ _ _ small asked =
+    let same : (0xE000 + offset) % 2 ^ 64 ≡ 0xE000 + offset = omega in
+    ap (asked_at code) (toNat_ofNat 64 (0xE000 + offset) ∙ same) ∙ asked
+
+pub it_halts : (abi : Abi) (rdx rdi rsi : ℕ) → Ends abi 94 rdx rdi rsi
+it_halts abi rdx rdi rsi =
+    halts cfg boot image launch start is_loaded code_fits block code host.toChip abi 63
+      (stands abi 94 rdx rdi rsi) (stands_at 94 rdx rdi rsi omega) (has_code abi) is_block
+      (asked_there 94 rdx rdi rsi omega are_services.7)
+
+pub it_panics : (abi : Abi) (rdx rdi rsi : ℕ) → Ends abi 240 rdx rdi rsi
+it_panics abi rdx rdi rsi =
+    let core = core_at 240 rdx rdi rsi in
+    let text = has_text 240 rdx rdi rsi in
+    let its_code : HasCode core 0xE0F0 (end_bytes (pos 3843) 1 (negsuc 169)) =
+      subst (HasCode core 0xE0F0) same_panic (code_at core text 240 panic_numbers refl omega) in
+    panics cfg boot image launch start is_loaded code_fits block code host.toChip abi 63
+      (stands abi 240 rdx rdi rsi) (stands_at 240 rdx rdi rsi omega)
+      (asked_there 240 rdx rdi rsi omega are_services.9)
+      (is_end cfg boot image launch start is_loaded code_fits core 0xE0F0 (pos 3843) omega has_cmov
+        1 (negsuc 169) block 0xE05E omega its_code (code_at core text 94 halt_numbers refl omega)
+        omega omega may_write_block omega)
+
+pub it_overflows : (abi : Abi) (rdx rdi rsi : ℕ) → Ends abi 264 rdx rdi rsi
+it_overflows abi rdx rdi rsi =
+    let core = core_at 264 rdx rdi rsi in
+    let text = has_text 264 rdx rdi rsi in
+    let its_code : HasCode core 0xE108 (end_bytes (pos 3819) 2 (negsuc 193)) =
+      subst (HasCode core 0xE108) same_overflow
+        (code_at core text 264 overflow_numbers refl omega) in
+    overflows cfg boot image launch start is_loaded code_fits block code host.toChip abi 63
+      (stands abi 264 rdx rdi rsi) (stands_at 264 rdx rdi rsi omega)
+      (asked_there 264 rdx rdi rsi omega are_services.10)
+      (is_end cfg boot image launch start is_loaded code_fits core 0xE108 (pos 3819) omega has_cmov
+        2 (negsuc 193) block 0xE05E omega its_code (code_at core text 94 halt_numbers refl omega)
+        omega omega may_write_block omega)

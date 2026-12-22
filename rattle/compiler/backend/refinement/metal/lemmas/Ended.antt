@@ -1,0 +1,190 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The end of a program, for a process and for the machine at once. The machine halts, and `Observe`
+-- reads from its registers the status with which the process has ended.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.AskedThere use bytes_there, has_its_bytes
+from Rattle.metal_image.specs.Lemmas.Compiled use HasCodeAt, Instructions, StandsFor
+from Rattle.metal_image.specs.Lemmas.Endings use IsEnd, overflow_runs, panic_runs
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode, is_held
+from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, metal_host, on_metal
+from Rattle.metal_image.specs.Lemmas.Layout use is_code_at, is_inside, permission_at
+from Rattle.metal_image.specs.Lemmas.Routines use behind, front, stops_there, turns_off
+from Rattle.metal_image.specs.Lemmas.Services use Asked, asked_at, asks, has_bytes, service_at
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story, Way
+from Rattle.metal_image.specs.Lemmas.Walked use Processes, Stands
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.Observe use status_of
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, registers_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use Status
+from RattleDenotation.Platform use Event
+use RattleFunction.Processor as Compiler
+from RattleLanguage.Options use bind
+from RattleLemmas.Memory use Permission
+from RattleThreads.Kernel use ends_process
+from RattleThreads.Machine use
+    Host as Executable, KernelStep, Label, Process, Task, UserStep, advancing, by_kernel, by_user,
+    other_step
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleX86Execution.Environment use to_physical
+from RattleX86Instructions.Operands use IsRegister
+from RattleX86Instructions.Proofs.Registers use
+    IsRegister-rax, IsRegister-rdx, Represents-IsRegister
+from X86.Base.Address use Contents
+from X86.Base.Bits use Byte, ofNat, toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use ◌#◌
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Outcome
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.Std.Fin use Fin
+from std.Bool use true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) where
+  -- Some steps later the process has ended, and has shown nothing more.
+  pub record EndsWith (status : Status) (trace : List Event) (now : Processes host) : Type 0 where
+    pub labels : List Label
+    pub after : Processes host
+    pub steps : ProcessSteps host now labels after
+    pub has_ended : after.ended ≡ some status
+    pub same_trace : after.trace ≡ trace
+
+  pub ends_once :
+      {seen : Contents} {trace : List Event} {now : Processes host} {before : Registers}
+      {status : Status}
+      → Stands host seen trace now (Task.ready before)
+      → host.kernel.service_at before ≡ some (ends_process status)
+      → EndsWith status trace now
+  ends_once begin asks = record {
+    labels = [ advancing 0, other_step ];
+    after = _;
+    steps =
+        then_steps 0 begin.goes_on (by_user begin.is_task (UserStep.enters asks))
+          (then_steps 0 begin.goes_on (by_kernel refl KernelStep.ends) stays);
+    has_ended = refl;
+    same_trace = begin.same_trace;
+  }
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (block : ℕ) (code : Compiler.Image)
+    (chip : Chip) (abi : Abi) (report_end : ℕ) where
+  abbrev its_host : Executable (x86 (on_metal chip) abi)
+  its_host = metal_host image launch block chip abi report_end code
+
+  abbrev StandsAt : Core → ℕ → Regs → Contents → Type 0
+  StandsAt = StandsFor cfg boot image launch start loaded code_fits
+
+  same_word :
+      {core : Core} {pc then number : ℕ} {regs last : Regs} {seen final : Contents} {register : Gpr}
+      → IsRegister number register
+      → StandsAt core pc regs seen
+      → StandsAt core then last final
+      → toNat (Table.get regs.gpr register) ≡ toNat (Table.get last.gpr register)
+  same_word is before after =
+      Represents-IsRegister before.represents is ∙ sym (Represents-IsRegister after.represents is)
+
+  -- How the machine halts, and the process with it.
+  abbrev pub HaltsWith : List Event → Process (x86 (on_metal chip) abi) → Goal
+  HaltsWith trace now Way.goes_on _ _ = ⊥
+  HaltsWith trace now Way.halts last _ =
+      EndsWith its_host
+        (status_of Outcome.halted (toNat (Table.get last.gpr Gpr.rax))
+          (toNat (Table.get last.gpr Gpr.rdx)))
+        trace now
+
+  mod _ {trace : List Event} {now : Process (x86 (on_metal chip) abi)} {core : Core} {pc : ℕ}
+      {regs : Regs} {seen : Contents}
+      (stands : Stands its_host seen trace now (Task.ready (registers_of regs.user)))
+      (here : StandsAt core pc regs seen) where
+    -- What the image has there is in the core, to be run.
+    core_has :
+        HasItsCode image launch block code
+        → IsBlock image launch block
+        → (bytes : List ℕ) (address : ℕ) → has_bytes code address bytes ≡ true
+        → HasCodeAt cfg boot image launch start loaded code_fits core address (map (ofNat 8) bytes)
+    unfolding to_physical
+    core_has has_code is_block bytes address has index byte listed =
+        let (is_code, held) =
+          bytes_there its_host
+            (is_held image launch block code has_code is_block code_fits chip abi report_end) stands
+            bytes address has index byte listed in
+        let bounds = has_code.is_inside in
+        let inside : is_inside image launch (address + index) ≡ true =
+          grind_qf only (is_code.0, is_code.1, bounds.0, bounds.1) in
+        let is_there : is_code_at image launch (address + index) ≡ true =
+          grind_qf only (is_code.0, is_code.1) in
+        let may : permission_at image launch (address + index) ≡ Permission.executable =
+          rw (inside, is_there) refl in
+        let place : (address + index) / 4096 * 4096 + (address + index) % 4096 ≡ address + index =
+          omega in
+        (rw may refl,
+          sym (ap toNat held)
+            ∙ ap (λ at. toNat (Table.get seen at)) (sym place)
+            ∙ here.represents.mem.out (address + index) (rw may refl))
+
+    -- `cli` and `hlt`, after `main` or by `halt`. The registers say how it ended.
+    pub halts :
+        HasItsCode image launch block code
+        → IsBlock image launch block
+        → asked_at code (toNat regs.rip) ≡ some Asked.ends
+        → Instructions cfg boot image launch start loaded code_fits
+            (HaltsWith trace now)
+            regs seen Story.done
+    unfolding service_at
+    halts has_code is_block asked =
+        let at_pc = here.represents.rip in
+        let held : HasCodeAt cfg boot image launch start loaded code_fits core pc
+            ([ 0xFA # 8 ] ++ [ 0xF4 # 8 ]) =
+          subst
+            (λ at.
+              HasCodeAt cfg boot image launch start loaded code_fits core at
+                ([ 0xFA # 8 ] ++ [ 0xF4 # 8 ]))
+            at_pc
+            (core_has has_code is_block [ 0xFA, 0xF4 ] (toNat regs.rip)
+              (has_its_bytes code (toNat regs.rip) asked)) in
+        turns_off cfg boot image launch start loaded code_fits here
+          (front cfg boot image launch start loaded code_fits core [ 0xFA # 8 ] [ 0xF4 # 8 ] held)
+          λ _ _ off.
+            stops_there cfg boot image launch start loaded code_fits off
+              (behind cfg boot image launch start loaded code_fits core [ 0xFA # 8 ] [ 0xF4 # 8 ]
+                held)
+              λ last there.
+                let same_rax = same_word IsRegister-rax here there in
+                let same_rdx = same_word IsRegister-rdx here there in
+                ends_once its_host stands (
+                  ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked ∙ λ i.
+                  some (ends_process (status_of Outcome.halted (same_rax i) (same_rdx i))))
+
+    pub panics : {stop : ℕ} {points leaves : List Byte}
+        → asked_at code (toNat regs.rip) ≡ some Asked.panics
+        → IsEnd cfg boot image launch start loaded code_fits core pc 1 points leaves block stop
+        → Instructions cfg boot image launch start loaded code_fits
+            (HaltsWith trace now)
+            regs seen Story.done
+    unfolding service_at
+    panics asked is =
+        panic_runs cfg boot image launch start loaded code_fits here is λ last final it.
+          subst (λ status. EndsWith its_host status trace now) (sym (it.shows _))
+            (ends_once its_host stands
+              (ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked))
+
+    pub overflows : {stop : ℕ} {points leaves : List Byte}
+        → asked_at code (toNat regs.rip) ≡ some Asked.overflows
+        → IsEnd cfg boot image launch start loaded code_fits core pc 2 points leaves block stop
+        → Instructions cfg boot image launch start loaded code_fits
+            (HaltsWith trace now)
+            regs seen Story.done
+    unfolding service_at
+    overflows asked is =
+        overflow_runs cfg boot image launch start loaded code_fits here is λ last final it.
+          subst (λ status. EndsWith its_host status trace now) (sym (it.shows _))
+            (ends_once its_host stands
+              (ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked))
