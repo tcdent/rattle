@@ -9,12 +9,14 @@
 use crate::ids::Ids;
 use crate::{axioms, bodies, config, proved};
 use backend::Program;
+use base::ItemId;
 use cli::arguments::Arguments;
 use cli::steps::{image_error, link_error};
 use cli::{disk, messages};
-use codegen::Unlinked;
+use codegen::{Unit, Unlinked};
 use hosted::{Boundary, Image};
 use layout::{ItemMap, Types};
+use mir::{AllStatements, Rvalue, Statement};
 use object::{Definition, Object, Rope, foreign_id};
 use pool::Pool;
 use prover::ConditionalVerdict;
@@ -105,6 +107,10 @@ fn bare_image(
         }
     }
     let routines = runtime::bare_routines(&imported);
+    let launch = cli::steps::launch_of(
+        arguments,
+        verdict.crates().iter().any(|it| reads_launch_value(it)),
+    )?;
     // The proved build links for Linux first, whose runtime lacks this machine's calls.
     let calls = runtime::bare_calls(&codegen::system_calls_in(verdict.crates()));
     compile(arguments, verdict, &[routines, calls], pool)?
@@ -113,7 +119,7 @@ fn bare_image(
             verdict.limits(),
             arguments.runtime(),
             arguments.bare(),
-            None,
+            launch,
             arguments.stack()?,
             pool,
         )
@@ -148,6 +154,18 @@ fn compile(
     };
     let config = config::of(arguments).keeping_atomics();
     Ok(proved::build(arguments, program, config, pool)?.unlinked)
+}
+
+#[never_panics]
+fn reads_launch_value(unit: &Unit) -> bool {
+    for function in unit.functions() {
+        'statements: for statement in AllStatements::new(function.item().get().body) {
+            if matches!(statement, Statement::Assign(_, Rvalue::StaticPointer(id)) if id == ItemId::launch_value()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[never_panics]

@@ -263,6 +263,15 @@ fn finish_function<'a>(
     requires parameters { ParametersName definitions.now.items table.table generics.parameters }
     ensures { IfOk result (HasItsTraits definitions.now.items) }
 {
+    if is_entered_by_win64(definitions, entry, written) {
+        return finish(
+            definitions.items(),
+            entry,
+            table,
+            generics,
+            ItemKind::Function(signature),
+        );
+    }
     let is_plain = !is_main(definitions, entry)
         && trait_behind(definitions.items(), entry.home.owner).is_none();
     let marked = signature
@@ -360,6 +369,43 @@ fn may_bind_further_levels(scope: &Scope<'_>, entry: &Declared<'_>, written: Fun
         && written.abi().is_none()
 }
 
+/// `extern "win64" fn main(first: usize, second: usize)`, for an image that is called by Microsoft's
+/// convention. Nothing passes them to `main` itself: type checking reads both at the start of its body, so
+/// its own signature has no parameters.
+fn is_entered_by_win64(definitions: &Definitions, entry: &Declared<'_>, written: Function<'_>) -> bool {
+    is_main(definitions, entry) && matches!(written.abi(), Some(abi) if super::extern_function::is_win64(abi))
+}
+
+fn check_entry_words<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: Function<'a>,
+) -> Outcome<()>
+    requires ready { IsReady scope.old types.old }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+{
+    if written.parameters().len() == 2
+        && is_word(scope, types, written.parameters().element(0))?
+        && is_word(scope, types, written.parameters().element(1))?
+    {
+        return Ok(());
+    }
+    Err((written.name().span(), Error::EntryWords))
+}
+
+/// Whether the parameter is a `usize`.
+fn is_word<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Parameter<'a>,
+) -> Outcome<bool>
+    requires ready { IsReady scope.old types.old }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+{
+    let (ty, ..) = parameter(scope, types, written, None)?;
+    Ok(types.head(ty) == Head::Scalar(Scalar::Int(IntTy::Usize)))
+}
+
 /// Also gives the receiver, and its lifetime if it borrows.
 pub(super) fn parameters<'a>(
     scope: &mut Scope<'a>,
@@ -373,6 +419,10 @@ pub(super) fn parameters<'a>(
     ensures has { IfOk result (λ it. HasAll types.new.table it.0.terms) }
 {
     let (mut inputs, mut receiver, mut borrow) = (Arguments::new(), None, None);
+    if is_entered_by_win64(scope.definitions(), entry, written) {
+        check_entry_words(scope, types, written)?;
+        return Ok((inputs, receiver, borrow));
+    }
     for index in 0..written.parameters().len() {
         let self_of = if index == 0 { entry.home.owner } else { None };
         let (ty, taken, lifetime) = parameter(
@@ -469,7 +519,9 @@ pub(super) fn called_type<'a>(
             written.name().span(),
             future(scope, types, entry, output, unwritten),
         )
-    } else if written.parameters().len() == 0 && gives_status(scope.definitions(), entry, written) {
+    } else if gives_status(scope.definitions(), entry, written)
+        && (written.parameters().len() == 0 || is_entered_by_win64(scope.definitions(), entry, written))
+    {
         // Type checking turns the body's result into the exit status.
         Ok(types.leaf(Head::Scalar(Scalar::Int(IntTy::U8))))
     } else {
