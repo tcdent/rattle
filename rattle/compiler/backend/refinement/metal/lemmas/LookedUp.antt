@@ -1,0 +1,141 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bits of the control registers that look-ups never read. The start code changes some of them,
+-- and a look-up gives what it gave before.
+
+from Rattle.metal_image.specs.Loaded use HeldAlike, MapsItself, WalksTo
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, false, ◌#◌
+from X86.Machine.PageEntry use PageEntry
+from X86.Machine.Tlb use Tlb
+use X86.Machine.Walk
+from X86.Machine.Walk use Walk
+use X86.Proofs.Unfold
+from X86.State.Paging use Paging
+from X86.State.Translation use Access
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What is left of the registers without those bits.
+unfoldable pub looked_up : Paging → Paging
+looked_up registers = record registers {
+  cr0 = record registers.cr0 {
+    pe = false;
+    mp = false;
+    em = false;
+    ts = false;
+    ne = false;
+    am = false;
+    nw = false;
+    spare = 0 # 64;
+  };
+  cr4 = record registers.cr4 {
+    vme = false;
+    pvi = false;
+    tsd = false;
+    de = false;
+    mce = false;
+    pce = false;
+    osfxsr = false;
+    osxmmexcpt = false;
+    umip = false;
+    vmxe = false;
+    smxe = false;
+    fsgsbase = false;
+    osxsave = false;
+    kl = false;
+    cet = false;
+    uintr = false;
+    lass = false;
+    lamSup = false;
+    fred = false;
+  };
+}
+
+mod _ (registers : Paging) where
+  unfolding looked_up X86.Proofs.Unfold.all
+
+  root_alike : Walk.root registers ≡ Walk.root (looked_up registers)
+  root_alike = refl
+
+  next_alike : (walk : Walk) (cpu : CpuModel) (address : Bits 64) (entry : PageEntry)
+      → Walk.next walk cpu registers address entry
+        ≡ Walk.next walk cpu (looked_up registers) address entry
+  next_alike walk cpu address entry = refl
+
+  covers_alike : (walk : Walk) (address : Bits 64)
+      → Walk.covers walk registers address ≡ Walk.covers walk (looked_up registers) address
+  covers_alike walk address = refl
+
+  cause_alike : (walk : Walk) (access : Access)
+      → Walk.faultCause walk registers access ≡ Walk.faultCause walk (looked_up registers) access
+  cause_alike walk access = refl
+
+-- Registers that differ only in those bits.
+abbrev pub LooksUpAlike : Paging → Paging → Type 0
+LooksUpAlike one other = looked_up one ≡ looked_up other
+
+mod _ {one other : Paging} (alike : LooksUpAlike one other) where
+  unfolding looked_up
+
+  pub same_long : one.efer.lma ≡ other.efer.lma
+  same_long = ap (λ (it : Paging). it.efer.lma) alike
+
+  pub same_pg : one.cr0.pg ≡ other.cr0.pg
+  same_pg = ap (λ (it : Paging). it.cr0.pg) alike
+
+mod _ {one other : Paging} (alike : LooksUpAlike one other) where
+  same_root : Walk.root one ≡ Walk.root other
+  same_root = root_alike one ∙ ap Walk.root alike ∙ sym (root_alike other)
+
+  same_next : (walk : Walk) (cpu : CpuModel) (address : Bits 64) (entry : PageEntry)
+      → Walk.next walk cpu one address entry ≡ Walk.next walk cpu other address entry
+  same_next walk cpu address entry =
+      next_alike one walk cpu address entry
+      ∙ ap (λ it. Walk.next walk cpu it address entry) alike
+      ∙ sym (next_alike other walk cpu address entry)
+
+  same_covers : (walk : Walk) (address : Bits 64)
+      → Walk.covers walk one address ≡ Walk.covers walk other address
+  same_covers walk address =
+      covers_alike one walk address
+      ∙ ap (λ it. Walk.covers walk it address) alike
+      ∙ sym (covers_alike other walk address)
+
+  same_cause : (walk : Walk) (access : Access)
+      → Walk.faultCause walk one access ≡ Walk.faultCause walk other access
+  same_cause walk access =
+      cause_alike one walk access
+      ∙ ap (λ it. Walk.faultCause walk it access) alike
+      ∙ sym (cause_alike other walk access)
+
+  mod _ {cpu : CpuModel} {is_ram : PAddr → Bool} {contents : Contents} where
+    pub walks_alike : {address : Bits 64} {walk : Walk}
+        → WalksTo cpu one is_ram contents address walk
+        → WalksTo cpu other is_ram contents address walk
+    walks_alike {address} WalksTo.from_root =
+        subst (WalksTo cpu other is_ram contents address) (sym same_root) WalksTo.from_root
+    walks_alike {address} (WalksTo.through {before} earlier reached is_ordinary) =
+        subst (WalksTo cpu other is_ram contents address) (sym (same_next before cpu address _))
+          (WalksTo.through (walks_alike earlier) reached is_ordinary)
+
+    pub maps_alike : {address : Bits 64} {access : Access}
+        → MapsItself cpu one is_ram contents address access
+        → MapsItself cpu other is_ram contents address access
+    maps_alike {access} maps = record {
+      walk = maps.walk;
+      page = maps.page;
+      is_read = walks_alike maps.is_read;
+      is_found = maps.is_found;
+      is_allowed = sym (same_cause maps.walk access) ∙ maps.is_allowed;
+      is_same = maps.is_same;
+      is_ordinary = maps.is_ordinary;
+    }
+
+    pub held_alike : {cached : Tlb}
+        → HeldAlike cpu one is_ram contents cached
+        → HeldAlike cpu other is_ram contents cached
+    held_alike held walk listed address covers =
+        let given = held walk listed address (same_covers walk address ∙ covers) in
+        record { look = given.look; gives = walks_alike given.gives; alike = given.alike }

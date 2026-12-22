@@ -14,6 +14,8 @@ from Rattle.metal_image.specs.Lemmas.Held use
     Fills, MayMark, dirty_alike, fill_alike, own_answer_alike
 from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_between
 from Rattle.metal_image.specs.Lemmas.Lists use mem_of_parts
+from Rattle.metal_image.specs.Lemmas.LookedUp use
+    held_alike, maps_alike, same_long, same_pg, walks_alike
 from Rattle.metal_image.specs.Lemmas.Marks use MarkedFrom, entry_at, is_listed
 from Rattle.metal_image.specs.Lemmas.OwnCode use values_of
 from Rattle.metal_image.specs.Lemmas.PortWrite use out_tree, port_of
@@ -149,6 +151,11 @@ pub data Asks (profile : Profile) (one : Regs) (IsCode IsOwn IsData : PAddr → 
       → Asks profile one IsCode IsOwn IsData Then saved seen told (next tt)
       → Asks profile one IsCode IsOwn IsData Then saved seen told
           (Prog.ask (Req.changeTlb TlbOp.dropFailedWalks) next)
+  -- It notes that a new priority has reached the interrupt controller, as whatever serializes does.
+  settles : {saved : Regs} {seen : Contents} {told : Story} {next : Unit → Prog Regs}
+      → Asks profile one IsCode IsOwn IsData Then saved seen told (next tt)
+      → Asks profile one IsCode IsOwn IsData Then saved seen told
+          (Prog.ask (Req.writeApic λ apic. record apic { priorityMoved = false }) next)
   -- It changes registers before it ends.
   persists :
       {saved : Regs} {seen : Contents} {told : Story} {change : Regs → Regs}
@@ -214,6 +221,7 @@ asks_weaken goes (Asks.stores to_data later) = Asks.stores to_data (asks_weaken 
 asks_weaken goes (Asks.swaps are_data later) = Asks.swaps are_data (asks_weaken goes later)
 asks_weaken goes (Asks.fences which later) = Asks.fences which (asks_weaken goes later)
 asks_weaken goes (Asks.drops later) = Asks.drops (asks_weaken goes later)
+asks_weaken goes (Asks.settles later) = Asks.settles (asks_weaken goes later)
 asks_weaken goes (Asks.persists keep later) = Asks.persists keep (asks_weaken goes later)
 asks_weaken goes (Asks.sends port value later) = Asks.sends port value (asks_weaken goes later)
 asks_weaken goes (Asks.receives port later) =
@@ -282,17 +290,15 @@ mod _ {cpu : CpuModel} {is_ram : PAddr → Bool} {contents seen : Contents}
   setting_moves setting keeps = record {
     is_supervisor = keeps.is_supervisor;
     is_bare = keeps.same_virt ∙ setting.is_bare;
-    is_long = ap (λ (it : Paging). it.efer.lma) keeps.same_paging ∙ setting.is_long;
-    is_paging = ap (λ (it : Paging). it.cr0.pg) keeps.same_paging ∙ setting.is_paging;
+    is_long = same_long keeps.same_paging ∙ setting.is_long;
+    is_paging = same_pg keeps.same_paging ∙ setting.is_paging;
     maps_itself = λ address access is_own is_kernel is_plain.
-        subst (λ it. MapsItself cpu it is_ram contents address access) (sym keeps.same_paging)
+        maps_alike (sym keeps.same_paging)
           (setting.maps_itself address access is_own is_kernel is_plain);
     tables_in_memory = λ address walk table gives.
-        setting.tables_in_memory address walk table
-          (subst (λ it. WalksTo cpu it is_ram contents address walk) keeps.same_paging gives);
+        setting.tables_in_memory address walk table (walks_alike keeps.same_paging gives);
     reads_entries = λ address walk table gives.
-        setting.reads_entries address walk table
-          (subst (λ it. WalksTo cpu it is_ram contents address walk) keeps.same_paging gives);
+        setting.reads_entries address walk table (walks_alike keeps.same_paging gives);
   }
 
   -- Other registers that keep what the instruction relies on.
@@ -304,9 +310,7 @@ mod _ {cpu : CpuModel} {is_ram : PAddr → Bool} {contents seen : Contents}
           (record processor { regs = last; status = status })
   calm_moves {processor} calm keeps status = record {
     setting = setting_moves calm.setting keeps;
-    holds_tables =
-        subst (λ it. HeldAlike cpu it is_ram contents processor.tlb) (sym keeps.same_paging)
-          calm.holds_tables;
+    holds_tables = held_alike (sym keeps.same_paging) calm.holds_tables;
     trusts = calm.trusts;
     undisturbed = record {
       interrupts_are_off = keeps.same_flag ∙ calm.undisturbed.interrupts_are_off;
@@ -870,6 +874,21 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
           (on_with _ _ _ fewer_held
             (keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty))
           kept refl later tt
+    answered (Asks.settles later) Processor-Answer.writeApic _ =
+        Proceeds.goes _
+          (record {
+            setting = calm.setting;
+            holds_tables = calm.holds_tables;
+            trusts = keeps processor.readAhead _ seen calm.trusts λ _ trusty. trusty;
+            undisturbed = record {
+              interrupts_are_off = calm.undisturbed.interrupts_are_off;
+              no_nmi = calm.undisturbed.no_nmi;
+              no_init = calm.undisturbed.no_init;
+              timer_is_silent = calm.undisturbed.timer_is_silent;
+              guest_timer_is_off = calm.undisturbed.guest_timer_is_off;
+            };
+          })
+          kept refl later tt
     answered (Asks.sends _ _ later) Processor-Answer.platform _ =
         Proceeds.tells _
           (on_with processor.mmu _ _ calm.holds_tables (forgets processor.readAhead _ λ _. refl))
@@ -928,6 +947,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
     early_answered _ (Asks.translates _ _ _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.fences _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.drops _) _ answered = absurd (cc answered)
+    early_answered _ (Asks.settles _) _ answered = absurd (cc answered)
     early_answered _ (Asks.sends _ _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.receives _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.reads_clock _) _ answered = absurd (cc answered)
