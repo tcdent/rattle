@@ -17,7 +17,7 @@ from Rattle.metal.specs.Lemmas.Parked use IsStopped, Walker
 from Rattle.metal.specs.Lemmas.Quiet use IsUndisturbed
 from Rattle.metal.specs.Lemmas.Running use
     AlwaysShows, IsStill, IsUnderWay, Others, Stage, UnderWay, follows, shown
-from Rattle.metal.specs.Lemmas.Stepping use Asks, IsCalm, Setting, Written
+from Rattle.metal.specs.Lemmas.Stepping use Asks, Exactly, IsCalm, Setting, Written
 from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
 use Rattle.metal.specs.Loaded
 from Rattle.metal.specs.Loaded use HeldAlike, Image, IsCode, IsLoaded, IsOwn, Launch, WalksTo
@@ -30,6 +30,7 @@ use X86.Base.Lts
 use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config
+from X86.Config.Profile use Profile
 from X86.Init use
     Bool, List, Option, eqFin, false, none, refl, some, true, if◌then◌else◌, ◌++◌, ◌==◌, ◌≡◌
 from X86.Isa use x86Isa
@@ -59,18 +60,21 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 -- What is left of the instruction is a request or its end, which isn't stuck.
 runs_on :
-    {Code Own Data : PAddr → Type 0} {last : Regs} {final seen : Contents} {left : List Written}
-    {rest : Prog Regs} (processor : Processor)
+    {profile : Profile} {Code Own Data : PAddr → Type 0} {Then : Regs → Contents → Type 0}
+    {seen : Contents} {left : List Written} {rest : Prog Regs} (processor : Processor)
     → processor.status ≡ Status.running EntryPoint.instruction rest
-    → Asks Code Own Data last final seen left rest
+    → Asks profile Code Own Data Then seen left rest
     → Processor-outcome processor ≡ Outcome.running
 unfolding Processor-outcome
 runs_on processor running (Asks.returns _) = rw running
+runs_on processor running (Asks.chooses _ _) = rw running
+runs_on processor running (Asks.picks _ _) = rw running
 runs_on processor running (Asks.translates _ _ _ _) = rw running
 runs_on processor running (Asks.fetches _ _) = rw running
 runs_on processor running (Asks.loads _ _) = rw running
 runs_on processor running (Asks.stores _ _) = rw running
-runs_on processor running (Asks.drains _) = rw running
+runs_on processor running (Asks.fences _ _) = rw running
+runs_on processor running (Asks.drops _) = rw running
 runs_on processor running (Asks.sends _ _ _) = rw running
 
 waits_ready : (processor : Processor)
@@ -126,7 +130,7 @@ stopped_of : (processor : Processor)
 stopped_of processor = stopped_by processor processor.status refl
 
 never_stuck :
-    {n : ℕ} {cfg : Config n} {boot : Fin n} {contents seen final : Contents}
+    {n : ℕ} {cfg : Config n} {boot : Fin n} {contents seen : Contents}
     {Code Own Data Entry : PAddr → Type 0} {code_is_own : (place : PAddr) → Code place → Own place}
     {data_is_own : (place : PAddr) → Data place → Own place}
     {not_data : (place : PAddr) → Code place → Data place → ⊥}
@@ -134,11 +138,12 @@ never_stuck :
       → Own place
       → (start : PAddr) → Entry start
       → (place < start) ⊎ (start + 8 ≤ place)}
-    {aligned : (start : PAddr) → Entry start → start % 8 ≡ 0} {one last : Regs}
-    {left : List Written} {processor : Processor} {processors : Table.Table (Fin n) Processor}
-    {memory : Memory.Memory (Fin n)} {platform : Platform n}
+    {aligned : (start : PAddr) → Entry start → start % 8 ≡ 0} {one : Regs}
+    {Then : Regs → Contents → Type 0} {left : List Written} {processor : Processor}
+    {processors : Table.Table (Fin n) Processor} {memory : Memory.Memory (Fin n)}
+    {platform : Platform n}
     → IsUnderWay cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
-        aligned one last final seen left processor processors memory platform
+        aligned one Then seen left processor processors memory platform
     → (reason : Unmodelled) → Processor-outcome processor ≢ Outcome.stuck reason
 never_stuck {processor} way reason stuck = elim way.stage [
   | Stage.begins ready _ ↦ absurd (cc (waits_ready processor ready, stuck))
@@ -147,7 +152,7 @@ never_stuck {processor} way reason stuck = elim way.stage [
 
 -- While an instruction is under way, no processor is where the model has nothing to say.
 pub under_way_not_stuck :
-    {n : ℕ} {cfg : Config n} {boot : Fin n} {contents seen final : Contents}
+    {n : ℕ} {cfg : Config n} {boot : Fin n} {contents seen : Contents}
     {Code Own Data Entry : PAddr → Type 0} {code_is_own : (place : PAddr) → Code place → Own place}
     {data_is_own : (place : PAddr) → Data place → Own place}
     {not_data : (place : PAddr) → Code place → Data place → ⊥}
@@ -155,10 +160,10 @@ pub under_way_not_stuck :
       → Own place
       → (start : PAddr) → Entry start
       → (place < start) ⊎ (start + 8 ≤ place)}
-    {aligned : (start : PAddr) → Entry start → start % 8 ≡ 0} {one last : Regs}
-    {left : List Written} (now : X86Machine n)
+    {aligned : (start : PAddr) → Entry start → start % 8 ≡ 0} {one : Regs}
+    {Then : Regs → Contents → Type 0} {left : List Written} (now : X86Machine n)
     → UnderWay cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
-        one last final seen left now
+        one Then seen left now
     → Machine-NotStuck now
 under_way_not_stuck {boot} now way i reason =
     by_cases (i == boot)
@@ -406,9 +411,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   -- ## Its first instruction
 
   mod _ (next : Bits 64) (final : Contents) (writes : List Written)
-      (asks : Asks Code Own Data
-        (after_fetch first.regs next)
-        final start.mem.contents writes
+      (asks : Asks cfg.profile Code Own Data
+        (Exactly (after_fetch first.regs next) final)
+        start.mem.contents writes
         (x86Isa (cfg.cpu boot) first.regs EntryPoint.instruction)) where
     -- The run is still inside the instruction, and has made some of its writes to ports.
     pub record Inside (labels : List (Label n)) (now : X86Machine n) : Type 0 where
@@ -435,8 +440,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     way :
         UnderWay cfg boot start.mem.contents Code Own Data IsEntry code_is_own data_is_own not_data
           apart aligned first.regs
-          (after_fetch first.regs next)
-          final start.mem.contents writes start
+          (Exactly (after_fetch first.regs next) final)
+          start.mem.contents writes start
     way = record {
       calm = calm;
       still = still;
@@ -450,8 +455,14 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         → Inside labels now ⊎ Past labels now
     first_instruction {now} steps =
         elim (follows cfg boot start.mem.contents Code Own Data IsEntry code_is_own data_is_own
-          not_data apart aligned first.regs (after_fetch first.regs next) final (leaves next) way
-          steps) [
+          not_data apart aligned first.regs (Exactly (after_fetch first.regs next) final)
+          (λ last seen ended processor calm same.
+            subst
+              (λ regs.
+                IsCalm (cfg.cpu boot) (Config.isRam cfg) start.mem.contents seen Code Own IsEntry
+                  (record processor { regs = regs; status = Status.ready }))
+              (sym ended.0) (leaves next processor calm same))
+          way steps) [
             | inl stays ↦ inl (record {
               left = stays.left;
               showed = stays.showed;
@@ -465,8 +476,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
               gets_there = passes.gets_there;
               showed = passes.showed;
               ready = passes.over.ready;
-              regs = passes.over.regs;
-              sees = passes.over.still.sees;
+              regs = passes.over.regs ∙ passes.over.ended.0;
+              sees = λ place is_own.
+                  passes.over.still.sees place is_own
+                  ∙ ap (λ it. Table.get it place) passes.over.ended.1;
               goes_on = passes.goes_on;
             })
           ]

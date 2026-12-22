@@ -11,7 +11,7 @@ from Rattle.metal.specs.Lemmas.FirstPortWrite use IsPast, nothing_or_all
 from Rattle.metal.specs.Lemmas.Running use AlwaysShows, Stage, UnderWay, follows
 from Rattle.metal.specs.Lemmas.Starting use
     Code, Data, IsEntry, Own, aligned, apart, calm, code_is_own, data_is_own, not_data, still
-from Rattle.metal.specs.Lemmas.Stepping use Asks, IsCalm, Written
+from Rattle.metal.specs.Lemmas.Stepping use Asks, Exactly, IsCalm, Written
 from Rattle.metal.specs.Observe use call
 from Rattle.metal_example.specs.Lemmas.EveryRun use code_fits
 from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg, image, is_loaded, launch, start
@@ -37,7 +37,7 @@ use X86.Std.BitVec
 use X86.Std.Fin
 from X86.Std.List use ◌∈◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
-from std.Path use refl, subst, sym, ◌≡◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev loader_left : Contents
 loader_left = start.mem.contents
@@ -90,39 +90,47 @@ reads_back : Contents-read at_last 8 [ 0x2FFF ] ≡ 7 # 8
 unfolding Loc-place X86.Proofs.Unfold.all
 reads_back = Contents-read_write_place loader_left [ 0x2FFF ] refl refl (7 # 8)
 
-asks : Asks IsCodeHere IsOwnHere IsDataHere first.regs at_last loader_left [ (port, 7 # 8) ] tree
+asks :
+    Asks cfg.profile IsCodeHere IsOwnHere IsDataHere
+      (Exactly first.regs at_last)
+      loader_left
+      [ (port, 7 # 8) ]
+      tree
 asks = Asks.stores to_data (
     Asks.loads from_stack (
       subst
         (λ value.
-          Asks IsCodeHere IsOwnHere IsDataHere first.regs at_last at_last [ (port, 7 # 8) ]
+          Asks cfg.profile IsCodeHere IsOwnHere IsDataHere (Exactly first.regs at_last) at_last
+            [ (port, 7 # 8) ]
             (Prog.ask (Req.platform (PlatformReq.portOut port value)) λ _. Prog.ret first.regs))
-        (sym reads_back) (Asks.sends port (7 # 8) (Asks.returns refl))))
+        (sym reads_back) (Asks.sends port (7 # 8) (Asks.returns (refl, refl)))))
 
 only_one : (other : Fin 1) → other ≢ boot → ⊥
 only_one other differs = differs (Fin.ext other boot omega)
 
-leaves : (processor : Processor)
+leaves : (last : Regs) (seen : Contents)
+    → Exactly first.regs at_last last seen
+    → (processor : Processor)
     → IsCalm
         (cfg.cpu boot)
         (Config.isRam cfg)
-        loader_left at_last IsCodeHere IsOwnHere
+        loader_left seen IsCodeHere IsOwnHere
         (IsEntry cfg boot image launch start is_loaded code_fits)
         processor
     → processor.regs ≡ first.regs
     → IsCalm
         (cfg.cpu boot)
         (Config.isRam cfg)
-        loader_left at_last IsCodeHere IsOwnHere
+        loader_left seen IsCodeHere IsOwnHere
         (IsEntry cfg boot image launch start is_loaded code_fits)
-        (record processor { regs = first.regs; status = Status.ready })
-leaves processor calm_then same =
+        (record processor { regs = last; status = Status.ready })
+leaves last seen ended processor calm_then same =
     subst
       (λ regs.
-        IsCalm (cfg.cpu boot) (Config.isRam cfg) loader_left at_last IsCodeHere IsOwnHere
+        IsCalm (cfg.cpu boot) (Config.isRam cfg) loader_left seen IsCodeHere IsOwnHere
           (IsEntry cfg boot image launch start is_loaded code_fits)
           (record processor { regs = regs; status = Status.ready }))
-      same
+      (same ∙ sym ended.0)
       (record {
         setting = calm_then.setting;
         holds_tables = calm_then.holds_tables;
@@ -138,7 +146,8 @@ UnderWayHere =
       (data_is_own cfg boot image launch start is_loaded code_fits)
       (not_data cfg boot image launch start is_loaded code_fits)
       (apart cfg boot image launch start is_loaded code_fits)
-      (aligned cfg boot image launch start is_loaded code_fits) first.regs first.regs at_last
+      (aligned cfg boot image launch start is_loaded code_fits) first.regs
+      (Exactly first.regs at_last)
 
 way : UnderWayHere loader_left [ (port, 7 # 8) ] begun
 unfolding Table.get Table.set Table.const Memory.initial
@@ -171,8 +180,8 @@ every_run_sends_it {labels} steps =
       (data_is_own cfg boot image launch start is_loaded code_fits)
       (not_data cfg boot image launch start is_loaded code_fits)
       (apart cfg boot image launch start is_loaded code_fits)
-      (aligned cfg boot image launch start is_loaded code_fits) first.regs first.regs at_last leaves
-      way steps) [
+      (aligned cfg boot image launch start is_loaded code_fits) first.regs
+      (Exactly first.regs at_last) leaves way steps) [
         | inl stays ↦ inl (nothing_or_all labels stays.left stays.showed)
         | inr passes ↦ inr (record {
           before = passes.before;
@@ -182,7 +191,7 @@ every_run_sends_it {labels} steps =
           gets_there = passes.gets_there;
           showed = passes.showed;
           ready = passes.over.ready;
-          regs = passes.over.regs;
+          regs = passes.over.regs ∙ passes.over.ended.0;
           goes_on = passes.goes_on;
         })
       ]

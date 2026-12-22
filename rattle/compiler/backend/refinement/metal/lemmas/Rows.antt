@@ -9,7 +9,7 @@ from Rattle.metal.specs.Executable use metal, sends_none
 from Rattle.metal.specs.Lemmas.ClearDirection use IsSupervisorState-upward, upward
 from Rattle.metal.specs.Lemmas.Running use AlwaysShows, IsStill, Others, Stage, follows, shown
 from Rattle.metal.specs.Lemmas.Starting use under_way_not_stuck
-from Rattle.metal.specs.Lemmas.Stepping use Asks, IsCalm, Setting, Written
+from Rattle.metal.specs.Lemmas.Stepping use Asks, Exactly, IsCalm, Setting, Written
 from Rattle.metal.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
 from Rattle.metal.specs.Loaded use HeldAlike, IsSupervisorState, MapsItself, WalksTo
 from Rattle.metal.specs.Observe use events_of, trace_of
@@ -166,16 +166,41 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
   -- ## A row
 
   -- From the registers `one`, and with `seen` at the image's own addresses, these instructions run
-  -- in turn. They make the writes to ports, and leave `last` and `final`.
-  pub data Row (last : Regs) (final : Contents)
-      : (one : Regs) (seen : Contents) → List Written → Type 0 where
-    ends : {one : Regs} {seen : Contents} → last ≡ one → final ≡ seen → Row last final one seen []
-    then : {one between : Regs} {seen seen_between : Contents} {writes later : List Written}
-        → Asks Code Own Data between seen_between seen writes
+  -- in turn. They make the writes to ports, and end with registers and contents that meet `Goal`.
+  -- Where an instruction may end in more than one way, the row goes on from each.
+  pub data Row (Goal : Regs → Contents → Type 0)
+      : (one : Regs) (seen : Contents) → List Written → Type 1 where
+    ends : {one : Regs} {seen : Contents} → Goal one seen → Row Goal one seen []
+    then :
+        {one : Regs} {seen : Contents} {writes later : List Written}
+        (Then : Regs → Contents → Type 0)
+        → Asks cfg.profile Code Own Data Then seen writes
             (x86Isa (cfg.cpu boot) one EntryPoint.instruction)
-        → Keeps one between
-        → Row last final between seen_between later
-        → Row last final one seen (writes ++ later)
+        → ((between : Regs) (seen_between : Contents)
+            → Then between seen_between
+            → Keeps one between)
+        → ((between : Regs) (seen_between : Contents)
+            → Then between seen_between
+            → Row Goal between seen_between later)
+        → Row Goal one seen (writes ++ later)
+
+  -- After an instruction with just one end.
+  pub then_exactly :
+      {Goal : Regs → Contents → Type 0} {one between : Regs} {seen seen_between : Contents}
+      {writes later : List Written}
+      → Asks cfg.profile Code Own Data
+          (Exactly between seen_between)
+          seen writes
+          (x86Isa (cfg.cpu boot) one EntryPoint.instruction)
+      → Keeps one between
+      → Row Goal between seen_between later
+      → Row Goal one seen (writes ++ later)
+  then_exactly {Goal} {one} {between} {seen_between} {later} asks keeps rest =
+      Row.then (Exactly between seen_between) asks
+        (λ _ _ ended. subst (Keeps one) (sym ended.0) keeps)
+        λ regs _ ended.
+          subst (λ it. Row Goal regs it later) (sym ended.1)
+            (subst (λ it. Row Goal it seen_between later) (sym ended.0) rest)
 
   -- The run is still inside the row, and has made some of its writes to ports.
   pub record Inside (writes : List Written) (labels : List (Label n)) (now : X86Machine n)
@@ -185,7 +210,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     pub not_stuck : Machine-NotStuck now
 
   -- It has gone past the row, and had made all of them by then.
-  pub record Past (last : Regs) (final : Contents) (writes : List Written) (start : X86Machine n)
+  pub record Past (Goal : Regs → Contents → Type 0) (writes : List Written) (start : X86Machine n)
       (labels : List (Label n)) (now : X86Machine n) : Type 0 where
     pub before : List (Label n)
     pub after : List (Label n)
@@ -193,33 +218,36 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     pub at_end : X86Machine n
     pub gets_there : Lts.Steps (metal cfg sends_none) start before at_end
     pub showed : AlwaysShows before (shown writes)
+    pub last : Regs
+    pub final : Contents
+    pub ended : Goal last final
     pub stands : Between last final at_end
     pub goes_on : Lts.Steps (metal cfg sends_none) at_end after now
 
   pub row_runs :
-      {last : Regs} {final : Contents} {one : Regs} {seen : Contents} {writes : List Written}
+      {Goal : Regs → Contents → Type 0} {one : Regs} {seen : Contents} {writes : List Written}
       {start now : X86Machine n} {labels : List (Label n)}
-      → Row last final one seen writes
+      → Row Goal one seen writes
       → Between one seen start
       → Lts.Steps (metal cfg sends_none) start labels now
-      → Inside writes labels now ⊎ Past last final writes start labels now
-  row_runs {start} {labels} (Row.ends same_regs same_seen) stands steps = inr (record {
+      → Inside writes labels now ⊎ Past Goal writes start labels now
+  row_runs {one} {seen} {start} {labels} (Row.ends goal) stands steps = inr (record {
     before = [];
     after = labels;
     splits = refl;
     at_end = start;
     gets_there = Lts.Steps.nil;
     showed = λ _. refl;
-    stands =
-        subst (λ it. Between it _ start) (sym same_regs)
-          (subst (λ it. Between _ it start) (sym same_seen) stands);
+    last = one;
+    final = seen;
+    ended = goal;
+    stands = stands;
     goes_on = steps;
   })
-  row_runs {now} {labels}
-        (Row.then {one} {between} {seen} {seen_between} {writes} {later} asks keeps rest) stands
+  row_runs {now} {labels} (Row.then {one} {seen} {writes} {later} Then asks keeps rest) stands
         steps =
       elim (follows cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
-        aligned one between seen_between (leaves keeps)
+        aligned one Then (λ last final ended. leaves (keeps last final ended))
         (record {
           calm = stands.calm;
           still = stands.still;
@@ -238,7 +266,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             not_stuck = under_way_not_stuck now stays.under_way;
           })
           | inr passes ↦
-              elim (row_runs rest
+              elim (row_runs (rest passes.over.last passes.over.final passes.over.ended)
                 (record {
                   calm = passes.over.calm;
                   still = passes.over.still;
@@ -274,6 +302,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                         ∙ ap (λ it. it ++ trace_of adjust past.before) (passes.showed adjust)
                         ∙ ap (λ it. shown writes ++ it) (past.showed adjust)
                         ∙ sym (shown_joined writes later);
+                    last = past.last;
+                    final = past.final;
+                    ended = past.ended;
                     stands = past.stands;
                     goes_on = past.goes_on;
                   })
