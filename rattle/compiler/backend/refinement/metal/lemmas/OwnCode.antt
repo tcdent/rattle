@@ -4,8 +4,7 @@
 -- of the image's bytes stay right whoever makes a mark, if no entry is one of those bytes.
 
 from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
-from Rattle.metal.specs.Lemmas.Buffered use
-    ArePlain, IsPlain, lands, nothing_waits, stores, view_elsewhere
+from Rattle.metal.specs.Lemmas.Buffered use AreFor, lands, nothing_waits, stores, view_elsewhere
 from Rattle.metal.specs.Lemmas.Lists use first_or_later, mem_of_mapped
 from Rattle.metal.specs.Lemmas.Marks use is_listed, outside_entry
 from Rattle.metal.specs.Lemmas.Settled use IsHarmless, IsWalkRead, Shows
@@ -114,7 +113,7 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
     -- The stores that the agent has waiting are plain ones to data, and its early copies of the
     -- image's bytes are right.
     pub record HasOwnCode (memory : Memory π) (agent : Agent π) : Type 0 where
-      pub buffered : ArePlain IsData (Table.get memory.buffer agent)
+      pub buffered : AreFor IsData (Table.get memory.buffer agent)
       pub copies : (copy : Prefetched)
           → copy ∈ Table.get memory.prefetched agent
           → AgreesOnOwn IsOwn memory.contents (Prefetched-bytes copy)
@@ -132,12 +131,8 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
 
       own_unqueued : (place : PAddr) → IsOwn place → Unqueued memory agent place
       unfolding BufferEntry-bytes
-      own_unqueued place is_own entry listed among = go (has_code.buffered entry listed)
-        where
-          go : IsPlain IsData entry → ⊥
-          go (IsPlain.plain bytes is_entry where_to) = not_data place is_own (
-              where_to place
-                (subst (λ it. place ∈ Bytes-loc (BufferEntry-bytes it)) is_entry among))
+      own_unqueued place is_own entry listed among =
+          not_data place is_own (has_code.buffered entry listed place among)
 
       -- A fetch of the image's own bytes gives what memory holds, and never fails.
       pub fetches_own :
@@ -332,7 +327,7 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
         let bytes = newBytes (Loc-change (List.range' start 8) old new) in
         record {
           buffered =
-              subst (λ all. ArePlain IsData (Table.get all agent))
+              subst (λ all. AreFor IsData (Table.get all agent))
                 (sym (land_buffer memory false bytes)) has_code.buffered;
           copies = λ copy listed byte inside is_own.
               let (was, among, same) =
@@ -366,22 +361,22 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
 
     -- The image's code stays right when its processor stores to data.
     pub store_keeps_code :
-        {profile : Profile} {memory : Memory π} {agent : Agent π} {bytes : Bytes} {after : Memory π}
+        {profile : Profile} {memory : Memory π} {agent : Agent π} {kind : StoreKind} {bytes : Bytes}
+        {after : Memory π}
         → HasOwnCode memory agent
         → ((place : PAddr) → place ∈ Bytes-loc bytes → IsData place)
-        → Memory.Serve profile memory agent (MemEvent.store StoreKind.plain bytes) after
+        → Memory.Serve profile memory agent (MemEvent.store kind bytes) after
         → HasOwnCode after agent
     unfolding Memory.noteWrites Memory.setPrefetched Memory.enqueue Memory.setBuffer
-    store_keeps_code {profile} {memory} {agent} has_code to_data (Memory.Serve.store _ bytes) =
-        let stored =
-          stores {profile = profile} {before = memory} has_code.buffered to_data
-            (Memory.Serve.store StoreKind.plain bytes) in
+    store_keeps_code {profile} {memory} {agent} has_code to_data (Memory.Serve.store kind bytes) =
+        let served : Memory.Serve profile memory agent (MemEvent.store kind bytes) _ =
+          Memory.Serve.store kind bytes in
+        let stored = stores {before = memory} has_code.buffered to_data served in
         record {
-          buffered = stored.still_plain;
+          buffered = stored.still_for;
           copies = λ copy listed byte inside is_own.
               let (was, among, kept) =
-                noted_bytes (Table.get memory.prefetched agent) StoreKind.plain (Bytes-loc bytes)
-                  copy
+                noted_bytes (Table.get memory.prefetched agent) kind (Bytes-loc bytes) copy
                   (subst (λ all. copy ∈ all) (get_set_same memory.prefetched agent _) listed) in
               has_code.copies was among byte (kept byte inside) is_own;
         }
@@ -397,7 +392,7 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
     landing_keeps_code {profile} {memory} {agent} not_data has_code step =
         let landed = lands has_code.buffered step in
         record {
-          buffered = landed.still_plain;
+          buffered = landed.still_for;
           copies = λ copy listed byte inside is_own.
               let (was, among, same) = came_from step copy listed in
               has_code.copies was among byte (subst (λ all. byte ∈ all) same inside) is_own
@@ -427,7 +422,7 @@ mod _ (IsOwn IsData : PAddr → Type 0) where
 pub walker_sees :
     {π : Type 0} ⦃eqπ : DecidableEq π⦄ (IsEntry IsData : PAddr → Type 0) {memory : Memory π}
     {agent : Agent π}
-    → ArePlain IsData (Table.get memory.buffer agent)
+    → AreFor IsData (Table.get memory.buffer agent)
     → ((place : PAddr)
         → IsData place
         → (start : PAddr) → IsEntry start
@@ -515,7 +510,7 @@ other_keeps_code IsOwn IsData {memory} {after} {actor} {agent} event has_code em
         served harmless in
     let prefetched = copies_apart event empty apart served harmless in
     (record {
-      buffered = subst (λ it. ArePlain IsData (Table.get it agent)) (sym buffer) has_code.buffered;
+      buffered = subst (λ it. AreFor IsData (Table.get it agent)) (sym buffer) has_code.buffered;
       copies = λ copy listed.
           subst (λ it. AgreesOnOwn IsOwn it (Prefetched-bytes copy)) (sym contents)
             (has_code.copies copy (subst (λ all. copy ∈ all) prefetched listed));
