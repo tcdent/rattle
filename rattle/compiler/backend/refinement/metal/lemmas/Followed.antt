@@ -1,0 +1,615 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process on Metal's host, followed over a whole run of the machine. The machine carries out one
+-- thing of the process after another: an instruction, a port, the clock, a panic's message, or the
+-- end. Each is a turn of `Turns`. So on any run the process has come somewhere where it has shown what
+-- the machine has, but for the reports, or has ended with the status that the machine halted with.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.metal_image.specs.Executable use metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Compiled use HasCodeAt, StandsFor, StartsAtOnce
+from Rattle.metal_image.specs.Lemmas.Cores use core_of, stands_for_itself
+from Rattle.metal_image.specs.Lemmas.Ended use HaltsWith, core_has, halts, overflows, panics
+from Rattle.metal_image.specs.Lemmas.Endings use IsEnd
+from Rattle.metal_image.specs.Lemmas.Exchanged use
+    Exchanged, reads_clock, reads_none, reads_port, writes_none, writes_port
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode, is_held
+from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, metal_host, on_metal
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.Layout use
+    only_code, only_data, only_own, permission_at, stays_inside
+from Rattle.metal_image.specs.Lemmas.Marked use
+    TellsOne, Under, all_of_it, clock_read, mark, port_read, same_mark, tells_read, tells_received,
+    tells_sent
+from Rattle.metal_image.specs.Lemmas.Reported use reports
+from Rattle.metal_image.specs.Lemmas.Reporting use IsReport
+from Rattle.metal_image.specs.Lemmas.Reports use
+    keeps_clock, keeps_read, keeps_write, without_joined
+from Rattle.metal_image.specs.Lemmas.Rows use Between, Row, starts_weaken
+from Rattle.metal_image.specs.Lemmas.Services use Asked, asked_at, asks, has_bytes, service_at
+from Rattle.metal_image.specs.Lemmas.Special use port_in_dx
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use Goes, Story, Tells, Way, told_nothing
+from Rattle.metal_image.specs.Lemmas.Turns use NextPlace, Result, Turn, any_run
+from Rattle.metal_image.specs.Lemmas.Walked use
+    IsHeld, Reaches, Stands, StaysSound, stays_in_ring_0, steps_joined, walks
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, IsSupervisorState, Launch
+from Rattle.metal_image.specs.Observe use call, in_name, status_of
+from Rattle.x64.specs.Flags use known
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use
+    Chip, IsRingZero, Registers, control_state, in_ring_0, registers_of
+from Rattle.x86_processor.specs.Lemmas.Attempt use is_usual_in
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleDenotation.Platform use Event
+use RattleFunction.Processor as Compiler
+from RattleGuarantees.Calls use is_of_report
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use bind, without
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Machine use Host as Executable, Label, Process, Task, UserStep, by_user
+from RattleThreads.Runs use IsSound, ProcessSteps, stays, then_steps
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, Byte, ofNat, toNat
+use X86.Base.Lts
+from X86.Base.Size use Size32Down
+use X86.Base.Table
+from X86.Config.Config use Config
+use X86.Insn.General.PortInstr as Ports
+from X86.Isa use x86Isa
+from X86.Machine.Label use Label as MachineLabel
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Outcome
+from X86.Machine.Processor use EntryPoint
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.Std.BitVec use add
+from X86.Std.Fin use Fin
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {one last : Regs} where
+  unfolding control_state
+
+  same_interrupts :
+      control_state last ≡ control_state one → last.systemFlags.ie ≡ one.systemFlags.ie
+  same_interrupts same = ap (λ (it : Regs). it.systemFlags.ie) same
+
+  same_clock : control_state last ≡ control_state one → last.tscAdjust ≡ one.tscAdjust
+  same_clock same = ap (λ (it : Regs). it.tscAdjust) same
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (block : ℕ) (code : Compiler.Image)
+    (chip : Chip) (abi : Abi) (report_end : ℕ) where
+  abbrev its_host : Executable (x86 (on_metal chip) abi)
+  its_host = metal_host image launch block chip abi report_end code
+
+  abbrev pub Followed : Type 0
+  Followed = Process (x86 (on_metal chip) abi)
+
+  -- The core may run each of the bytes that the compiler knows.
+  abbrev pub HoldsCode : Core → Type 0
+  HoldsCode core =
+      (bytes : List ℕ) (address : ℕ)
+      → has_bytes code address bytes ≡ true
+      → HasCodeAt cfg boot image launch start loaded code_fits core address (map (ofNat 8) bytes)
+
+  -- Where a process may get to and asks for a panic's message or for one of the two ends that need a
+  -- routine, the code has that routine.
+  pub record HasRoutines (first : Followed) : Type 0 where
+    pub has_report : {labels : List Label} {now : Followed} {before : Registers} {core : Core}
+        → ProcessSteps its_host first labels now
+        → now.tasks 0 ≡ Task.ready before
+        → asked_at code (toNat before.rip) ≡ some Asked.reports
+        → HoldsCode core
+        → (loop : ℕ) × (out : ℕ) × (ret : ℕ) × IsReport cfg boot image launch start loaded code_fits
+            core
+            (toNat before.rip)
+            loop out ret block
+          × (ret ≡ toNat before.rip + report_end)
+    pub has_panic : {labels : List Label} {now : Followed} {before : Registers} {core : Core}
+        → ProcessSteps its_host first labels now
+        → now.tasks 0 ≡ Task.ready before
+        → asked_at code (toNat before.rip) ≡ some Asked.panics
+        → HoldsCode core
+        → (points : List Byte) × (leaves : List Byte) × (stop : ℕ) × IsEnd cfg boot image launch
+            start loaded code_fits core
+            (toNat before.rip)
+            1 points leaves block stop
+    pub has_overflow : {labels : List Label} {now : Followed} {before : Registers} {core : Core}
+        → ProcessSteps its_host first labels now
+        → now.tasks 0 ≡ Task.ready before
+        → asked_at code (toNat before.rip) ≡ some Asked.overflows
+        → HoldsCode core
+        → (points : List Byte) × (leaves : List Byte) × (stop : ℕ) × IsEnd cfg boot image launch
+            start loaded code_fits core
+            (toNat before.rip)
+            2 points leaves block stop
+
+  -- ## What is followed
+
+  -- The process has gone on for some steps, and shown this apart from reports.
+  pub record Comes (now : Followed) (shown : List Event) (next : Followed) : Type 0 where
+    pub labels : List Label
+    pub steps : ProcessSteps its_host now labels next
+    pub shows : without is_of_report next.trace ≡ without is_of_report now.trace ++ shown
+
+  abbrev pub IsOn : Followed → Type 0
+  IsOn now = now.ended ≡ none
+
+  -- As `Observe` reads it from the registers of the halted machine.
+  abbrev pub HasEnded : Followed → Regs → Type 0
+  HasEnded now last =
+      now.ended ≡ some (
+        status_of Outcome.halted (toNat (Table.get last.gpr Gpr.rax))
+          (toNat (Table.get last.gpr Gpr.rdx)))
+
+  pub comes_nowhere : (now : Followed) → Comes now [] now
+  comes_nowhere _ = record { labels = []; steps = stays; shows = sym (append-nil _) }
+
+  pub comes_on : (one two three : Followed) (before after : List Event)
+      → Comes one before two
+      → Comes two after three
+      → Comes one (before ++ after) three
+  comes_on one _ _ before after first second = record {
+    labels = first.labels ++ second.labels;
+    steps = steps_joined its_host first.steps second.steps;
+    shows =
+        second.shows
+        ∙ ap (λ it. it ++ after) first.shows
+        ∙ append_assoc (without is_of_report one.trace) before after;
+  }
+
+  mod _ (adjust : Bits 64) (first : Followed) where
+    -- The process and the machine are both ready for the next instruction, and stand where the
+    -- other does.
+    pub record Place (now : Followed) (regs : Regs) (seen : Contents) : Type 0 where
+      pub labels : List Label
+      pub steps : ProcessSteps its_host first labels now
+      pub stands : Stands its_host seen now.trace now (Task.ready (registers_of regs.user))
+      pub in_ring_zero : IsRingZero chip.config regs
+      pub is_supervisor : IsSupervisorState regs
+      pub interrupts_are_off : regs.systemFlags.ie ≡ false
+      pub has_clock : regs.tscAdjust ≡ adjust
+
+    pub place_is_on :
+        (now : Followed) (regs : Regs) (seen : Contents) → Place now regs seen → IsOn now
+    place_is_on _ _ _ place = place.stands.goes_on
+
+    abbrev pub TurnAt : Followed → Regs → Contents → Type 1
+    TurnAt =
+        Turn cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (IsEntry cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits)
+          (data_is_own cfg boot image launch start loaded code_fits)
+          (not_data cfg boot image launch start loaded code_fits)
+          (apart cfg boot image launch start loaded code_fits)
+          (aligned cfg boot image launch start loaded code_fits) adjust Followed Place Comes IsOn
+          HasEnded place_is_on comes_nowhere comes_on
+
+    abbrev Next : Followed → Way → Regs → Contents → Type 0
+    Next =
+        NextPlace cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (IsEntry cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits)
+          (data_is_own cfg boot image launch start loaded code_fits)
+          (not_data cfg boot image launch start loaded code_fits)
+          (apart cfg boot image launch start loaded code_fits)
+          (aligned cfg boot image launch start loaded code_fits) adjust Followed Place Comes IsOn
+          HasEnded place_is_on comes_nowhere comes_on
+
+    mod _ {now : Followed} {regs : Regs} {seen : Contents} (place : Place now regs seen) where
+      -- What it comes to stands as before, if what may not change hasn't.
+      next_place : {last : Regs} {final : Contents} {trace : List Event}
+          → IsSupervisorState last
+          → control_state last ≡ control_state regs
+          → (there : Reaches its_host now final trace (Task.ready (registers_of last.user)))
+          → Place there.after last final
+      next_place is_supervisor same there =
+          let stands = there.stands in
+          record {
+            labels = place.labels ++ there.labels;
+            steps = steps_joined its_host place.steps there.steps;
+            stands = record {
+              is_task = stands.is_task;
+              no_others = stands.no_others;
+              none_waits = stands.none_waits;
+              none_mapped = stands.none_mapped;
+              goes_on = stands.goes_on;
+              same_trace = refl;
+              agrees = stands.agrees;
+              has_image = stands.has_image;
+            };
+            in_ring_zero = stays_in_ring_0 same place.in_ring_zero;
+            is_supervisor = is_supervisor;
+            interrupts_are_off = same_interrupts same ∙ place.interrupts_are_off;
+            has_clock = same_clock same ∙ place.has_clock;
+          }
+
+      comes_there :
+          {final : Contents} {more : List Event} {task : Task (x86 (on_metal chip) abi)}
+          (shown : List Event)
+          → without is_of_report more ≡ shown
+          → (there : Reaches its_host now final (now.trace ++ more) task)
+          → Comes now shown there.after
+      comes_there {more} shown same there = record {
+        labels = there.labels;
+        steps = there.steps;
+        shows =
+            ap (without is_of_report) there.stands.same_trace
+            ∙ without_joined now.trace more
+            ∙ ap (λ it. without is_of_report now.trace ++ it) same;
+      }
+
+      -- ## A port or the clock
+
+      mod _ {A : Type 0} {told : Story} (name : String) (arguments : List ℕ) (result : A → ℤ)
+          (number : A → ℕ) (shown_for : A → List Event)
+          (tells : TellsOne adjust told number shown_for)
+          (same_call : (one other : A)
+            → number one ≡ number other
+            → call name arguments (result one) ≡ shown_for other)
+          (is_shown : (answer : A)
+            → without is_of_report (call name arguments (result answer))
+              ≡ call name arguments (result answer)) where
+        abbrev Then : Way → Regs → Contents → Story → Type 0
+        Then =
+            Exchanged image launch block code chip abi report_end regs now.trace now
+              (λ answer. mark (number answer)) name arguments result
+
+        inside :
+            (way : Way) {last : Regs} {final : Contents} {after left : Story} {shown : List Event}
+            → Tells adjust left told shown
+            → Then way last final after
+            → Under after left
+            → (next : Followed) × Comes now shown next × IsOn next
+        inside Way.goes_on {left = left} {shown = shown} tells_it (answer, same, ended) is_part =
+            let is_named = subst (λ it. Under it left) same is_part in
+            elim (tells.one tells_it is_named) [
+              | inl it ↦ (now, subst (λ it. Comes now it now) (sym it.0) (comes_nowhere now),
+                  place.stands.goes_on)
+              | inr (other, events, is_left) ↦
+                  let alike : number answer ≡ number other =
+                    same_mark _ _ (subst (Under (mark (number answer))) is_left is_named) in
+                  (ended.2.after,
+                    comes_there shown (is_shown answer ∙ same_call answer other alike ∙ sym events)
+                      ended.2,
+                    ended.2.stands.goes_on)
+            ]
+        inside Way.halts _ never _ = absurd never
+
+        at_end : (way : Way) {last : Regs} {final : Contents} {left : Story} {shown : List Event}
+            → Tells adjust left told shown
+            → Then way last final left
+            → (way ≡ Way.goes_on) × (next : Followed) × Comes now shown next × Place next last final
+        at_end Way.goes_on {shown = shown} tells_it (answer, same, ended) =
+            let (other, events, alike) =
+              all_of_it tells (subst (λ it. Tells adjust it told shown) same tells_it) in
+            (refl, ended.2.after,
+              comes_there shown (is_shown answer ∙ same_call answer other alike ∙ sym events)
+                ended.2,
+              next_place ended.0.is_supervisor ended.1 ended.2)
+        at_end Way.halts _ never = absurd never
+
+        exchange_turn :
+            Asks cfg.profile regs
+              (Code cfg boot image launch start loaded code_fits)
+              (Own cfg boot image launch start loaded code_fits)
+              (Data cfg boot image launch start loaded code_fits)
+              Then regs seen told
+              (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+            → TurnAt now regs seen
+        exchange_turn asks =
+            Turn.shows_one Then told asks (λ _ _ _ ended. ended.2.0)
+              (λ _ _ tells_it can. inside can.way tells_it can.ended can.is_part)
+              λ way _ _ _ _ tells_it ended. at_end way tells_it ended
+
+      -- ## An instruction, a message or an end
+
+      mod _ (is_block : IsBlock image launch block) (has_code : HasItsCode image launch block code)
+          (same_profile : chip.config.cfg.profile ≡ cfg.profile)
+          (core : Fin (suc chip.config.lastCore))
+          (same_model : chip.config.cfg.cpu core ≡ cfg.cpu boot)
+          (sound : (labels : List Label) (later : Followed)
+            → ProcessSteps its_host first labels later
+            → later.ended ≡ none
+            → IsSound its_host later 0)
+          (routines : HasRoutines first) where
+        common :
+            IsHeld its_host
+              (Code cfg boot image launch start loaded code_fits)
+              (Own cfg boot image launch start loaded code_fits)
+              (Data cfg boot image launch start loaded code_fits)
+        common = is_held image launch block code has_code is_block code_fits chip abi report_end
+
+        instruction_turn : service_at code (registers_of regs.user) ≡ none → TurnAt now regs seen
+        instruction_turn no_service =
+            Turn.shows_one _ Story.done
+              (subst
+                (λ profile.
+                  Asks profile regs (Code cfg boot image launch start loaded code_fits)
+                    (Own cfg boot image launch start loaded code_fits)
+                    (Data cfg boot image launch start loaded code_fits) _ regs seen Story.done
+                    (x86Isa (cfg.cpu boot) regs EntryPoint.instruction))
+                same_profile
+                (walks its_host Story.done common core same_model place.in_ring_zero
+                  place.is_supervisor place.stands no_service still_sound))
+              (λ _ _ _ ended. ended.0.0)
+              (λ _ shown tells_it _.
+                let nothing = (told_nothing tells_it).0 in
+                (now, subst (λ it. Comes now it now) (sym nothing) (comes_nowhere now),
+                  place.stands.goes_on))
+              at_end
+          where
+            still_sound : StaysSound its_host now
+            still_sound labels later steps _ on =
+                sound (place.labels ++ labels) later (steps_joined its_host place.steps steps) on
+
+            at_end :
+                (way : Way) (last : Regs) (final : Contents) (left : Story) (shown : List Event)
+                → Tells adjust left Story.done shown
+                → Goes Story.done
+                    (λ last final.
+                      Keeps regs last
+                      × (control_state last ≡ control_state regs)
+                      × Reaches its_host now final now.trace (Task.ready (registers_of last.user)))
+                    way last final left
+                → (way ≡ Way.goes_on)
+                  × (next : Followed) × Comes now shown next
+                  × Place next last final
+            at_end Way.goes_on last final _ shown tells_it ((keeps, same, there), _) = (refl,
+                there.after,
+                record {
+                  labels = there.labels;
+                  steps = there.steps;
+                  shows =
+                      ap (without is_of_report) there.stands.same_trace
+                      ∙ sym (append-nil _)
+                      ∙ ap (λ it. without is_of_report now.trace ++ it)
+                          (sym (told_nothing tells_it).0);
+                },
+                next_place keeps.is_supervisor same there)
+            at_end Way.halts _ _ _ _ _ never = absurd never.0
+
+        -- Its own memory and registers, as the compiler's rules see them.
+        abbrev its_core : Core
+        its_core =
+            core_of cfg boot (Code cfg boot image launch start loaded code_fits)
+              (Own cfg boot image launch start loaded code_fits)
+              (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+              (stays_inside image launch) (only_own image launch code_fits)
+              (only_data image launch code_fits) (only_code image launch) view (known regs.flags)
+              regs seen
+
+        here :
+            StandsFor cfg boot image launch start loaded code_fits its_core
+              (toNat regs.rip)
+              regs seen
+        here =
+            stands_for_itself cfg boot (Code cfg boot image launch start loaded code_fits)
+              (Own cfg boot image launch start loaded code_fits)
+              (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+              (stays_inside image launch) (only_own image launch code_fits)
+              (only_data image launch code_fits) (only_code image launch) view place.is_supervisor
+              (is_usual_in in_ring_0 regs (place.in_ring_zero, refl)) place.interrupts_are_off
+              (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl })
+
+        holds_code : HoldsCode its_core
+        holds_code =
+            core_has cfg boot image launch start loaded code_fits block code chip abi report_end
+              place.stands here has_code is_block
+
+        report_turn : asked_at code (toNat regs.rip) ≡ some Asked.reports → TurnAt now regs seen
+        unfolding service_at
+        report_turn asked =
+            let (loop, out, ret, is, far) =
+              routines.has_report place.steps place.stands.is_task asked holds_code in
+            let enters =
+              then_steps 0 place.stands.goes_on
+                (by_user place.stands.is_task (
+                  UserStep.enters
+                    (ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked)))
+                stays in
+            let (row, begins) =
+              reports cfg boot image launch start loaded code_fits block code chip abi report_end
+                {Aim = Next now} is_block place.stands asked
+                (sound _ _ (steps_joined its_host place.steps enters) place.stands.goes_on) here is
+                far
+                λ last final is_supervisor same there. Row.ends (there.after,
+                  record {
+                    labels = there.labels;
+                    steps = there.steps;
+                    shows =
+                        ap (without is_of_report) there.stands.same_trace
+                        ∙ without_joined now.trace _;
+                  },
+                  next_place is_supervisor same there) in
+            Turn.shows_none row begins
+
+        ends_as : (way : Way) (last : Regs) (final : Contents)
+            → HaltsWith cfg boot image launch start loaded code_fits block code chip abi report_end
+                now.trace now way last final
+            → Next now way last final
+        ends_as Way.goes_on _ _ never = absurd never
+        ends_as Way.halts _ _ ended = (ended.after,
+            record {
+              labels = ended.labels;
+              steps = ended.steps;
+              shows = ap (without is_of_report) ended.same_trace ∙ sym (append-nil _);
+            },
+            ended.has_ended)
+
+        end_turn :
+            StartsAtOnce cfg boot image launch start loaded code_fits
+              (HaltsWith cfg boot image launch start loaded code_fits block code chip abi report_end
+                now.trace now)
+              regs seen Story.done
+            → TurnAt now regs seen
+        end_turn ends =
+            let (row, begins) =
+              starts_weaken cfg boot start.mem.contents
+                (Code cfg boot image launch start loaded code_fits)
+                (Own cfg boot image launch start loaded code_fits)
+                (Data cfg boot image launch start loaded code_fits)
+                (IsEntry cfg boot image launch start loaded code_fits)
+                (code_is_own cfg boot image launch start loaded code_fits)
+                (data_is_own cfg boot image launch start loaded code_fits)
+                (not_data cfg boot image launch start loaded code_fits)
+                (apart cfg boot image launch start loaded code_fits)
+                (aligned cfg boot image launch start loaded code_fits) ends_as ends in
+            Turn.shows_none row begins
+
+        -- ## Which of them it is
+
+        is_low : (address : ℕ)
+            → Code cfg boot image launch start loaded code_fits address
+            → address + 1 < 2 ^ 47
+        is_low _ is_code = let inside = has_code.is_inside in omega only (is_code.1, inside.1)
+
+        reads_turn : (width : Size32Down)
+            → asked_at code (toNat regs.rip) ≡ some (Asked.reads_port width)
+            → (is_aligned : Bool) → Ports.Port-aligned (port_in_dx width regs) ≡ is_aligned
+            → TurnAt now regs seen
+        reads_turn width asked true is =
+            exchange_turn _ _ (λ answer. pos (toNat answer)) toNat
+              (port_read (port_in_dx width regs)) (tells_received adjust (port_in_dx width regs))
+              (λ _ _ same.
+                ap (λ it. call (in_name width) [ toNat (port_in_dx width regs).number ] (pos it))
+                  same)
+              (λ _. keeps_read width _ _ [])
+              (reads_port image launch block code chip abi report_end common is_low
+                (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
+                place.is_supervisor place.stands width asked is)
+        reads_turn width asked false is = instruction_turn (
+            reads_none image launch block code chip abi report_end common is_low
+              (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
+              {profile = cfg.profile} place.is_supervisor place.stands width asked is)
+
+        writes_turn : (width : Size32Down)
+            → asked_at code (toNat regs.rip) ≡ some (Asked.writes_port width)
+            → (is_aligned : Bool) → Ports.Port-aligned (port_in_dx width regs) ≡ is_aligned
+            → TurnAt now regs seen
+        writes_turn width asked true is =
+            exchange_turn _ _ (λ (_ : Unit {0}). pos 0) (λ _. 0) _
+              (tells_sent adjust (port_in_dx width regs) _) (λ _ _ _. refl)
+              (λ _. keeps_write width _ _ [])
+              (writes_port image launch block code chip abi report_end common is_low
+                (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
+                place.is_supervisor place.stands width asked is)
+        writes_turn width asked false is = instruction_turn (
+            writes_none image launch block code chip abi report_end common is_low
+              (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
+              {profile = cfg.profile} place.is_supervisor place.stands width asked is)
+
+        clock_turn : asked_at code (toNat regs.rip) ≡ some Asked.reads_clock → TurnAt now regs seen
+        clock_turn asked =
+            exchange_turn "read_tsc" []
+              (λ time. from_bits i64 (toNat (add (ofNat 64 time) regs.tscAdjust))) (λ time. time)
+              (clock_read adjust) (tells_read adjust)
+              (λ _ _ same i.
+                call "read_tsc" []
+                  (from_bits i64 (toNat (add (ofNat 64 (same i)) (place.has_clock i)))))
+              (λ _. keeps_clock _ [])
+              (reads_clock image launch block code chip abi report_end common is_low
+                (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
+                place.is_supervisor place.stands asked)
+
+        turn_of :
+            (found : Option Asked) → asked_at code (toNat regs.rip) ≡ found → TurnAt now regs seen
+        unfolding service_at
+        turn_of none asked =
+            instruction_turn (ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked)
+        turn_of (some (Asked.reads_port width)) asked = reads_turn width asked _ refl
+        turn_of (some (Asked.writes_port width)) asked = writes_turn width asked _ refl
+        turn_of (some Asked.reads_clock) asked = clock_turn asked
+        turn_of (some Asked.reports) asked = report_turn asked
+        turn_of (some Asked.ends) asked = end_turn (
+            halts cfg boot image launch start loaded code_fits block code chip abi report_end
+              place.stands here has_code is_block asked)
+        turn_of (some Asked.panics) asked =
+            let (_, _, _, is) =
+              routines.has_panic place.steps place.stands.is_task asked holds_code in
+            end_turn (
+              panics cfg boot image launch start loaded code_fits block code chip abi report_end
+                place.stands here asked is)
+        turn_of (some Asked.overflows) asked =
+            let (_, _, _, is) =
+              routines.has_overflow place.steps place.stands.is_task asked holds_code in
+            end_turn (
+              overflows cfg boot image launch start loaded code_fits block code chip abi report_end
+                place.stands here asked is)
+
+        pub its_turn : TurnAt now regs seen
+        its_turn = turn_of _ refl
+
+    -- ## A whole run
+
+    -- After this many steps of the machine: where the process is, or how it has ended.
+    abbrev pub HasFollowed : List (MachineLabel n) → X86Machine n → Type 0
+    HasFollowed =
+        Result cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (IsEntry cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits)
+          (data_is_own cfg boot image launch start loaded code_fits)
+          (not_data cfg boot image launch start loaded code_fits)
+          (apart cfg boot image launch start loaded code_fits)
+          (aligned cfg boot image launch start loaded code_fits) adjust Followed Place Comes IsOn
+          HasEnded place_is_on comes_nowhere comes_on first
+
+    abbrev pub StandsWith : Regs → Contents → X86Machine n → Type 0
+    StandsWith =
+        Between cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (IsEntry cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits)
+          (data_is_own cfg boot image launch start loaded code_fits)
+          (not_data cfg boot image launch start loaded code_fits)
+          (apart cfg boot image launch start loaded code_fits)
+          (aligned cfg boot image launch start loaded code_fits)
+
+    -- However the machine orders its steps, and however many there are.
+    pub follows_it :
+        {regs : Regs} {seen : Contents} {begun now : X86Machine n} {labels : List (MachineLabel n)}
+        → IsBlock image launch block
+        → HasItsCode image launch block code
+        → chip.config.cfg.profile ≡ cfg.profile
+        → (core : Fin (suc chip.config.lastCore)) → chip.config.cfg.cpu core ≡ cfg.cpu boot
+        -- No fault of the program: each process that the first one may come to is sound.
+        → ((labels : List Label) (later : Followed)
+            → ProcessSteps its_host first labels later
+            → later.ended ≡ none
+            → IsSound its_host later 0)
+        → HasRoutines first
+        → Place first regs seen
+        → StandsWith regs seen begun
+        → Lts.Steps (metal cfg sends_none) begun labels now
+        → HasFollowed labels now
+    follows_it is_block has_code same_profile core same_model sound routines place stands steps =
+        any_run cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (IsEntry cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits)
+          (data_is_own cfg boot image launch start loaded code_fits)
+          (not_data cfg boot image launch start loaded code_fits)
+          (apart cfg boot image launch start loaded code_fits)
+          (aligned cfg boot image launch start loaded code_fits) adjust Followed Place Comes IsOn
+          HasEnded place_is_on comes_nowhere comes_on
+          (λ _ _ _ here.
+            its_turn here is_block has_code same_profile core same_model sound routines)
+          place stands steps
