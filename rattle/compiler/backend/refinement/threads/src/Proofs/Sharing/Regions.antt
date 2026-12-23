@@ -11,7 +11,8 @@ from RattleLanguage.Bytes use Range, end_of, in_range
 from RattleLanguage.Options use any, is_some
 from RattleLanguage.Value use BlockId
 from RattleMemory.Memory use
-    Block, BlockKind, Memory, ThreadId, has_address, pages, stack, static, thread_local, usable
+    Block, BlockKind, Memory, ThreadId, has_address, is_usable, pages, stack, static, thread_local,
+    usable
 from RattleThreads.Buffers use Store
 from RattleThreads.Build use ArePages, Build, Region, in_region, setting_of
 from RattleThreads.Kernel use whole_pages
@@ -21,9 +22,10 @@ from RattleThreads.Proofs.Sharing.Aside use Aside, aside_along
 from RattleThreads.Proofs.Sharing.Blocks use Becomes, becomes_itself, becomes_then, block_at
 from RattleThreads.Proofs.Sharing.Invariant use Core, Global, Others, Present, Settled, ledger_of
 from RattleThreads.Proofs.Sharing.Space use
-    IsRegionOf, LiesAs, Map, Owner, Regions, Space, both_true, byte_is_seen, byte_of, executable,
-    is_backed, is_empty_mapping, is_outside, is_unseen, locals_owner, nobody, of_local, of_pages,
-    of_stack, of_static, owns_own_stack, pages_of, region_of, slots, spare_of, stack_owner
+    IsAlone, IsRegionOf, LiesAs, Map, Owner, Regions, Space, both_true, byte_is_seen, byte_of,
+    executable, given, is_backed, is_empty_mapping, is_outside, is_unseen, locals_owner, nobody,
+    of_granted, of_local, of_pages, of_stack, of_static, owns_own_stack, pages_of, region_of, slots,
+    spare_of, stack_owner
 from RattleThreads.Proofs.SharingLaws use Local, cache_of, without_pages
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
@@ -57,6 +59,7 @@ mod _ {processor : Processor} (build : Build processor) where
     | of_pages _ owned ↦ grind_qf only (owned, free)
     | of_stack _ _ _ owned _ _ _ ↦ grind_qf only (owned, free)
     | of_local _ _ _ _ owned _ _ ↦ grind_qf only (owned, free)
+    | of_granted _ owned ↦ grind_qf only (owned, free)
   ]
 
   -- ## What a thread can't notice
@@ -129,6 +132,16 @@ mod _ {processor : Processor} (build : Build processor) where
       ];
       claimed = before.claimed;
       touched_visible = before.touched_visible;
+      exact = λ area is_kind.
+          let old = before.exact area is_kind in
+          record {
+            shapes = old.shapes;
+            bytes = λ address inside.
+                old.bytes address inside
+                ∙ sym (
+                    same_bytes address
+                      (ap is_unseen (space.usable_owner area address (ap₂ ◌&&◌ is_kind inside))));
+          };
     }
 
     pub rehoused_others : (locals : ThreadId → Option (Local processor)) (id : ThreadId)
@@ -173,11 +186,12 @@ mod _ {processor : Processor} (build : Build processor) where
                 (λ thread waiting. elim (core.buffered thread address waiting) [
                   | inl (block, has, _) ↦
                       block_is_owned core.space block address has (is_free address inside)
-                  | inr (region, has_region, inl on_stack) ↦
+                  | inr (inl (region, has_region, inl on_stack)) ↦
                       grind_qf only
                         (stack_owner core.space thread region address has_region on_stack,
                           is_free address inside)
-                  | inr (_, _, inr owned) ↦ grind_qf only (owned, is_free address inside)
+                  | inr (inl (_, _, inr owned)) ↦ grind_qf only (owned, is_free address inside)
+                  | inr (inr (owned, _)) ↦ grind_qf only (owned, is_free address inside)
                 ],
                   λ block has.
                     block_is_owned core.space block address has (is_free address inside));
@@ -230,10 +244,12 @@ mod _ {processor : Processor} (build : Build processor) where
       (regions : ThreadId → Option Region) (spares : ThreadId → Option Reserve) (mapped : ℕ → Bool)
       (count : ℕ) : Type 0 where
     pub was_owned : (address : ℕ) → area address ≡ true → g.chart.owner address ≡ giver
-    pub not_fixed : ¬ (giver ≡ executable) × ¬ (giver ≡ slots)
+    pub not_fixed : ¬ (giver ≡ executable) × ¬ (giver ≡ slots) × ¬ (giver ≡ given)
     pub is_vacant :
         (block : BlockId) → giver ≡ pages_of block → HasLeft area (block_at g.memory block)
     pub more_threads : g.count ≤ count
+    pub is_alone :
+        (block : BlockId) → is_usable (block_at g.memory block).kind ≡ true → IsAlone build count
     pub mapped_outside : (address : ℕ) → area address ≡ false → mapped address ≡ g.mapped address
     pub mapped_inside : (address : ℕ)
         → area address ≡ true
@@ -388,7 +404,8 @@ mod _ {processor : Processor} (build : Build processor) where
             (block_at g.memory block).writable
             kind
     still_lies block usable is_kind live lies = elim lies [ ]
-    still_lies block RattleMemory.Memory.granted is_kind live lies = elim lies [ ]
+    still_lies _ RattleMemory.Memory.granted _ _ lies = λ address inside is_there.
+        keeps_owner _ it.not_fixed.2 address (lies address inside is_there)
     still_lies _ (static _) _ _ lies = (lies.0,
         λ address inside.
           let old = lies.1 address inside in
@@ -432,6 +449,9 @@ mod _ {processor : Processor} (build : Build processor) where
                   (inr (is_empty, refl)) same_page given))
               λ outside. rw outside owned;
         disjoint = core.space.disjoint;
+        usable_owner = λ block address inside.
+            keeps_owner _ it.not_fixed.2 address (core.space.usable_owner block address inside);
+        is_alone = it.is_alone;
       };
       landing = core.landing;
       encodes = core.encodes;
@@ -445,16 +465,20 @@ mod _ {processor : Processor} (build : Build processor) where
               (sym (ap (any λ (entry : Store). is_some (entry.patch address)) drained) ∙ waiting) in
           elim (core.buffered id address waiting) [
             | inl in_block ↦ inl in_block
-            | inr (region, had, place) ↦ elim (it.keeps_region id region had) [
+            | inr (inr (owned, started)) ↦ inr (
+                inr (keeps_owner _ it.not_fixed.2 address owned,
+                  omega only (started, it.more_threads)))
+            | inr (inl (region, had, place)) ↦ elim (it.keeps_region id region had) [
               | inr (drained, _) ↦ absurd (not_drained drained)
-              | inl same ↦ inr (region, same,
-                  elim place [
-                    | inl on_stack ↦ inl on_stack
-                    | inr owned ↦ inr (
-                        keeps_owner _
-                          (λ is_giver. not_drained (it.spare_is_drained id region had is_giver))
-                          address owned)
-                  ])
+              | inl same ↦ inr (
+                  inl (region, same,
+                    elim place [
+                      | inl on_stack ↦ inl on_stack
+                      | inr owned ↦ inr (
+                          keeps_owner _
+                            (λ is_giver. not_drained (it.spare_is_drained id region had is_giver))
+                            address owned)
+                    ]))
             ]
           ];
       real_bytes = core.real_bytes;
@@ -534,9 +558,11 @@ mod _ {processor : Processor} (build : Build processor) where
           (λ address. area address || g.mapped address) g.count
           (record {
             was_owned = free_is_nobodys free;
-            not_fixed = (λ never. grind_qf only never, λ never. grind_qf only never);
+            not_fixed = (λ never. grind_qf only never, λ never. grind_qf only never,
+                λ never. grind_qf only never);
             is_vacant = λ _ never. absurd (grind_qf only never);
             more_threads = omega;
+            is_alone = core.space.is_alone;
             mapped_outside = λ address outside. ap (λ test. test || g.mapped address) outside;
             mapped_inside = λ address inside.
                 (is_dynamic (λ it. area it || g.mapped it) address
@@ -560,7 +586,7 @@ mod _ {processor : Processor} (build : Build processor) where
         → ((address : ℕ)
             → in_range (whole_pages part) address ≡ true
             → g.chart.owner address ≡ giver)
-        → ¬ (giver ≡ executable) × ¬ (giver ≡ slots)
+        → ¬ (giver ≡ executable) × ¬ (giver ≡ slots) × ¬ (giver ≡ given)
         → ((block : BlockId)
             → giver ≡ pages_of block
             → HasLeft (in_range (whole_pages part)) (block_at g.memory block))
@@ -591,6 +617,7 @@ mod _ {processor : Processor} (build : Build processor) where
             not_fixed = not_fixed;
             is_vacant = is_vacant;
             more_threads = omega;
+            is_alone = core.space.is_alone;
             mapped_outside = λ address. (shrinks removes address).0;
             mapped_inside = λ address _. (refl,
                 λ is_mapped.

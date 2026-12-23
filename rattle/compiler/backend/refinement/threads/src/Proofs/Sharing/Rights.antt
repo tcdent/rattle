@@ -25,8 +25,9 @@ from RattleThreads.Proofs.Sharing.Effect use held_write_is_taken, holds_access, 
 from RattleThreads.Proofs.Sharing.Invariant use
     Core, Global, Present, Shared, global_of, ledger_of, touches, writes_to
 from RattleThreads.Proofs.Sharing.Space use
-    both_true, byte_is_mapped, byte_is_not_aside, is_aside, is_outside, owned_is_mapped,
-    owns_own_stack, region_is_writable, stack_owner
+    both_true, byte_is_mapped, byte_is_not_aside, byte_of, given, is_aside, is_outside, of_granted,
+    of_local, of_pages, of_stack, of_static, owned_is_mapped, owns_own_stack, region_is_writable,
+    stack_owner
 from RattleThreads.Proofs.Sharing.Sync use touched_is_current
 from RattleThreads.Proofs.SharingLaws use
     HasAlone, Local, ReadsAlone, Whole, WritesAlone, cache_of, rights_of
@@ -319,9 +320,11 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
         (id : ThreadId) → is_outside build address ≡ true → ¬ (is_buffered g.real id address ≡ true)
     outside_is_unbuffered id outside waiting = elim (core.buffered id address waiting) [
       | inl (block, has, writable) ↦ writable_is_inside block has writable outside
-      | inr (region, has_region, inl on_stack) ↦
+      | inr (inl (region, has_region, inl on_stack)) ↦
           stack_is_inside id region has_region on_stack outside
-      | inr (_, _, inr owned) ↦ grind_qf only (owned, core.space.regions.has_image address outside)
+      | inr (inl (_, _, inr owned)) ↦
+          grind_qf only (owned, core.space.regions.has_image address outside)
+      | inr (inr (owned, _)) ↦ grind_qf only (owned, core.space.regions.has_image address outside)
     ]
 
     pub load_is_not_aside :
@@ -335,13 +338,29 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
     load_is_not_aside _ (from_outside outside) aside =
         grind_qf only (aside, core.space.regions.has_image address outside)
 
+    -- Nothing that is claimed is a constant.
+    constant_is_not_given : (block : BlockId)
+        → has_byte address (block_at g.memory block) ≡ true
+        → (block_at g.memory block).writable ≡ false
+        → ¬ (g.chart.owner address ≡ given)
+    constant_is_not_given block has read_only owned = elim (byte_of core.space block address has) [
+      | of_static _ _ theirs _ _ ↦ grind_qf only (owned, theirs)
+      | of_pages _ theirs ↦ grind_qf only (owned, theirs)
+      | of_stack _ _ _ theirs _ _ _ ↦ grind_qf only (owned, theirs)
+      | of_local _ _ _ _ theirs _ _ ↦ grind_qf only (owned, theirs)
+      | of_granted is_kind _ ↦ grind_qf only (is_kind, read_only, core.space.sane block)
+    ]
+
     pub load_is_calm : (id : ThreadId) → MayLoad build g id address → IsCalm g.real id address
     load_is_calm id (from_private mine) other waiting = elim (core.buffered other address waiting) [
       | inl (block, has, _) ↦ absurd (mine.in_no_block block has)
-      | inr (region, has_region, inl on_stack) ↦
+      | inr (inl (region, has_region, inl on_stack)) ↦
           sym (one_private other id region mine has_region on_stack)
-      | inr (_, _, inr owned) ↦
+      | inr (inl (_, _, inr owned)) ↦
           absurd (load_is_not_aside id (from_private mine) (ap is_aside owned))
+      | inr (inr (owned, _)) ↦ absurd (
+          grind_qf only
+            (owned, stack_owner core.space id mine.region address mine.has_region mine.on_stack))
     ]
     load_is_calm id (from_held block has touched) other waiting =
         let it = holds_access build g id block address touched in
@@ -354,9 +373,10 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
               ∙ ap (λ it. (block_at g.memory it).writable)
                   (core.space.disjoint block same address has also)
               ∙ writable)
-          | inr (_, _, inr owned) ↦
+          | inr (inl (_, _, inr owned)) ↦
               byte_is_not_aside core.space block address has (ap is_aside owned)
-          | inr (region, has_region, inl on_stack) ↦
+          | inr (inr (owned, _)) ↦ constant_is_not_given block has read_only owned
+          | inr (inl (region, has_region, inl on_stack)) ↦
               let is_theirs =
                 owns_own_stack core.space other region has_region block address has on_stack in
               grind_qf only
@@ -431,11 +451,12 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
           (elim (shared.core.buffered id address waiting) [
             | inl (block, has, writable) ↦
                 ((byte_is_mapped shared.core.space block address has).2 writable).0
-            | inr (region, has_region, inl on_stack) ↦
+            | inr (inl (region, has_region, inl on_stack)) ↦
                 region_is_writable shared.core.space id address
                   (stack_owner shared.core.space id region address has_region on_stack)
-            | inr (_, _, inr owned) ↦
+            | inr (inl (_, _, inr owned)) ↦
                 grind_qf only (owned, shared.core.space.regions.backed address)
+            | inr (inr (owned, _)) ↦ grind_qf only (owned, shared.core.space.regions.backed address)
           ])
           λ other theirs. sym (load_is_calm build g shared.core address other theirs id waiting)
 

@@ -14,7 +14,8 @@ from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Value use BlockId
 from RattleMachine.History use Access
 from RattleMemory.Memory use
-    Block, ThreadId, granted, holds_static, is_stack, pages, stack, static, thread_local, usable
+    Block, ThreadId, granted, holds_static, is_granted, is_pages, is_stack, is_usable, pages, stack,
+    static, thread_local, usable
 from RattleThreads.Build use Build, Region, locals_in, setting_of
 from RattleThreads.Proofs.Landing.Laws use Lands, held_write_is_alone, held_write_is_missed
 from RattleThreads.Proofs.Landing.Ledger use HoldsWrite, Misses, covers
@@ -24,12 +25,12 @@ from RattleThreads.Proofs.Sharing.Blocks use
 from RattleThreads.Proofs.Sharing.Invariant use
     Global, Others, Present, Settled, ledger_of, touches, writes_to
 from RattleThreads.Proofs.Sharing.Space use
-    Space, both_true, byte_of, locals_are_off_stack, locals_owner, of_local, of_pages, of_stack,
-    of_static, one_stack, owns_own_stack, region_of, stack_owner
+    Space, both_true, byte_of, locals_are_off_stack, locals_owner, of_granted, of_local, of_pages,
+    of_stack, of_static, one_stack, owns_own_stack, region_of, stack_owner
 from RattleThreads.Proofs.SharingLaws use Local, cache_of
 from native.Bool use eqb
 from native.List use length
-from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
@@ -90,7 +91,7 @@ mod _ {processor : Processor} (build : Build processor) where
     | stack ↦ lies_on region.stack block.addresses
     | thread_local _ thread ↦ eqb thread id
     | usable ↦ false
-    | granted ↦ false
+    | granted ↦ true
   ]
 
   pub data BlockChange (id : ThreadId) (region : Region) (old new : Block) : Type 0 where
@@ -106,7 +107,7 @@ mod _ {processor : Processor} (build : Build processor) where
         → BlockChange id region old new
     is_cut : (hole : Range) (remains : Bool)
         → new ≡ record old { holes = hole ∷ old.holes; live = old.live && remains }
-        → old.kind ≡ pages
+        → is_pages old.kind || is_granted old.kind ≡ true
         → BlockChange id region old new
 
   pub record Effect (id : ThreadId) (region : Region) (g after : Global processor) : Type 0 where
@@ -215,8 +216,7 @@ mod _ {processor : Processor} (build : Build processor) where
           })
     change_spares old _ (is_cut hole remains is_new is_kind) =
         let cut = record old { holes = hole ∷ old.holes; live = old.live && remains } in
-        let mine : may_manage id region old ≡ true =
-          λ i. may_manage id region (record old { kind = is_kind i }) in
+        let mine : may_manage id region old ≡ true = grind_qf only is_kind in
         subst (Spared other (setting_of build other_region) old) (sym is_new) (record {
           view = not_theirs cut mine ∙ sym (not_theirs old mine);
           place = λ _. (refl, refl, refl, λ live. (both_true old.live remains live).0,
@@ -231,6 +231,17 @@ mod _ {processor : Processor} (build : Build processor) where
           statics = λ _. refl;
           locals = λ _ is_local. absurd (grind_qf only (is_local, mine, differs));
         })
+
+  -- No thread makes usable memory.
+  usable_stays : {id : ThreadId} {region : Region} (old new : Block)
+      → BlockChange id region old new
+      → is_usable new.kind ≡ true
+      → is_usable old.kind ≡ true
+  usable_stays _ _ (is_untouched same) is_kind = sym (λ i. is_usable (same i).kind) ∙ is_kind
+  usable_stays _ _ (is_rewritten same _) is_kind = sym (ap is_usable same.kind) ∙ is_kind
+  usable_stays _ _ (is_born _ mine) is_kind = absurd (grind_qf only (mine, is_kind))
+  usable_stays _ _ (is_freed same _) is_kind = sym (λ i. is_usable (same i).kind) ∙ is_kind
+  usable_stays _ _ (is_cut _ _ same _) is_kind = sym (λ i. is_usable (same i).kind) ∙ is_kind
 
   mod _ {id : ThreadId} {region : Region} {g after : Global processor}
       (space : Space build g.memory g.chart g.mapped g.count)
@@ -273,6 +284,7 @@ mod _ {processor : Processor} (build : Build processor) where
         | of_stack _ _ _ theirs has_region on_stack _ ↦ absurd (
             grind_qf only (owned, theirs, has_region, before.settled.has_region, on_stack,
               locals_are_off_stack space other own.region address before.settled.has_region among))
+        | of_granted _ free ↦ absurd (grind_qf only (owned, free))
         | of_local item _ _ is_kind theirs _ _ ↦
             shape_has ((spared block).locals item (inl (grind_qf only (is_kind, theirs, owned))))
               address
@@ -367,6 +379,11 @@ mod _ {processor : Processor} (build : Build processor) where
                       absurd (false≢true (sym (untouched block address taken) ∙ old.1))
                 ];
             touched_visible = before.touched_visible;
+            exact = λ area is_kind.
+                let one = (space.is_alone area (usable_stays _ _ (effect.blocks area) is_kind)).0 in
+                absurd (differs (
+                  omega only
+                    (one, has_started, (space.regions.has_region id region effect.has_region).1)));
           }
 
     pub others_stay : (locals : ThreadId → Option (Local processor))
