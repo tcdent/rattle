@@ -1,0 +1,643 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `report` in `runtime/src/bare.rt` does with a panic's message, from its `cli` to its `ret`: it
+-- keeps the length and as much of the text as fits in the ending block, and answers 0. A process takes
+-- all of that for one service. So here is, for every run of the machine, that it shows nothing, writes
+-- only the block, and is past it only at the `ret`, with the registers that `HasReported` names. That
+-- a run gets that far isn't said here.
+--
+-- What it copies isn't said, since nobody reads it who runs in the machine.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size, Width
+from Rattle.metal_image.specs.Lemmas.Compiled use then_compiled_fixed
+from Rattle.metal_image.specs.Lemmas.Endings use
+    KeepsOutside, block_size, part_allowed, runs_or_writes
+from Rattle.metal_image.specs.Lemmas.Layout use permission_at
+from Rattle.metal_image.specs.Lemmas.Routines use
+    Holds, Row, Stand, Starts, reg, turns_off_fixed, with_flags, with_gprs
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, Asked, Leaves
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Instr use instr
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.Needs use state
+from Rattle.x64.specs.Places use distance
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags, alu_val, holds
+from Rattle.x64.types use
+    AluOp, Coding, Cond, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rel, Rm
+from Rattle.x64_performs.specs.Lemmas.Performs use Spelled
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, alu_flags_cut, sub_is
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from Rattle.x86_processor.specs.Instruction use registers_of
+from Rattle.x86_processor.specs.Lemmas.Execute use is_special
+from RattleIntegers.Integer use pos, ℤ
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use displace, truncate, wrapping_sub
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.Proofs.Places use allowed_within
+from RattleX86Execution.User use IsEnabled, fixed_part
+from RattleX86Instructions.Operands use IsRegister
+from RattleX86Instructions.Proofs.Registers use IsRegister-rax, Represents-IsRegister
+from X86.Base.Address use Contents
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use List, [], ◌#◌, ◌∷◌
+from X86.Machine.Machine use X86Machine
+from X86.Proofs.Encode.Address use ofNumber_number
+from X86.State.Regs use Gpr, Gpr-number, Regs, eqGpr
+use X86.Std.BitVec
+from X86.Std.Fin use Fin
+use X86.Std.List
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Goes : Inst → (core : Core) (next : ℕ) (after : Core) (to : ℕ) → Type 0
+Goes it core next after to = exec it next core ≡ some (record { core = after; pc = to })
+
+-- ## Its instructions
+
+abbrev pub points : ℤ → Inst
+points there = Inst.LeaRip (reg 0) there
+
+abbrev pub gives : (to value : ℕ) → Inst
+gives to value = Inst.Op Coding.Plain (Op.Const (reg to) value)
+
+abbrev pub compares : Inst
+compares = Inst.Op Coding.Plain (Op.Alu AluOp.Cmp Width.W64 (reg 6) (Rm.Reg (reg 1)))
+
+abbrev pub takes_less : Inst
+takes_less = Inst.Op Coding.Plain (Op.Cmov Cond.B Size.S64 (reg 1) (Rm.Reg (reg 6)))
+
+abbrev pub keeps_length : Inst
+keeps_length = Inst.Op Coding.Plain (Op.Store Width.W64 (Mem.Base (reg 0) (pos 0)) (reg 1))
+
+abbrev pub tests_count : Inst
+tests_count = Inst.Op Coding.Plain (Op.AluImm AluOp.Cmp (Rm.Reg (reg 1)) (Imm.I64 (pos 0)))
+
+abbrev pub loads_byte : Inst
+loads_byte = Inst.Op Coding.Plain (Op.Movzx Narrow.N8 (reg 10) (Rm.Mem (Mem.Base (reg 7) (pos 0))))
+
+abbrev pub stores_byte : Inst
+stores_byte = Inst.Op Coding.Plain (Op.Store Width.W8 (Mem.Base (reg 0) (pos 8)) (reg 10))
+
+abbrev pub by_one : AluOp → ℕ → Inst
+by_one op register = Inst.Op Coding.Plain (Op.AluImm op (Rm.Reg (reg register)) (Imm.I64 (pos 1)))
+
+-- ## What each does
+
+points_it : (core : Core) (there : ℤ) (next : ℕ)
+    → Goes (points there) core next (with_gprs core (update core.gpr 0 (displace next there))) next
+unfolding exec
+points_it core there next = refl
+
+gives_it : (core : Core) (to value next : ℕ)
+    → value < 2 ^ 64
+    → Goes (gives to value) core next (with_gprs core (update core.gpr to value)) next
+unfolding exec meaning perform
+gives_it core to value next small =
+    let same : value % 2 ^ 64 ≡ value = omega in
+    ap (λ it. some (record { core = with_gprs core (update core.gpr to it); pc = next })) same
+
+compares_it : (core : Core) (next : ℕ)
+    → Goes compares core next
+        (with_flags core core.gpr (alu_flags AluOp.Cmp 0 w64 (core.gpr 6) (core.gpr 1)))
+        next
+unfolding exec meaning perform
+compares_it core next = refl
+
+tests_it : (core : Core) (next : ℕ)
+    → Goes tests_count core next
+        (with_flags core core.gpr (alu_flags AluOp.Cmp 0 w64 (core.gpr 1) 0))
+        next
+unfolding exec meaning perform
+tests_it core next = refl
+
+takes_it : (core : Core) (next : ℕ) (less : Bool)
+    → holds Cond.B core.flags ≡ some less
+    → Goes takes_less core next
+        (with_gprs core (update core.gpr 1 (cond less (core.gpr 6) (core.gpr 1))))
+        next
+unfolding exec meaning perform
+takes_it core next less is = rw is refl
+
+stores_length : (core : Core) (next : ℕ)
+    → core.gpr 0 < 2 ^ 64
+    → allowed can_write core.perm 8 (core.gpr 0) ≡ true
+    → Goes keeps_length core next
+        (record core { mem = store_bytes core.mem 8 (core.gpr 0) (core.gpr 1) })
+        next
+unfolding exec meaning perform
+stores_length core next small may_write =
+    let same : displace (core.gpr 0) (pos 0) ≡ core.gpr 0 = omega in rw (same, may_write) refl
+
+loads_it : (core : Core) (next : ℕ)
+    → core.gpr 7 < 2 ^ 64
+    → allowed can_read core.perm 1 (core.gpr 7) ≡ true
+    → Goes loads_byte core next
+        (with_gprs core (update core.gpr 10 (load_bytes core.mem 1 (core.gpr 7) % 2 ^ 8)))
+        next
+unfolding exec meaning perform
+loads_it core next small may_read =
+    let same : displace (core.gpr 7) (pos 0) ≡ core.gpr 7 = omega in rw (same, may_read) refl
+
+stores_it : (core : Core) (next : ℕ)
+    → core.gpr 0 + 8 < 2 ^ 64
+    → allowed can_write core.perm 1 (core.gpr 0 + 8) ≡ true
+    → Goes stores_byte core next
+        (record core { mem = store_bytes core.mem 1 (core.gpr 0 + 8) (core.gpr 10 % 2 ^ 8) })
+        next
+unfolding exec meaning perform
+stores_it core next small may_write =
+    let same : displace (core.gpr 0) (pos 8) ≡ core.gpr 0 + 8 = omega in rw (same, may_write) refl
+
+adds_it : (core : Core) (register next : ℕ)
+    → core.gpr register + 1 < 2 ^ 64
+    → Goes
+        (by_one AluOp.Add register)
+        core next
+        (with_flags core
+          (update core.gpr register (core.gpr register + 1))
+          (alu_flags AluOp.Add 0 w64 (core.gpr register) 1))
+        next
+unfolding exec meaning perform
+adds_it core register next small =
+    let sum : alu_val AluOp.Add 0 w64 (core.gpr register) 1 ≡ core.gpr register + 1 =
+      add_is w64 (core.gpr register) 1 ∙ omega in
+    rw sum refl
+
+takes_one : (core : Core) (register next : ℕ)
+    → 0 < core.gpr register
+    → core.gpr register < 2 ^ 64
+    → Goes
+        (by_one AluOp.Sub register)
+        core next
+        (with_flags core
+          (update core.gpr register (core.gpr register - 1))
+          (alu_flags AluOp.Sub 0 w64 (core.gpr register) 1))
+        next
+unfolding exec meaning perform
+takes_one core register next has small =
+    let less : alu_val AluOp.Sub 0 w64 (core.gpr register) 1 ≡ core.gpr register - 1 =
+      sub_is w64 (core.gpr register) 1 omega ∙ omega in
+    rw less refl
+
+jumps : (core : Core) (far : Rel) (next : ℕ)
+    → displace next (distance far) < 2 ^ 47
+    → Goes (Inst.Jmp far) core next core (displace next (distance far))
+unfolding exec
+jumps core far next low = grind_qf only low
+
+branches : (core : Core) (far : Rel) (next : ℕ) (taken : Bool)
+    → holds Cond.E core.flags ≡ some taken
+    → displace next (distance far) < 2 ^ 47
+    → Goes (Inst.Jcc Cond.E far) core next core (cond taken (displace next (distance far)) next)
+unfolding exec
+branches core far next true is low = rw is (grind_qf only low)
+branches core far next false is low = rw is refl
+
+-- ## The two comparisons
+
+is_less : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → holds Cond.B (alu_flags AluOp.Cmp 0 w64 a b) ≡ some (ltb a b)
+is_less a b small_a small_b =
+    let same_a : a % 2 ^ 64 ≡ a = omega in
+    let same_b : b % 2 ^ 64 ≡ b = omega in
+    holds_is Cond.B _ ∙ ap (λ flags. flags.cf) (alu_flags_cut AluOp.Cmp false w64 a b) ∙ λ i.
+    some (ltb (same_a i) (same_b i))
+
+is_zero : (a : ℕ) → a < 2 ^ 64 → holds Cond.E (alu_flags AluOp.Cmp 0 w64 a 0) ≡ some (eqb a 0)
+is_zero a small =
+    let same : wrapping_sub w64 (truncate w64 a) 0 ≡ a = omega in
+    holds_is Cond.E _
+    ∙ ap (λ flags. flags.zf) (alu_flags_cut AluOp.Cmp false w64 a 0)
+    ∙ ap (λ it. some (eqb it 0)) same
+
+is_more : (left : ℕ) → eqb (suc left) 0 ≡ false
+is_more left = grind_qf
+
+abbrev tested : Core → Core
+tested now = with_flags now now.gpr (alu_flags AluOp.Cmp 0 w64 (now.gpr 1) 0)
+
+-- What one round of the loop leaves.
+abbrev round : Core → Core
+round now =
+    let byte = load_bytes now.mem 1 (now.gpr 7) % 2 ^ 8 in
+    record now {
+      gpr =
+          update (update (update (update now.gpr 10 byte) 7 (now.gpr 7 + 1)) 0 (now.gpr 0 + 1)) 1
+            (now.gpr 1 - 1);
+      flags = alu_flags AluOp.Sub 0 w64 (now.gpr 1) 1;
+      mem = store_bytes now.mem 1 (now.gpr 0 + 8) (byte % 2 ^ 8);
+    }
+
+-- ## The code
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) where
+  abbrev Stands : Core → ℕ → Regs → Contents → Type 0
+  Stands = Stand cfg boot image launch start loaded code_fits
+
+  -- And the registers differ from these only where compiled code writes.
+  abbrev StandsAs : (base : Regs) → Core → ℕ → Regs → Contents → Type 0
+  StandsAs base core pc regs seen = Stands core pc regs seen × (fixed_part regs ≡ fixed_part base)
+
+  abbrev RowTo : Goal → Regs → Contents → Story → Type 1
+  RowTo = Row cfg boot image launch start loaded code_fits
+
+  abbrev StartsTo : Goal → Regs → Contents → Story → Type 1
+  StartsTo = Starts cfg boot image launch start loaded code_fits
+
+  abbrev HasCode : Core → ℕ → List Byte → Type 0
+  HasCode = Holds cfg boot image launch start loaded code_fits
+
+  -- This instruction is there, up to `next`, whatever its bytes are.
+  pub record IsAt (core : Core) (it : Inst) (pc next : ℕ) : Type 0 where
+    pub bytes : List Byte
+    -- On this processor. One without `cmov` would read it as something else.
+    pub reads : Decodes (cfg.cpu boot) bytes (instr it)
+    pub spelled : Spelled it
+    pub is_simple : is_special it ≡ false
+    pub has_code : HasCode core pc bytes
+    pub ends : pc + List.length bytes ≡ next
+    pub is_low : next < 2 ^ 47
+
+  -- `report`, by the addresses between its instructions: `loop` is where the loop begins, and `done`
+  -- where it leads when nothing is left.
+  pub record IsReport (core : Core) (pc loop done ret block : ℕ) : Type 0 where
+    pub there : ℤ
+    pub to_done : Rel
+    pub to_loop : Rel
+    -- The addresses between them, by the order in the code.
+    pub a1 : ℕ
+    pub a2 : ℕ
+    pub a3 : ℕ
+    pub a4 : ℕ
+    pub b1 : ℕ
+    pub b2 : ℕ
+    pub b3 : ℕ
+    pub b4 : ℕ
+    pub b5 : ℕ
+    pub b6 : ℕ
+    pub b7 : ℕ
+    pub a5 : ℕ
+    pub turns_off : HasCode core pc [ 0xFA # 8 ]
+    pub at_block : IsAt core (points there) (pc + 1) a1
+    pub at_most : IsAt core (gives 1 1024) a1 a2
+    pub at_compare : IsAt core compares a2 a3
+    pub at_less : IsAt core takes_less a3 a4
+    pub at_length : IsAt core keeps_length a4 loop
+    pub at_test : IsAt core tests_count loop b1
+    pub at_branch : IsAt core (Inst.Jcc Cond.E to_done) b1 b2
+    pub at_load : IsAt core loads_byte b2 b3
+    pub at_store : IsAt core stores_byte b3 b4
+    pub at_text : IsAt core (by_one AluOp.Add 7) b4 b5
+    pub at_place : IsAt core (by_one AluOp.Add 0) b5 b6
+    pub at_count : IsAt core (by_one AluOp.Sub 1) b6 b7
+    pub at_jump : IsAt core (Inst.Jmp to_loop) b7 a5
+    pub at_zero : IsAt core (gives 0 0) done ret
+    pub leads_to_block : displace a1 there ≡ block
+    pub leads_to_done : displace b2 (distance to_done) ≡ done
+    pub leads_to_loop : displace a5 (distance to_loop) ≡ loop
+    pub are_low : loop < 2 ^ 47 × done < 2 ^ 47
+
+  -- ## The loop
+
+  -- What it needs: the block may be written, and the text may be read, as far as it is copied.
+  pub record MayCopy (block text size : ℕ) : Type 0 where
+    pub may_write : allowed can_write (permission_at image launch) block_size block ≡ true
+    pub is_low : block + block_size < 2 ^ 47
+    pub is_low_text : text + size < 2 ^ 64
+    pub may_read : (index : ℕ)
+        → index < size
+        → allowed can_read (permission_at image launch) 1 (text + index) ≡ true
+
+  -- Of the registers, only these four and the flags change, and of memory only the block.
+  pub record KeepsMost (block : ℕ) (old new : Core) : Type 0 where
+    pub gpr : (key : ℕ)
+        → ¬ (key ≡ 0)
+        → ¬ (key ≡ 1)
+        → ¬ (key ≡ 7)
+        → ¬ (key ≡ 10)
+        → new.gpr key ≡ old.gpr key
+    pub mem : KeepsOutside block old.mem new.mem
+    pub perm : new.perm ≡ old.perm
+    pub vectors : (new.vec ≡ old.vec) × (new.high ≡ old.high) × (new.mask ≡ old.mask)
+
+  -- Where the loop begins, with `done` bytes copied and `left` to go.
+  pub record IsCopying (first : Core) (block text size done left : ℕ) (now : Core) : Type 0 where
+    pub keeps : KeepsMost block first now
+    pub place : now.gpr 0 ≡ block + done
+    pub count : now.gpr 1 ≡ left
+    pub from : now.gpr 7 ≡ text + done
+    pub fits : (done + left ≤ 1024) × (done + left ≤ size)
+
+  code_stays : {first now : Core} {pc block : ℕ} {bytes : List Byte}
+      → allowed can_write (permission_at image launch) block_size block ≡ true
+      → KeepsOutside block first.mem now.mem
+      → HasCode first pc bytes
+      → HasCode now pc bytes
+  code_stays {pc} {block} may_write keeps has_code index byte listed =
+      let (may_run, same) = has_code index byte listed in
+      let apart : (block ≤ pc + index) × (pc + index < block + block_size) → ⊥ = λ inside.
+        let written =
+          allowed_within can_write (permission_at image launch) block_size block may_write
+            (pc + index) inside.0 inside.1 in
+        absurd (cc (runs_or_writes (permission_at image launch (pc + index)) may_run written)) in
+      let outside : (pc + index < block) ⊎ (block + block_size ≤ pc + index) =
+        by_order (pc + index) block block_size apart in
+      (may_run, same ∙ sym (keeps (pc + index) outside))
+    where
+      by_order : (at from size : ℕ)
+          → ((from ≤ at) × (at < from + size) → ⊥)
+          → (at < from) ⊎ (from + size ≤ at)
+      by_order at from size apart = grind only apart
+
+  -- One instruction, wherever the core has got to.
+  goes :
+      {Aim : Goal} {told : Story} {first now after : Core} {pc next to block : ℕ} {base regs : Regs}
+      {seen : Contents} {it : Inst}
+      → allowed can_write (permission_at image launch) block_size block ≡ true
+      → KeepsOutside block first.mem now.mem
+      → IsAt first it pc next
+      → IsEnabled regs (state it)
+      → Goes it now next after to
+      → to < 2 ^ 47
+      → StandsAs base now pc regs seen
+      → ((last : Regs) (final : Contents)
+          → StandsAs base after to last final
+          → RowTo Aim last final told)
+      → RowTo Aim regs seen told
+  goes {first} {now} {after} {to} {it} may_write keeps is is_enabled ran is_low stands goes_on =
+      then_compiled_fixed cfg boot image launch start loaded code_fits is.spelled is.is_simple
+        stands.0 is_enabled is.bytes is.reads
+        (code_stays {first = first} {now = now} may_write keeps is.has_code)
+        (subst (λ at. exec it at now ≡ some (record { core = after; pc = to })) (sym is.ends) ran)
+        is_low λ last final here fixed. goes_on last final (here, fixed ∙ stands.1)
+
+  store_within : {old mem : ℕ → ℕ} (block size address value : ℕ)
+      → (block ≤ address) × (address + size ≤ block + block_size)
+      → KeepsOutside block old mem
+      → KeepsOutside block old (store_bytes mem size address value)
+  unfolding store_bytes
+  store_within block size address value within keeps other outside =
+      let kept = keeps other outside in grind_qf only (within, outside, kept)
+
+  within_block : (block size address : ℕ)
+      → allowed can_write (permission_at image launch) block_size block ≡ true
+      → (block ≤ address) × (address + size ≤ block + block_size)
+      → allowed can_write (permission_at image launch) size address ≡ true
+  within_block block size address may_write within =
+      part_allowed can_write (permission_at image launch) block_size block size address may_write
+        within.0 within.1
+
+  -- However many bytes are left, the row gets to the loop's end.
+  copies : {Aim : Goal} {told : Story} {core : Core} {pc loop out ret block text size : ℕ}
+      → IsReport core pc loop out ret block
+      → MayCopy block text size
+      → (left done : ℕ) {now : Core} {base regs : Regs} {seen : Contents}
+      → IsCopying core block text size done left now
+      → StandsAs base now loop regs seen
+      → ((then : Core) (last : Regs) (final : Contents)
+          → KeepsMost block core then
+          → StandsAs base then out last final
+          → RowTo Aim last final told)
+      → RowTo Aim regs seen told
+  unfolding update
+  copies {core} {block} is may zero done {now} {base} copying stands goes_on =
+      let keeps = copying.keeps in
+      goes may.may_write keeps.mem is.at_test tt (tests_it now _) is.at_test.is_low stands
+        λ _ _ here.
+          goes may.may_write keeps.mem is.at_branch tt
+            (branches _ is.to_done _ true
+              (ap (λ it. holds Cond.E (alu_flags AluOp.Cmp 0 w64 it 0)) copying.count
+                ∙ is_zero 0 omega)
+              (rw is.leads_to_done is.are_low.1))
+            (rw is.leads_to_done is.are_low.1) here
+            λ last final here.
+              goes_on (tested now) last final
+                (record {
+                  gpr = keeps.gpr;
+                  mem = keeps.mem;
+                  perm = keeps.perm;
+                  vectors = keeps.vectors;
+                })
+                (subst (λ at. StandsAs base (tested now) at last final) is.leads_to_done here)
+  copies {core} {block} {text} {size} is may (suc left) done {now} {base} copying stands goes_on =
+      let keeps = copying.keeps in
+      let block_low = may.is_low in
+      let text_low = may.is_low_text in
+      let (few, inside) = copying.fits in
+      let place = copying.place in
+      let from = copying.from in
+      let count = copying.count in
+      let here_fits : (block ≤ now.gpr 0 + 8) × (now.gpr 0 + 8 + 1 ≤ block + block_size) = omega in
+      let written : KeepsOutside block core.mem (
+          store_bytes now.mem 1 (now.gpr 0 + 8)
+            (load_bytes now.mem 1 (now.gpr 7) % 2 ^ 8 % 2 ^ 8)) =
+        store_within block 1 (now.gpr 0 + 8) _ here_fits keeps.mem in
+      goes may.may_write keeps.mem is.at_test tt (tests_it now _) is.at_test.is_low stands
+        λ _ _ here.
+          goes may.may_write keeps.mem is.at_branch tt
+            (branches _ is.to_done _ false
+              (ap (λ it. holds Cond.E (alu_flags AluOp.Cmp 0 w64 it 0)) count
+                ∙ is_zero (suc left) omega
+                ∙ ap some (is_more left))
+              (rw is.leads_to_done is.are_low.1))
+            is.at_branch.is_low here
+            λ _ _ here.
+              goes may.may_write keeps.mem is.at_load tt
+                (loads_it _ _ omega (
+                  subst (λ permissions. allowed can_read permissions 1 (now.gpr 7) ≡ true)
+                    (sym here.0.represents.perm)
+                    (subst (λ at. allowed can_read (permission_at image launch) 1 at ≡ true)
+                      (sym from) (may.may_read done omega))))
+                is.at_load.is_low here
+                λ _ _ here.
+                  goes may.may_write keeps.mem is.at_store tt
+                    (stores_it _ _ omega (
+                      subst (λ permissions. allowed can_write permissions 1 (now.gpr 0 + 8) ≡ true)
+                        (sym here.0.represents.perm)
+                        (within_block block 1 (now.gpr 0 + 8) may.may_write here_fits)))
+                    is.at_store.is_low here
+                    λ _ _ here.
+                      goes may.may_write written is.at_text tt (adds_it _ 7 _ omega)
+                        is.at_text.is_low here
+                        λ _ _ here.
+                          goes may.may_write written is.at_place tt (adds_it _ 0 _ omega)
+                            is.at_place.is_low here
+                            λ _ _ here.
+                              goes may.may_write written is.at_count tt
+                                (takes_one _ 1 _ omega omega) is.at_count.is_low here
+                                λ _ _ here.
+                                  goes may.may_write written is.at_jump tt
+                                    (jumps _ is.to_loop _ (rw is.leads_to_loop is.are_low.0))
+                                    (rw is.leads_to_loop is.are_low.0) here
+                                    λ last final here.
+                                      copies is may left (suc done) {now = round now}
+                                        (record {
+                                          keeps = record {
+                                            gpr = λ key a b c d.
+                                                grind_qf only (a, b, c, d, keeps.gpr key a b c d);
+                                            mem = written;
+                                            perm = keeps.perm;
+                                            vectors = keeps.vectors;
+                                          };
+                                          place = omega;
+                                          count = omega;
+                                          from = omega;
+                                          fits = (omega, omega);
+                                        })
+                                        (subst (λ at. StandsAs base (round now) at last final)
+                                          is.leads_to_loop here)
+                                        goes_on
+
+  -- ## All of it
+
+  -- At the `ret`: 0 in `rax`, and the rest as `KeepsMost` says.
+  pub record IsReported (block ret : ℕ) (first : Core) (regs last : Regs) (final : Contents)
+      : Type 0 where
+    pub left : Core
+    pub same_fixed : fixed_part last ≡ fixed_part regs
+    pub stands : Stands left ret last final
+    pub answers_zero : left.gpr 0 ≡ 0
+    pub keeps : KeepsMost block first left
+
+  -- From the `cli` to the `ret`. No run does anything else, and it shows nothing.
+  pub report_runs :
+      {Aim : Goal} {told : Story} {core : Core} {pc loop out ret block : ℕ} {regs : Regs}
+      {seen : Contents}
+      → Stands core pc regs seen
+      → IsReport core pc loop out ret block
+      → MayCopy block (core.gpr 7) (core.gpr 6)
+      → ((last : Regs) (final : Contents)
+          → IsReported block ret core regs last final
+          → RowTo Aim last final told)
+      → StartsTo Aim regs seen told
+  unfolding update
+  report_runs {core} {block} stands is may goes_on =
+      let block_low = may.is_low in
+      let text_low = may.is_low_text in
+      let size = core.gpr 6 in
+      let less = ltb size 1024 in
+      let count = cond less size 1024 in
+      let count_fits : (count ≤ 1024) × (count ≤ size) = (grind_qf, grind_qf) in
+      let unchanged : KeepsOutside block core.mem core.mem = λ _ _. refl in
+      let at_front : (block ≤ block) × (block + 8 ≤ block + block_size) = omega in
+      let kept : KeepsOutside block core.mem (store_bytes core.mem 8 block count) =
+        store_within block 8 block count at_front unchanged in
+      turns_off_fixed cfg boot image launch start loaded code_fits stands is.turns_off
+        λ _ _ off fixed.
+          goes may.may_write unchanged is.at_block tt
+            (points_it core is.there _
+              ∙ ap
+                  (λ at. some (record { core = with_gprs core (update core.gpr 0 at); pc = is.a1 }))
+                  is.leads_to_block)
+            is.at_block.is_low (off, fixed)
+            λ _ _ here.
+              goes may.may_write unchanged is.at_most tt (gives_it _ 1 1024 _ omega)
+                is.at_most.is_low here
+                λ _ _ here.
+                  goes may.may_write unchanged is.at_compare tt (compares_it _ _)
+                    is.at_compare.is_low here
+                    λ _ _ here.
+                      goes may.may_write unchanged is.at_less tt
+                        (takes_it _ _ less (is_less size 1024 omega omega)) is.at_less.is_low here
+                        λ _ _ here.
+                          goes may.may_write unchanged is.at_length tt
+                            (stores_length _ _ omega (
+                              subst (λ permissions. allowed can_write permissions 8 block ≡ true)
+                                (sym here.0.represents.perm)
+                                (within_block block 8 block may.may_write at_front)))
+                            is.at_length.is_low here
+                            λ _ _ here.
+                              copies is may count 0
+                                (record {
+                                  keeps = record {
+                                    gpr = λ key a b c d. grind_qf only (a, b, c, d);
+                                    mem = kept;
+                                    perm = refl;
+                                    vectors = (refl, refl, refl);
+                                  };
+                                  place = omega;
+                                  count = refl;
+                                  from = omega;
+                                  fits = (omega count_fits, omega count_fits);
+                                })
+                                here
+                                λ then _ _ keeps here.
+                                  goes may.may_write keeps.mem is.at_zero tt
+                                    (gives_it then 0 0 _ omega) is.at_zero.is_low here
+                                    λ last final here. goes_on last final (record {
+                                      left = with_gprs then (update then.gpr 0 0);
+                                      same_fixed = here.1;
+                                      stands = here.0;
+                                      answers_zero = refl;
+                                      keeps = record {
+                                        gpr = λ key a b c d.
+                                            grind_qf only (a, b, c, d, keeps.gpr key a b c d);
+                                        mem = keeps.mem;
+                                        perm = keeps.perm;
+                                        vectors = keeps.vectors;
+                                      };
+                                    })
+
+  -- ## As a service
+
+  same_register :
+      {core after : Core} {pc ret : ℕ} {regs last : Regs} {seen final : Contents} (register : Gpr)
+      (number : ℕ)
+      → IsRegister number register
+      → Stands core pc regs seen
+      → Stands after ret last final
+      → after.gpr number ≡ core.gpr number
+      → Table.get last.gpr register ≡ Table.get regs.gpr register
+  same_register register number is before now same = BitVec.ext _ _ (
+      Represents-IsRegister now.represents is
+      ∙ same
+      ∙ sym (Represents-IsRegister before.represents is))
+
+  -- What a process sees of it is what `Services` says of a report.
+  pub is_served :
+      {core : Core} {pc ret block : ℕ} {regs last : Regs} {seen final : Contents}
+      (addresses : Addresses)
+      → Stands core pc regs seen
+      → ret ≡ pc + addresses.report_end
+      → IsReported block ret core regs last final
+      → Leaves addresses Asked.reports (registers_of regs.user) (pos 0) (registers_of last.user)
+  unfolding Gpr-number
+  is_served {core} {regs} {last} addresses before far it =
+      let now = it.stands in
+      let kept = it.keeps.gpr in
+      let same =
+        λ (register : Gpr) (exists : Gpr-number register < 16)
+            (is_kept : it.left.gpr (Gpr-number register) ≡ core.gpr (Gpr-number register)).
+          same_register register (Gpr-number register)
+            (record { exists = exists; same = sym (ofNumber_number register) }) before now
+            is_kept in
+      (refl,
+        record {
+          is_at_ret =
+              now.represents.rip
+              ∙ far
+              ∙ ap (λ at. at + addresses.report_end) (sym before.represents.rip);
+          answers_zero = Represents-IsRegister now.represents IsRegister-rax ∙ it.answers_zero;
+          keeps_others = λ i. [ same Gpr.rsp omega (kept 4 cc cc cc cc) i,
+              same Gpr.rbx omega (kept 3 cc cc cc cc) i, same Gpr.rbp omega (kept 5 cc cc cc cc) i,
+              same Gpr.r12 omega (kept 12 cc cc cc cc) i,
+              same Gpr.r13 omega (kept 13 cc cc cc cc) i,
+              same Gpr.r14 omega (kept 14 cc cc cc cc) i,
+              same Gpr.r15 omega (kept 15 cc cc cc cc) i ];
+          keeps_direction = now.is_program.copies_forward ∙ sym before.is_program.copies_forward;
+        })

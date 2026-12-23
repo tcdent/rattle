@@ -1,0 +1,349 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a move to or from CR0 or CR4 asks of the machine in ring 0, by itself, where paging stays on. The
+-- start code writes both back with a few bits changed.
+
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use End, Story
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleX86Execution.Proofs.Addresses use wrap-b64
+from RattleX86Execution.User use with_flags
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits, subsetOf
+use X86.Base.Table
+from X86.Config.Config use CpuModel, CpuModel-asReported
+from X86.Config.Profile use Profile
+from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
+from X86.Cycle use singleStep
+from X86.Init use Bool, eqBits, eqBool, false, true, !◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌>>>◌, ◌||◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+use X86.Insn.General.FlagChange
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+from X86.Insn.StepTrap use Instr-stepTrap
+use X86.Insn.System.ControlReg as Moves
+use X86.Insn.System.Privileged as Ring0
+from X86.Machine.Memory use Fence
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Basics use by_cases
+use X86.Sem.Access
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Fault
+use X86.Sem.PageRoot
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>=◌, ◌>>◌
+from X86.State.Control use
+    Cr0-ofBits, Cr0-toBits, Cr0-unused, Cr4, Cr4-ofBits, Cr4-toBits, Flags, Flags-set
+from X86.State.Mode use
+    Regs-addressWidth, Regs-awaitsEndbranch, Regs-in64BitMode, Regs-inUserMode, is64Bit
+use X86.State.Paging
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Translation use TlbOp
+use X86.Std.BitVec
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use ControlReg
+from X86.Syntax.System use Privileged
+from std.Bool use and-false
+from std.Path use ap, refl, subst⁻¹, ◌∙◌
+
+pub bind_assoc : {A B C : Type 0} (tree : Prog A) (f : A → Prog B) (g : B → Prog C)
+    → Prog.bind (Prog.bind tree f) g ≡ Prog.bind tree λ it. Prog.bind (f it) g
+unfolding Prog.bind
+bind_assoc (Prog.ret _) _ _ = refl
+bind_assoc (Prog.exit _) _ _ = refl
+bind_assoc (Prog.ask request next) f g = λ i. Prog.ask request λ it. bind_assoc (next it) f g i
+
+mod _ {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} {Then : End}
+    {saved : Regs} {seen : Contents} {told : Story} where
+  abbrev AsksThis : Prog Regs → Type 0
+  AsksThis = Asks profile one IsCode IsOwn IsData Then saved seen told
+
+  -- On some processors such a move leaves the arithmetic flags undefined.
+  pub clobbers :
+      (moved : Gpr) (context : Sem.Env) (regs : Regs) {rest : Unit {0} × Regs → Prog Regs}
+      → ((flags : Flags) → flags.df ≡ regs.flags.df → AsksThis (rest (tt, with_flags regs flags)))
+      → AsksThis (Prog.bind (Moves.clobberFlags moved context regs) rest)
+  unfolding Moves.clobberFlags Sem.whenQuirk Sem.quirk Sem.when Sem.regs Sem.startRegs Sem.cpu
+      Sem.pure Sem.ask Sem.lift Sem.shows Sem.anyBool Sem.modifyRegs Sem.forM Prog.bind Prog.request
+      Prog.shows Prog.anyBool Prog.anyUpTo Prog.pure ◌>>=◌ ◌>>◌ FlagChange.write
+      FlagChange.undefinedFlags Registers.undefine Registers.setFlag Registers.setFlags
+      Registers.gpr Flags-set
+  clobbers moved context regs {rest} goes =
+      by_cases (CpuModel-hasQuirk context.cpu Quirk.controlMoveClobbersFlags)
+        (λ yes. rw yes (
+          Asks.chooses _ (elim [
+            | true ↦ λ _. Asks.picks 1 λ _ _. Asks.picks 1 λ _ _.
+                Asks.picks 1
+                  λ _ _. Asks.picks 1 λ _ _. Asks.picks 1 λ _ _. Asks.picks 1 λ _ _. goes _ refl
+            | false ↦ λ _. goes _ refl
+          ])))
+        λ no. rw no (goes regs.flags refl)
+
+-- ## A write of CR0
+
+-- It waits for older stores, and drops the code that was fetched and the look-ups that failed.
+abbrev pub serialized : {A : Type 0} → Prog A → Prog A
+serialized rest = Prog.ask (Req.fence Fence.drain) λ _.
+    Prog.ask (Req.fence Fence.discardPrefetch) λ _.
+      Prog.ask (Req.changeTlb TlbOp.dropFailedWalks)
+        λ _. Prog.ask (Req.writeApic λ apic. record apic { priorityMoved = false }) λ _. rest
+
+-- A word that may be written while paging stays on, and that uses no bit that means nothing.
+pub record IsUsualCr0 (word : Bits 64) (regs : Regs) : Type 0 where
+  pub is_low : word >>> 32 ≡ 0 # 64
+  pub uses_all : word &&& Cr0-unused ≡ 0 # 64
+  pub is_protected : (Cr0-ofBits word).pe ≡ true
+  pub is_paging : (Cr0-ofBits word).pg ≡ true
+  pub was_paging : regs.cr0.pg ≡ true
+  pub is_long : regs.efer.lma ≡ true
+  pub caches : (Cr0-ofBits word).cd ≡ false
+  pub writes_through : (Cr0-ofBits word).nw ≡ false
+  pub cet_needs_wp : (! (Cr0-ofBits word).wp && regs.cr4.cet) ≡ false
+
+abbrev pub with_cr0 : Regs → Bits 64 → Regs
+with_cr0 regs word = record regs { system.cr0 = record (Cr0-ofBits word) { spare = 0 # 64 } }
+
+pub cr0_asks : (context : Sem.Env) (regs : Regs) (word : Bits 64)
+    → Regs-inUserMode context.start ≡ false
+    → IsUsualCr0 word regs
+    → Moves.write word ControlReg.cr0 context regs ≡ serialized (Prog.ret (tt, with_cr0 regs word))
+unfolding Moves.write Moves.writeCr0 Moves.storedCr0 Moves.switchPaging Paging.usesPae Fault.gpIf
+    Access.serialize Access.discardPrefetch Access.fence Registers.writeApic Sem.raiseIf Sem.quirk
+    Sem.showsIf Sem.when Sem.regs Sem.startRegs Sem.cpu Sem.pure Sem.ask Sem.lift Sem.modifyRegs
+    Prog.bind Prog.request ◌>>=◌ ◌>>◌ BitVec.toNat BitVec.ofNat
+cr0_asks context regs word not_user usual =
+    by_cases (CpuModel-hasQuirk context.cpu Quirk.unusedControlBitsLoose)
+      (λ yes. simp (yes, not_user, usual.is_low, usual.uses_all, usual.is_protected,
+        usual.is_paging, usual.was_paging, usual.is_long, usual.caches, usual.writes_through,
+        usual.cet_needs_wp, and-false))
+      λ no. simp (no, not_user, usual.is_low, usual.uses_all, usual.is_protected, usual.is_paging,
+        usual.was_paging, usual.is_long, usual.caches, usual.writes_through, usual.cet_needs_wp,
+        and-false)
+
+-- ## A write of CR4
+
+not_itself : (it : Bool) → (it != it) ≡ false
+not_itself true = refl
+not_itself false = refl
+
+pub not_newly : (it : Bool) → (it && ! it) ≡ false
+not_newly true = refl
+not_newly false = refl
+
+-- What the start code turns on.
+abbrev pub with_vector_bits : Cr4 → Cr4
+with_vector_bits old = record old { osfxsr = true; osxmmexcpt = true; osxsave = true }
+
+abbrev pub with_cr4 : Regs → Cr4 → Regs
+with_cr4 regs word = record regs { system.cr4 = word }
+
+-- A word that turns on just those, on a processor that has them.
+pub record IsUsualCr4 (cpu : CpuModel) (word : Bits 64) (regs : Regs) : Type 0 where
+  pub sets : Cr4-ofBits word ≡ with_vector_bits regs.cr4
+  pub is_implemented : subsetOf word (Moves.Cr4-implemented cpu) ≡ true
+  pub is_reported : subsetOf word (Moves.Cr4-implemented (CpuModel-asReported cpu)) ≡ true
+  pub is_long : regs.efer.lma ≡ true
+  pub has_pae : regs.cr4.pae ≡ true
+  pub cet_needs_wp : (regs.cr4.cet && ! regs.cr0.wp) ≡ false
+  pub fred : (! regs.cr4.fred || CpuModel-hasQuirk cpu Quirk.fredDocumented) ≡ true
+
+-- The new registers are saved before it is done.
+abbrev pub cr4_tree : Regs → Prog (Unit {0} × Regs)
+cr4_tree regs = Prog.ask (Req.fence Fence.drain) λ _.
+    Prog.ask (Req.persist λ saved. with_cr4 saved (with_vector_bits regs.cr4)) λ _.
+      Prog.ask (Req.changeTlb TlbOp.dropFailedWalks)
+        λ _. serialized (Prog.ret (tt, with_cr4 regs (with_vector_bits regs.cr4)))
+
+pub cr4_asks : (context : Sem.Env) (regs : Regs) (word : Bits 64)
+    → Regs-inUserMode context.start ≡ false
+    → IsUsualCr4 context.cpu word regs
+    → Moves.write word ControlReg.cr4 context regs ≡ cr4_tree regs
+unfolding Moves.write Moves.writeCr4 Paging.usesPae PageRoot.changeTlbAfter Fault.gpIf Fault.mayGpIf
+    Fault.stuckUnless BitVec.toNat BitVec.ofNat Access.serialize Access.discardPrefetch Access.fence
+    Registers.writeApic Sem.raiseIf Sem.quirk Sem.showsIf Sem.when Sem.regs Sem.startRegs Sem.cpu
+    Sem.pure Sem.ask Sem.lift Sem.modifyRegs Sem.persist Prog.bind Prog.request ◌>>=◌ ◌>>◌
+cr4_asks context regs word not_user usual = simp (usual.sets, not_user, usual.is_implemented,
+    usual.is_reported, usual.is_long, usual.has_pae, usual.cet_needs_wp, usual.fred, not_itself,
+    not_newly, and-false)
+
+-- ## The whole move, once it is fetched
+
+abbrev pub to_control : ControlReg → Instr
+to_control register = Instr.privileged (Privileged.movToCr register Gpr.rax)
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) where
+  reads_word : Ring0.readNative Gpr.rax context regs ≡ Prog.ret (Table.get regs.gpr Gpr.rax, regs)
+  unfolding Ring0.readNative Registers.gpr Regs-addressWidth Regs-in64BitMode is64Bit ◌>>=◌ Sem.regs
+      Sem.pure Prog.bind
+  reads_word = simp (is.is_long_mode, wrap-b64)
+
+  moved_word :
+      (Ring0.movedToCr Gpr.rax ControlReg.cr0 context regs
+        ≡ Prog.ret (Table.get regs.gpr Gpr.rax, regs))
+      × (Ring0.movedToCr Gpr.rax ControlReg.cr4 context regs
+          ≡ Prog.ret (Table.get regs.gpr Gpr.rax, regs))
+  unfolding Ring0.movedToCr
+  moved_word = (reads_word, reads_word)
+
+  -- The write, then the flags, and then whether to trap.
+  moves_to : (register : ControlReg)
+      → Ring0.movedToCr Gpr.rax register context regs ≡ Prog.ret (Table.get regs.gpr Gpr.rax, regs)
+      → Prog.bind
+          ((do run (to_control register); singleStep (to_control register) context.start) context
+            regs)
+          (λ result. Prog.ret result.1)
+        ≡ Prog.bind (Moves.write (Table.get regs.gpr Gpr.rax) register context regs) λ written.
+          Prog.bind (Moves.clobberFlags Gpr.rax context written.1) λ clobbered.
+            Prog.bind
+              (singleStep (to_control register) context.start context clobbered.1)
+              λ result. Prog.ret result.1
+  unfolding run isBranchTarget checkEndbranch dispatch exec Instr-unit ExecUnit.enter ◌>>=◌ ◌>>◌
+      Sem.when Sem.regs Sem.startRegs Sem.pure Sem.raiseIf Prog.bind Ring0.run Ring0.runWith
+      Ring0.require Ring0.raisesUd Ring0.execWith Ring0.SystemAccess-direct Fault.udIf
+      Fault.requireCpl0 Fault.gpIf BitVec.toNat BitVec.ofNat
+  moves_to register is_plain =
+      simp (is_plain, is.in_ring_0, is.is_long_mode, no_tracking, bind_assoc)
+
+  -- No trap follows.
+  pub untrapped : (instr : Instr) (last : Regs)
+      → last.systemFlags.tf ≡ false
+      → Prog.bind (singleStep instr context.start context last) (λ result. Prog.ret result.1)
+        ≡ Prog.ret last
+  unfolding singleStep Instr-stepTrap ◌>>=◌ ◌>>◌ Sem.when Sem.regs Sem.pure Prog.bind
+  untrapped instr last no_trap = simp (no_step, no_trap)
+
+  mod _ (not_user : Regs-inUserMode context.start ≡ false) {profile : Profile} {one : Regs}
+      {IsCode IsOwn IsData : PAddr → Type 0} {Then : End} {saved : Regs} {seen : Contents}
+      {told : Story} where
+    abbrev AsksFrom : Regs → Prog Regs → Type 0
+    AsksFrom saved_now = Asks profile one IsCode IsOwn IsData Then saved_now seen told
+
+    -- What the registers may be after it.
+    abbrev pub EndsWith : (saved_now last : Regs) → Type 0
+    EndsWith saved_now last =
+        (flags : Flags)
+        → flags.df ≡ last.flags.df
+        → AsksFrom saved_now (Prog.ret (with_flags last flags))
+
+    settled : {saved_now last : Regs} (instr : Instr)
+        → last.systemFlags.tf ≡ false
+        → EndsWith saved_now last
+        → AsksFrom saved_now (
+            serialized (
+              Prog.bind (Moves.clobberFlags Gpr.rax context last) λ clobbered.
+                Prog.bind
+                  (singleStep instr context.start context clobbered.1)
+                  λ result. Prog.ret result.1))
+    settled {last} instr no_trap goes = Asks.fences Fence.drain (
+        Asks.fences Fence.discardPrefetch (
+          Asks.drops (Asks.settles (
+            clobbers Gpr.rax context last λ flags same.
+              subst⁻¹ (AsksFrom _) (untrapped instr (with_flags last flags) no_trap)
+                (goes flags same)))))
+
+    abbrev Whole : ControlReg → Prog Regs
+    Whole register =
+        Prog.bind
+          ((do run (to_control register); singleStep (to_control register) context.start) context
+            regs)
+          λ result. Prog.ret result.1
+
+    abbrev Rest : ControlReg → Unit {0} × Regs → Prog Regs
+    Rest register written = Prog.bind (Moves.clobberFlags Gpr.rax context written.1) λ clobbered.
+        Prog.bind (singleStep (to_control register) context.start context clobbered.1)
+          λ result. Prog.ret result.1
+
+    pub to_cr0 :
+        IsUsualCr0 (Table.get regs.gpr Gpr.rax) regs
+        → EndsWith saved (with_cr0 regs (Table.get regs.gpr Gpr.rax))
+        → AsksFrom saved (Whole ControlReg.cr0)
+    unfolding Prog.bind
+    to_cr0 usual goes =
+        subst⁻¹ (AsksFrom saved)
+          (moves_to ControlReg.cr0 moved_word.0
+            ∙ ap (λ tree. Prog.bind tree (Rest ControlReg.cr0))
+                (cr0_asks context regs _ not_user usual))
+          (settled (to_control ControlReg.cr0) is.no_single_step goes)
+
+    -- What a halt would show is changed first.
+    pub to_cr4 :
+        let word = with_vector_bits regs.cr4 in
+        IsUsualCr4 context.cpu (Table.get regs.gpr Gpr.rax) regs
+        → Keeps one (with_cr4 saved word)
+        → EndsWith (with_cr4 saved word) (with_cr4 regs word)
+        → AsksFrom saved (Whole ControlReg.cr4)
+    unfolding Prog.bind
+    to_cr4 usual keeps goes =
+        subst⁻¹ (AsksFrom saved)
+          (moves_to ControlReg.cr4 moved_word.1
+            ∙ ap (λ tree. Prog.bind tree (Rest ControlReg.cr4))
+                (cr4_asks context regs _ not_user usual))
+          (Asks.fences Fence.drain (
+            Asks.persists keeps
+              (Asks.drops (settled (to_control ControlReg.cr4) is.no_single_step goes))))
+
+-- ## A read of either
+
+abbrev pub from_control : ControlReg → Instr
+from_control register = Instr.privileged (Privileged.movFromCr Gpr.rax register)
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) where
+  abbrev pub with_read : Bits 64 → Regs
+  with_read word = record regs { user.gpr = Table.set regs.gpr Gpr.rax word }
+
+  pub shows_cr0 : Moves.shown ControlReg.cr0 context regs ≡ Prog.ret (Cr0-toBits regs.cr0, regs)
+  unfolding Moves.shown Moves.read ◌>>=◌ Sem.regs Sem.pure Prog.bind
+  shows_cr0 = refl
+
+  pub shows_cr4 : Moves.shown ControlReg.cr4 context regs ≡ Prog.ret (Cr4-toBits regs.cr4, regs)
+  unfolding Moves.shown Moves.read ◌>>=◌ Sem.regs Sem.pure Prog.bind
+  shows_cr4 = refl
+
+  -- The read, then the flags, and then whether to trap.
+  moves_from : (register : ControlReg) (word : Bits 64)
+      → Moves.shown register context regs ≡ Prog.ret (word, regs)
+      → Prog.bind
+          ((do run (from_control register); singleStep (from_control register) context.start)
+            context regs)
+          (λ result. Prog.ret result.1)
+        ≡ Prog.bind (Moves.clobberFlags Gpr.rax context (with_read word)) λ clobbered.
+          Prog.bind
+            (singleStep (from_control register) context.start context clobbered.1)
+            λ result. Prog.ret result.1
+  unfolding run isBranchTarget checkEndbranch dispatch exec Instr-unit ExecUnit.enter ◌>>=◌ Sem.when
+      Sem.regs Sem.startRegs Sem.pure Sem.raiseIf Sem.modifyRegs Prog.bind Ring0.run Ring0.runWith
+      Ring0.require Ring0.raisesUd Ring0.execWith Ring0.SystemAccess-direct Ring0.writeNative
+      Registers.setGpr Regs-addressWidth Regs-in64BitMode is64Bit Fault.udIf Fault.requireCpl0
+      Fault.gpIf BitVec.toNat BitVec.ofNat
+  moves_from register word reads =
+      simp (reads, is.in_ring_0, is.is_long_mode, no_tracking, wrap-b64, bind_assoc)
+
+  mod _ {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} {Then : End}
+      {saved : Regs} {seen : Contents} {told : Story} where
+    pub reads_control : (register : ControlReg) (word : Bits 64)
+        → Moves.shown register context regs ≡ Prog.ret (word, regs)
+        → ((flags : Flags)
+            → flags.df ≡ regs.flags.df
+            → Asks profile one IsCode IsOwn IsData Then saved seen told
+                (Prog.ret (with_flags (with_read word) flags)))
+        → Asks profile one IsCode IsOwn IsData Then saved seen told (
+            Prog.bind
+              ((do run (from_control register); singleStep (from_control register) context.start)
+                context regs)
+              λ result. Prog.ret result.1)
+    reads_control register word reads goes =
+        subst⁻¹ (Asks profile one IsCode IsOwn IsData Then saved seen told)
+          (moves_from register word reads)
+          (clobbers Gpr.rax context (with_read word) λ flags same.
+            subst⁻¹ (Asks profile one IsCode IsOwn IsData Then saved seen told)
+              (untrapped context regs is no_tracking no_step (from_control register)
+                (with_flags (with_read word) flags) is.no_single_step)
+              (goes flags same))

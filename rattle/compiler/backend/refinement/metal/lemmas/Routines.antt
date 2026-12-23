@@ -1,0 +1,823 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The runtime's routines for Metal's calls, `CALLS` in `runtime/src/bare.rt`, from the first byte of
+-- each to past its `ret`. A row tells what a routine shows on every run of the machine, and if the run
+-- gets past it, the state that its caller goes on from.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.metal_image.specs.Lemmas.Compiled use
+    HasCodeAt, Instructions, StandsFor, StartsAtOnce, then_compiled
+from Rattle.metal_image.specs.Lemmas.Layout use
+    only_code, only_data, only_own, permission_at, stays_inside
+from Rattle.metal_image.specs.Lemmas.Special use in_bytes, out_bytes
+use Rattle.metal_image.specs.Lemmas.SpecialCores
+from Rattle.metal_image.specs.Lemmas.SpecialCores use port_at, received
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, low_code, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story, Way
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.Observe use call, events_of, in_name, out_name
+from Rattle.x64.specs.Bitwise use shift_flags, shift_val
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Instr use instr
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.Needs use state
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use Flags, alu_flags, alu_val, logic_flags
+from Rattle.x64.types use AluOp, Coding, Inst, Narrow, Op-Type as Op, Rm, ShiftOp
+from Rattle.x64_performs.specs.Lemmas.Performs use Spelled, view
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_val_cut, or_flags, xor_flags, xor_same
+from Rattle.x64_theory.specs.Lemmas.Shifts use shift_shl
+from Rattle.x86_processor.specs.Lemmas.Execute use is_special
+from RattleDenotation.Platform use Event
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_fetch, can_read, load_bytes, update
+from RattleLemmas.Proofs.Bits.Masks use bit_or_shifted
+from RattleLemmas.Widths use w32, w64
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.User use IsEnabled, fixed_part
+from RattleX86Words.Proofs.Words use ofNat-mod
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, Byte, ofNat, toNat
+from X86.Base.Size use Size32Down, Size32Down-size, bits
+from X86.Config.Config use Config, CpuModel, Vendor
+from X86.Init use List, [], false, some, true, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+use X86.Insn.General.PortInstr as Ports
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use ProcessorEvent
+from X86.Machine.Request use PlatformReq, Port
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+use X86.State.Regs
+from X86.State.Regs use Regs
+from X86.Std.BitVec use toNat_lt
+from X86.Std.Fin use Fin
+use X86.Std.List
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+
+-- ## Their other instructions, as the compiler's tables have them
+
+abbrev pub reg : ℕ → Reg
+reg number = record { n = number }
+
+-- `mov edx, edi`, and the like.
+abbrev pub copies_low : (to from : ℕ) → Inst
+copies_low to from = Inst.Op Coding.Plain (Op.Mov Size.S32 (reg to) (Rm.Reg (reg from)))
+
+abbrev pub widens : Narrow → (to from : ℕ) → Inst
+widens narrow to from = Inst.Op Coding.Plain (Op.Movzx narrow (reg to) (Rm.Reg (reg from)))
+
+-- `xor eax, eax`, `shl rdx, 32` and `or rax, rdx`.
+abbrev clears : Inst
+clears = Inst.Op Coding.Plain (Op.Alu AluOp.Xor Width.W32 (reg 0) (Rm.Reg (reg 0)))
+
+abbrev raises : Inst
+raises = Inst.Op Coding.Plain (Op.Shift ShiftOp.Shl Size.S64 (Rm.Reg (reg 2)) 32)
+
+abbrev joins : Inst
+joins = Inst.Op Coding.Plain (Op.Alu AluOp.Or Width.W64 (reg 0) (Rm.Reg (reg 2)))
+
+-- Their bytes, on any processor. Some steps of the decoder differ by its vendor.
+abbrev pub Reads : List Byte → Inst → Type 0
+Reads bytes it = (cpu : CpuModel) → Decodes cpu bytes (instr it)
+
+abbrev pub on_either : (bytes : List Byte) (it : Inst)
+    → ((cpu : CpuModel) → Decodes (record cpu { vendor = Vendor.intel }) bytes (instr it))
+    → ((cpu : CpuModel) → Decodes (record cpu { vendor = Vendor.amd }) bytes (instr it))
+    → Reads bytes it
+on_either bytes it intel amd cpu =
+    elim cpu.vendor as (λ vendor. Decodes (record cpu { vendor = vendor }) bytes (instr it)) [
+      | Vendor.intel ↦ intel cpu
+      | Vendor.amd ↦ amd cpu
+    ]
+
+reads_port : Reads [ 0x89 # 8, 0xFA # 8 ] (copies_low 2 7)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_port =
+    on_either [ 0x89 # 8, 0xFA # 8 ] (copies_low 2 7) (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+reads_value : Reads [ 0x89 # 8, 0xF0 # 8 ] (copies_low 0 6)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_value =
+    on_either [ 0x89 # 8, 0xF0 # 8 ] (copies_low 0 6) (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+reads_byte : Reads [ 0x0F # 8, 0xB6 # 8, 0xC0 # 8 ] (widens Narrow.N8 0 0)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_byte =
+    on_either [ 0x0F # 8, 0xB6 # 8, 0xC0 # 8 ] (widens Narrow.N8 0 0)
+      (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+reads_half : Reads [ 0x0F # 8, 0xB7 # 8, 0xC0 # 8 ] (widens Narrow.N16 0 0)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_half =
+    on_either [ 0x0F # 8, 0xB7 # 8, 0xC0 # 8 ] (widens Narrow.N16 0 0)
+      (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+reads_status : Reads [ 0x40 # 8, 0x0F # 8, 0xB6 # 8, 0xD7 # 8 ] (widens Narrow.N8 2 7)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_status =
+    on_either [ 0x40 # 8, 0x0F # 8, 0xB6 # 8, 0xD7 # 8 ] (widens Narrow.N8 2 7)
+      (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+reads_clears : Reads [ 0x31 # 8, 0xC0 # 8 ] clears
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_clears =
+    on_either [ 0x31 # 8, 0xC0 # 8 ] clears (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+reads_raises : Reads [ 0x48 # 8, 0xC1 # 8, 0xE2 # 8, 0x20 # 8 ] raises
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_raises =
+    on_either [ 0x48 # 8, 0xC1 # 8, 0xE2 # 8, 0x20 # 8 ] raises (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+reads_joins : Reads [ 0x48 # 8, 0x09 # 8, 0xD0 # 8 ] joins
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_joins =
+    on_either [ 0x48 # 8, 0x09 # 8, 0xD0 # 8 ] joins (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+reads_ret : Reads [ 0xC3 # 8 ] Inst.Ret
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_ret =
+    on_either [ 0xC3 # 8 ] Inst.Ret (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+-- ## What each does to a core
+
+abbrev pub with_gprs : Core → (ℕ → ℕ) → Core
+with_gprs core gpr = record core { gpr = gpr }
+
+-- It goes on at the next address, with this core.
+abbrev pub Leaves : Inst → (core after : Core) → Type 0
+Leaves it core after = (next : ℕ) → exec it next core ≡ some (record { core = after; pc = next })
+
+pub copies : (core : Core) (to from : ℕ)
+    → Leaves
+        (copies_low to from)
+        core
+        (with_gprs core (update core.gpr to (core.gpr from % 2 ^ 32)))
+unfolding exec meaning perform
+copies core to from next = refl
+
+widens_byte : (core : Core) (to from : ℕ)
+    → Leaves
+        (widens Narrow.N8 to from)
+        core
+        (with_gprs core (update core.gpr to (core.gpr from % 2 ^ 8)))
+unfolding exec meaning perform
+widens_byte core to from next = refl
+
+widens_half : (core : Core) (to from : ℕ)
+    → Leaves
+        (widens Narrow.N16 to from)
+        core
+        (with_gprs core (update core.gpr to (core.gpr from % 2 ^ 16)))
+unfolding exec meaning perform
+widens_half core to from next = refl
+
+abbrev pub with_flags : Core → (ℕ → ℕ) → Flags → Core
+with_flags core gpr flags = record core { gpr = gpr; flags = flags }
+
+-- The flags after a result of these bits, as `xor` and `or` set them.
+abbrev pub flags_of : Width → ℕ → Flags
+flags_of w result = logic_flags (width w) result
+
+clears_rax : (core : Core)
+    → Leaves clears core (with_flags core (update core.gpr 0 0) (flags_of Width.W32 0))
+unfolding exec meaning perform
+clears_rax core next =
+    let low = core.gpr 0 % 2 ^ 32 in
+    let nothing = xor_same w32 low in
+    let same_flags : alu_flags AluOp.Xor 0 w32 low low ≡ flags_of Width.W32 0 =
+      xor_flags 0 w32 low low ∙ ap (logic_flags w32) nothing in
+    ap
+      (λ (it : ℕ × Flags).
+        some (record { core = with_flags core (update core.gpr 0 it.0) it.1; pc = next }))
+      λ i. (nothing i, same_flags i)
+
+-- What `shl rdx, 32` leaves of the flags doesn't matter, since `or` sets them.
+abbrev flags_between : (high : ℕ) → Flags → Flags
+flags_between high flags = shift_flags ShiftOp.Shl w64 high 32 flags
+
+raises_high : (core : Core)
+    → core.gpr 2 < 2 ^ 32
+    → Leaves raises core (
+        with_flags core
+          (update core.gpr 2 (core.gpr 2 * 2 ^ 32))
+          (flags_between (core.gpr 2) core.flags))
+unfolding exec meaning perform
+raises_high core small next =
+    let moved : shift_val ShiftOp.Shl w64 (core.gpr 2) 32 ≡ core.gpr 2 * 2 ^ 32 =
+      shift_shl w64 (core.gpr 2) omega 32 ∙ omega in
+    ap
+      (λ it. some (record {
+        core = with_flags core (update core.gpr 2 it) (flags_between (core.gpr 2) core.flags);
+        pc = next;
+      }))
+      moved
+
+joins_halves : (core : Core) (stamp : ℕ)
+    → stamp < 2 ^ 64
+    → core.gpr 0 ≡ stamp % 2 ^ 32
+    → core.gpr 2 ≡ stamp / 2 ^ 32 * 2 ^ 32
+    → Leaves joins core (with_flags core (update core.gpr 0 stamp) (flags_of Width.W64 stamp))
+unfolding exec meaning perform
+joins_halves core stamp small low high next =
+    let low_fits : core.gpr 0 % 2 ^ 64 ≡ stamp % 2 ^ 32 = omega in
+    let high_fits : core.gpr 2 % 2 ^ 64 ≡ stamp / 2 ^ 32 * 2 ^ 32 = omega in
+    let whole : alu_val AluOp.Or 0 w64 (core.gpr 0) (core.gpr 2) ≡ stamp =
+      alu_val_cut AluOp.Or false w64 (core.gpr 0) (core.gpr 2)
+      ∙ (λ i. bit_or (low_fits i) (high_fits i))
+      ∙ bit_or_shifted 32 (stamp / 2 ^ 32) (stamp % 2 ^ 32) omega
+      ∙ omega in
+    let same_flags : alu_flags AluOp.Or 0 w64 (core.gpr 0) (core.gpr 2) ≡ flags_of Width.W64 stamp =
+      or_flags 0 w64 (core.gpr 0) (core.gpr 2) ∙ ap (logic_flags w64) whole in
+    ap
+      (λ (it : ℕ × Flags).
+        some (record { core = with_flags core (update core.gpr 0 it.0) it.1; pc = next }))
+      λ i. (whole i, same_flags i)
+
+-- The word at `rsp` is where the caller goes on.
+pub record ReturnsTo (core : Core) (back : ℕ) : Type 0 where
+  pub may_read : allowed can_read core.perm 8 (core.gpr 4) ≡ true
+  pub holds : load_bytes core.mem 8 (core.gpr 4) ≡ back
+  pub is_low : back < 2 ^ 47
+
+-- The core that a caller gets back: `rsp` is past that word, and `rax` and `rdx` hold these.
+abbrev pub returned : Core → (rdx rax : ℕ) → Core
+returned core rdx rax =
+    with_gprs core (update (update (update core.gpr 2 rdx) 0 rax) 4 ((core.gpr 4 + 8) % 2 ^ 64))
+
+goes_back : (core : Core) (next back : ℕ)
+    → ReturnsTo core back
+    → exec Inst.Ret next core
+      ≡ some (record {
+        core = with_gprs core (update core.gpr 4 ((core.gpr 4 + 8) % 2 ^ 64));
+        pc = back;
+      })
+unfolding exec
+goes_back core next back returns = grind_qf only (returns.may_read, returns.holds, returns.is_low)
+
+-- ## The code, a part at a time
+
+split_code : (first rest : List Byte) (index : ℕ)
+    → List.get? (first ++ rest) (List.length first + index) ≡ List.get? rest index
+split_code [] rest index = ap (List.get? rest) omega
+split_code (byte ∷ first) rest index =
+    let same : List.length (byte ∷ first) + index ≡ suc (List.length first + index) = omega in
+    ap (List.get? ((byte ∷ first) ++ rest)) same ∙ split_code first rest index
+
+in_front : (first rest : List Byte) (index : ℕ) (byte : Byte)
+    → List.get? first index ≡ some byte
+    → List.get? (first ++ rest) index ≡ some byte
+in_front [] rest index byte listed = absurd (cc listed)
+in_front (one ∷ first) rest zero byte listed = listed
+in_front (one ∷ first) rest (suc index) byte listed = in_front first rest index byte listed
+
+-- ## The registers at the end
+
+mod _ (gpr : ℕ → ℕ) where
+  -- Only the last value of `rax` counts, and `rsp` is as it was.
+  one_rax : (rdx old rax rsp : ℕ)
+      → update (update (update (update gpr 2 rdx) 0 old) 0 rax) 4 rsp
+        ≡ update (update (update gpr 2 rdx) 0 rax) 4 rsp
+  unfolding update
+  one_rax rdx old rax rsp =
+      let same : (key : ℕ)
+          → update (update (update (update gpr 2 rdx) 0 old) 0 rax) 4 rsp key
+            ≡ update (update (update gpr 2 rdx) 0 rax) 4 rsp key =
+        λ key. grind_qf in
+      fun_ext same
+
+  -- The two halves of the clock went to both, before the last values did.
+  both_halves : (low high rdx rax rsp : ℕ)
+      → update (update (update (update (update gpr 0 low) 2 high) 2 rdx) 0 rax) 4 rsp
+        ≡ update (update (update gpr 2 rdx) 0 rax) 4 rsp
+  unfolding update
+  both_halves low high rdx rax rsp =
+      let same : (key : ℕ)
+          → update (update (update (update (update gpr 0 low) 2 high) 2 rdx) 0 rax) 4 rsp key
+            ≡ update (update (update gpr 2 rdx) 0 rax) 4 rsp key =
+        λ key. grind_qf in
+      fun_ext same
+
+abbrev pub port_bits : Size32Down → ℕ
+port_bits width = bits (Size32Down-size width)
+
+-- The number of the port is the low half of a 32-bit operand.
+same_port : (word : ℕ) → ofNat 16 (word % 2 ^ 32) ≡ ofNat 16 word
+same_port word =
+    let same : word % 2 ^ 32 % 2 ^ 16 ≡ word % 2 ^ 16 = omega in
+    sym (ofNat-mod 16 (word % 2 ^ 32)) ∙ ap (ofNat 16) same ∙ ofNat-mod 16 word
+
+same_value : (width : Size32Down) (word : ℕ)
+    → ofNat (port_bits width) (word % 2 ^ 32) ≡ ofNat (port_bits width) word
+same_value Size32Down.b8 word =
+    let same : word % 2 ^ 32 % 2 ^ 8 ≡ word % 2 ^ 8 = omega in
+    sym (ofNat-mod 8 (word % 2 ^ 32)) ∙ ap (ofNat 8) same ∙ ofNat-mod 8 word
+same_value Size32Down.b16 word = same_port word
+same_value Size32Down.b32 word = ofNat-mod 32 word
+
+-- ## What shows is what the caller gets
+
+-- The replies that a run shows, against `rax` as the routines below leave it. `PortRows` and `Clock`
+-- in the tests have these calls against their rows.
+abbrev shown_by : {n : ℕ} (adjust : Bits 64) (i : Fin n) → ProcessorEvent → List Event
+shown_by adjust i event = events_of adjust (Label.processor i event)
+
+mod _ {n : ℕ} (adjust : Bits 64) (i : Fin n) (width : Size32Down) (number : Bits 16)
+    (value : Bits (port_bits width)) where
+  abbrev the_port : Port
+  the_port = record { number = number; width = width }
+
+  pub in_shows :
+      shown_by adjust i (ProcessorEvent.platform (PlatformReq.portIn the_port) value)
+      ≡ call (in_name width) [ toNat number ] (pos (toNat value))
+  in_shows = refl
+
+  pub out_shows :
+      shown_by adjust i (ProcessorEvent.platform (PlatformReq.portOut the_port value) tt)
+      ≡ call (out_name width) [ toNat number, toNat value ] (pos 0)
+  out_shows = refl
+
+-- The reply is a signed number, whose 64 bits are those of `rax`.
+pub tsc_shows : {n : ℕ} (i : Fin n) (regs : Regs) (time : ℕ)
+    → shown_by regs.tscAdjust i (ProcessorEvent.platform PlatformReq.clock time)
+      ≡ call "read_tsc" [] (from_bits i64 (toNat (Regs.timeStamp regs time)))
+unfolding Regs.timeStamp
+tsc_shows i regs time = refl
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) where
+  abbrev pub Stand : Core → ℕ → Regs → Contents → Type 0
+  Stand = StandsFor cfg boot image launch start loaded code_fits
+
+  abbrev pub Row : Goal → Regs → Contents → Story → Type 1
+  Row = Instructions cfg boot image launch start loaded code_fits
+
+  abbrev pub Starts : Goal → Regs → Contents → Story → Type 1
+  Starts = StartsAtOnce cfg boot image launch start loaded code_fits
+
+  abbrev pub Holds : Core → ℕ → List Byte → Type 0
+  Holds = HasCodeAt cfg boot image launch start loaded code_fits
+
+  pub front : (core : Core) {pc : ℕ} (first rest : List Byte)
+      → Holds core pc (first ++ rest)
+      → Holds core pc first
+  front _ first rest has_code index byte listed =
+      has_code index byte (in_front first rest index byte listed)
+
+  pub behind : (core : Core) {pc : ℕ} (first rest : List Byte)
+      → Holds core pc (first ++ rest)
+      → Holds core (pc + List.length first) rest
+  behind core {pc} first rest has_code index byte listed =
+      let same : pc + (List.length first + index) ≡ pc + List.length first + index = omega in
+      subst (λ at. (can_fetch (permission_at image launch at) ≡ true) × (toNat byte ≡ core.mem at))
+        same (has_code (List.length first + index) byte (split_code first rest index ∙ listed))
+
+  pub is_low_at : (core : Core) {pc : ℕ} (byte : Byte) (rest : List Byte)
+      → Holds core pc (byte ∷ rest)
+      → pc < 2 ^ 47 - 64
+  is_low_at _ {pc} byte rest has_code =
+      let (may_run, _) = has_code zero byte refl in
+      let may_read : can_read (permission_at image launch (pc + 0)) ≡ true =
+        grind_qf only may_run in
+      omega (stays_inside image launch (pc + 0) may_read).1
+
+  -- One of the compiler's instructions.
+  pub runs :
+      {Aim : Goal} {told : Story} {core after : Core} {pc : ℕ} {regs : Regs} {seen : Contents}
+      {it : Inst} {byte : Byte} {rest : List Byte}
+      → Reads (byte ∷ rest) it
+      → Spelled it
+      → is_special it ≡ false
+      → IsEnabled regs (state it)
+      → Leaves it core after
+      → List.length rest < 32
+      → Stand core pc regs seen
+      → Holds core pc (byte ∷ rest)
+      → ((last : Regs) (final : Contents)
+          → Stand after (pc + List.length (byte ∷ rest)) last final
+          → Row Aim last final told)
+      → Row Aim regs seen told
+  runs {core} {byte} {rest} reads spelled is_simple is_enabled leaves is_short stands has_code
+        goes_on =
+      let is_low = is_low_at core byte rest has_code in
+      then_compiled cfg boot image launch start loaded code_fits spelled is_simple stands is_enabled
+        (byte ∷ rest) (reads (cfg.cpu boot)) has_code (leaves _) omega goes_on
+
+  pub runs_ret :
+      {Aim : Goal} {told : Story} {core : Core} {pc back : ℕ} {regs : Regs} {seen : Contents}
+      → ReturnsTo core back
+      → Stand core pc regs seen
+      → Holds core pc [ 0xC3 # 8 ]
+      → ((last : Regs) (final : Contents)
+          → Stand (with_gprs core (update core.gpr 4 ((core.gpr 4 + 8) % 2 ^ 64))) back last final
+          → Row Aim last final told)
+      → Row Aim regs seen told
+  runs_ret {core} {back} returns stands has_code goes_on =
+      then_compiled cfg boot image launch start loaded code_fits {it = Inst.Ret}
+        (record { fit = tt; real = tt }) refl stands tt [ 0xC3 # 8 ] (reads_ret (cfg.cpu boot))
+        has_code (goes_back core _ back returns) returns.is_low goes_on
+
+  -- The `ret` of a routine that wrote `rdx` and `rax`, and left the stack alone.
+  ends :
+      {Aim : Goal} {told : Story} (core : Core) {pc back : ℕ} {regs : Regs} {seen : Contents}
+      (gpr : ℕ → ℕ) (rdx rax : ℕ)
+      → gpr 4 ≡ core.gpr 4
+      → ((rsp : ℕ) → update gpr 4 rsp ≡ update (update (update core.gpr 2 rdx) 0 rax) 4 rsp)
+      → ReturnsTo core back
+      → Stand (with_gprs core gpr) pc regs seen
+      → Holds core pc [ 0xC3 # 8 ]
+      → ((last : Regs) (final : Contents)
+          → Stand (returned core rdx rax) back last final
+          → Row Aim last final told)
+      → Row Aim regs seen told
+  ends {Aim} {told} core {back} gpr rdx rax same_rsp same returns stands has_code goes_on =
+      let here : ReturnsTo (with_gprs core gpr) back = record {
+        may_read = ap (allowed can_read core.perm 8) same_rsp ∙ returns.may_read;
+        holds = ap (load_bytes core.mem 8) same_rsp ∙ returns.holds;
+        is_low = returns.is_low;
+      } in
+      runs_ret here stands has_code λ last final there. goes_on last final (
+        subst (λ it. Stand (with_gprs core it) back last final)
+          (ap (λ it. update gpr 4 ((it + 8) % 2 ^ 64)) same_rsp ∙ same _) there)
+
+  reads_a_port :
+      {Aim : Goal} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents} (width : Size32Down)
+      {later : Bits (port_bits width) → Story}
+      → Stand core pc regs seen
+      → Ports.Port-aligned (port_at width (core.gpr 2)) ≡ true
+      → Holds core pc (in_bytes width)
+      → ((answer : Bits (port_bits width)) (last : Regs) (final : Contents)
+          → Stand
+              (with_gprs core (update core.gpr 0 (received width (core.gpr 0) (toNat answer))))
+              (pc + List.length (in_bytes width))
+              last final
+          → Row Aim last final (later answer))
+      → Row Aim regs seen (Story.receives (port_at width (core.gpr 2)) later)
+  reads_a_port width stands =
+      SpecialCores.then_in cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view start.mem.contents
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+        (low_code cfg boot image launch start loaded code_fits) stands width
+
+  -- ## `port_in8`, `port_in16` and `port_in32`
+
+  -- What clears the rest of `rax` after the port has answered.
+  abbrev widens_it : Size32Down → List Byte
+  widens_it Size32Down.b8 = [ 0x0F # 8, 0xB6 # 8, 0xC0 # 8 ]
+  widens_it Size32Down.b16 = [ 0x0F # 8, 0xB7 # 8, 0xC0 # 8 ]
+  widens_it Size32Down.b32 = []
+
+  abbrev pub in_routine : Size32Down → List Byte
+  in_routine width = [ 0x89 # 8, 0xFA # 8 ] ++ (in_bytes width ++ (widens_it width ++ [ 0xC3 # 8 ]))
+
+  -- What a port gave is all of `rax` in the end.
+  widened :
+      {Aim : Goal} {told : Story} (core : Core) {pc back : ℕ} {regs : Regs} {seen : Contents}
+      (width : Size32Down) (rdx old : ℕ) (answer : Bits (port_bits width))
+      → ReturnsTo core back
+      → Stand
+          (with_gprs core (update (update core.gpr 2 rdx) 0 (received width old (toNat answer))))
+          pc regs seen
+      → Holds core pc (widens_it width ++ [ 0xC3 # 8 ])
+      → ((last : Regs) (final : Contents)
+          → Stand (returned core rdx (toNat answer)) back last final
+          → Row Aim last final told)
+      → Row Aim regs seen told
+  unfolding update
+  widened core Size32Down.b8 rdx old answer returns stands has_code goes_on =
+      let small = toNat_lt answer in
+      let all_of_it : received Size32Down.b8 old (toNat answer) % 2 ^ 8 ≡ toNat answer = omega in
+      runs reads_byte (record { fit = tt; real = (omega, omega) }) refl tt (widens_byte _ 0 0) omega
+        stands (front core [ 0x0F # 8, 0xB6 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] has_code)
+        λ last final here.
+          ends core _ rdx (toNat answer) refl
+            (λ rsp.
+              one_rax core.gpr rdx _ _ rsp
+              ∙ ap (λ rax. update (update (update core.gpr 2 rdx) 0 rax) 4 rsp) all_of_it)
+            returns here (behind core [ 0x0F # 8, 0xB6 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] has_code)
+            goes_on
+  widened core Size32Down.b16 rdx old answer returns stands has_code goes_on =
+      let small = toNat_lt answer in
+      let all_of_it : received Size32Down.b16 old (toNat answer) % 2 ^ 16 ≡ toNat answer = omega in
+      runs reads_half (record { fit = tt; real = (omega, omega) }) refl tt (widens_half _ 0 0) omega
+        stands (front core [ 0x0F # 8, 0xB7 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] has_code)
+        λ last final here.
+          ends core _ rdx (toNat answer) refl
+            (λ rsp.
+              one_rax core.gpr rdx _ _ rsp
+              ∙ ap (λ rax. update (update (update core.gpr 2 rdx) 0 rax) 4 rsp) all_of_it)
+            returns here (behind core [ 0x0F # 8, 0xB7 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] has_code)
+            goes_on
+  widened core Size32Down.b32 rdx old answer returns stands has_code goes_on =
+      ends core _ rdx (toNat answer) refl (λ _. refl) returns stands has_code goes_on
+
+  -- It asks the port that its operand names, and answers with what the port gives.
+  pub in_runs :
+      {Aim : Goal} {core : Core} {pc back : ℕ} {regs : Regs} {seen : Contents} (width : Size32Down)
+      {later : Bits (port_bits width) → Story}
+      → Stand core pc regs seen
+      → Holds core pc (in_routine width)
+      → ReturnsTo core back
+      → Ports.Port-aligned (port_at width (core.gpr 7)) ≡ true
+      → ((answer : Bits (port_bits width)) (last : Regs) (final : Contents)
+          → Stand (returned core (core.gpr 7 % 2 ^ 32) (toNat answer)) back last final
+          → Row Aim last final (later answer))
+      → Row Aim regs seen (Story.receives (port_at width (core.gpr 7)) later)
+  unfolding update
+  in_runs {Aim} {core} {pc} {back} width {later} stands has_code returns is_aligned goes_on =
+      let last_part = widens_it width ++ [ 0xC3 # 8 ] in
+      let after_mov = behind core [ 0x89 # 8, 0xFA # 8 ] (in_bytes width ++ last_part) has_code in
+      runs reads_port (record { fit = tt; real = (omega, omega) }) refl tt (copies core 2 7) omega
+        stands (front core [ 0x89 # 8, 0xFA # 8 ] (in_bytes width ++ last_part) has_code)
+        λ last final here.
+          subst
+            (λ (number : Bits 16).
+              Row Aim last final (Story.receives (record { number = number; width = width }) later))
+            (same_port (core.gpr 7))
+            (reads_a_port width here
+              (subst
+                (λ (number : Bits 16).
+                  Ports.Port-aligned (record { number = number; width = width }) ≡ true)
+                (sym (same_port (core.gpr 7))) is_aligned)
+              (front core (in_bytes width) last_part after_mov)
+              λ answer last final here.
+                widened core width _ _ answer returns here
+                  (behind core (in_bytes width) last_part after_mov) (goes_on answer))
+
+  pub turns_off_fixed :
+      {Aim : Goal} {told : Story} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents}
+      → Stand core pc regs seen
+      → Holds core pc [ 0xFA # 8 ]
+      → ((last : Regs) (final : Contents)
+          → Stand core (pc + 1) last final
+          → fixed_part last ≡ fixed_part regs
+          → Row Aim last final told)
+      → Starts Aim regs seen told
+  turns_off_fixed stands =
+      SpecialCores.then_cli_fixed cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view start.mem.contents
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+        (low_code cfg boot image launch start loaded code_fits) stands
+
+  pub turns_off : {Aim : Goal} {told : Story} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents}
+      → Stand core pc regs seen
+      → Holds core pc [ 0xFA # 8 ]
+      → ((last : Regs) (final : Contents)
+          → Stand core (pc + 1) last final
+          → Row Aim last final told)
+      → Row Aim regs seen told
+  turns_off stands has_code rest =
+      (turns_off_fixed stands has_code λ last final here _. rest last final here).0
+
+  pub stops_there : {Aim : Goal} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents}
+      → Stand core pc regs seen
+      → Holds core pc [ 0xF4 # 8 ]
+      → ((last : Regs) → Stand core (pc + 1) last seen → Aim Way.halts last seen)
+      → Row Aim regs seen Story.done
+  stops_there stands =
+      SpecialCores.then_hlt cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view start.mem.contents
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+        (low_code cfg boot image launch start loaded code_fits) stands
+
+  -- ## `port_out8`, `port_out16` and `port_out32`
+
+  pub writes_a_port :
+      {Aim : Goal} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents} (width : Size32Down)
+      {told : Story}
+      → Stand core pc regs seen
+      → Ports.Port-aligned (port_at width (core.gpr 2)) ≡ true
+      → Holds core pc (out_bytes width)
+      → ((last : Regs) (final : Contents)
+          → Stand core (pc + List.length (out_bytes width)) last final
+          → Row Aim last final told)
+      → Row Aim regs seen
+          (Story.sends (port_at width (core.gpr 2)) (ofNat (port_bits width) (core.gpr 0)) told)
+  writes_a_port width stands =
+      SpecialCores.then_out cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view start.mem.contents
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+        (low_code cfg boot image launch start loaded code_fits) stands width
+
+  abbrev pub out_routine : Size32Down → List Byte
+  out_routine width =
+      [ 0x89 # 8, 0xFA # 8 ]
+      ++ ([ 0x89 # 8, 0xF0 # 8 ] ++ (out_bytes width ++ ([ 0x31 # 8, 0xC0 # 8 ] ++ [ 0xC3 # 8 ])))
+
+  -- It writes its second operand to the port that the first names, and answers 0.
+  pub out_runs :
+      {Aim : Goal} {told : Story} {core : Core} {pc back : ℕ} {regs : Regs} {seen : Contents}
+      (width : Size32Down)
+      → Stand core pc regs seen
+      → Holds core pc (out_routine width)
+      → ReturnsTo core back
+      → Ports.Port-aligned (port_at width (core.gpr 7)) ≡ true
+      → ((last : Regs) (final : Contents)
+          → Stand
+              (returned (record core { flags = flags_of Width.W32 0 }) (core.gpr 7 % 2 ^ 32) 0)
+              back last final
+          → Row Aim last final told)
+      → Row Aim regs seen
+          (Story.sends (port_at width (core.gpr 7)) (ofNat (port_bits width) (core.gpr 6)) told)
+  unfolding update
+  out_runs {Aim} {told} {core} {back} width stands has_code returns is_aligned goes_on =
+      let third = [ 0x31 # 8, 0xC0 # 8 ] ++ [ 0xC3 # 8 ] in
+      let after_port =
+        behind core [ 0x89 # 8, 0xFA # 8 ] ([ 0x89 # 8, 0xF0 # 8 ] ++ (out_bytes width ++ third))
+          has_code in
+      let after_value = behind core [ 0x89 # 8, 0xF0 # 8 ] (out_bytes width ++ third) after_port in
+      let after_out = behind core (out_bytes width) third after_value in
+      runs reads_port (record { fit = tt; real = (omega, omega) }) refl tt (copies core 2 7) omega
+        stands
+        (front core [ 0x89 # 8, 0xFA # 8 ] ([ 0x89 # 8, 0xF0 # 8 ] ++ (out_bytes width ++ third))
+          has_code)
+        λ _ _ here.
+          runs reads_value (record { fit = tt; real = (omega, omega) }) refl tt (copies _ 0 6) omega
+            here (front core [ 0x89 # 8, 0xF0 # 8 ] (out_bytes width ++ third) after_port)
+            λ last final here.
+              subst
+                (λ (it : Bits 16 × Bits (port_bits width)).
+                  Row Aim last final
+                    (Story.sends (record { number = it.0; width = width }) it.1 told))
+                (λ i. (same_port (core.gpr 7) i, same_value width (core.gpr 6) i))
+                (writes_a_port width here
+                  (subst
+                    (λ (number : Bits 16).
+                      Ports.Port-aligned (record { number = number; width = width }) ≡ true)
+                    (sym (same_port (core.gpr 7))) is_aligned)
+                  (front core (out_bytes width) third after_value)
+                  λ _ _ here.
+                    runs reads_clears (record { fit = tt; real = (omega, omega) }) refl tt
+                      (clears_rax _) omega here
+                      (front core [ 0x31 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] after_out)
+                      λ _ _ here.
+                        ends (record core { flags = flags_of Width.W32 0 }) _ (core.gpr 7 % 2 ^ 32)
+                          0 refl (λ rsp. one_rax core.gpr _ _ _ rsp)
+                          (record {
+                            may_read = returns.may_read;
+                            holds = returns.holds;
+                            is_low = returns.is_low;
+                          })
+                          here (behind core [ 0x31 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] after_out) goes_on)
+
+  -- ## `halt`
+
+  abbrev pub halt_routine : List Byte
+  halt_routine =
+      [ 0x40 # 8, 0x0F # 8, 0xB6 # 8, 0xD7 # 8 ]
+      ++ ([ 0x31 # 8, 0xC0 # 8 ] ++ ([ 0xFA # 8 ] ++ ([ 0xF4 # 8 ] ++ [ 0xEB # 8, 0xFD # 8 ])))
+
+  -- The core as it stops: `rax` says that the program ended well, and `rdx` has its status, a byte.
+  abbrev pub stopped : Core → Core
+  stopped core =
+      with_flags core (update (update core.gpr 2 (core.gpr 7 % 2 ^ 8)) 0 0) (flags_of Width.W32 0)
+
+  -- It doesn't return.
+  pub halt_runs : {Aim : Goal} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents}
+      → Stand core pc regs seen
+      → Holds core pc halt_routine
+      → ((last : Regs) (final : Contents)
+          → Stand (stopped core) (pc + 4 + 2 + 1 + 1) last final
+          → Aim Way.halts last final)
+      → Row Aim regs seen Story.done
+  unfolding update
+  halt_runs {core} stands has_code ended =
+      let stops = [ 0xF4 # 8 ] ++ [ 0xEB # 8, 0xFD # 8 ] in
+      let clearing = [ 0x31 # 8, 0xC0 # 8 ] ++ ([ 0xFA # 8 ] ++ stops) in
+      let after_status = behind core [ 0x40 # 8, 0x0F # 8, 0xB6 # 8, 0xD7 # 8 ] clearing has_code in
+      let after_kind = behind core [ 0x31 # 8, 0xC0 # 8 ] ([ 0xFA # 8 ] ++ stops) after_status in
+      let after_cli = behind core [ 0xFA # 8 ] stops after_kind in
+      runs reads_status (record { fit = tt; real = (omega, omega) }) refl tt (widens_byte core 2 7)
+        omega stands (front core [ 0x40 # 8, 0x0F # 8, 0xB6 # 8, 0xD7 # 8 ] clearing has_code)
+        λ _ _ here.
+          runs reads_clears (record { fit = tt; real = (omega, omega) }) refl tt (clears_rax _)
+            omega here (front core [ 0x31 # 8, 0xC0 # 8 ] ([ 0xFA # 8 ] ++ stops) after_status)
+            λ _ _ here. turns_off here (front core [ 0xFA # 8 ] stops after_kind) λ _ final here.
+              stops_there here (front core [ 0xF4 # 8 ] [ 0xEB # 8, 0xFD # 8 ] after_cli)
+                λ last. ended last final
+
+  -- ## `read_tsc`
+
+  abbrev pub stamp_of : Regs → (time : ℕ) → ℕ
+  stamp_of regs time = toNat (Regs.timeStamp regs time)
+
+  reads_the_clock :
+      {Aim : Goal} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents} {later : ℕ → Story}
+      → Stand core pc regs seen
+      → Holds core pc [ 0x0F # 8, 0x31 # 8 ]
+      → ((time : ℕ) (last : Regs) (final : Contents)
+          → Stand
+              (with_gprs core (
+                update
+                  (update core.gpr 0 (stamp_of regs time % 2 ^ 32))
+                  2
+                  (stamp_of regs time / 2 ^ 32)))
+              (pc + 2)
+              last final
+          → Row Aim last final (later time))
+      → Row Aim regs seen (Story.reads_clock later)
+  reads_the_clock stands =
+      SpecialCores.then_rdtsc cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view start.mem.contents
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+        (low_code cfg boot image launch start loaded code_fits) stands
+
+  abbrev pub tsc_routine : List Byte
+  tsc_routine =
+      [ 0x0F # 8, 0x31 # 8 ]
+      ++ ([ 0x48 # 8, 0xC1 # 8, 0xE2 # 8, 0x20 # 8 ]
+          ++ ([ 0x48 # 8, 0x09 # 8, 0xD0 # 8 ] ++ [ 0xC3 # 8 ]))
+
+  -- It answers with the whole counter: the machine's time and this processor's adjustment.
+  pub tsc_runs :
+      {Aim : Goal} {core : Core} {pc back : ℕ} {regs : Regs} {seen : Contents} {later : ℕ → Story}
+      → Stand core pc regs seen
+      → Holds core pc tsc_routine
+      → ReturnsTo core back
+      → ((time : ℕ) (last : Regs) (final : Contents)
+          → Stand
+              (returned
+                (record core { flags = flags_of Width.W64 (stamp_of regs time) })
+                (stamp_of regs time / 2 ^ 32 * 2 ^ 32)
+                (stamp_of regs time))
+              back last final
+          → Row Aim last final (later time))
+      → Row Aim regs seen (Story.reads_clock later)
+  unfolding update
+  tsc_runs {core} {regs} stands has_code returns goes_on =
+      let joining = [ 0x48 # 8, 0x09 # 8, 0xD0 # 8 ] ++ [ 0xC3 # 8 ] in
+      let raising = [ 0x48 # 8, 0xC1 # 8, 0xE2 # 8, 0x20 # 8 ] ++ joining in
+      let after_clock = behind core [ 0x0F # 8, 0x31 # 8 ] raising has_code in
+      let after_shift =
+        behind core [ 0x48 # 8, 0xC1 # 8, 0xE2 # 8, 0x20 # 8 ] joining after_clock in
+      reads_the_clock stands (front core [ 0x0F # 8, 0x31 # 8 ] raising has_code) λ time _ _ here.
+        let small = toNat_lt (Regs.timeStamp regs time) in
+        runs reads_raises (record { fit = omega; real = omega }) refl tt (raises_high _ omega) omega
+          here (front core [ 0x48 # 8, 0xC1 # 8, 0xE2 # 8, 0x20 # 8 ] joining after_clock)
+          λ _ _ here.
+            runs reads_joins (record { fit = tt; real = (omega, omega) }) refl tt
+              (joins_halves _ (stamp_of regs time) small refl refl) omega here
+              (front core [ 0x48 # 8, 0x09 # 8, 0xD0 # 8 ] [ 0xC3 # 8 ] after_shift)
+              λ _ _ here.
+                ends (record core { flags = flags_of Width.W64 (stamp_of regs time) }) _ _
+                  (stamp_of regs time) refl (λ rsp. both_halves core.gpr _ _ _ _ rsp)
+                  (record {
+                    may_read = returns.may_read;
+                    holds = returns.holds;
+                    is_low = returns.is_low;
+                  })
+                  here (behind core [ 0x48 # 8, 0x09 # 8, 0xD0 # 8 ] [ 0xC3 # 8 ] after_shift)
+                  (goes_on time)

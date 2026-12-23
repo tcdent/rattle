@@ -1,0 +1,169 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- On the machine, an instruction for a port or the clock is what `Services` says it is: it shows the
+-- request with its answer, and leaves the registers that the service leaves for that answer. No byte
+-- of memory changes.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode as HasBytesAt
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_after, keeps_fetched, keeps_fixed
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, Asked, Leaves
+from Rattle.metal_image.specs.Lemmas.Special use
+    IsAlignedIn, cycle_of, in_asks, in_bytes, in_decodes, in_rax, out_asks, out_bytes, out_decodes,
+    port_in_dx, rdtsc_asks, rdtsc_decodes, with_rax
+from Rattle.metal_image.specs.Lemmas.SpecialCores use Answered, asks_in, asks_out, asks_rdtsc
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_of_tree
+from Rattle.metal_image.specs.Lemmas.Story use Story
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.x86_processor.specs.Instruction use control_state, registers_of
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleX86Execution.User use fixed_part
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Words.Proofs.Words use ofNat-toNat
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, ofNat, toNat
+from X86.Base.Size use Size32Down, Size32Down-size, bits
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use [], false, ◌#◌, ◌∷◌
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+use X86.State.Regs
+from X86.State.Regs use Gpr, Regs
+use X86.Std.List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What an instruction leaves, for the answer that showed.
+abbrev pub Serves : {A : Type 0} (addresses : Addresses)
+    → Asked
+    → (regs : Regs) (seen : Contents) (result : A → ℤ) (answer : A) → Regs
+    → Contents
+    → Type 0
+Serves addresses it regs seen result answer last final =
+    Keeps regs last
+    × (final ≡ seen)
+    × Leaves addresses it (registers_of regs.user) (result answer) (registers_of last.user)
+    × (control_state last ≡ control_state regs)
+
+mod _ (addresses : Addresses) {profile : Profile} {IsFetched IsOwn IsData : PAddr → Type 0}
+    (is_low : (address : PAddr) → IsFetched address → address + 1 < 2 ^ 47)
+    (fetched_is_own : (address : PAddr) → IsFetched address → IsOwn address) (cpu : CpuModel)
+    {regs : Regs} {seen : Contents} (is_supervisor : IsSupervisorState regs) where
+  -- The instruction pointer is past the instruction, as a number and so as a word.
+  is_past : (next : Bits 64) (size : ℕ)
+      → toNat next ≡ toNat regs.rip + size
+      → next ≡ ofNat 64 (toNat regs.rip + size)
+  is_past next size ends = sym (ofNat-toNat next) ∙ ap (ofNat 64) ends
+
+  keeps_written : (next : Bits 64) (gpr : Table.Table Gpr (Bits 64))
+      → Keeps regs (record (after_fetch regs next) { user.gpr = gpr })
+  unfolding fixed_part
+  keeps_written next gpr =
+      let kept = keeps_fetched next is_supervisor in
+      keeps_after kept (keeps_fixed kept.is_supervisor refl)
+
+  same_control : (next : Bits 64) (gpr : Table.Table Gpr (Bits 64))
+      → control_state (record (after_fetch regs next) { user.gpr = gpr }) ≡ control_state regs
+  unfolding control_state
+  same_control next gpr = λ i. control_state (record (after_fetch regs next) {
+    user.gpr = gpr;
+    hidden.interruptShadow = sym is_supervisor.no_interrupt_shadow i;
+  })
+
+  -- The registers after it, as a process has them.
+  lands : (next : Bits 64) (size : ℕ) (gpr : Table.Table Gpr (Bits 64))
+      → toNat next ≡ toNat regs.rip + size
+      → registers_of (record (after_fetch regs next) { user.gpr = gpr }).user
+        ≡ record (registers_of regs.user) {
+          rip = ofNat 64 (toNat regs.rip + size);
+          gpr = gpr;
+          resumes = false;
+        }
+  lands next size gpr ends =
+      let same = is_past next size ends in
+      λ i. record (registers_of regs.user) { rip = same i; gpr = gpr; resumes = false }
+
+  leaves_in : (width : Size32Down) (next : Bits 64) (answer : Bits (bits (Size32Down-size width)))
+      → toNat next ≡ toNat regs.rip + List.length (in_bytes width)
+      → Leaves addresses (Asked.reads_port width) (registers_of regs.user) (pos (toNat answer)) (
+          registers_of
+            (with_rax
+              (after_fetch regs next)
+              (in_rax width (Table.get regs.gpr Gpr.rax) answer)).user)
+  leaves_in Size32Down.b8 next answer ends = (answer, refl, lands next 1 _ ends)
+  leaves_in Size32Down.b16 next answer ends = (answer, refl, lands next 2 _ ends)
+  leaves_in Size32Down.b32 next answer ends = (answer, refl, lands next 1 _ ends)
+
+  leaves_out : (width : Size32Down) (next : Bits 64)
+      → toNat next ≡ toNat regs.rip + List.length (out_bytes width)
+      → Leaves addresses
+          (Asked.writes_port width)
+          (registers_of regs.user)
+          (pos 0)
+          (registers_of (after_fetch regs next).user)
+  leaves_out Size32Down.b8 next ends = (refl, lands next 1 regs.gpr ends)
+  leaves_out Size32Down.b16 next ends = (refl, lands next 2 regs.gpr ends)
+  leaves_out Size32Down.b32 next ends = (refl, lands next 1 regs.gpr ends)
+
+  -- An answer of the port is any number of that width.
+  pub in_is_served : (width : Size32Down) {later : Bits (bits (Size32Down-size width)) → Story}
+      → IsAlignedIn width regs
+      → HasBytesAt IsFetched seen (toNat regs.rip) (in_bytes width)
+      → Asks profile regs IsFetched IsOwn IsData
+          (Answered later
+            (Serves addresses (Asked.reads_port width) regs seen λ answer. pos (toNat answer)))
+          regs seen
+          (Story.receives (port_in_dx width regs) later)
+          (x86Isa cpu regs EntryPoint.instruction)
+  in_is_served width is_aligned has_code =
+      let (next, ends, leads) =
+        cycle_of is_low fetched_is_own cpu is_supervisor (in_decodes cpu width) (in_asks width)
+          (λ _. is_aligned) has_code in
+      asks_of_tree
+        (asks_in _ (after_fetch regs next) width _ refl λ answer. (answer, refl,
+          (keeps_written next _, refl, leaves_in width next answer ends, same_control next _)))
+        leads
+
+  pub out_is_served : (width : Size32Down) {told : Story}
+      → IsAlignedIn width regs
+      → HasBytesAt IsFetched seen (toNat regs.rip) (out_bytes width)
+      → Asks profile regs IsFetched IsOwn IsData
+          (Answered
+            (λ (_ : Unit {0}). told)
+            (Serves addresses (Asked.writes_port width) regs seen λ _. pos 0))
+          regs seen
+          (Story.sends (port_in_dx width regs) (Bits.zext _ (Table.get regs.gpr Gpr.rax)) told)
+          (x86Isa cpu regs EntryPoint.instruction)
+  out_is_served width is_aligned has_code =
+      let (next, ends, leads) =
+        cycle_of is_low fetched_is_own cpu is_supervisor (out_decodes cpu width) (out_asks width)
+          (λ _. is_aligned) has_code in
+      asks_of_tree
+        (asks_out _ (after_fetch regs next) width _ _ refl refl (tt, refl,
+          (keeps_fetched next is_supervisor, refl, leaves_out width next ends,
+          same_control next _)))
+        leads
+
+  -- The answer is the machine's time and this processor's adjustment, as `Observe` shows it.
+  pub rdtsc_is_served : {later : ℕ → Story}
+      → HasBytesAt IsFetched seen (toNat regs.rip) [ 0x0F # 8, 0x31 # 8 ]
+      → Asks profile regs IsFetched IsOwn IsData
+          (Answered later (
+            Serves addresses Asked.reads_clock regs seen
+              λ time. from_bits i64 (toNat (Regs.timeStamp regs time))))
+          regs seen
+          (Story.reads_clock later)
+          (x86Isa cpu regs EntryPoint.instruction)
+  unfolding Regs.timeStamp
+  rdtsc_is_served has_code =
+      let (next, ends, leads) =
+        cycle_of is_low fetched_is_own cpu is_supervisor (rdtsc_decodes cpu) rdtsc_asks (λ _. tt)
+          has_code in
+      asks_of_tree
+        (asks_rdtsc _ (after_fetch regs next) λ time. (time, refl, (keeps_written next _, refl,
+          (Regs.timeStamp regs time, refl, lands next 2 _ ends), same_control next _)))
+        leads

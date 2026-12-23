@@ -1,0 +1,501 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the start code does once it has a stack, whichever kind of image it is in: interrupts off,
+-- the processor set up for vectors, and the floating point settings at their defaults.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.AroundCalls use code_stays, in_slot, reads_back
+from Rattle.metal_image.specs.Lemmas.Branches use
+    IsSlot, call_decodes, ret_decodes, slot_of, stored_at
+from Rattle.metal_image.specs.Lemmas.Buffered use unwritten
+from Rattle.metal_image.specs.Lemmas.DefaultFloats use HoldsDefault, default_bytes
+use Rattle.metal_image.specs.Lemmas.Early as Early
+from Rattle.metal_image.specs.Lemmas.Early use IsThere, Registers
+from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode
+from Rattle.metal_image.specs.Lemmas.Logic use Source, value_in
+from Rattle.metal_image.specs.Lemmas.Moves use saves_rcx, saves_rdx
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.Special use cli_decodes
+from Rattle.metal_image.specs.Lemmas.Started use HasStarted, with_vectors
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story
+from Rattle.metal_image.specs.Lemmas.TurnsOn use MayTurnOn, gpr_after, turning_on, turns_on
+from Rattle.parts.specs.Lay use little
+from Rattle.x64.specs.Needs use Needs
+from Rattle.x64.specs.Operand use word
+from Rattle.x64.types use Inst
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Proofs.Tests use le_of_leb
+from RattleLemmas.Widths use FitsSigned, w32
+from RattleX86Words.Proofs.Bits use bit-allOnes, bit-and, bit-shl, bit-shr, same_bits
+from RattleX86Words.Proofs.Words use toNat-add, toNat-neg, toNat-shl, toNat-shr
+from X86.Base.Address use Contents, Contents-read, Contents-write, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
+from X86.Base.Size use Size
+use X86.Base.Table
+from X86.Config.Config use Config, CpuModel-has
+use X86.Config.Feature as Feature
+from X86.Init use
+    List, [], addBits, addNat, false, true, ◌#◌, ◌&&&◌, ◌+◌, ◌<<<◌, ◌==◌, ◌>>>◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use by_cases, eq_of_beq
+use X86.Proofs.Unfold
+use X86.State.Mxcsr
+from X86.State.Regs use Gpr, Regs, SystemRegs, eqGpr
+use X86.Std.BitVec
+from X86.Std.BitVec use add, ext, toNat_lt
+from X86.Std.Fin use Fin
+from X86.Std.List use head, range', tail, ◌∈◌
+from native.Bool use leb
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌
+
+-- ## The stack
+
+abbrev pub aligned_down : Bits 64 → Bits 64
+aligned_down top = top &&& 0xFFFF_FFFF_FFFF_FFF0 # 64
+
+mask_is : 0xFFFF_FFFF_FFFF_FFF0 # 64 ≡ Bits.allOnes 64 <<< 4
+unfolding X86.Proofs.Unfold.all
+mask_is = refl
+
+in_sixteens : (top : Bits 64) → aligned_down top ≡ top >>> 4 <<< 4
+in_sixteens top = rw mask_is (
+    same_bits _ _ λ i small.
+      simp (bit-and, bit-shl, bit-shr, bit-allOnes)
+        let same : 4 ≤ i → 4 + (i - 4) ≡ i = λ far. omega only far in
+          by_cases (leb 4 i)
+            (λ yes. let far = le_of_leb 4 i yes in rw (same far) (grind_qf only (small, far)))
+            λ no. rw no grind_qf)
+
+pub down_to_16 : (top : Bits 64) → toNat (aligned_down top) ≡ toNat top - toNat top % 16
+down_to_16 top =
+    let small = toNat_lt top in
+    ap toNat (in_sixteens top)
+    ∙ toNat-shl _ 4
+    ∙ ap (λ it. it * 2 ^ 4 % 2 ^ 64) (toNat-shr _ 4)
+    ∙ omega only small
+
+abbrev pub below : Bits 64 → Bits 64
+below top = add (aligned_down top) (BitVec.neg (8 # 64))
+
+eight : toNat (8 # 64) ≡ 8
+unfolding X86.Proofs.Unfold.all
+eight = refl
+
+-- With a few bytes of room, the word of a call is a slot.
+pub below_is : (top : Bits 64) → 32 ≤ toNat top → toNat (below top) ≡ toNat top - toNat top % 16 - 8
+below_is top has_room =
+    let small = toNat_lt top in toNat-add _ _ ∙ rw (down_to_16 top, toNat-neg (8 # 64), eight) omega
+
+pub is_a_slot : (top : Bits 64) → 32 ≤ toNat top → toNat top ≤ 2 ^ 47 → IsSlot (below top)
+is_a_slot top has_room is_low =
+    let there = below_is top has_room in
+    record { is_aligned = rw there omega; is_low = rw there omega }
+
+-- ## The registers around a call
+
+up_again : (top : Bits 64) → top + BitVec.neg (8 # 64) + 8 # 64 ≡ top
+up_again top =
+    let small = toNat_lt top in
+    ext _ _ (
+      toNat-add _ _
+      ∙ rw (toNat-add top (BitVec.neg (8 # 64)), toNat-neg (8 # 64), eight) (omega only small))
+
+-- After a return the stack is where it was before the call, and so are all registers.
+as_before : (gpr : Registers)
+    → let down = Table.get gpr Gpr.rsp + BitVec.neg (8 # 64) in
+      let away = Table.set gpr Gpr.rsp down in
+      Table.set away Gpr.rsp (Table.get away Gpr.rsp + 8 # 64) ≡ gpr
+unfolding Table.get Table.set
+as_before gpr =
+    let top = Table.get gpr Gpr.rsp in
+    Table.ext _ _ λ name.
+      by_cases (name == Gpr.rsp)
+        (λ yes. rw yes (up_again top ∙ ap (Table.get gpr) (sym (eq_of_beq _ _ yes))))
+        λ no. rw no refl
+
+-- The same, if the routine was `enable_vectors`.
+vectors_before : (system : SystemRegs) (gpr : Registers)
+    → let down = Table.get gpr Gpr.rsp + BitVec.neg (8 # 64) in
+      let away = gpr_after system (Table.set gpr Gpr.rsp down) in
+      Table.set away Gpr.rsp (Table.get away Gpr.rsp + 8 # 64) ≡ gpr_after system gpr
+unfolding Table.get Table.set
+vectors_before system gpr =
+    let down = Table.get gpr Gpr.rsp + BitVec.neg (8 # 64) in
+    let away = gpr_after system (Table.set gpr Gpr.rsp down) in
+    let back = Table.set away Gpr.rsp (Table.get away Gpr.rsp + 8 # 64) in
+    Table.ext _ _ λ name.
+      by_cases (name == Gpr.rsp)
+        (λ yes.
+          subst⁻¹ (λ it. Table.get back it ≡ Table.get (gpr_after system gpr) it)
+            (eq_of_beq _ _ yes) (up_again (Table.get gpr Gpr.rsp)))
+        λ no. rw no refl
+
+rsp_away :
+    (gpr : Registers) (down : Bits 64) → Table.get (Table.set gpr Gpr.rsp down) Gpr.rsp ≡ down
+unfolding Table.get Table.set
+rsp_away gpr down = refl
+
+-- Both, for a stack that is known.
+all_as_before : (gpr : Registers) {stack : Bits 64}
+    → Table.get gpr Gpr.rsp ≡ stack
+    → let away = Table.set gpr Gpr.rsp (stack + BitVec.neg (8 # 64)) in
+      Table.set away Gpr.rsp (Table.get away Gpr.rsp + 8 # 64) ≡ gpr
+all_as_before gpr same =
+    subst
+      (λ stack.
+        let away = Table.set gpr Gpr.rsp (stack + BitVec.neg (8 # 64)) in
+        Table.set away Gpr.rsp (Table.get away Gpr.rsp + 8 # 64) ≡ gpr)
+      same (as_before gpr)
+
+all_vectors_before : (system : SystemRegs) (gpr : Registers) {stack : Bits 64}
+    → Table.get gpr Gpr.rsp ≡ stack
+    → let away = gpr_after system (Table.set gpr Gpr.rsp (stack + BitVec.neg (8 # 64))) in
+      Table.set away Gpr.rsp (Table.get away Gpr.rsp + 8 # 64) ≡ gpr_after system gpr
+all_vectors_before system gpr same =
+    subst
+      (λ stack.
+        let away = gpr_after system (Table.set gpr Gpr.rsp (stack + BitVec.neg (8 # 64))) in
+        Table.set away Gpr.rsp (Table.get away Gpr.rsp + 8 # 64) ≡ gpr_after system gpr)
+      same (vectors_before system gpr)
+
+low_there : {back : Bits 64} {at : ℕ} → toNat back ≡ at → at < 2 ^ 47 → toNat back < 2 ^ 47
+low_there same small = rw same small
+
+-- Only these places may have changed.
+abbrev pub SameBut : List PAddr → (before after : Contents) → Type 0
+SameBut places before after =
+    (place : PAddr) → (place ∈ places → ⊥) → Table.get after place ≡ Table.get before place
+
+-- ## Where the code is
+
+-- The four pieces: the start itself, and the routines that it calls. `f0` to `f3` are how far the
+-- jump and the calls go, which the link fills in.
+pub record Places : Type 0 where
+  pub entry : ℕ
+  pub at : ℕ
+  pub off : ℕ
+  pub vectors : ℕ
+  pub floats : ℕ
+  pub f0 : ℤ
+  pub f1 : ℤ
+  pub f2 : ℤ
+  pub f3 : ℤ
+
+-- From the next instruction's address.
+abbrev pub Leads : (from : ℕ) → ℤ → (to : ℕ) → Type 0
+Leads from far to =
+    ((next : Bits 64) → toNat next ≡ from → toNat (next + word far) ≡ to)
+    × (to < 2 ^ 47)
+    × FitsSigned w32 far
+
+-- What both kinds of image run once they have a stack, from the first call on: the calls to the
+-- routines, with two moves between them, and the routines.
+pub record HasCalls (Code : PAddr → Type 0) (from : ℕ) (it : Places) (seen : Contents)
+    : Type 0 where
+  pub calls_off : IsCode Code seen from (0xE8 # 8 ∷ distance_bytes it.f1)
+  pub saves_rcx : IsCode Code seen (from + 5) [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ]
+  pub saves_rdx : IsCode Code seen (from + 5 + 3) [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ]
+  pub calls_vectors : IsCode Code seen (from + 5 + 3 + 3) (0xE8 # 8 ∷ distance_bytes it.f2)
+  pub calls_floats : IsCode Code seen (from + 5 + 3 + 3 + 5) (0xE8 # 8 ∷ distance_bytes it.f3)
+  pub turns_off : IsCode Code seen it.off [ 0xFA # 8 ]
+  pub off_returns : IsCode Code seen (it.off + 1) [ 0xC3 # 8 ]
+  pub turns_on : IsCode Code seen it.vectors turning_on
+  pub vectors_return : IsCode Code seen (it.vectors + 37) [ 0xC3 # 8 ]
+  pub resets : IsCode Code seen it.floats default_bytes
+  pub floats_return : IsCode Code seen (it.floats + 7) [ 0xC3 # 8 ]
+  pub has_default : HoldsDefault seen (it.floats + 8)
+
+-- Code that none of the changed places belongs to is as it was.
+pub code_kept :
+    {Code : PAddr → Type 0} {places : List PAddr} {before after : Contents} {first : ℕ}
+    (bytes : List Byte)
+    → ((place : PAddr) → Code place → place ∈ places → ⊥)
+    → SameBut places before after
+    → IsCode Code before first bytes
+    → IsCode Code after first bytes
+code_kept _ misses same has index byte found =
+    let (is_code, held) = has index byte found in (is_code, same _ (misses _ is_code) ∙ held)
+
+-- A call's store misses it, and the default beside it.
+calls_stay : {Code : PAddr → Type 0} {from : ℕ} {it : Places} {seen : Contents} (at back : Bits 64)
+    → ((place : PAddr) → Code place → place ∈ slot_of at → ⊥)
+    → ((place : PAddr) → place ∈ range' (it.floats + 8) 4 → place ∈ slot_of at → ⊥)
+    → HasCalls Code from it seen
+    → HasCalls Code from it (Contents-write seen (stored_at at back))
+calls_stay {it = it} {seen} at back apart word_apart has =
+    let misses = λ (place : PAddr) (is_word : place ∈ range' _ 4).
+      unwritten seen (stored_at at back) place
+        λ here. word_apart place is_word (in_slot {word = back} here) in
+    record {
+      calls_off = code_stays (0xE8 # 8 ∷ distance_bytes it.f1) at back apart has.calls_off;
+      saves_rcx = code_stays [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ] at back apart has.saves_rcx;
+      saves_rdx = code_stays [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ] at back apart has.saves_rdx;
+      calls_vectors = code_stays (0xE8 # 8 ∷ distance_bytes it.f2) at back apart has.calls_vectors;
+      calls_floats = code_stays (0xE8 # 8 ∷ distance_bytes it.f3) at back apart has.calls_floats;
+      turns_off = code_stays [ 0xFA # 8 ] at back apart has.turns_off;
+      off_returns = code_stays [ 0xC3 # 8 ] at back apart has.off_returns;
+      turns_on = code_stays turning_on at back apart has.turns_on;
+      vectors_return = code_stays [ 0xC3 # 8 ] at back apart has.vectors_return;
+      resets = code_stays default_bytes at back apart has.resets;
+      floats_return = code_stays [ 0xC3 # 8 ] at back apart has.floats_return;
+      has_default = record {
+        byte_0 = misses _ head ∙ has.has_default.byte_0;
+        byte_1 = misses _ (tail head) ∙ has.has_default.byte_1;
+        byte_2 = misses _ (tail (tail head)) ∙ has.has_default.byte_2;
+        byte_3 = misses _ (tail (tail (tail head))) ∙ has.has_default.byte_3;
+      };
+    }
+
+-- ## The run
+
+-- Its registers by the second call: `r13` and `r14` have what the loader passed in `rcx` and `rdx`.
+abbrev pub gpr_handed : Registers → Registers
+gpr_handed gpr =
+    let first =
+      Table.set gpr Gpr.r13
+        (Bits.zext 64 (value_in {size = Size.b64} gpr (Source.register Gpr.rcx))) in
+    Table.set first Gpr.r14
+      (Bits.zext 64 (value_in {size = Size.b64} first (Source.register Gpr.rdx)))
+
+-- What it does to the rest.
+abbrev pub reset_by_start : Regs → Regs
+reset_by_start loaded = record loaded { user.flags.df = false; user.mxcsr = Mxcsr.initial }
+
+rsp_handed : (gpr : Registers) → Table.get (gpr_handed gpr) Gpr.rsp ≡ Table.get gpr Gpr.rsp
+unfolding Table.get Table.set
+rsp_handed gpr = refl
+
+rsp_after : (system : SystemRegs) (gpr : Registers)
+    → Table.get (gpr_after system gpr) Gpr.rsp ≡ Table.get gpr Gpr.rsp
+unfolding Table.get Table.set
+rsp_after system gpr = refl
+
+-- Where the run ends, the registers are as the rules for compiled code ask.
+pub has_started : {loaded last : Regs} {pc : ℕ} {gpr : Registers}
+    → IsThere (reset_by_start loaded) (with_vectors loaded.system) gpr pc last
+    → ¬ (pc ≡ toNat loaded.rip)
+    → HasStarted loaded last
+has_started {loaded} {last} there has_moved = record {
+  system = there.same_system;
+  same_code = there.same_code;
+  same_flags =
+      let cleared : last.systemFlags.rf ≡ false =
+        by_cases last.systemFlags.rf
+          (λ is_set. absurd (has_moved (sym there.is_at ∙ there.not_yet is_set))) λ no. no in
+      (λ i. record last.systemFlags { rf = cleared i }) ∙ there.same_flags;
+  same_hidden = there.same_hidden;
+  copies_forward = there.same_direction;
+  has_default_floats = there.same_floats;
+}
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0)
+    (is_low : (place : PAddr) → Code place → place + 1 < 2 ^ 47) where
+  abbrev RowTo : Goal → Regs → Contents → Story → Type 1
+  RowTo = Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+
+  mod _ {Aim : Goal} {told : Story} {first : Regs} {system : SystemRegs} (gpr : Registers)
+      (stack : Bits 64) (is_stack : Table.get gpr Gpr.rsp ≡ stack)
+      (slot : IsSlot (stack + BitVec.neg (8 # 64)))
+      (in_data : (place : PAddr) → place ∈ slot_of (stack + BitVec.neg (8 # 64)) → Data place) where
+    abbrev down : Bits 64
+    down = stack + BitVec.neg (8 # 64)
+
+    -- A call to a routine, up to its first instruction.
+    goes_out : {seen : Contents} {from to : ℕ} {far : ℤ} {now : Regs}
+        → Leads (from + 5) far to
+        → Needs (cfg.cpu boot) (Inst.Call far)
+        → IsThere first system gpr from now
+        → IsCode Code seen from (0xE8 # 8 ∷ distance_bytes far)
+        → ((last : Regs) (back : Bits 64)
+            → toNat back ≡ from + 5
+            → IsThere first system (Table.set gpr Gpr.rsp down) to last
+            → RowTo Aim last (Contents-write seen (stored_at down back)) told)
+        → RowTo Aim now seen told
+    unfolding little
+    goes_out {seen} {to = to} {far} leads has_all there is_code goes_on =
+        let same : Table.get gpr Gpr.rsp + BitVec.neg (8 # 64) ≡ down =
+          ap (λ it. it + BitVec.neg (8 # 64)) is_stack in
+        Early.then_calls cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+          apart aligned is_low there (word far) _ leads.0 leads.1 (subst⁻¹ IsSlot same slot)
+          (subst⁻¹ (λ it. Own (toNat it)) same (data_is_own _ (in_data _ head)))
+          (λ back place here.
+            in_data place (subst (λ it. place ∈ slot_of it) same (in_slot {word = back} here)))
+          (call_decodes (cfg.cpu boot) far leads.2 has_all) is_code
+          λ last back is_back away.
+            subst⁻¹ (λ it. RowTo Aim last (Contents-write seen (stored_at it back)) told) same
+              (goes_on last back is_back
+                (subst (λ it. IsThere first system (Table.set gpr Gpr.rsp it) to last) same away))
+
+    -- And its return.
+    comes_home :
+        {seen : Contents} {from : ℕ} {now : Regs} {after : SystemRegs} (gpr_there : Registers)
+        → Table.get gpr_there Gpr.rsp ≡ down
+        → (back : Bits 64) → toNat back < 2 ^ 47
+        → IsThere first after gpr_there from now
+        → Contents-read seen 64 (slot_of down) ≡ back
+        → IsCode Code seen from [ 0xC3 # 8 ]
+        → ((last : Regs)
+            → IsThere first after
+                (Table.set gpr_there Gpr.rsp (Table.get gpr_there Gpr.rsp + 8 # 64))
+                (toNat back)
+                last
+            → RowTo Aim last seen told)
+        → RowTo Aim now seen told
+    comes_home {seen} gpr_there same back low there holds is_code goes_on =
+        Early.then_returns cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+          apart aligned is_low there back (subst⁻¹ IsSlot same slot)
+          (λ place here. data_is_own _ (in_data place (subst (λ it. place ∈ slot_of it) same here)))
+          (subst⁻¹ (λ it. Contents-read seen 64 (slot_of it) ≡ back) same holds) low
+          (ret_decodes (cfg.cpu boot)) is_code goes_on
+
+  -- What it relies on, beside its code. The stack pointer is `stack` where it begins.
+  pub record MayPrepare (from : ℕ) (it : Places) (stack : Bits 64) (loaded : Regs) : Type 0 where
+    pub may_turn_on : MayTurnOn (cfg.cpu boot) loaded
+    pub has_sse : CpuModel-has (cfg.cpu boot) Feature.sse ≡ true
+    pub interrupts_are_off : loaded.systemFlags.ie ≡ false
+    -- Where a call leaves its address.
+    pub is_slot : IsSlot (stack + BitVec.neg (8 # 64))
+    pub in_data : (place : PAddr) → place ∈ slot_of (stack + BitVec.neg (8 # 64)) → Data place
+    pub needs_calls : (far : ℤ) → Needs (cfg.cpu boot) (Inst.Call far)
+    -- Where the calls lead.
+    pub to_off : Leads (from + 5) it.f1 it.off
+    pub to_vectors : Leads (from + 5 + 3 + 3 + 5) it.f2 it.vectors
+    pub to_floats : Leads (from + 5 + 3 + 3 + 5 + 5) it.f3 it.floats
+    pub code_is_low : from + 21 < 2 ^ 47
+    pub word_is_aligned : (it.floats % 4 ≡ 0) × (it.floats + 12 ≤ 2 ^ 47)
+    pub word_is_own : (place : PAddr) → place ∈ range' (it.floats + 8) 4 → Own place
+    pub word_is_apart : (place : PAddr)
+        → place ∈ range' (it.floats + 8) 4
+        → place ∈ slot_of (stack + BitVec.neg (8 # 64))
+        → ⊥
+
+  pub prepares :
+      {Aim : Goal} {told : Story} {from : ℕ} {it : Places} {stack : Bits 64} {loaded now : Regs}
+      {seen : Contents} (gpr : Registers)
+      → Table.get gpr Gpr.rsp ≡ stack
+      → MayPrepare from it stack loaded
+      → IsThere (record loaded { user.flags.df = false }) loaded.system gpr from now
+      → HasCalls Code from it seen
+      → ((last : Regs) (final : Contents)
+          → IsThere
+              (reset_by_start loaded)
+              (with_vectors loaded.system)
+              (gpr_after loaded.system (gpr_handed gpr))
+              (from + 21)
+              last
+          → HasCalls Code from it final
+          → SameBut (slot_of (stack + BitVec.neg (8 # 64))) seen final
+          → RowTo Aim last final told)
+      → RowTo Aim now seen told
+  unfolding little
+  prepares {Aim} {told} {from} {it} {stack} {loaded} {seen} g1 is_stack may there_6 has goes_on =
+      let cpu = cfg.cpu boot in
+      let down = stack + BitVec.neg (8 # 64) in
+      let slot = may.is_slot in
+      let on_stack = may.in_data in
+      let code_apart = λ (place : PAddr) (is_code : Code place) (here : place ∈ slot_of down).
+        not_data place is_code (on_stack place here) in
+      let g2 = gpr_handed g1 in
+      let g2_stack = rsp_handed g1 ∙ is_stack in
+      let first_1 = record loaded { user.flags.df = false } in
+      goes_out g1 stack is_stack slot on_stack may.to_off (may.needs_calls it.f1) there_6
+        has.calls_off
+        λ _ b1 is_b1 away_1.
+          let has_1 = calls_stay down b1 code_apart may.word_is_apart has in
+          Early.then_cli cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+            apart aligned is_low away_1 may.interrupts_are_off (cli_decodes cpu) has_1.turns_off
+            λ _ away_2.
+              comes_home {system = loaded.system} g1 stack is_stack slot on_stack
+                (Table.set g1 Gpr.rsp down) (rsp_away g1 down) b1
+                (low_there is_b1 (omega only may.code_is_low)) away_2 (reads_back seen down b1)
+                has_1.off_returns
+                λ last_7 home_raw.
+                  let home_1 : IsThere first_1 loaded.system g1 (from + 5) last_7 =
+                    subst (λ at. IsThere first_1 loaded.system g1 at last_7) is_b1
+                      (subst (λ gpr. IsThere first_1 loaded.system gpr (toNat b1) last_7)
+                        (all_as_before g1 is_stack) home_raw) in
+                  Early.then_move cfg boot contents Code Own Data Entry code_is_own data_is_own
+                    not_data apart aligned is_low home_1 true Gpr.r13 (Source.register Gpr.rcx)
+                    (saves_rcx cpu) has_1.saves_rcx
+                    λ _ there_8.
+                      Early.then_move cfg boot contents Code Own Data Entry code_is_own data_is_own
+                        not_data apart aligned is_low there_8 true Gpr.r14 (Source.register Gpr.rdx)
+                        (saves_rdx cpu) has_1.saves_rdx
+                        λ _ there_9.
+                          goes_out g2 stack g2_stack slot on_stack may.to_vectors
+                            (may.needs_calls it.f2) there_9 has_1.calls_vectors
+                            λ _ b2 is_b2 away_3.
+                              let seen_1 = Contents-write seen (stored_at down b1) in
+                              let has_2 = calls_stay down b2 code_apart may.word_is_apart has_1 in
+                              let away_g = Table.set g2 Gpr.rsp down in
+                              turns_on cfg boot contents Code Own Data Entry code_is_own data_is_own
+                                not_data apart aligned is_low may.may_turn_on away_3 has_2.turns_on
+                                λ _ on_4.
+                                  let on = with_vectors loaded.system in
+                                  let g3 = gpr_after loaded.system g2 in
+                                  comes_home {system = loaded.system} g2 stack g2_stack slot
+                                    on_stack (gpr_after loaded.system away_g)
+                                    (rsp_after loaded.system away_g ∙ rsp_away g2 down) b2
+                                    (low_there is_b2 (omega only may.code_is_low)) on_4
+                                    (reads_back seen_1 down b2) has_2.vectors_return
+                                    λ last_10 home_raw_2.
+                                      let home_2 : IsThere first_1 on g3 (from + 5 + 3 + 3 + 5)
+                                          last_10 =
+                                        subst (λ at. IsThere first_1 on g3 at last_10) is_b2
+                                          (subst (λ gpr. IsThere first_1 on gpr (toNat b2) last_10)
+                                            (all_vectors_before loaded.system g2 g2_stack)
+                                            home_raw_2) in
+                                      let g3_stack = rsp_after loaded.system g2 ∙ g2_stack in
+                                      goes_out g3 stack g3_stack slot on_stack may.to_floats
+                                        (may.needs_calls it.f3) home_2 has_2.calls_floats
+                                        λ _ b3 is_b3 away_5.
+                                          let seen_2 = Contents-write seen_1 (stored_at down b2) in
+                                          let seen_3 = Contents-write seen_2 (stored_at down b3) in
+                                          let same_rest : SameBut (slot_of down) seen seen_3 =
+                                            λ place missed.
+                                              unwritten seen_2 (stored_at down b3) place
+                                                (λ here. missed (in_slot {word = b3} here))
+                                              ∙ unwritten seen_1 (stored_at down b2) place
+                                                  (λ here. missed (in_slot {word = b2} here))
+                                              ∙ unwritten seen (stored_at down b1) place
+                                                  λ here. missed (in_slot {word = b1} here) in
+                                          let has_3 =
+                                            calls_stay down b3 code_apart may.word_is_apart has_2 in
+                                          Early.then_resets_floats cfg boot contents Code Own Data
+                                            Entry code_is_own data_is_own not_data apart aligned
+                                            is_low away_5 may.has_sse may.word_is_aligned
+                                            may.word_is_own has_3.has_default (refl, refl, refl)
+                                            has_3.resets
+                                            λ _ reset_6.
+                                              comes_home {system = loaded.system} g3 stack g3_stack
+                                                slot on_stack (Table.set g3 Gpr.rsp down)
+                                                (rsp_away g3 down) b3
+                                                (low_there is_b3 (omega only may.code_is_low))
+                                                reset_6 (reads_back seen_2 down b3)
+                                                has_3.floats_return
+                                                λ last home_raw_3.
+                                                  let adds_up : (from + 5 + 3 + 3 + 5 + 5)
+                                                      ≡ from + 21 =
+                                                    omega in
+                                                  goes_on last seen_3
+                                                    (subst
+                                                      (λ at.
+                                                        IsThere (reset_by_start loaded) on g3 at
+                                                          last)
+                                                      (is_b3 ∙ adds_up)
+                                                      (subst
+                                                        (λ gpr.
+                                                          IsThere (reset_by_start loaded) on gpr
+                                                            (toNat b3) last)
+                                                        (all_as_before g3 g3_stack) home_raw_3))
+                                                    has_3 same_rest

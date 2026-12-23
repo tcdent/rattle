@@ -1,0 +1,452 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that only ring 0 has a use for, from a state that stands for a core to those that
+-- stand for the core after it, as `Cores` has it for compiled code. What a port or the clock answers
+-- isn't known beforehand, so the core after it depends on the answer.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Cores use
+    HasCode, Stands, core_is_next, environment_at, in_memory, stands_on
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode as HasBytesAt
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext
+from Rattle.metal_image.specs.Lemmas.Rows use Row, StartsWithOne
+from Rattle.metal_image.specs.Lemmas.Shared use in_place
+from Rattle.metal_image.specs.Lemmas.Special use
+    AsksFor, IsAlignedIn, cli_asks, cli_decodes, cycle_of, hlt_asks, hlt_decodes, in_asks, in_bytes,
+    in_decodes, in_rax, in_tree, out_asks, out_bytes, out_decodes, out_tree, port_in_dx, rdtsc_asks,
+    rdtsc_decodes, rdtsc_tree, stamped, with_rax
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_of_tree
+from Rattle.metal_image.specs.Lemmas.Story use End, Goal, Story, Way
+from Rattle.metal_image.specs.Subset use is_for_ring_0
+from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
+from RattleLemmas.Processor use Core, set_gpr
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Execution.User use fixed_part
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Instructions.Operands use after_write
+from RattleX86Instructions.Proofs.Fetching use fixed_part-after_fetch
+from RattleX86Instructions.Proofs.Registers use
+    IsRegister-rax, IsRegister-rdx, Represents-IsRegister, Represents-with_gpr
+from RattleX86Words.Proofs.Bits use toNat-splice_low
+from RattleX86Words.Proofs.Words use toNat-slice, toNat-zext_wider, zext-eq-ofNat
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, ofNat, toNat
+from X86.Base.Size use Size32Down, Size32Down-size, bits
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Config.Profile use Profile
+from X86.Init use List, [], true, ◌#◌, ◌∷◌, ◌≡◌
+use X86.Insn.General.PortInstr as Ports
+from X86.Isa use x86Isa
+from X86.Machine.Memory use Fence
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Port
+use X86.State.Regs
+from X86.State.Regs use Gpr, Regs
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt
+from X86.Std.Fin use Fin
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from std.Logic use inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The port whose number is in this word, `dx` of `rdx`.
+abbrev pub port_at : Size32Down → ℕ → Port
+port_at width word = record { number = ofNat 16 word; width = width }
+
+-- `rax` once a port has answered, as a number.
+abbrev pub received : Size32Down → (old value : ℕ) → ℕ
+received width = after_write (Size32Down-size width)
+
+received_is : (width : Size32Down) (old : Bits 64) (value : Bits (bits (Size32Down-size width)))
+    → toNat (in_rax width old value) ≡ received width (toNat old) (toNat value)
+received_is Size32Down.b8 old value = toNat-splice_low old value omega
+received_is Size32Down.b16 old value = toNat-splice_low old value omega
+received_is Size32Down.b32 _ value = toNat-zext_wider 64 value omega
+
+-- An instruction with an answer goes on in a way that depends on it.
+abbrev pub Answered : {A : Type 0} → (A → Story) → (A → Regs → Contents → Type 0) → End
+Answered {A} later After Way.goes_on last final left =
+    (answer : A) × (left ≡ later answer) × After answer last final
+Answered _ _ Way.halts _ _ _ = ⊥
+
+-- ## From what an instruction asks to a row
+
+mod _ {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} (Then : End)
+    {saved : Regs} {seen : Contents} (now : Regs) where
+  abbrev AsksThis : Story → (Regs → Prog (Unit {0} × Regs)) → Type 0
+  AsksThis told tree =
+      Asks profile one IsCode IsOwn IsData Then saved seen told
+        (Prog.bind (tree now) λ result. Prog.ret result.1)
+
+  pub asks_in :
+      (width : Size32Down) (number : Bits 16) {later : Bits (bits (Size32Down-size width)) → Story}
+      → Bits.zext 16 (Table.get now.gpr Gpr.rdx) ≡ number
+      → ((answer : Bits (bits (Size32Down-size width)))
+          → Then Way.goes_on
+              (with_rax now (in_rax width (Table.get now.gpr Gpr.rax) answer))
+              seen
+              (later answer))
+      → AsksThis (Story.receives (record { number = number; width = width }) later) (in_tree width)
+  unfolding Prog.bind
+  asks_in width number {later} same ended =
+      subst
+        (λ (it : Bits 16).
+          AsksThis (Story.receives (record { number = it; width = width }) later) (in_tree width))
+        same (Asks.fences Fence.drain (Asks.receives _ λ answer. Asks.returns (ended answer)))
+
+  pub asks_out :
+      (width : Size32Down) (number : Bits 16) (value : Bits (bits (Size32Down-size width)))
+      {told : Story}
+      → Bits.zext 16 (Table.get now.gpr Gpr.rdx) ≡ number
+      → Bits.zext (bits (Size32Down-size width)) (Table.get now.gpr Gpr.rax) ≡ value
+      → Then Way.goes_on now seen told
+      → AsksThis
+          (Story.sends (record { number = number; width = width }) value told)
+          (out_tree width)
+  unfolding Prog.bind
+  asks_out width number value {told} same_port same_value ended =
+      subst
+        (λ (it : Bits 16).
+          AsksThis (Story.sends (record { number = it; width = width }) value told)
+            (out_tree width))
+        same_port
+        (subst
+          (λ (it : Bits (bits (Size32Down-size width))).
+            AsksThis (Story.sends (port_in_dx width now) it told) (out_tree width))
+          same_value
+          (Asks.fences Fence.drain (Asks.sends _ _ (Asks.fences Fence.drain (Asks.returns ended)))))
+
+  pub asks_rdtsc : {later : ℕ → Story}
+      → ((time : ℕ) → Then Way.goes_on (stamped now (Regs.timeStamp now time)) seen (later time))
+      → AsksThis (Story.reads_clock later) rdtsc_tree
+  unfolding Prog.bind
+  asks_rdtsc ended = Asks.reads_clock λ time. Asks.returns (ended time)
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr → Type 0)
+    (permissions : ℕ → Permission)
+    (in_user_space : (address : ℕ)
+      → can_read (permissions address) ≡ true
+      → 64 ≤ address × address < 2 ^ 47 - 64)
+    (is_own : (address : ℕ) → can_read (permissions address) ≡ true → IsOwn address)
+    (is_data : (address : ℕ) → can_write (permissions address) ≡ true → IsData address)
+    (is_code : (address : ℕ) → can_fetch (permissions address) ≡ true → IsCode address)
+    (view : View) (contents : Contents) (IsEntry : PAddr → Type 0)
+    (code_is_own : (place : PAddr) → IsCode place → IsOwn place)
+    (data_is_own : (place : PAddr) → IsData place → IsOwn place)
+    (not_data : (place : PAddr) → IsCode place → IsData place → ⊥)
+    (apart : (place : PAddr)
+      → IsOwn place
+      → (start : PAddr) → IsEntry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → IsEntry start → start % 8 ≡ 0)
+    (is_low : (place : PAddr) → IsCode place → place + 1 < 2 ^ 47) where
+  abbrev StandsAt : Core view.isa → ℕ → Regs → Contents → Type 0
+  StandsAt =
+      Stands cfg boot IsCode IsOwn IsData permissions in_user_space is_own is_data is_code view
+
+  abbrev HasCodeAt : Core view.isa → ℕ → List Byte → Type 0
+  HasCodeAt =
+      HasCode cfg boot IsCode IsOwn IsData permissions in_user_space is_own is_data is_code view
+
+  abbrev RowTo : Goal → Regs → Contents → Story → Type 1
+  RowTo =
+      Row cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own not_data apart
+        aligned
+
+  abbrev StartsTo : Goal → Regs → Contents → Story → Type 1
+  StartsTo =
+      StartsWithOne cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own not_data
+        apart aligned
+
+  mod _ {core : Core view.isa} {pc : ℕ} {regs : Regs} {seen : Contents}
+      (stands : StandsAt core pc regs seen) where
+    abbrev IsStanding : Core view.isa → ℕ → Regs → Type 0
+    IsStanding core pc now =
+        Represents view
+          (environment_at cfg boot IsCode IsOwn IsData permissions in_user_space is_own is_data
+            is_code view regs stands.is_program)
+          core pc now seen
+
+    -- Once the instruction is fetched.
+    fetched :
+        (next : Bits 64) {at : ℕ} → toNat next ≡ at → IsStanding core at (after_fetch regs next)
+    unfolding fixed_part
+    fetched next ends =
+        let represents = stands.represents in
+        record {
+          same_fixed = fixed_part-after_fetch stands.is_program next;
+          rip = ends;
+          flags = represents.flags;
+          gpr = represents.gpr;
+          vec = represents.vec;
+          vec_fits = represents.vec_fits;
+          mask = represents.mask;
+          mem = record { out = represents.mem.out };
+          perm = represents.perm;
+        }
+
+    own_code : {bytes : List Byte}
+        → HasCodeAt core pc bytes
+        → HasBytesAt IsCode seen (toNat regs.rip) bytes
+    own_code =
+        in_memory cfg boot IsCode IsOwn IsData permissions in_user_space is_own is_data is_code view
+          stands
+
+    -- One that the subset lists for ring 0.
+    is_next : {instr : Instr} {bytes : List Byte}
+        → is_for_ring_0 instr ≡ true
+        → Decodes (cfg.cpu boot) bytes instr
+        → HasCodeAt core pc bytes
+        → IsNext (cfg.cpu boot) IsCode regs seen
+    is_next is_listed =
+        core_is_next cfg boot IsCode IsOwn IsData permissions in_user_space is_own is_data is_code
+          view stands (inr is_listed)
+
+    -- From what it asks once it is fetched, to all that it asks.
+    asks_all :
+        {instr : Instr} {bytes : List Byte} {IsFit : Regs → Type 0}
+        {tree : Regs → Prog (Unit {0} × Regs)} {Then : End} {told : Story}
+        → Decodes (cfg.cpu boot) bytes instr
+        → AsksFor instr IsFit tree
+        → ((next : Bits 64) → IsFit (after_fetch regs next))
+        → HasCodeAt core pc bytes
+        → ((next : Bits 64)
+            → IsStanding core (pc + List.length bytes) (after_fetch regs next)
+            → Asks cfg.profile regs IsCode IsOwn IsData Then regs seen told
+                (Prog.bind (tree (after_fetch regs next)) λ result. Prog.ret result.1))
+        → Asks cfg.profile regs IsCode IsOwn IsData Then regs seen told
+            (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+    asks_all {bytes} decodes asks is_fit has_code rest =
+        let (next, ends, leads) =
+          cycle_of is_low code_is_own (cfg.cpu boot) stands.is_supervisor decodes asks is_fit
+            (own_code has_code) in
+        let at = ends ∙ ap (λ it. it + List.length bytes) stands.represents.rip in
+        asks_of_tree (rest next (fetched next at)) leads
+
+    -- ## Rows
+
+    AsksHere : End → Story → Type 0
+    AsksHere Then told =
+        Asks cfg.profile regs IsCode IsOwn IsData Then regs seen told
+          (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+
+    abbrev NextAt : Core view.isa → ℕ → Regs → Contents → Type 0
+    NextAt core pc last final =
+        Keeps regs last × StandsAt core pc last final × (fixed_part last ≡ fixed_part regs)
+
+    row_of_fixed :
+        {Aim : Goal} {told : Story} {A : Type 0} {later : A → Story} {after : A → Core view.isa}
+        {pc : ℕ}
+        → IsNext (cfg.cpu boot) IsCode regs seen
+        → Asks cfg.profile regs IsCode IsOwn IsData
+            (Answered later λ answer. NextAt (after answer) pc)
+            regs seen told
+            (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+        → ((answer : A) (last : Regs) (final : Contents)
+            → StandsAt (after answer) pc last final
+            → fixed_part last ≡ fixed_part regs
+            → RowTo Aim last final (later answer))
+        → StartsTo Aim regs seen told
+    row_of_fixed {Aim} next asks rest =
+        (Row.then _ next asks (λ _ _ _ ended. ended.2.0)
+            (λ last final _ ended.
+              subst (RowTo Aim last final) (sym ended.1)
+                (rest ended.0 last final ended.2.1 ended.2.2))
+            λ _ _ _ never. absurd never,
+          tt)
+
+    row_of :
+        {Aim : Goal} {told : Story} {A : Type 0} {later : A → Story} {after : A → Core view.isa}
+        {pc : ℕ}
+        → IsNext (cfg.cpu boot) IsCode regs seen
+        → Asks cfg.profile regs IsCode IsOwn IsData
+            (Answered later λ answer. NextAt (after answer) pc)
+            regs seen told
+            (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+        → ((answer : A) (last : Regs) (final : Contents)
+            → StandsAt (after answer) pc last final
+            → RowTo Aim last final (later answer))
+        → RowTo Aim regs seen told
+    row_of next asks rest =
+        (row_of_fixed next asks λ answer last final here _. rest answer last final here).0
+
+    next_at : {core : Core view.isa} {at : ℕ} {last : Regs}
+        → IsStanding core at last
+        → NextAt core at last seen
+    next_at =
+        stands_on cfg boot IsCode IsOwn IsData permissions in_user_space is_own is_data is_code view
+          stands.is_program stands.is_supervisor stands.interrupts_are_off
+
+    same_number : (next : Bits 64)
+        → Bits.zext 16 (Table.get (after_fetch regs next).gpr Gpr.rdx) ≡ ofNat 16 (core.gpr 2)
+    same_number _ =
+        zext-eq-ofNat 16 (Table.get regs.gpr Gpr.rdx)
+        ∙ ap (ofNat 16) (Represents-IsRegister stands.represents IsRegister-rdx)
+
+    -- The processor makes the access in one step.
+    abbrev pub IsAlignedAt : Size32Down → Type 0
+    IsAlignedAt width = Ports.Port-aligned (port_at width (core.gpr 2)) ≡ true
+
+    fits_in : (width : Size32Down)
+        → IsAlignedAt width
+        → (next : Bits 64) → IsAlignedIn width (after_fetch regs next)
+    fits_in width is_aligned next =
+        subst
+          (λ (number : Bits 16).
+            Ports.Port-aligned (record { number = number; width = width }) ≡ true)
+          (sym (same_number next)) is_aligned
+
+    pub then_in :
+        {Aim : Goal} (width : Size32Down) {later : Bits (bits (Size32Down-size width)) → Story}
+        → IsAlignedAt width
+        → HasCodeAt core pc (in_bytes width)
+        → ((answer : Bits (bits (Size32Down-size width))) (last : Regs) (final : Contents)
+            → StandsAt
+                (set_gpr core 0 (received width (core.gpr 0) (toNat answer)))
+                (pc + List.length (in_bytes width))
+                last final
+            → RowTo Aim last final (later answer))
+        → RowTo Aim regs seen (Story.receives (port_at width (core.gpr 2)) later)
+    then_in width {later} is_aligned has_code rest =
+        row_of {later = later}
+          {after = λ answer. set_gpr core 0 (received width (core.gpr 0) (toNat answer))}
+          (is_next refl (in_decodes (cfg.cpu boot) width) has_code)
+          (asks_all (in_decodes (cfg.cpu boot) width) (in_asks width) (fits_in width is_aligned)
+            has_code
+            λ next here. asks_in _ (after_fetch regs next) width _ (same_number next) λ answer.
+              (answer, refl,
+                next_at (
+                  Represents-with_gpr here IsRegister-rax _ (
+                    received_is width _ answer
+                    ∙ ap (λ old. received width old (toNat answer))
+                        (Represents-IsRegister stands.represents IsRegister-rax)))))
+          rest
+
+    pub then_out : {Aim : Goal} (width : Size32Down) {told : Story}
+        → IsAlignedAt width
+        → HasCodeAt core pc (out_bytes width)
+        → ((last : Regs) (final : Contents)
+            → StandsAt core (pc + List.length (out_bytes width)) last final
+            → RowTo Aim last final told)
+        → RowTo Aim regs seen (
+            Story.sends
+              (port_at width (core.gpr 2))
+              (ofNat (bits (Size32Down-size width)) (core.gpr 0))
+              told)
+    then_out width {told} is_aligned has_code rest =
+        row_of {later = λ (_ : Unit {0}). told} {after = λ _. core}
+          (is_next refl (out_decodes (cfg.cpu boot) width) has_code)
+          (asks_all (out_decodes (cfg.cpu boot) width) (out_asks width) (fits_in width is_aligned)
+            has_code
+            λ next here.
+              asks_out _ (after_fetch regs next) width _ _ (same_number next)
+                (zext-eq-ofNat _ (Table.get regs.gpr Gpr.rax)
+                  ∙ ap (ofNat _) (Represents-IsRegister stands.represents IsRegister-rax))
+                (tt, refl, next_at here))
+          λ _. rest
+
+    abbrev pub stamp_at : ℕ → Bits 64
+    stamp_at time = Regs.timeStamp regs time
+
+    low_half :
+        (stamp : Bits 64) → toNat (Bits.zext 64 (Bits.slice stamp 0 32)) ≡ toNat stamp % 2 ^ 32
+    low_half stamp =
+        toNat-zext_wider 64 (Bits.slice stamp 0 32) omega ∙ toNat-slice stamp 0 32 ∙ omega
+
+    high_half :
+        (stamp : Bits 64) → toNat (Bits.zext 64 (Bits.slice stamp 32 32)) ≡ toNat stamp / 2 ^ 32
+    high_half stamp =
+        let small = toNat_lt stamp in
+        toNat-zext_wider 64 (Bits.slice stamp 32 32) omega ∙ toNat-slice stamp 32 32 ∙ omega
+
+    same_stamp :
+        (next : Bits 64) (time : ℕ) → Regs.timeStamp (after_fetch regs next) time ≡ stamp_at time
+    unfolding Regs.timeStamp
+    same_stamp _ _ = refl
+
+    pub then_rdtsc : {Aim : Goal} {later : ℕ → Story}
+        → HasCodeAt core pc [ 0x0F # 8, 0x31 # 8 ]
+        → ((time : ℕ) (last : Regs) (final : Contents)
+            → StandsAt
+                (set_gpr
+                  (set_gpr core 0 (toNat (stamp_at time) % 2 ^ 32))
+                  2
+                  (toNat (stamp_at time) / 2 ^ 32))
+                (pc + 2)
+                last final
+            → RowTo Aim last final (later time))
+        → RowTo Aim regs seen (Story.reads_clock later)
+    then_rdtsc {later} has_code rest =
+        row_of {later = later}
+          {after = λ time.
+            set_gpr (set_gpr core 0 (toNat (stamp_at time) % 2 ^ 32)) 2
+              (toNat (stamp_at time) / 2 ^ 32)}
+          (is_next refl (rdtsc_decodes (cfg.cpu boot)) has_code)
+          (asks_all (rdtsc_decodes (cfg.cpu boot)) rdtsc_asks (λ _. tt) has_code
+            λ next here. asks_rdtsc _ (after_fetch regs next) λ time.
+              let same = ap toNat (same_stamp next time) in
+              (time, refl,
+                next_at (
+                  Represents-with_gpr
+                    (Represents-with_gpr here IsRegister-rax _
+                      (low_half _ ∙ ap (λ it. it % 2 ^ 32) same))
+                    IsRegister-rdx _ (high_half _ ∙ ap (λ it. it / 2 ^ 32) same))))
+          rest
+
+    pub then_cli_fixed : {Aim : Goal} {told : Story}
+        → HasCodeAt core pc [ 0xFA # 8 ]
+        → ((last : Regs) (final : Contents)
+            → StandsAt core (pc + 1) last final
+            → fixed_part last ≡ fixed_part regs
+            → RowTo Aim last final told)
+        → StartsTo Aim regs seen told
+    unfolding Prog.bind
+    then_cli_fixed {told} has_code rest =
+        row_of_fixed {later = λ (_ : Unit {0}). told}
+          (is_next refl (cli_decodes (cfg.cpu boot)) has_code)
+          (asks_all (cli_decodes (cfg.cpu boot)) cli_asks (λ _. tt) has_code
+            λ next here. Asks.returns (tt, refl,
+              next_at (
+                subst (IsStanding core (pc + 1))
+                  (λ i. record (after_fetch regs next) {
+                    user.systemFlags.ie = stands.interrupts_are_off i;
+                  })
+                  here)))
+          λ _. rest
+
+    pub then_cli : {Aim : Goal} {told : Story}
+        → HasCodeAt core pc [ 0xFA # 8 ]
+        → ((last : Regs) (final : Contents)
+            → StandsAt core (pc + 1) last final
+            → RowTo Aim last final told)
+        → RowTo Aim regs seen told
+    then_cli has_code rest = (then_cli_fixed has_code λ last final here _. rest last final here).0
+
+    -- The processor stops, and its registers stand for the core still.
+    pub then_hlt : {Aim : Goal}
+        → HasCodeAt core pc [ 0xF4 # 8 ]
+        → ((last : Regs) → StandsAt core (pc + 1) last seen → Aim Way.halts last seen)
+        → RowTo Aim regs seen Story.done
+    unfolding Prog.bind
+    then_hlt {Aim} has_code ended =
+        Row.then
+          (λ way last final left.
+            (way ≡ Way.halts)
+            × Aim way last final
+            × (left ≡ Story.done)
+            × (last.tscAdjust ≡ regs.tscAdjust))
+          (is_next refl (hlt_decodes (cfg.cpu boot)) has_code)
+          (asks_all (hlt_decodes (cfg.cpu boot)) hlt_asks (λ _. tt) has_code
+            λ next here.
+              let (keeps, there, _) = next_at here in
+              Asks.persists keeps
+                (Asks.halts (refl, ended (after_fetch regs next) there, refl, keeps.same_clock)))
+          (λ _ _ _ never. absurd (cc never.0)) (λ _ _ _ never. absurd (cc never.0))
+          λ _ _ _ it. (it.1, it.2, it.3)

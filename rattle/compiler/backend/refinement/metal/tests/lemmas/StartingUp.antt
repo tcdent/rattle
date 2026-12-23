@@ -1,0 +1,332 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The whole start code in memory, with the bytes and at the addresses of a built image but for the
+-- instruction that aligns the stack, which came later and moves what follows it by four bytes. The
+-- processor is that of `TurningOn`, which a loader left with SSE off, and with its stack pointer off
+-- by an odd number. All that the lemma about the run assumes is met.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.TurningOn use is_supervisor, loaded
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Lemmas.Branches use slot_of
+from Rattle.metal_image.specs.Lemmas.DefaultFloats use default_bytes
+from Rattle.metal_image.specs.Lemmas.Early use IsThere
+from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode
+from Rattle.metal_image.specs.Lemmas.Kept use keeps_fixed
+from Rattle.metal_image.specs.Lemmas.Moves use size_bytes
+from Rattle.metal_image.specs.Lemmas.Preparing use Leads, Places, below, has_started, is_a_slot
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.StartCode use HasStartCode, MayStart, gpr_started, starts
+from Rattle.metal_image.specs.Lemmas.Started use it_is_program_state
+from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story
+from Rattle.metal_image.specs.Lemmas.TurnsOn use MayTurnOn, turning_on
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.parts.specs.Lay use little
+from Rattle.x64.specs.Operand use word
+from RattleIntegers.Integer use pos
+from RattleX86Execution.User use HasAvx, IsProgramState, fixed_part
+from RattleX86Words.Proofs.Words use toNat-add
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Init use Bool, List, [], eqBits, true, ◌#◌, ◌&&◌, ◌==◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use and_left, and_right, eq_of_beq
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Translation use Privilege
+use X86.Std.BitVec
+from X86.Std.List use head, length, range', tail, ◌∈◌
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use cond, false≢true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, ◌∙◌
+
+abbrev first_jump : List Byte
+first_jump = [ 0xE9 # 8, 0x1B # 8, 0x30 # 8, 0x00 # 8, 0x00 # 8 ]
+
+abbrev start_bytes : List Byte
+start_bytes = [ 0xFC # 8, 0x48 # 8, 0x8B # 8, 0xDC # 8, 0x41 # 8, 0xBC # 8, 0x00 # 8, 0x00 # 8,
+    0x01 # 8, 0x00 # 8, 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8, 0xE8 # 8, 0x6D # 8, 0x01 # 8,
+    0x00 # 8, 0x00 # 8, 0x4C # 8, 0x8B # 8, 0xE9 # 8, 0x4C # 8, 0x8B # 8, 0xF2 # 8, 0xE8 # 8,
+    0x22 # 8, 0x01 # 8, 0x00 # 8, 0x00 # 8, 0xE8 # 8, 0x4D # 8, 0x01 # 8, 0x00 # 8, 0x00 # 8 ]
+
+abbrev vectors_bytes : List Byte
+vectors_bytes = [ 0x0F # 8, 0x20 # 8, 0xC0 # 8, 0x25 # 8, 0x33 # 8, 0x00 # 8, 0x05 # 8, 0xE0 # 8,
+    0x83 # 8, 0xC8 # 8, 0x02 # 8, 0x0F # 8, 0x22 # 8, 0xC0 # 8, 0x0F # 8, 0x20 # 8, 0xE0 # 8,
+    0x48 # 8, 0x0D # 8, 0x00 # 8, 0x06 # 8, 0x04 # 8, 0x00 # 8, 0x0F # 8, 0x22 # 8, 0xE0 # 8,
+    0x31 # 8, 0xC9 # 8, 0x0F # 8, 0x01 # 8, 0xD0 # 8, 0x83 # 8, 0xC8 # 8, 0x07 # 8, 0x0F # 8,
+    0x01 # 8, 0xD1 # 8, 0xC3 # 8 ]
+
+abbrev floats_bytes : List Byte
+floats_bytes = [ 0x0F # 8, 0xAE # 8, 0x15 # 8, 0x01 # 8, 0x00 # 8, 0x00 # 8, 0x00 # 8, 0xC3 # 8,
+    0x80 # 8, 0x1F # 8, 0x00 # 8, 0x00 # 8 ]
+
+abbrev off_bytes : List Byte
+off_bytes = [ 0xFA # 8, 0xC3 # 8 ]
+
+abbrev byte_at : ℕ → Byte
+byte_at address = cond (ltb address 0x3020) (get_or first_jump address (0 # 8)) (
+    cond (ltb address 0x3160) (get_or start_bytes (address - 0x3020) (0xCC # 8)) (
+      cond (ltb address 0x3190) (get_or vectors_bytes (address - 0x3160) (0xCC # 8)) (
+        cond (ltb address 0x31A0) (get_or floats_bytes (address - 0x3190) (0xCC # 8))
+          (get_or off_bytes (address - 0x31A0) (0xCC # 8)))))
+
+abbrev memory : Contents
+memory = Table.ofFn byte_at
+
+abbrev IsRun : PAddr → Type 0
+IsRun place = (place < 5) ⊎ ((0x3020 ≤ place) × (place < 0x3200))
+
+abbrev IsStack : PAddr → Type 0
+IsStack place = (0x2FF8 ≤ place) × (place < 0x3000)
+
+abbrev IsKnown : PAddr → Type 0
+IsKnown place = IsRun place ⊎ IsStack place
+
+-- ## Its code
+
+abbrev are_there : List Byte → ℕ → Bool
+are_there [] _ = true
+are_there (byte ∷ rest) at = byte_at at == byte && are_there rest (suc at)
+
+is_code : (bytes : List Byte) (at : ℕ)
+    → are_there bytes at ≡ true
+    → ((index : ℕ) → index < length bytes → IsRun (at + index))
+    → IsCode IsRun memory at bytes
+unfolding Table.get Table.ofFn
+is_code [] at _ _ _ _ found = absurd (cc found)
+is_code (first ∷ rest) at there may_run zero byte found = (may_run 0 omega,
+    let same : at + 0 ≡ at = omega in
+      ap byte_at same ∙ eq_of_beq _ _ (and_left _ _ there) ∙ cc found)
+is_code (first ∷ rest) at there may_run (suc index) byte found =
+    let moves : suc at + index ≡ at + suc index = omega in
+    subst (λ place. IsRun place × (byte_at place ≡ byte)) moves
+      (is_code rest (suc at) (and_right _ _ there)
+        (λ i small.
+          let same : at + suc i ≡ suc at + i = omega in subst IsRun same (may_run (suc i) omega))
+        index byte found)
+
+abbrev places : Places
+places = record {
+  entry = 0;
+  at = 0x3020;
+  off = 0x31A0;
+  vectors = 0x3160;
+  floats = 0x3190;
+  f0 = pos 0x301B;
+  f1 = pos 0x16D;
+  f2 = pos 0x122;
+  f3 = pos 0x14D;
+}
+
+is_there : HasStartCode IsRun 0x1_0000 places memory
+unfolding little Table.get Table.ofFn BitVec.toNat BitVec.ofNat
+is_there = record {
+  jumps = is_code (0xE9 # 8 ∷ distance_bytes (pos 0x301B)) 0 refl λ _ small. inl omega;
+  counts_up = is_code [ 0xFC # 8 ] 0x3020 refl λ _ small. inr (omega, omega);
+  saves_stack = is_code [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ] 0x3021 refl λ _ small. inr (omega, omega);
+  sizes = is_code (size_bytes 0x1_0000) 0x3024 refl λ _ small. inr (omega, omega);
+  aligns =
+      is_code [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ] 0x302A refl λ _ small. inr (omega, omega);
+  calls = record {
+    calls_off =
+        is_code (0xE8 # 8 ∷ distance_bytes (pos 0x16D)) 0x302E refl λ _ small. inr (omega, omega);
+    saves_rcx = is_code [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ] 0x3033 refl λ _ small. inr (omega, omega);
+    saves_rdx = is_code [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ] 0x3036 refl λ _ small. inr (omega, omega);
+    calls_vectors =
+        is_code (0xE8 # 8 ∷ distance_bytes (pos 0x122)) 0x3039 refl λ _ small. inr (omega, omega);
+    calls_floats =
+        is_code (0xE8 # 8 ∷ distance_bytes (pos 0x14D)) 0x303E refl λ _ small. inr (omega, omega);
+    turns_off = is_code [ 0xFA # 8 ] 0x31A0 refl λ _ small. inr (omega, omega);
+    off_returns = is_code [ 0xC3 # 8 ] 0x31A1 refl λ _ small. inr (omega, omega);
+    turns_on = is_code turning_on 0x3160 refl λ _ small. inr (omega, omega);
+    vectors_return = is_code [ 0xC3 # 8 ] 0x3185 refl λ _ small. inr (omega, omega);
+    resets = is_code default_bytes 0x3190 refl λ _ small. inr (omega, omega);
+    floats_return = is_code [ 0xC3 # 8 ] 0x3197 refl λ _ small. inr (omega, omega);
+    has_default = record { byte_0 = refl; byte_1 = refl; byte_2 = refl; byte_3 = refl };
+  };
+}
+
+-- ## The processor
+
+-- The first byte is next, and the stack pointer is no multiple of anything.
+abbrev odd : Regs
+odd = record loaded { user.gpr = Table.set loaded.gpr Gpr.rsp (0x3005 # 64); user.rip = 0 # 64 }
+
+odd_is : IsSupervisorState odd
+unfolding fixed_part
+odd_is = (keeps_fixed is_supervisor refl).is_supervisor
+
+may_turn_on : MayTurnOn (cfg.cpu boot) odd
+unfolding Zen.all
+may_turn_on = record {
+  is_supervisor = odd_is;
+  is_consistent = refl;
+  is_possible = record {
+    cr0 = refl;
+    cet_needs_wp = refl;
+    cs = refl;
+    cr4 = refl;
+    fred = refl;
+    xcr0 = refl;
+  };
+  caches_are_on = refl;
+  has_xsave = refl;
+  reports_xsave = (Zen.is_host 0 omega).reports_xsave boot;
+  lists_states = (Zen.is_host 0 omega).lists_vector_state boot;
+}
+
+first_state : IsThere odd odd.system odd.gpr 0 odd
+unfolding Zen.all
+first_state = record {
+  is_supervisor = odd_is;
+  is_at = refl;
+  same_system = refl;
+  same_gpr = refl;
+  same_code = refl;
+  same_flags = refl;
+  not_yet = λ never. absurd (false≢true never);
+  same_hidden = refl;
+  same_direction = refl;
+  same_floats = refl;
+}
+
+-- The word of a call goes to 0x2FF8, below the multiple of 16 that is under 0x3005.
+stack_is : (Table.get odd.gpr Gpr.rsp ≡ 0x3005 # 64) × (below (0x3005 # 64) ≡ 0x2FF8 # 64)
+unfolding X86.Proofs.Unfold.all
+stack_is = (refl, refl)
+
+number_is : toNat (0x3005 # 64) ≡ 0x3005
+unfolding X86.Proofs.Unfold.all
+number_is = refl
+
+top_number : toNat (Table.get odd.gpr Gpr.rsp) ≡ 0x3005
+top_number = ap toNat stack_is.0 ∙ number_is
+
+in_stack : (place : PAddr) → place ∈ slot_of (0x2FF8 # 64) → IsStack place
+unfolding BitVec.toNat BitVec.ofNat
+in_stack _ head = (omega, omega)
+in_stack _ (tail head) = (omega, omega)
+in_stack _ (tail (tail head)) = (omega, omega)
+in_stack _ (tail (tail (tail head))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail head)))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail (tail head))))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail (tail (tail head)))))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail (tail (tail (tail head))))))) = (omega, omega)
+in_stack _ (tail (tail (tail (tail (tail (tail (tail (tail never)))))))) = elim never [ ]
+
+-- How far each goes, as the link would fill it in.
+leads_by : (from distance to : ℕ)
+    → toNat (word (pos distance)) ≡ distance
+    → from + distance ≡ to
+    → to < 2 ^ 31
+    → Leads from (pos distance) to
+leads_by from distance to number same small =
+    (λ next is_next. toNat-add next (word (pos distance)) ∙ rw (is_next, number) omega, omega,
+      omega)
+
+numbers :
+    (toNat (word (pos 0x301B)) ≡ 0x301B)
+    × (toNat (word (pos 0x16D)) ≡ 0x16D)
+    × (toNat (word (pos 0x122)) ≡ 0x122)
+    × (toNat (word (pos 0x14D)) ≡ 0x14D)
+unfolding X86.Proofs.Unfold.all
+numbers = (refl, refl, refl, refl)
+
+pub known_code : (place : PAddr) → IsRun place → IsKnown place
+known_code _ = inl
+
+pub known_stack : (place : PAddr) → IsStack place → IsKnown place
+known_stack _ = inr
+
+pub not_both : (place : PAddr) → IsRun place → IsStack place → ⊥
+not_both place (inl low) stack = absurd (omega (low, stack.0))
+not_both place (inr high) stack = absurd (omega (high.0, stack.1))
+
+word_is : (place : PAddr) → place ∈ range' 0x3198 4 → (0x3198 ≤ place) × (place < 0x319C)
+word_is _ head = (omega, omega)
+word_is _ (tail head) = (omega, omega)
+word_is _ (tail (tail head)) = (omega, omega)
+word_is _ (tail (tail (tail head))) = (omega, omega)
+word_is _ (tail (tail (tail (tail never)))) = elim never [ ]
+
+slot_is : (place : PAddr) → place ∈ slot_of (below (Table.get odd.gpr Gpr.rsp)) → IsStack place
+slot_is place here =
+    in_stack place (subst (λ at. place ∈ slot_of at) (ap below stack_is.0 ∙ stack_is.1) here)
+
+code_is_low : (place : PAddr) → IsRun place → place + 1 < 2 ^ 47
+code_is_low place (inl low) = omega only low
+code_is_low place (inr high) = omega only high.1
+
+may_start :
+    MayStart cfg boot memory IsRun IsKnown IsStack
+      (λ _. ⊥)
+      known_code known_stack not_both
+      (λ _ _ _ never. absurd never)
+      (λ _ never. absurd never)
+      code_is_low 0x1_0000 places odd
+unfolding Zen.all
+may_start = record {
+  fits = omega;
+  needs_size = refl;
+  needs_jump = refl;
+  to_start = leads_by 5 0x301B 0x3020 numbers.0 refl omega;
+  may_prepare = record {
+    is_slot = is_a_slot (Table.get odd.gpr Gpr.rsp) (omega only top_number) (omega only top_number);
+    may_turn_on = may_turn_on;
+    has_sse = refl;
+    interrupts_are_off = refl;
+    in_data = slot_is;
+    needs_calls = λ _. refl;
+    to_off = leads_by 0x3033 0x16D 0x31A0 numbers.1 refl omega;
+    to_vectors = leads_by 0x303E 0x122 0x3160 numbers.2 refl omega;
+    to_floats = leads_by 0x3043 0x14D 0x3190 numbers.3 refl omega;
+    code_is_low = omega;
+    word_is_aligned = (refl, omega);
+    word_is_own =
+        λ place here. inl (inr (omega (word_is place here).0, omega (word_is place here).1));
+    word_is_apart =
+        λ place here stack. absurd (omega ((word_is place here).0, (slot_is place stack).1));
+  };
+}
+
+-- ## The run
+
+-- The processor is at the instruction after the last call, compiled code's rules hold there, its
+-- stack is a multiple of 16, and `rbx` still has the loader's stack pointer.
+abbrev IsReady : Regs → Contents → Type 0
+IsReady last _ =
+    (toNat last.rip ≡ 0x3043)
+    × IsProgramState (Privilege.supervisor last.systemFlags.ac) last
+    × HasAvx last
+    × (Table.get last.gpr Gpr.rsp ≡ 0x3000 # 64)
+    × (Table.get last.gpr Gpr.rbx ≡ 0x3005 # 64)
+
+ends_with :
+    (Table.get (gpr_started 0x1_0000 odd) Gpr.rsp ≡ 0x3000 # 64)
+    × (Table.get (gpr_started 0x1_0000 odd) Gpr.rbx ≡ 0x3005 # 64)
+unfolding X86.Proofs.Unfold.all
+ends_with = (refl, refl)
+
+pub starts_up :
+    Row cfg boot memory IsRun IsKnown IsStack
+      (λ _. ⊥)
+      known_code known_stack not_both
+      (λ _ _ _ never. absurd never)
+      (λ _ never. absurd never)
+      (Reaches IsReady)
+      odd memory Story.done
+starts_up =
+    starts cfg boot memory IsRun IsKnown IsStack (λ _. ⊥) known_code known_stack not_both
+      (λ _ _ _ never. absurd never) (λ _ never. absurd never) code_is_low may_start first_state
+      is_there
+      λ last _ there _ _.
+        let state =
+          it_is_program_state odd_is
+            (has_started there λ same. absurd (omega only (same, first_state.is_at))) in
+        Row.ends (there.is_at, state.0, state.1,
+          ap (λ it. Table.get it Gpr.rsp) there.same_gpr ∙ ends_with.0,
+          ap (λ it. Table.get it Gpr.rbx) there.same_gpr ∙ ends_with.1)

@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The real bytes of `reset_floats` in memory, run by the processor of `TurningOn` once SSE is on. A
+-- loader left it with numbers rounded towards zero, and it ends with the default. So what the lemma
+-- about `ldmxcsr` assumes can be met.
+
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.TurningOn use ready
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Lemmas.DefaultFloats use HoldsDefault, default_bytes, runs_ldmxcsr
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use Goes, Story
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel-has
+use X86.Config.Feature as Feature
+from X86.Config.Profile use Profile
+from X86.Init use List, [], ◌#◌, ◌∷◌
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+use X86.State.Mxcsr
+from X86.State.Mxcsr use RoundMode
+from X86.State.Regs use Regs
+from X86.Std.List use head, range', tail, ◌∈◌
+from native.List use get_or
+from std.Bool use false, true
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- The routine, as `runtime/src/bare.rt` has it: `ldmxcsr [rip + 1]`, `ret`, and the word.
+abbrev routine : List Byte
+routine = [ 0x0F # 8, 0xAE # 8, 0x15 # 8, 1 # 8, 0 # 8, 0 # 8, 0 # 8, 0xC3 # 8, 0x80 # 8, 0x1F # 8,
+    0 # 8, 0 # 8 ]
+
+abbrev memory : Contents
+memory = Table.ofFn λ address. get_or routine (address - 0x1000) (0 # 8)
+
+abbrev IsFetched : PAddr → Type 0
+IsFetched place = (0x1000 ≤ place) × (place < 0x1008)
+
+abbrev IsOwn : PAddr → Type 0
+IsOwn place = (0x1000 ≤ place) × (place < 0x100C)
+
+abbrev regs : Regs
+regs = record ready {
+  user.rip = Bits.ofNat 64 0x1000;
+  user.mxcsr = record Mxcsr.initial { mode = RoundMode.towardZero; flushToZero = true };
+}
+
+is_supervisor : IsSupervisorState regs
+unfolding Zen.all
+is_supervisor = record {
+  is_long_mode = refl;
+  in_ring_0 = refl;
+  no_breakpoints = refl;
+  no_single_step = refl;
+  no_pending_trap = refl;
+  no_interrupt_shadow = refl;
+  no_pointer_masking = refl;
+  no_address_split = refl;
+  no_branch_tracking = refl;
+  no_shadow_stack = refl;
+  runs_plainly = refl;
+}
+
+is_there : toNat regs.rip ≡ 0x1000
+unfolding Zen.all
+is_there = refl
+
+is_code : IsCode IsFetched memory 0x1000 default_bytes
+unfolding Table.get Table.ofFn
+is_code zero _ found = ((omega, omega), cc found)
+is_code (suc zero) _ found = ((omega, omega), cc found)
+is_code (suc (suc zero)) _ found = ((omega, omega), cc found)
+is_code (suc (suc (suc zero))) _ found = ((omega, omega), cc found)
+is_code (suc (suc (suc (suc zero)))) _ found = ((omega, omega), cc found)
+is_code (suc (suc (suc (suc (suc zero))))) _ found = ((omega, omega), cc found)
+is_code (suc (suc (suc (suc (suc (suc zero)))))) _ found = ((omega, omega), cc found)
+is_code (suc (suc (suc (suc (suc (suc (suc _))))))) _ found = absurd (cc found)
+
+word_is_own : (place : PAddr) → place ∈ range' 0x1008 4 → IsOwn place
+word_is_own _ head = (omega, omega)
+word_is_own _ (tail head) = (omega, omega)
+word_is_own _ (tail (tail head)) = (omega, omega)
+word_is_own _ (tail (tail (tail head))) = (omega, omega)
+word_is_own _ (tail (tail (tail (tail never)))) = elim never [ ]
+
+holds : HoldsDefault memory 0x1008
+unfolding Table.get Table.ofFn
+holds = record { byte_0 = refl; byte_1 = refl; byte_2 = refl; byte_3 = refl }
+
+has_sse :
+    (CpuModel-has (cfg.cpu boot) Feature.sse ≡ true)
+    × (regs.cr4.osfxsr ≡ true)
+    × (regs.cr0.em ≡ false)
+    × (regs.cr0.ts ≡ false)
+unfolding Zen.all
+has_sse = (refl, refl, refl, refl)
+
+-- The processor is at the `ret`, and has the default.
+abbrev IsReset : Regs → Contents → Type 0
+IsReset last final = (toNat last.rip ≡ 0x1007) × (last.mxcsr ≡ Mxcsr.initial) × (final ≡ memory)
+
+pub resets : (profile : Profile)
+    → Asks profile regs IsFetched IsOwn
+        (λ _. ⊥)
+        (Goes Story.done IsReset)
+        regs memory Story.done
+        (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+resets profile =
+    runs_ldmxcsr (λ _ at. omega at.1) (λ _ at. (at.0, omega at.1)) (cfg.cpu boot) is_supervisor
+      has_sse.0 (subst⁻¹ (λ at. IsCode IsFetched memory at default_bytes) is_there is_code)
+      (rw is_there (refl, omega))
+      (subst⁻¹ (λ at. (place : PAddr) → place ∈ range' (at + 8) 4 → IsOwn place) is_there
+        word_is_own)
+      (subst⁻¹ (λ at. HoldsDefault memory (at + 8)) is_there holds)
+      (has_sse.1, has_sse.2, has_sse.3)
+      λ next ends. Asks.returns ((ends ∙ ap (λ at. at + 7) is_there, refl, refl), refl)

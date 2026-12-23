@@ -1,23 +1,37 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- What the theorem assumes of the processor, the loader and what was passed is met together: by a
--- virtual machine on KVM as an image is launched in it, without a value and with one. And the assumption on settings
--- refuses what it should.
+-- virtual machine on KVM as an image is launched in it, without a value and with one. And the
+-- assumptions on settings and on timers refuse what they should,
+-- and no more.
 
 from Prim.Native.Nat use ℕ
 use Rattle.metal_example.specs.Lemmas.Handed
 from Rattle.metal_example.specs.Lemmas.OneImage use
-    boot, cfg, image, is_loaded, launch, registers, start
+    boot, cfg, image, is_loaded, launch, processor, registers, start
+from Rattle.metal_example.specs.Lemmas.OneStep use follow, schedule
 use Rattle.metal_example.specs.Lemmas.StoringImage
 use Rattle.metal_example.specs.Lemmas.TwoProcessors
 use Rattle.metal_example.specs.Lemmas.WarmStart
 use Rattle.metal_example.specs.Lemmas.Zen
 from Rattle.metal_image.specs.Executable use IsHost
-from Rattle.metal_image.specs.Loaded use HasPossibleSettings, Image, IsLoaded, Launch
+from Rattle.metal_image.specs.Loaded use
+    HasPossibleSettings, Image, IsLoaded, IsQuiet, Launch, StartsClean
 from Rattle.metal_image.specs.Passed use ArePassed
+from Rattle.metal_image.specs.Subset use KeepsToSubset
 from RattleDenotation.Program use Program
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+use X86.Base.Table
 from X86.Config.Config use Config
+from X86.Init use some, ◌#◌
 from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-outcome, Outcome
+from X86.Machine.Processor use Processor, Status
+from X86.Machine.Prog use Stop
+from X86.State.Mode use Mode, Regs-mode
+from X86.State.Regs use Regs
+from X86.State.Segment use CodeSize, SegmentKind
 from X86.Std.Fin use Fin
 from std.Bool use false, false≢true, true
 from std.List use []
@@ -58,6 +72,50 @@ pub with_a_value :
     × (Handed.launch.usable ≡ (Handed.taking Handed.launch.usable).usable)
 with_a_value = (Zen.is_host 0 omega, Handed.is_loaded, Handed.passes, refl)
 
+-- ## A timer's interrupt on its way
+
+-- The loader left it with a vector that is no legal one.
+abbrev with_timer_signal : X86Machine 1
+with_timer_signal = record start {
+  processors = Table.const (record processor { apic.timerPending = some (3 # 8) });
+}
+
+-- The program halts on this machine as on `OneImage`'s, but the machine counts as running, since the
+-- interrupt never arrives.
+pub seems_to_run_on :
+    let end = (follow cfg schedule 0 30 with_timer_signal).1 in
+    ((Table.get end.processors boot).status ≡ Status.stopped Stop.halted)
+    × (Machine-outcome end ≡ Outcome.running)
+unfolding Zen.all
+seems_to_run_on = (refl, refl)
+
+-- So no loader may leave one.
+pub refuses_timer_signal :
+    {IsOwn : PAddr → Type 0} → StartsClean cfg boot IsOwn with_timer_signal → ⊥
+unfolding Table.get Table.const
+refuses_timer_signal it = absurd (cc (it.no_timer_signal boot))
+
+-- ## Interrupts that stand requested
+
+-- One of every vector, one from an external controller, and one that a new priority masked.
+abbrev with_requests : Processor
+with_requests = record processor {
+  apic.irr = Bits.allOnes 256;
+  apic.extIntPending = some (0x40 # 8);
+  apic.priorityRaced = true;
+}
+
+-- With interrupts off, none of them ends the halt, so a loader may leave them.
+pub allows_requests :
+    IsQuiet with_requests
+    × (Machine-outcome
+          (follow cfg schedule 0 30 (record start { processors = Table.const with_requests })).1
+        ≡ Outcome.halted)
+unfolding Zen.all
+allows_requests =
+    (record { interrupts_are_off = refl; none_is_forced = (refl, refl); timer_is_silent = refl },
+      refl)
+
 -- ## Settings that no processor can hold
 
 -- Shadow stacks may be on only while ring 0 heeds write protection.
@@ -70,3 +128,22 @@ pub refuses_what_it_lacks :
     HasPossibleSettings (cfg.cpu boot) (record registers { cr4.fred = true }) → ⊥
 unfolding Zen.all
 refuses_what_it_lacks it = false≢true it.cr4
+
+-- Hardware loads no code segment with both size flags set. The model would run 64-bit code in one, but
+-- `KeepsToSubset` asks for a segment of the 64-bit size, so a loader that left it would break the claim.
+abbrev in_reserved : Regs
+in_reserved = record registers {
+  user.cs.kind = SegmentKind.codeSegment CodeSize.reserved true false;
+}
+
+pub refuses_reserved_segment : HasPossibleSettings (cfg.cpu boot) in_reserved → ⊥
+unfolding Zen.all
+refuses_reserved_segment it = false≢true (sym it.cs)
+
+pub would_break_the_claim :
+    (Regs-mode in_reserved ≡ Mode.long64)
+    × (KeepsToSubset cfg
+          (record start { processors = Table.const (record processor { regs = in_reserved }) })
+        → ⊥)
+unfolding Zen.all
+would_break_the_claim = (refl, λ keeps. cc (keeps boot false refl).0)

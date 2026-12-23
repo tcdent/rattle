@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the link says of the three routines that a program ends or reports by, in the file and in the
+-- compiler's image.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.EndingBytes use end_bytes, report_bytes
+from Rattle.metal_image.specs.Lemmas.Endings use block_size
+from Rattle.metal_image.specs.Lemmas.FromLoader use HasInFile
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, Asked, asked_at, has_bytes
+from Rattle.metal_image.specs.Loaded use Image
+use RattleFunction.Processor as Compiler
+from RattleFunction.Processor use overflow, panic, system_call
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use bind
+from RattleLemmas.Widths use FitsSigned, w32
+from RattleLemmas.Words use displace
+from X86.Base.Bits use Byte, ofNat
+from X86.Init use ◌#◌
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- ## In the file
+
+-- Offsets from the image's first byte, and how far each instruction reaches from its own end.
+pub record Routines : Type 0 where
+  pub report : ℕ
+  pub panic : ℕ
+  pub overflow : ℕ
+  pub stop : ℕ
+  pub block : ℕ
+  pub report_to_block : ℤ
+  pub panic_to_block : ℤ
+  pub panic_to_stop : ℤ
+  pub overflow_to_block : ℤ
+  pub overflow_to_stop : ℤ
+
+abbrev pub Reaches : (from : ℕ) (far : ℤ) (to : ℕ) → Type 0
+Reaches from far to = (displace from far ≡ to) × FitsSigned w32 far
+
+-- One that ends the program, for `value`.
+pub record EndsAt (image : Image) (at value : ℕ) (to_block to_stop : ℤ) (it : Routines)
+    : Type 0 where
+  pub has_bytes : HasInFile image at (end_bytes to_block value to_stop)
+  pub finds_block : Reaches (at + 13) to_block it.block
+  pub leaves : Reaches (at + 24) to_stop it.stop
+
+pub record IsLinkedRoutines (image : Image) (it : Routines) : Type 0 where
+  pub has_report : HasInFile image it.report (report_bytes it.report_to_block)
+  pub finds_block : Reaches (it.report + 8) it.report_to_block it.block
+  pub has_panic : EndsAt image it.panic 1 it.panic_to_block it.panic_to_stop it
+  pub has_overflow : EndsAt image it.overflow 2 it.overflow_to_block it.overflow_to_stop it
+  pub has_stop : HasInFile image it.stop [ 0xFA # 8, 0xF4 # 8 ]
+  pub is_past_code : image.code_end ≤ it.block
+  -- The first page comes before it, so it isn't in the first page of memory even in an image that is
+  -- loaded at address 0.
+  pub is_past_start : 4096 ≤ it.block
+  pub is_in_image : it.block + block_size ≤ image.memory_size
+  -- So the block ends a page or more below the lower half's end, wherever a loader puts the image.
+  pub are_pages : image.memory_size % 4096 ≡ 0
+
+-- ## In the compiler's image
+
+-- Nobody gives the addresses. They are what `entry` names, and there are none if it names nothing.
+abbrev pub addresses_of : Compiler.Image → Option Addresses
+addresses_of code = bind (code.entry (system_call "report")) λ report.
+    bind (code.entry panic) λ at_panic. bind (code.entry overflow) λ at_overflow.
+      some (record { report = report; report_end = 63; panic = at_panic; overflow = at_overflow })
+
+abbrev pub placed_at : (base : ℕ) → Routines → Addresses
+placed_at base it = record {
+  report = base + it.report;
+  report_end = 63;
+  panic = base + it.panic;
+  overflow = base + it.overflow;
+}
+
+-- The compiler's image has these bytes there. It knows the bytes of code and constants only, and not
+-- those of the first page or between two items. So this is asked of each routine, and not of all that
+-- lies before `code_end`.
+pub record Holds (code : Compiler.Image) (address : ℕ) (bytes : List Byte) : Type 0 where
+  pub numbers : List ℕ
+  pub are_these : map (ofNat 8) numbers ≡ bytes
+  pub has_them : has_bytes code address numbers ≡ true
+
+-- For an image that is loaded at `base`. With these, no routine of `HasRoutines` is skipped because
+-- the code has no `cli` where the addresses say.
+pub record AreNamed (code : Compiler.Image) (base : ℕ) (it : Routines) : Type 0 where
+  pub are_these : addresses_of code ≡ some (placed_at base it)
+  pub reports : asked_at (placed_at base it) code (base + it.report) ≡ some Asked.reports
+  pub panics : asked_at (placed_at base it) code (base + it.panic) ≡ some Asked.panics
+  pub overflows : asked_at (placed_at base it) code (base + it.overflow) ≡ some Asked.overflows
+  pub holds_report : Holds code (base + it.report) (report_bytes it.report_to_block)
+  pub holds_panic : Holds code (base + it.panic) (end_bytes it.panic_to_block 1 it.panic_to_stop)
+  pub holds_overflow :
+      Holds code (base + it.overflow) (end_bytes it.overflow_to_block 2 it.overflow_to_stop)
+  pub holds_stop : Holds code (base + it.stop) [ 0xFA # 8, 0xF4 # 8 ]

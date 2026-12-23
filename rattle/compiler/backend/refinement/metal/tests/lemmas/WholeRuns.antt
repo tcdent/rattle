@@ -1,0 +1,638 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Whole` on every run of the machine. It asks port 0x3f8, writes back what it got and reads the
+-- clock, and does nothing else that shows. If it ends, it has done all of that and halted with status
+-- 7. A fair run does end. One that isn't may never get there, where the processor is never served.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.Whole use
+    are_at, byte_at, held_there, image, is_loaded, launch, start
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Executable use labels_until, metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Compiled use
+    IsInside, IsPast, image_gets_past, image_runs, then_compiled
+from Rattle.metal_image.specs.Lemmas.Cores use core_of, stands_for_itself
+from Rattle.metal_image.specs.Lemmas.EndingBytes use is_report, needs_met, report_bytes
+from Rattle.metal_image.specs.Lemmas.Endings use block_size
+from Rattle.metal_image.specs.Lemmas.Layout use
+    only_code, only_data, only_own, permission_at, stays_inside
+from Rattle.metal_image.specs.Lemmas.Reporting use report_runs
+from Rattle.metal_image.specs.Lemmas.Routines use
+    Holds, Leaves, Reads, ReturnsTo, Row, Stand, copies, copies_low, halt_runs, in_runs, on_either,
+    out_runs, reg, runs, runs_ret, tsc_runs, with_gprs
+from Rattle.metal_image.specs.Lemmas.Rows use halt_lasts
+from Rattle.metal_image.specs.Lemmas.Running use AlwaysShows
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story, Way, status_after
+from Rattle.metal_image.specs.Observe use status_of
+from Rattle.parts.specs.Lay use little
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use known
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Coding, Inst, Op-Type as Op
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from RattleBehavior.Behavior use exited
+from RattleIntegers.Integer use pos
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use
+    allowed, can_fetch, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, load_bytes_alike, store_bytes_outside
+from RattleLemmas.Words use displace
+from RattleX86Execution.User use IsProgramState
+from RattleX86Instructions.Proofs.Registers use
+    IsRegister-rax, IsRegister-rdx, Represents-IsRegister
+from RattleX86Words.Proofs.Words use ofNat-toNat
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, Byte, ofNat, toNat
+use X86.Base.Lts
+from X86.Base.Size use Size32Down, bytes as width_bytes
+use X86.Base.Table
+from X86.Init use List, [], ◌#◌, ◌∷◌
+use X86.Insn.General.PortInstr as Ports
+from X86.Machine.Fair use Fair
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+from X86.Machine.Outcome use Outcome
+from X86.Machine.Request use Port
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Translation use Privilege
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+use X86.Std.List
+from native.List use length-map
+from std.Bool use true
+from std.List use map
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub code_fits : image.code_end ≤ image.memory_size
+code_fits = omega
+
+abbrev pub Stands : Core → ℕ → Regs → Contents → Type 0
+Stands = Stand cfg boot image launch start is_loaded code_fits
+
+abbrev pub RowTo : Goal → Regs → Contents → Story → Type 1
+RowTo = Row cfg boot image launch start is_loaded code_fits
+
+abbrev pub HasCode : Core → ℕ → List Byte → Type 0
+HasCode = Holds cfg boot image launch start is_loaded code_fits
+
+-- ## Its code
+
+-- Its code is as it was loaded.
+abbrev pub HasText : Core → Type 0
+HasText core = (offset : ℕ) → offset < 288 → core.mem (0xE000 + offset) ≡ byte_at (0xE000 + offset)
+
+-- Between two of its own instructions, the stack is empty too.
+pub record IsGoing (core : Core) : Type 0 where
+  pub text : HasText core
+  pub rsp : core.gpr 4 ≡ 0x3000
+
+as_numbers : (bytes : List ℕ) (address offset : ℕ) (byte : Byte)
+    → are_at bytes address ≡ true
+    → List.get? (map (ofNat 8) bytes) offset ≡ some byte
+    → (offset < List.length bytes) × (toNat byte ≡ byte_at (address + offset))
+as_numbers [] _ _ byte _ found = absurd (cc found)
+as_numbers (first ∷ rest) address zero byte there found =
+    let same : first ≡ byte_at address = grind_qf only there in
+    let at : address ≡ address + 0 = omega in
+    let is_it : ofNat 8 first ≡ byte = cc found in
+    let small : first % 2 ^ 8 ≡ first = omega in
+    (omega, ap toNat (sym is_it) ∙ toNat_ofNat 8 first ∙ small ∙ same ∙ ap byte_at at)
+as_numbers (first ∷ rest) address (suc offset) byte there found =
+    let (inside, same) = as_numbers rest (suc address) offset byte (grind_qf only there) found in
+    let at : suc address + offset ≡ address + suc offset = omega in (omega, same ∙ ap byte_at at)
+
+may_run :
+    (offset : ℕ) → offset < 288 → can_fetch (permission_at image launch (0xE000 + offset)) ≡ true
+may_run offset inside = grind
+
+pub code_at : (core : Core)
+    → HasText core
+    → (offset : ℕ) (bytes : List ℕ) → are_at bytes (0xE000 + offset) ≡ true
+    → offset + List.length bytes ≤ 288
+    → HasCode core (0xE000 + offset) (map (ofNat 8) bytes)
+code_at core text offset bytes there fits index byte listed =
+    let (inside, same) = as_numbers bytes (0xE000 + offset) index byte there listed in
+    let at : 0xE000 + (offset + index) ≡ 0xE000 + offset + index = omega in
+    (subst (λ it. can_fetch (permission_at image launch it) ≡ true) at
+        (may_run (offset + index) omega),
+      same ∙ ap byte_at (sym at) ∙ sym (text (offset + index) omega) ∙ ap core.mem at)
+
+-- ## Its own instructions
+
+abbrev gives : (to value : ℕ) → Inst
+gives to value = Inst.Op Coding.Plain (Op.Const (reg to) value)
+
+gives_it : (core : Core) (to value : ℕ)
+    → value < 2 ^ 64
+    → Leaves (gives to value) core (with_gprs core (update core.gpr to value))
+unfolding exec meaning perform
+gives_it core to value small next =
+    let same : value % 2 ^ 64 ≡ value = omega in
+    ap (λ it. some (record { core = with_gprs core (update core.gpr to it); pc = next })) same
+
+reads_port : Reads [ 0xBF # 8, 0xF8 # 8, 0x03 # 8, 0 # 8, 0 # 8 ] (gives 7 0x3f8)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_port =
+    on_either _ (gives 7 0x3f8) (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+reads_text : Reads [ 0xBF # 8, 0xA8 # 8, 0xE0 # 8, 0 # 8, 0 # 8 ] (gives 7 0xE0A8)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_text =
+    on_either _ (gives 7 0xE0A8) (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+reads_size : Reads [ 0xBE # 8, 5 # 8, 0 # 8, 0 # 8, 0 # 8 ] (gives 6 5)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_size =
+    on_either _ (gives 6 5) (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+reads_status : Reads [ 0xBF # 8, 7 # 8, 0 # 8, 0 # 8, 0 # 8 ] (gives 7 7)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_status =
+    on_either _ (gives 7 7) (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+reads_value : Reads [ 0x89 # 8, 0xC6 # 8 ] (copies_low 6 0)
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_value =
+    on_either _ (copies_low 6 0) (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+-- A call, and the core that the routine begins with.
+abbrev pub pushed : Core → (next : ℕ) → Core
+pushed core next = record core {
+  gpr = update core.gpr 4 0x2FF8;
+  mem = store_bytes core.mem 8 0x2FF8 next;
+}
+
+may_push : allowed can_write (permission_at image launch) 8 0x2FF8 ≡ true
+unfolding allowed BitVec.toNat BitVec.ofNat
+may_push = refl
+
+may_pop : allowed can_read (permission_at image launch) 8 0x2FF8 ≡ true
+unfolding allowed BitVec.toNat BitVec.ofNat
+may_pop = refl
+
+calls : (core : Core) (far next : ℕ)
+    → core.gpr 4 ≡ 0x3000
+    → core.perm ≡ permission_at image launch
+    → next + far < 2 ^ 47
+    → exec (Inst.Call (pos far)) next core
+      ≡ some (record { core = pushed core next; pc = next + far })
+unfolding exec
+calls core far next rsp permissions low =
+    let to : displace next (pos far) ≡ next + far = omega in
+    rw (rsp, permissions, may_push, to) (grind_qf only low)
+
+pub returns : (core : Core) (next : ℕ)
+    → core.perm ≡ permission_at image launch
+    → next < 2 ^ 47
+    → ReturnsTo (pushed core next) next
+unfolding update
+returns core next permissions low = record {
+  may_read = ap (λ it. allowed can_read it 8 0x2FF8) permissions ∙ may_pop;
+  holds = load_bytes-store_bytes core.mem 8 0x2FF8 next omega;
+  is_low = low;
+}
+
+pub text_stays : (core : Core) (next : ℕ) → HasText core → HasText (pushed core next)
+text_stays core next text offset inside =
+    store_bytes_outside core.mem 8 0x2FF8 next (0xE000 + offset) (inr omega) ∙ text offset inside
+
+abbrev to_in_bytes : List ℕ
+to_in_bytes = [ 0xE8, 0x2e, 0, 0, 0 ]
+
+reads_to_in : Reads (map (ofNat 8) to_in_bytes) (Inst.Call (pos 0x2e))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_to_in =
+    on_either (map (ofNat 8) to_in_bytes) (Inst.Call (pos 0x2e)) (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+abbrev to_out_bytes : List ℕ
+to_out_bytes = [ 0xE8, 0x2a, 0, 0, 0 ]
+
+reads_to_out : Reads (map (ofNat 8) to_out_bytes) (Inst.Call (pos 0x2a))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_to_out =
+    on_either (map (ofNat 8) to_out_bytes) (Inst.Call (pos 0x2a)) (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+abbrev to_tsc_bytes : List ℕ
+to_tsc_bytes = [ 0xE8, 0x2d, 0, 0, 0 ]
+
+reads_to_tsc : Reads (map (ofNat 8) to_tsc_bytes) (Inst.Call (pos 0x2d))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_to_tsc =
+    on_either (map (ofNat 8) to_tsc_bytes) (Inst.Call (pos 0x2d)) (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+abbrev to_report_bytes : List ℕ
+to_report_bytes = [ 0xE8, 0x3e, 0, 0, 0 ]
+
+reads_to_report : Reads (map (ofNat 8) to_report_bytes) (Inst.Call (pos 0x3e))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_to_report =
+    on_either (map (ofNat 8) to_report_bytes) (Inst.Call (pos 0x3e))
+      (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+abbrev to_halt_bytes : List ℕ
+to_halt_bytes = [ 0xE8, 0x24, 0, 0, 0 ]
+
+reads_to_halt : Reads (map (ofNat 8) to_halt_bytes) (Inst.Call (pos 0x24))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_to_halt =
+    on_either (map (ofNat 8) to_halt_bytes) (Inst.Call (pos 0x24)) (λ _. record { out = λ _. refl })
+      λ _. record { out = λ _. refl }
+
+pub call_runs :
+    {Aim : Goal} {told : Story} (core : Core) {regs : Regs} {seen : Contents} (offset far : ℕ)
+    (bytes : List ℕ)
+    → Reads (map (ofNat 8) bytes) (Inst.Call (pos far))
+    → (List.length bytes ≡ 5) × (far < 256)
+    → offset + 5 ≤ 288
+    → are_at bytes (0xE000 + offset) ≡ true
+    → IsGoing core
+    → Stands core (0xE000 + offset) regs seen
+    → ((last : Regs) (final : Contents)
+        → Stands (pushed core (0xE000 + offset + 5)) (0xE000 + offset + 5 + far) last final
+        → RowTo Aim last final told)
+    → RowTo Aim regs seen told
+call_runs core offset far bytes reads (five, near) inside there going stands goes_on =
+    let next : 0xE000 + offset + List.length (map (ofNat 8) bytes) ≡ 0xE000 + offset + 5 =
+      ap (λ it. 0xE000 + offset + it) (length-map bytes (ofNat 8) ∙ five) in
+    then_compiled cfg boot image launch start is_loaded code_fits {it = Inst.Call (pos far)}
+      (record { fit = omega; real = tt }) refl stands tt (map (ofNat 8) bytes)
+      (reads (cfg.cpu boot))
+      (code_at core going.text offset bytes there (omega only (five, inside)))
+      (ap (λ at. exec (Inst.Call (pos far)) at core) next
+        ∙ calls core far (0xE000 + offset + 5) going.rsp stands.represents.perm omega)
+      omega goes_on
+
+-- ## The run, from its end to its beginning
+
+-- It halts as `Observe` reads an exit with status 7.
+abbrev pub ExitsWithSeven : Goal
+ExitsWithSeven Way.halts last _ =
+    status_of Outcome.halted (toNat (Table.get last.gpr Gpr.rax))
+      (toNat (Table.get last.gpr Gpr.rdx))
+    ≡ exited 7
+ExitsWithSeven Way.goes_on _ _ = ⊥
+
+abbrev pub serial : Port
+serial = record { number = 0x3F8 # 16; width = Size32Down.b8 }
+
+is_whole : Ports.Port-aligned serial ≡ true
+unfolding Ports.Port-aligned Ports.Port-bytes BitVec.toNat BitVec.ofNat width_bytes
+is_whole = refl
+
+halts : (core : Core) {regs : Regs} {seen : Contents}
+    → IsGoing core
+    → Stands core 0xE02A regs seen
+    → RowTo ExitsWithSeven regs seen Story.done
+unfolding update
+halts core going stands =
+    runs cfg boot image launch start is_loaded code_fits reads_status
+      (record { fit = omega; real = omega }) refl tt (gives_it core 7 7 omega) omega stands
+      (code_at core going.text 42 [ 0xBF, 7, 0, 0, 0 ] refl omega)
+      λ _ _ here.
+        call_runs _ 47 0x24 to_halt_bytes reads_to_halt (refl, omega) omega refl
+          (record { text = going.text; rsp = going.rsp }) here
+          λ _ _ here.
+            halt_runs cfg boot image launch start is_loaded code_fits here
+              (code_at (pushed core 0xE034) (text_stays core 0xE034 going.text) 88
+                [ 0x40, 0x0F, 0xB6, 0xD7, 0x31, 0xC0, 0xFA, 0xF4, 0xEB, 0xFD ] refl omega)
+              λ _ _ ended.
+                let rax = Represents-IsRegister ended.represents IsRegister-rax in
+                let rdx = Represents-IsRegister ended.represents IsRegister-rdx in
+                λ i. status_of Outcome.halted (rax i) (rdx i)
+
+writes_back : (core : Core) (answer : Bits 8) {regs : Regs} {seen : Contents} {told : Story}
+    → IsGoing core
+    → core.gpr 0 ≡ toNat answer
+    → ((then : Core) (last : Regs) (final : Contents)
+        → IsGoing then
+        → Stands then 0xE016 last final
+        → RowTo ExitsWithSeven last final told)
+    → Stands core 0xE00A regs seen
+    → RowTo ExitsWithSeven regs seen (Story.sends serial answer told)
+unfolding update
+writes_back core answer {told} going has goes_on stands =
+    let same : ofNat 8 (core.gpr 0 % 2 ^ 32) ≡ answer =
+      let small = toNat_lt answer in
+      let whole : core.gpr 0 % 2 ^ 32 ≡ toNat answer = omega in
+      ap (ofNat 8) whole ∙ ofNat-toNat answer in
+    runs cfg boot image launch start is_loaded code_fits reads_value
+      (record { fit = tt; real = (omega, omega) }) refl tt (copies core 6 0) omega stands
+      (code_at core going.text 10 [ 0x89, 0xC6 ] refl omega)
+      λ _ _ here.
+        runs cfg boot image launch start is_loaded code_fits reads_port
+          (record { fit = omega; real = omega }) refl tt (gives_it _ 7 0x3F8 omega) omega here
+          (code_at core going.text 12 [ 0xBF, 0xF8, 3, 0, 0 ] refl omega)
+          λ _ _ here.
+            call_runs _ 17 0x2A to_out_bytes reads_to_out (refl, omega) omega refl
+              (record { text = going.text; rsp = going.rsp }) here
+              λ last final here.
+                subst
+                  (λ (value : Bits 8).
+                    RowTo ExitsWithSeven last final (Story.sends serial value told))
+                  same
+                  (out_runs cfg boot image launch start is_loaded code_fits Size32Down.b8 here
+                    (code_at (pushed core 0xE016) (text_stays core 0xE016 going.text) 64
+                      [ 0x89, 0xFA, 0x89, 0xF0, 0xEE, 0x31, 0xC0, 0xC3 ] refl omega)
+                    (returns _ 0xE016 stands.represents.perm omega) is_whole
+                    λ last final back.
+                      goes_on _ last final
+                        (record { text = text_stays core 0xE016 going.text; rsp = refl }) back)
+
+-- ### The message
+
+abbrev pub block : ℕ
+block = 0xF000
+
+pub may_write_block : allowed can_write (permission_at image launch) block_size block ≡ true
+unfolding allowed BitVec.toNat BitVec.ofNat
+may_write_block = refl
+
+may_read_text : (index : ℕ)
+    → index < 5
+    → allowed can_read (permission_at image launch) 1 (0xE0A8 + index) ≡ true
+unfolding allowed BitVec.toNat BitVec.ofNat
+may_read_text zero _ = refl
+may_read_text (suc zero) _ = refl
+may_read_text (suc (suc zero)) _ = refl
+may_read_text (suc (suc (suc zero))) _ = refl
+may_read_text (suc (suc (suc (suc zero)))) _ = refl
+may_read_text (suc (suc (suc (suc (suc _))))) inside = absurd omega
+
+abbrev pub report_numbers : List ℕ
+report_numbers = [ 0xfa, 0x48, 0x8d, 0x05, 0x90, 0x0f, 0, 0, 0xb9, 0, 0x04, 0, 0, 0x48, 0x3b, 0xf1,
+    0x48, 0x0f, 0x42, 0xce, 0x48, 0x89, 0x08, 0x48, 0x83, 0xf9, 0, 0x0f, 0x84, 0x19, 0, 0, 0, 0x44,
+    0x0f, 0xb6, 0x17, 0x44, 0x88, 0x50, 0x08, 0x48, 0x83, 0xc7, 0x01, 0x48, 0x83, 0xc0, 0x01, 0x48,
+    0x83, 0xe9, 0x01, 0xe9, 0xdd, 0xff, 0xff, 0xff, 0xb8, 0, 0, 0, 0, 0xc3 ]
+
+pub same_bytes : map (ofNat 8) report_numbers ≡ report_bytes (pos 3984)
+unfolding little
+same_bytes = refl
+
+reports : (core : Core) {regs : Regs} {seen : Contents} {told : Story}
+    → IsGoing core
+    → ((then : Core) (last : Regs) (final : Contents)
+        → IsGoing then
+        → Stands then 0xE02A last final
+        → RowTo ExitsWithSeven last final told)
+    → Stands core 0xE01B regs seen
+    → RowTo ExitsWithSeven regs seen told
+unfolding update
+reports core going goes_on stands =
+    runs cfg boot image launch start is_loaded code_fits reads_text
+      (record { fit = omega; real = omega }) refl tt (gives_it core 7 0xE0A8 omega) omega stands
+      (code_at core going.text 27 [ 0xBF, 0xA8, 0xE0, 0, 0 ] refl omega)
+      λ _ _ here.
+        runs cfg boot image launch start is_loaded code_fits reads_size
+          (record { fit = omega; real = omega }) refl tt (gives_it _ 6 5 omega) omega here
+          (code_at core going.text 32 [ 0xBE, 5, 0, 0, 0 ] refl omega)
+          λ _ _ here.
+            call_runs _ 37 0x3E to_report_bytes reads_to_report (refl, omega) omega refl
+              (record { text = going.text; rsp = going.rsp }) here
+              λ _ _ here.
+                let calling = with_gprs core (update (update core.gpr 7 0xE0A8) 6 5) in
+                let text = text_stays core 0xE02A going.text in
+                let its_code : HasCode (pushed calling 0xE02A) 0xE068 (report_bytes (pos 3984)) =
+                  subst (HasCode (pushed calling 0xE02A) 0xE068) same_bytes
+                    (code_at (pushed calling 0xE02A) text 104 report_numbers refl omega) in
+                (report_runs cfg boot image launch start is_loaded code_fits here
+                  (is_report cfg boot image launch start is_loaded code_fits (pushed calling 0xE02A)
+                    0xE068 (pos 3984) omega (needs_met boot (Zen.is_valid 0 omega)) block its_code
+                    omega omega)
+                  (record {
+                    may_write = may_write_block;
+                    is_low = omega;
+                    is_low_text = omega;
+                    may_read = may_read_text;
+                  })
+                  λ _ _ told.
+                    let left = told.left in
+                    let keeps = told.keeps in
+                    let rsp : left.gpr 4 ≡ 0x2FF8 = keeps.gpr 4 cc cc cc cc in
+                    let left_text : HasText left = λ offset inside.
+                      keeps.mem (0xE000 + offset) (inl omega) ∙ text offset inside in
+                    let stacked : load_bytes left.mem 8 0x2FF8 ≡ 0xE02A =
+                      load_bytes_alike left.mem (store_bytes core.mem 8 0x2FF8 0xE02A) 8 0x2FF8
+                        0x2FF8 (λ offset inside. keeps.mem (0x2FF8 + offset) (inl omega))
+                      ∙ load_bytes-store_bytes core.mem 8 0x2FF8 0xE02A omega in
+                    runs_ret cfg boot image launch start is_loaded code_fits
+                      (record {
+                        may_read =
+                            (λ i. allowed can_read (told.stands.represents.perm i) 8 (rsp i))
+                            ∙ may_pop;
+                        holds = ap (load_bytes left.mem 8) rsp ∙ stacked;
+                        is_low = omega;
+                      })
+                      told.stands (code_at left left_text 167 [ 0xC3 ] refl omega)
+                      λ last final back.
+                        goes_on _ last final
+                          (record { text = left_text; rsp = ap (λ it. (it + 8) % 2 ^ 64) rsp })
+                          back).0
+
+-- ### The clock and the port
+
+reads_clock : (core : Core) {regs : Regs} {seen : Contents} {later : ℕ → Story}
+    → IsGoing core
+    → ((time : ℕ) (then : Core) (last : Regs) (final : Contents)
+        → IsGoing then
+        → Stands then 0xE01B last final
+        → RowTo ExitsWithSeven last final (later time))
+    → Stands core 0xE016 regs seen
+    → RowTo ExitsWithSeven regs seen (Story.reads_clock later)
+unfolding update
+reads_clock core going goes_on stands =
+    call_runs core 22 0x2D to_tsc_bytes reads_to_tsc (refl, omega) omega refl going stands
+      λ _ _ here.
+        tsc_runs cfg boot image launch start is_loaded code_fits here
+          (code_at (pushed core 0xE01B) (text_stays core 0xE01B going.text) 72
+            [ 0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0, 0xC3 ] refl omega)
+          (returns core 0xE01B stands.represents.perm omega)
+          λ time last final back.
+            goes_on time _ last final
+              (record { text = text_stays core 0xE01B going.text; rsp = refl }) back
+
+asks_port : (core : Core) {regs : Regs} {seen : Contents} {later : Bits 8 → Story}
+    → IsGoing core
+    → ((answer : Bits 8) (then : Core) (last : Regs) (final : Contents)
+        → IsGoing then
+        → then.gpr 0 ≡ toNat answer
+        → Stands then 0xE00A last final
+        → RowTo ExitsWithSeven last final (later answer))
+    → Stands core 0xE000 regs seen
+    → RowTo ExitsWithSeven regs seen (Story.receives serial later)
+unfolding update
+asks_port core going goes_on stands =
+    runs cfg boot image launch start is_loaded code_fits reads_port
+      (record { fit = omega; real = omega }) refl tt (gives_it core 7 0x3F8 omega) omega stands
+      (code_at core going.text 0 [ 0xBF, 0xF8, 3, 0, 0 ] refl omega)
+      λ _ _ here.
+        call_runs _ 5 0x2E to_in_bytes reads_to_in (refl, omega) omega refl
+          (record { text = going.text; rsp = going.rsp }) here
+          λ _ _ here.
+            in_runs cfg boot image launch start is_loaded code_fits Size32Down.b8 here
+              (code_at (pushed core 0xE00A) (text_stays core 0xE00A going.text) 56
+                [ 0x89, 0xFA, 0xEC, 0x0F, 0xB6, 0xC0, 0xC3 ] refl omega)
+              (returns _ 0xE00A stands.represents.perm omega) is_whole
+              λ answer last final back.
+                goes_on answer _ last final
+                  (record { text = text_stays core 0xE00A going.text; rsp = refl }) refl back
+
+-- ### From the first instruction
+
+-- Whatever the port gives goes back to it, and then the clock is read.
+abbrev pub story : Story
+story =
+    Story.receives serial λ answer. Story.sends serial answer (Story.reads_clock λ _. Story.done)
+
+abbrev pub at_start : Regs
+at_start = (Table.get start.processors boot).regs
+
+pub is_program : IsProgramState (Privilege.supervisor at_start.systemFlags.ac) at_start
+unfolding Zen.all
+is_program = record {
+  is_long_mode = refl;
+  has_privilege = refl;
+  no_address_split = inr refl;
+  copies_forward = refl;
+  no_single_step = refl;
+  no_alignment_check = refl;
+  no_breakpoints = refl;
+  no_pending_trap = refl;
+  no_interrupt_shadow = refl;
+  no_pointer_masking = refl;
+  no_virtual_interrupts = refl;
+  no_shadow_stack = refl;
+  no_branch_tracking = refl;
+  has_sse = refl;
+  no_emulation = refl;
+  no_task_switch = refl;
+  has_default_floats = refl;
+}
+
+abbrev first_core : Core
+first_core =
+    core_of cfg boot (Code cfg boot image launch start is_loaded code_fits)
+      (Own cfg boot image launch start is_loaded code_fits)
+      (Data cfg boot image launch start is_loaded code_fits) (permission_at image launch)
+      (stays_inside image launch) (only_own image launch code_fits)
+      (only_data image launch code_fits) (only_code image launch) view (known at_start.flags)
+      at_start start.mem.contents
+
+stands_first : Stands first_core (toNat at_start.rip) at_start start.mem.contents
+stands_first =
+    stands_for_itself cfg boot (Code cfg boot image launch start is_loaded code_fits)
+      (Own cfg boot image launch start is_loaded code_fits)
+      (Data cfg boot image launch start is_loaded code_fits) (permission_at image launch)
+      (stays_inside image launch) (only_own image launch code_fits)
+      (only_data image launch code_fits) (only_code image launch) view is_loaded.is_supervisor
+      is_program is_loaded.is_quiet.interrupts_are_off
+      (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl })
+
+begins_there : toNat at_start.rip ≡ 0xE000
+unfolding Zen.all
+begins_there = refl
+
+stack_is_empty : first_core.gpr 4 ≡ 0x3000
+unfolding Zen.all
+stack_is_empty = refl
+
+pub as_loaded_there : (address : ℕ) → toNat (Table.get start.mem.contents address) ≡ byte_at address
+unfolding Memory.initial Table.get Table.ofFn
+as_loaded_there address =
+    ap toNat (held_there address)
+    ∙ toNat_ofNat 8 (byte_at address)
+    ∙ let small : byte_at address % 2 ^ 8 ≡ byte_at address = omega in small
+
+pub row : RowTo ExitsWithSeven at_start start.mem.contents story
+row =
+    asks_port first_core
+      (record { text = λ offset _. as_loaded_there (0xE000 + offset); rsp = stack_is_empty })
+      (λ answer then _ _ going has here.
+        writes_back then answer going has
+          (λ then _ _ going here.
+            reads_clock then going
+              (λ _ then _ _ going here.
+                reports then going (λ then _ _ going. halts then going) here)
+              here)
+          here)
+      (subst (λ at. Stands first_core at at_start start.mem.contents) begins_there stands_first)
+
+-- However the machine orders its steps, a run is inside the program, not stuck and with no more shown
+-- than a beginning of the story, or past its end: it has shown the whole story and nothing else, and
+-- has halted with status 7.
+pub every_run : {now : X86Machine 1} {labels : List (Label 1)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → IsInside cfg boot image launch start is_loaded code_fits story labels now
+      ⊎ IsPast cfg boot image launch start is_loaded code_fits ExitsWithSeven story start labels now
+every_run steps = image_runs cfg boot image launch start is_loaded code_fits row steps
+
+-- And it stays so: after the halt nothing shows, however long the run goes on.
+pub it_stays_halted :
+    {now : X86Machine 1} {labels : List (Label 1)}
+    (past : IsPast cfg boot image launch start is_loaded code_fits ExitsWithSeven story start labels
+      now)
+    → AlwaysShows past.after []
+      × ((Table.get now.processors boot).status ≡ status_after Way.halts)
+      × ExitsWithSeven Way.halts (Table.get now.processors boot).regs past.final
+it_stays_halted {now} past = by_way past.way refl
+  where
+    by_way : (way : Way)
+        → past.way ≡ way
+        → AlwaysShows past.after []
+          × ((Table.get now.processors boot).status ≡ status_after Way.halts)
+          × ExitsWithSeven Way.halts (Table.get now.processors boot).regs past.final
+    by_way Way.goes_on same =
+        absurd (subst (λ it. ExitsWithSeven it past.last past.final) same past.ended)
+    by_way Way.halts same =
+        let (there, nothing) =
+          halt_lasts cfg boot start.mem.contents
+            (Code cfg boot image launch start is_loaded code_fits)
+            (Own cfg boot image launch start is_loaded code_fits)
+            (Data cfg boot image launch start is_loaded code_fits)
+            (IsEntry cfg boot image launch start is_loaded code_fits)
+            (code_is_own cfg boot image launch start is_loaded code_fits)
+            (data_is_own cfg boot image launch start is_loaded code_fits)
+            (not_data cfg boot image launch start is_loaded code_fits)
+            (apart cfg boot image launch start is_loaded code_fits)
+            (aligned cfg boot image launch start is_loaded code_fits)
+            (record {
+              calm = past.stands.calm;
+              still = past.stands.still;
+              same_regs = past.stands.same_regs;
+              status = past.stands.status ∙ ap status_after same;
+              others = past.stands.others;
+            })
+            past.goes_on in
+        (nothing, there.status,
+          subst (λ regs. ExitsWithSeven Way.halts regs past.final) (sym there.same_regs)
+            (subst (λ it. ExitsWithSeven it past.last past.final) same past.ended))
+
+-- A fair run does all of it and halts with status 7, and is halted from then on.
+pub every_fair_run_ends : (run : Lts.Run (metal cfg sends_none))
+    → run.state 0 ≡ start
+    → Fair run.state run.label
+    → (time : ℕ) × ((later : ℕ)
+        → time ≤ later
+        → (past : IsPast cfg boot image launch start is_loaded code_fits ExitsWithSeven story start
+            (labels_until run.label later)
+            (run.state later))
+          × AlwaysShows past.after []
+          × ((Table.get (run.state later).processors boot).status ≡ status_after Way.halts))
+every_fair_run_ends run is_start fair =
+    let (time, past) =
+      image_gets_past cfg boot image launch start is_loaded code_fits run is_start fair row in
+    (time,
+      λ later after.
+        let here = past later after in
+        let (nothing, halted, _) = it_stays_halted here in (here, nothing, halted))

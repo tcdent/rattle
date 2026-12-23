@@ -1,0 +1,88 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `enable_vectors` computes for CR0 and CR4. CR0 gets MP, and loses EM, TS and the bits that
+-- the processor doesn't use. CR4 gets the three bits for SSE, its exceptions and XSAVE. The others
+-- are as they were.
+
+from Prim.Native.Nat use ◌+◌
+from RattleX86Words.Proofs.Bits use
+    bit-and, bit-ofNat, bit-or, bit-setBit, bit-shr, bit-zero, bit-zext, bit_beyond, same_bits
+use X86.Base.Bits
+from X86.Base.Bits use Bits, bit
+from X86.Init use false, true, ◌#◌, ◌&&&◌, ◌&&◌, ◌>>>◌, ◌|||◌, ◌≡◌
+use X86.Proofs.Unfold
+from X86.State.Control use Cr0, Cr0-ofBits, Cr0-toBits, Cr0-unused, Cr4, Cr4-ofBits, Cr4-toBits
+from native.Bits use test_bit
+from std.Bool use and-false, and-true, or-false, or-true
+from std.Path use ap, refl, sym, ◌∙◌
+
+abbrev pub next_cr0 : Cr0 → Bits 64
+next_cr0 old = (Cr0-toBits old &&& 0xe0050033 # 64) ||| 2 # 64
+
+pub cr0_after : (old : Cr0)
+    → Cr0-ofBits (next_cr0 old) ≡ record old { mp = true; em = false; ts = false; spare = 0 # 64 }
+unfolding Cr0-ofBits Cr0-toBits Cr0-unused Bits.ofFlags test_bit
+cr0_after old =
+    simp (bit-and, bit-or, bit-setBit, bit-ofNat, and-false, and-true, or-false, or-true)
+
+mask_is_low : 0xe0050033 # 64 >>> 32 ≡ 0 # 64
+unfolding X86.Proofs.Unfold.all
+mask_is_low = refl
+
+two_is_low : 2 # 64 >>> 32 ≡ 0 # 64
+unfolding X86.Proofs.Unfold.all
+two_is_low = refl
+
+mask_uses_all : 0xe0050033 # 64 &&& Cr0-unused ≡ 0 # 64
+unfolding X86.Proofs.Unfold.all
+mask_uses_all = refl
+
+two_uses_all : 2 # 64 &&& Cr0-unused ≡ 0 # 64
+unfolding X86.Proofs.Unfold.all
+two_uses_all = refl
+
+-- A write of CR0 faults if the upper half isn't zero, and on some processors it may fault or keep
+-- some of the unused bits if they aren't. Neither can happen with this word, whatever was there.
+pub cr0_is_low : (old : Cr0) → next_cr0 old >>> 32 ≡ 0 # 64
+cr0_is_low old = same_bits _ _ λ i _.
+    let none_above : bit (0xe0050033 # 64) (32 + i) ≡ false =
+      sym (bit-shr (0xe0050033 # 64) 32 i) ∙ ap (λ word. bit word i) mask_is_low ∙ bit-zero 64 i in
+    let none_set : bit (2 # 64) (32 + i) ≡ false =
+      sym (bit-shr (2 # 64) 32 i) ∙ ap (λ word. bit word i) two_is_low ∙ bit-zero 64 i in
+    simp (bit-shr, bit-or, bit-and, none_above, none_set, bit-zero, and-false)
+
+pub cr0_uses_all : (old : Cr0) → next_cr0 old &&& Cr0-unused ≡ 0 # 64
+cr0_uses_all old = same_bits _ _ λ i _.
+    let none_kept : (bit (0xe0050033 # 64) i && bit Cr0-unused i) ≡ false =
+      sym (bit-and _ _ i) ∙ ap (λ word. bit word i) mask_uses_all ∙ bit-zero 64 i in
+    let none_set : (bit (2 # 64) i && bit Cr0-unused i) ≡ false =
+      sym (bit-and _ _ i) ∙ ap (λ word. bit word i) two_uses_all ∙ bit-zero 64 i in
+    rw (bit-and, bit-or, bit-and, bit-zero) (grind_qf only (none_kept, none_set))
+
+abbrev pub next_cr4 : Cr4 → Bits 64
+next_cr4 old = Cr4-toBits old ||| 0x40600 # 64
+
+pub cr4_after : (old : Cr4)
+    → Cr4-ofBits (next_cr4 old) ≡ record old { osfxsr = true; osxmmexcpt = true; osxsave = true }
+unfolding Cr4-ofBits Cr4-toBits Bits.ofFlags test_bit
+cr4_after old = simp (bit-or, bit-setBit, bit-ofNat, or-false, or-true)
+
+-- ## In the steps of the code
+
+-- `and eax, 0xe0050033` and `or eax, 2` work on the lower half, and clear the upper one.
+abbrev pub masked : Bits 64 → Bits 64
+masked word = Bits.zext 64 (Bits.zext 32 word &&& 0xE0050033 # 32)
+
+abbrev pub with_mp : Bits 64 → Bits 64
+with_mp word = Bits.zext 64 (Bits.zext 32 word ||| 2 # 32)
+
+are_low : (0xe0050033 # 64 ≡ Bits.zext 64 (0xE0050033 # 32)) × (2 # 64 ≡ Bits.zext 64 (2 # 32))
+unfolding X86.Proofs.Unfold.all
+are_low = (refl, refl)
+
+pub steps_to_cr0 : (old : Cr0) → with_mp (masked (Cr0-toBits old)) ≡ next_cr0 old
+steps_to_cr0 old =
+    rw (are_low.0, are_low.1)
+      (same_bits _ _ λ i small.
+        simp (bit-and, bit-or, bit-zext)
+          (grind_qf (small, bit_beyond (0xE0050033 # 32) i, bit_beyond (2 # 32) i)))

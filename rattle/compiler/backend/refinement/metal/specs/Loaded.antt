@@ -13,7 +13,7 @@ use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config, CpuModel, CpuModel-asReported
 from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
-from X86.Init use !◌, ◌#◌, ◌&&◌, ◌||◌
+from X86.Init use !◌, ◌#◌, ◌&&◌, ◌==◌, ◌||◌
 from X86.Insn.System.ControlReg use Cr4-implemented
 from X86.Machine.ApicRules use Timer-silent
 from X86.Machine.Machine use X86Machine
@@ -33,7 +33,7 @@ from X86.State.Mode use
     Regs-tracking, Regs-trapPending
 from X86.State.Paging use Paging
 from X86.State.Regs use Gpr, InterruptShadow, Regs
-from X86.State.Segment use ring0
+from X86.State.Segment use CodeSize, codeSize, eqCodeSize, ring0
 from X86.State.Translation use Access, Access-isFetch, Access-isShadow, Access-isUser, Access-stores
 use X86.State.Virt
 from X86.Std.Fin use Fin
@@ -196,6 +196,9 @@ pub record StartsClean {n : ℕ} (cfg : Config n) (boot : Fin n) (IsOwn : PAddr 
   pub nothing_buffered : (agent : Agent (Fin n)) → Table.get machine.mem.buffer agent ≡ []
   pub no_signal : machine.platform.inFlight ≡ []
   pub no_shootdown : machine.platform.shootdowns ≡ []
+  -- Nor is an interrupt of a processor's own timer. With a vector that is no legal one it would never
+  -- arrive, and the machine would count as running after every processor has halted.
+  pub no_timer_signal : (i : Fin n) → (Table.get machine.processors i).apic.timerPending ≡ none
   pub is_consistent : Regs-consistent (Table.get machine.processors boot).regs ≡ true
   -- No virtual machine is in use.
   pub is_bare : (i : Fin n)
@@ -204,14 +207,12 @@ pub record StartsClean {n : ℕ} (cfg : Config n) (boot : Fin n) (IsOwn : PAddr 
 
 -- ## What can interrupt
 
--- Nothing interrupts the processor before the program lets it: interrupts are off, none is
--- requested or was masked while it was signalled, none that ignores the flag is waiting, and the
--- processor's own timer will not ask for one.
+-- Nothing interrupts the processor before the program lets it: interrupts are off, none that ignores
+-- the flag is waiting, and the processor's own timer will not ask for one. One that heeds the flag may
+-- be requested already. It waits, and a program that turns interrupts on gets it.
 pub record IsQuiet (processor : Processor) : Type 0 where
   pub interrupts_are_off : processor.regs.systemFlags.ie ≡ false
-  pub none_is_requested : (processor.apic.irr ≡ 0 # 256) × (processor.apic.extIntPending ≡ none)
   pub none_is_forced : (processor.apic.nmiPending ≡ false) × (processor.apic.initPending ≡ false)
-  pub none_was_masked : processor.apic.priorityRaced ≡ false
   pub timer_is_silent : Timer-silent processor.apic.timer ≡ true
 
 -- ## How the registers are set
@@ -241,6 +242,9 @@ pub record IsSupervisorState (regs : Regs) : Type 0 where
 pub record HasPossibleSettings (cpu : CpuModel) (regs : Regs) : Type 0 where
   pub cr0 : (regs.cr0.nw && ! regs.cr0.cd) ≡ false
   pub cet_needs_wp : (regs.cr4.cet && ! regs.cr0.wp) ≡ false
+  -- With both of its size flags set, a code segment can't be used in long mode, nor be there when long
+  -- mode is turned on. SDM 3A 6.2.1 and 12.8.5.
+  pub cs : (regs.efer.lma && codeSize regs.cs == CodeSize.reserved) ≡ false
   pub cr4 :
       (subsetOf (Cr4-toBits regs.cr4) (Cr4-implemented cpu)
         && subsetOf (Cr4-toBits regs.cr4) (Cr4-implemented (CpuModel-asReported cpu)))

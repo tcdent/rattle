@@ -1,0 +1,157 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first instruction of `StoringImage` again, this time as the compiler writes it: its own
+-- `Store`, with the meaning that every proof about compiled code uses. So a loaded image meets all
+-- that `then_compiled` assumes.
+
+from Prim.Native.Nat use suc, zero, ◌+◌
+from Rattle.machine.types use Width
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.StoringImage use
+    bytes_of_it, code_fits, image, is_loaded, launch, start
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Executable use metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Compiled use
+    HasCodeAt, Instructions, IsInside, IsPast, StandsFor, image_runs, then_compiled
+from Rattle.metal_image.specs.Lemmas.Cores use core_of, stands_for_itself
+from Rattle.metal_image.specs.Lemmas.Layout use
+    only_code, only_data, only_own, permission_at, stays_inside
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.Starting use Code, Data, Own
+from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use known
+from Rattle.x64.specs.Instr use instr
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.Operand use addr, segment
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Op-Type as Op
+from Rattle.x64_performs.specs.Lemmas.Performs use Spelled, view
+from RattleIntegers.Integer use negsuc
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, store_bytes
+from RattleX86Decoding.Decoding use user_dialect
+from RattleX86Execution.Environment use to_physical
+from RattleX86Execution.User use IsProgramState
+from X86.Base.Address use Contents
+from X86.Base.Bits use toNat
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Decode.Decoder use decode
+from X86.Init use Bool, List, [], false, some, true, ◌#◌
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.State.Regs use Regs
+from X86.State.Translation use Privilege
+use X86.Std.List
+from std.Logic use inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+-- `mov [rsp - 8], rax`.
+abbrev pub it : Inst
+it =
+    Inst.Op Coding.Plain
+      (Op.Store Width.W64 (Mem.Base (record { n = 4 }) (negsuc 7)) (record { n = 0 }))
+
+spelled : Spelled it
+spelled = record { fit = tt; real = (omega, omega) }
+
+decodes_it : (has_apx : Bool)
+    → Parser-feed (decode (user_dialect (cfg.cpu boot) has_apx)) bytes_of_it ≡ some (instr it, [])
+unfolding Zen.all Parser-feed addr segment
+decodes_it true = refl
+decodes_it false = refl
+
+abbrev pub at_start : Regs
+at_start = (Table.get start.processors boot).regs
+
+-- The settings that compiled code needs. `IsLoaded` has no direction flag or SSE, so the start
+-- code has to bring these about.
+is_program : IsProgramState (Privilege.supervisor at_start.systemFlags.ac) at_start
+unfolding Zen.all
+is_program = record {
+  is_long_mode = refl;
+  has_privilege = refl;
+  no_address_split = inr refl;
+  copies_forward = refl;
+  no_single_step = refl;
+  no_alignment_check = refl;
+  no_breakpoints = refl;
+  no_pending_trap = refl;
+  no_interrupt_shadow = refl;
+  no_pointer_masking = refl;
+  no_virtual_interrupts = refl;
+  no_shadow_stack = refl;
+  no_branch_tracking = refl;
+  has_sse = refl;
+  no_emulation = refl;
+  no_task_switch = refl;
+  has_default_floats = refl;
+}
+
+abbrev pub core : Core
+core =
+    core_of cfg boot (Code cfg boot image launch start is_loaded code_fits)
+      (Own cfg boot image launch start is_loaded code_fits)
+      (Data cfg boot image launch start is_loaded code_fits) (permission_at image launch)
+      (stays_inside image launch) (only_own image launch code_fits)
+      (only_data image launch code_fits) (only_code image launch) view (known at_start.flags)
+      at_start start.mem.contents
+
+stands :
+    StandsFor cfg boot image launch start is_loaded code_fits core
+      (toNat at_start.rip)
+      at_start start.mem.contents
+stands =
+    stands_for_itself cfg boot (Code cfg boot image launch start is_loaded code_fits)
+      (Own cfg boot image launch start is_loaded code_fits)
+      (Data cfg boot image launch start is_loaded code_fits) (permission_at image launch)
+      (stays_inside image launch) (only_own image launch code_fits)
+      (only_data image launch code_fits) (only_code image launch) view is_loaded.is_supervisor
+      is_program is_loaded.is_quiet.interrupts_are_off
+      (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl })
+
+has_code :
+    HasCodeAt cfg boot image launch start is_loaded code_fits core (toNat at_start.rip) bytes_of_it
+unfolding Zen.all
+has_code zero byte listed = let same : 0x48 # 8 ≡ byte = cc listed in (refl, rw (← same) refl)
+has_code (suc zero) byte listed = let same : 0x89 # 8 ≡ byte = cc listed in (refl, rw (← same) refl)
+has_code (suc (suc zero)) byte listed =
+    let same : 0x44 # 8 ≡ byte = cc listed in (refl, rw (← same) refl)
+has_code (suc (suc (suc zero))) byte listed =
+    let same : 0x24 # 8 ≡ byte = cc listed in (refl, rw (← same) refl)
+has_code (suc (suc (suc (suc zero)))) byte listed =
+    let same : 0xf8 # 8 ≡ byte = cc listed in (refl, rw (← same) refl)
+has_code (suc (suc (suc (suc (suc _))))) byte listed = absurd (cc listed)
+
+-- The compiler's meaning of the instruction: 0x21, which `rax` holds, goes to 0x2ff8.
+abbrev pub after : State
+after = record { core = record core { mem = store_bytes core.mem 8 0x2ff8 0x21 }; pc = 0x4005 }
+
+ran : exec it (toNat at_start.rip + List.length bytes_of_it) core ≡ some after
+unfolding Zen.all exec meaning perform allowed
+ran = refl
+
+row :
+    Instructions cfg boot image launch start is_loaded code_fits
+      (Reaches (StandsFor cfg boot image launch start is_loaded code_fits after.core after.pc))
+      at_start start.mem.contents Story.done
+row =
+    then_compiled cfg boot image launch start is_loaded code_fits spelled refl stands tt bytes_of_it
+      (record { out = decodes_it }) has_code ran omega λ _ _ ended. Row.ends ended
+
+pub every_run_compiled : {now : X86Machine 1} {labels : List (Label 1)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → IsInside cfg boot image launch start is_loaded code_fits Story.done labels now
+      ⊎ IsPast cfg boot image launch start is_loaded code_fits
+          (Reaches (StandsFor cfg boot image launch start is_loaded code_fits after.core after.pc))
+          Story.done start labels now
+every_run_compiled steps = image_runs cfg boot image launch start is_loaded code_fits row steps
+
+-- Whatever stands for that core has the byte: the processor sees it, stored or still waiting.
+pub sees_the_byte : (last : Regs) (final : Contents)
+    → StandsFor cfg boot image launch start is_loaded code_fits after.core after.pc last final
+    → toNat (Table.get final 0x2ff8) ≡ 0x21
+unfolding Zen.all store_bytes to_physical
+sees_the_byte last final ended = ended.represents.mem.out 0x2ff8 refl

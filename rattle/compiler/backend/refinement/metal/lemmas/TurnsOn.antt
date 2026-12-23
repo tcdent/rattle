@@ -1,0 +1,407 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `enable_vectors` as one run, from its real bytes: whatever a loader left in CR0, CR4 and XCR0 that
+-- a processor can hold, all three have what `with_vectors` says once it is at its `ret`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Controls use IsUsualCr0, IsUsualCr4
+use Rattle.metal_image.specs.Lemmas.Early as Early
+from Rattle.metal_image.specs.Lemmas.Early use IsThere, Registers, Switches, halves_in, with_system
+from Rattle.metal_image.specs.Lemmas.Enabling use usual_cr0, usual_cr4
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode
+from Rattle.metal_image.specs.Lemmas.Logic use
+    Logical, Source, clears_rcx, masks_cr0, result_of, sets_mp, sets_states, sets_vectors
+from Rattle.metal_image.specs.Lemmas.LookedUp use LooksUpAlike, looked_up
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.Started use with_vectors
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story
+from Rattle.metal_image.specs.Lemmas.SystemBytes use
+    from_cr0_decodes, from_cr4_decodes, to_cr0_decodes, to_cr4_decodes, xgetbv_decodes,
+    xsetbv_decodes
+from Rattle.metal_image.specs.Lemmas.VectorState use
+    low_word, states_after, usual_states, with_vector_state
+from Rattle.metal_image.specs.Lemmas.Vectors use cr0_after, next_cr0, next_cr4, steps_to_cr0
+from Rattle.metal_image.specs.Loaded use HasPossibleSettings, IsSupervisorState
+from RattleX86Words.Proofs.Bits use bit-xor, bit-zero, bit-zext, same_bits
+from RattleX86Words.Proofs.Words use zext_self
+use X86.Arith.Scalar as Changes
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, subsetOf
+from X86.Base.Size use Size
+use X86.Base.Table
+from X86.Config.Config use Config, CpuModel, CpuModel-has, CpuModel-reports
+use X86.Config.Feature as Feature
+from X86.Init use List, [], false, true, !◌, ◌#◌, ◌&&◌, ◌+++◌, ◌++◌, ◌^^^◌, ◌|||◌, ◌∷◌, ◌≡◌
+from X86.Msr.XsaveOffsets use CpuModel-userComponents
+from X86.State.Control use Cr0-ofBits, Cr0-toBits, Cr4-toBits, Xcr0-toBits
+from X86.State.Mode use
+    Regs-cetControl, Regs-consistent, Regs-in8086Mode, Regs-inRealMode, Regs-inUserMode,
+    Regs-inV86Mode, Regs-mode, Regs-mutesBreakpoints, Regs-paging, Regs-runsPlainly,
+    Regs-shadowActive, Regs-shadowEnabled, Regs-tracking, Regs-trapPending
+from X86.State.Regs use Gpr, Regs, SystemRegs, eqGpr
+from X86.Std.Fin use Fin
+from X86.Std.List use length
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌
+
+-- ## The three changes
+
+abbrev pub cr0_on : SystemRegs → SystemRegs
+cr0_on old = record old { cr0.mp = true; cr0.em = false; cr0.ts = false; cr0.spare = 0 # 64 }
+
+abbrev pub cr4_on : SystemRegs → SystemRegs
+cr4_on old = record old { cr4.osfxsr = true; cr4.osxmmexcpt = true; cr4.osxsave = true }
+
+abbrev pub states_on : SystemRegs → SystemRegs
+states_on old = record old { xcr0.x87 = true; xcr0.sse = true; xcr0.avx = true }
+
+mod _ {at : Regs} where
+  unfolding Regs-mode Regs-trapPending Regs-tracking Regs-runsPlainly Regs-cetControl
+      Regs-in8086Mode Regs-inRealMode Regs-inV86Mode Regs-inUserMode Regs-mutesBreakpoints
+      Regs-shadowActive Regs-shadowEnabled
+
+  fit_with_cr0 : IsSupervisorState at → IsSupervisorState (with_system at (cr0_on at.system))
+  fit_with_cr0 is_supervisor = assumption
+
+  fit_with_cr4 : IsSupervisorState at → IsSupervisorState (with_system at (cr4_on at.system))
+  fit_with_cr4 is_supervisor = assumption
+
+  fit_with_states : IsSupervisorState at → IsSupervisorState (with_system at (states_on at.system))
+  fit_with_states is_supervisor = assumption
+
+mod _ {at : Regs} where
+  unfolding looked_up
+
+  alike_with_cr0 : LooksUpAlike (Regs-paging (with_system at (cr0_on at.system))) (Regs-paging at)
+  alike_with_cr0 = refl
+
+  alike_with_cr4 : LooksUpAlike (Regs-paging (with_system at (cr4_on at.system))) (Regs-paging at)
+  alike_with_cr4 = refl
+
+  alike_with_states :
+      LooksUpAlike (Regs-paging (with_system at (states_on at.system))) (Regs-paging at)
+  alike_with_states = refl
+
+-- A change that depends on the old registers alone.
+switches_by : (change : SystemRegs → SystemRegs)
+    → ((at : Regs) → IsSupervisorState at → IsSupervisorState (with_system at (change at.system)))
+    → ((at : Regs)
+        → LooksUpAlike (Regs-paging (with_system at (change at.system))) (Regs-paging at))
+    → (old : SystemRegs) → (change old).virt ≡ old.virt
+    → (change old).tscAdjust ≡ old.tscAdjust
+    → Switches old (change old)
+switches_by change fit alike old same_virt same_clock = record {
+  stays_fit =
+      λ at same is. subst (λ it. IsSupervisorState (with_system at (change it))) same (fit at is);
+  looks_alike = λ at same.
+      subst (λ it. LooksUpAlike (Regs-paging (with_system at (change it))) (Regs-paging at)) same
+        (alike at);
+  same_virt = same_virt;
+  same_clock = same_clock;
+}
+
+-- ## Code in parts
+
+splits : {Code : PAddr → Type 0} {seen : Contents} (front rest : List Byte) (at : ℕ)
+    → IsCode Code seen at (front ++ rest)
+    → IsCode Code seen at front × IsCode Code seen (at + length front) rest
+splits {Code} {seen} [] rest at has =
+    let same : at + 0 ≡ at = omega in
+    (λ _ _ never. absurd (cc never), subst⁻¹ (λ it. IsCode Code seen it rest) same has)
+splits {Code} {seen} (byte ∷ front) rest at has =
+    let moved : IsCode Code seen (suc at) (front ++ rest) = λ index it found.
+      let same : at + suc index ≡ suc at + index = omega in
+      subst (λ place. Code place × (Table.get seen place ≡ it)) same (has (suc index) it found) in
+    let (here, later) = splits {Code = Code} {seen = seen} front rest (suc at) moved in
+    let further : at + suc (length front) ≡ suc at + length front = omega in
+    (elim [
+      | zero ↦ λ it found. has zero it found
+      | suc index ↦ λ it found.
+          let same : suc at + index ≡ at + suc index = omega in
+          subst (λ place. Code place × (Table.get seen place ≡ it)) same (here index it found)
+    ],
+      subst⁻¹ (λ it. IsCode Code seen it rest) further later)
+
+-- ## What the loader left
+
+-- All that the routine relies on, of the registers that it finds.
+pub record MayTurnOn (cpu : CpuModel) (found : Regs) : Type 0 where
+  pub is_supervisor : IsSupervisorState found
+  pub is_consistent : Regs-consistent found ≡ true
+  pub is_possible : HasPossibleSettings cpu found
+  pub caches_are_on : found.cr0.cd ≡ false
+  pub has_xsave : CpuModel-has cpu Feature.xsave ≡ true
+  pub reports_xsave : CpuModel-reports cpu Feature.xsave ≡ true
+  pub lists_states : subsetOf (7 # 64) (CpuModel-userComponents cpu) ≡ true
+
+mod _ {cpu : CpuModel} {found : Regs} (may : MayTurnOn cpu found) where
+  -- The word for CR0 is one wherever these system registers are.
+  takes_cr0 : (at : Regs) → at.system ≡ found.system → IsUsualCr0 (next_cr0 found.cr0) at
+  takes_cr0 at same =
+      let usual = usual_cr0 may.is_supervisor may.is_consistent may.is_possible may.caches_are_on in
+      record {
+        is_low = usual.is_low;
+        uses_all = usual.uses_all;
+        is_protected = usual.is_protected;
+        is_paging = usual.is_paging;
+        was_paging = ap (λ (it : SystemRegs). it.cr0.pg) same ∙ usual.was_paging;
+        is_long = ap (λ (it : SystemRegs). it.efer.lma) same ∙ usual.is_long;
+        caches = usual.caches;
+        writes_through = usual.writes_through;
+        cet_needs_wp =
+            ap (λ (it : SystemRegs). ! (Cr0-ofBits (next_cr0 found.cr0)).wp && it.cr4.cet) same
+            ∙ usual.cet_needs_wp;
+      }
+
+  takes_cr4 : (at : Regs) → at.system ≡ cr0_on found.system → IsUsualCr4 cpu (next_cr4 found.cr4) at
+  takes_cr4 at same =
+      usual_cr4 may.is_supervisor may.is_consistent may.is_possible at
+        (ap (λ (it : SystemRegs). it.cr4) same) (ap (λ (it : SystemRegs). it.efer) same)
+        (ap (λ (it : SystemRegs). it.cr0.wp) same) may.has_xsave may.reports_xsave
+
+-- ## The words in `rax`
+
+-- Before CR0 is written, and what that leaves in it.
+abbrev pub gpr_for_cr0 : SystemRegs → Registers → Registers
+gpr_for_cr0 system gpr =
+    let read = Table.set gpr Gpr.rax (Cr0-toBits system.cr0) in
+    let less = Table.set read Gpr.rax (
+      Bits.zext 64
+        (result_of read Logical.and Size.b32 Gpr.rax (Source.constant (0xE0050033 # 32)))) in
+    Table.set less Gpr.rax
+      (Bits.zext 64 (result_of less Logical.or Size.b32 Gpr.rax (Source.constant (2 # 32))))
+
+word_for_cr0 : (system : SystemRegs) (gpr : Registers)
+    → Table.get (gpr_for_cr0 system gpr) Gpr.rax ≡ next_cr0 system.cr0
+unfolding Table.get Table.set Changes.AluOp-apply
+word_for_cr0 system gpr = steps_to_cr0 system.cr0
+
+sets_cr0 : (system : SystemRegs) (gpr : Registers)
+    → record system {
+      cr0 = record (Cr0-ofBits (Table.get (gpr_for_cr0 system gpr) Gpr.rax)) { spare = 0 # 64 };
+    }
+      ≡ cr0_on system
+sets_cr0 system gpr =
+    let same : Cr0-ofBits (Table.get (gpr_for_cr0 system gpr) Gpr.rax) ≡ (cr0_on system).cr0 =
+      ap Cr0-ofBits (word_for_cr0 system gpr) ∙ cr0_after system.cr0 in
+    λ i. record system { cr0 = record (same i) { spare = 0 # 64 } }
+
+-- Before CR4 is written.
+abbrev pub gpr_for_cr4 : SystemRegs → Registers → Registers
+gpr_for_cr4 system gpr =
+    let read = Table.set gpr Gpr.rax (Cr4-toBits system.cr4) in
+    Table.set read Gpr.rax
+      (Bits.zext 64 (result_of read Logical.or Size.b64 Gpr.rax (Source.constant (0x40600 # 64))))
+
+word_for_cr4 : (system : SystemRegs) (gpr : Registers)
+    → Table.get (gpr_for_cr4 system gpr) Gpr.rax ≡ next_cr4 system.cr4
+unfolding Table.get Table.set Changes.AluOp-apply
+word_for_cr4 system gpr = zext_self _ ∙ ap (λ it. it ||| 0x40600 # 64) (zext_self _)
+
+-- Before XCR0 is written: 0 in `rcx`, and the word's halves in `rdx` and `rax`.
+abbrev pub gpr_for_states : SystemRegs → Registers → Registers
+gpr_for_states system gpr =
+    let zero =
+      Table.set gpr Gpr.rcx
+        (Bits.zext 64 (result_of gpr Logical.xor Size.b32 Gpr.rcx (Source.register Gpr.rcx))) in
+    let read = halves_in zero (Xcr0-toBits system.xcr0) in
+    Table.set read Gpr.rax
+      (Bits.zext 64 (result_of read Logical.or Size.b32 Gpr.rax (Source.constant (7 # 32))))
+
+names_xcr0 : (word : Bits 32) → low_word (Bits.zext 64 (word ^^^ word)) ≡ 0 # 32
+names_xcr0 word = same_bits _ _ λ i small. simp (bit-zext, bit-xor, bit-zero) grind_qf
+
+zero_in_rcx : (gpr : Registers)
+    → low_word (
+        Table.get
+          (Table.set gpr Gpr.rcx
+            (Bits.zext 64 (result_of gpr Logical.xor Size.b32 Gpr.rcx (Source.register Gpr.rcx))))
+          Gpr.rcx)
+      ≡ 0 # 32
+unfolding Table.get Table.set Changes.AluOp-apply
+zero_in_rcx gpr = names_xcr0 _
+
+-- And it stays there.
+still_zero : (system : SystemRegs) (gpr : Registers)
+    → low_word (Table.get (gpr_for_states system gpr) Gpr.rcx) ≡ 0 # 32
+unfolding Table.get Table.set Changes.AluOp-apply
+still_zero system gpr = names_xcr0 _
+
+halves_for_states : (system : SystemRegs) (gpr : Registers)
+    → let there = gpr_for_states system gpr in
+      low_word (Table.get there Gpr.rdx) +++ low_word (Table.get there Gpr.rax)
+      ≡ Xcr0-toBits (with_vector_state system.xcr0)
+unfolding Table.get Table.set Changes.AluOp-apply
+halves_for_states system gpr = states_after system.xcr0
+
+-- ## The run
+
+-- What is left of `ENABLE_VECTORS` in `runtime/src/bare.rt` before each instruction but the first,
+-- up to its `ret`.
+abbrev from_10 : List Byte
+from_10 = [ 0x0F # 8, 0x01 # 8, 0xD1 # 8 ]
+
+abbrev from_9 : List Byte
+from_9 = [ 0x83 # 8, 0xC8 # 8, 0x07 # 8 ] ++ from_10
+
+abbrev from_8 : List Byte
+from_8 = [ 0x0F # 8, 0x01 # 8, 0xD0 # 8 ] ++ from_9
+
+abbrev from_7 : List Byte
+from_7 = [ 0x31 # 8, 0xC9 # 8 ] ++ from_8
+
+abbrev from_6 : List Byte
+from_6 = [ 0x0F # 8, 0x22 # 8, 0xE0 # 8 ] ++ from_7
+
+abbrev from_5 : List Byte
+from_5 = [ 0x48 # 8, 0x0D # 8, 0x00 # 8, 0x06 # 8, 0x04 # 8, 0x00 # 8 ] ++ from_6
+
+abbrev from_4 : List Byte
+from_4 = [ 0x0F # 8, 0x20 # 8, 0xE0 # 8 ] ++ from_5
+
+abbrev from_3 : List Byte
+from_3 = [ 0x0F # 8, 0x22 # 8, 0xC0 # 8 ] ++ from_4
+
+abbrev from_2 : List Byte
+from_2 = [ 0x83 # 8, 0xC8 # 8, 0x02 # 8 ] ++ from_3
+
+abbrev from_1 : List Byte
+from_1 = [ 0x25 # 8, 0x33 # 8, 0x00 # 8, 0x05 # 8, 0xE0 # 8 ] ++ from_2
+
+abbrev pub turning_on : List Byte
+turning_on = [ 0x0F # 8, 0x20 # 8, 0xC0 # 8 ] ++ from_1
+
+-- The general registers at the `ret`: only `rax`, `rcx` and `rdx` have changed.
+abbrev pub gpr_after : SystemRegs → Registers → Registers
+gpr_after system gpr =
+    gpr_for_states (cr4_on (cr0_on system)) (gpr_for_cr4 (cr0_on system) (gpr_for_cr0 system gpr))
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0)
+    (is_low : (place : PAddr) → Code place → place + 1 < 2 ^ 47) where
+  abbrev RowTo : Goal → Regs → Contents → Story → Type 1
+  RowTo = Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+
+  pub turns_on :
+      {Aim : Goal} {told : Story} {first found now : Regs} {gpr : Registers} {pc : ℕ}
+      {seen : Contents}
+      → MayTurnOn (cfg.cpu boot) found
+      → IsThere first found.system gpr pc now
+      → IsCode Code seen pc turning_on
+      → ((last : Regs)
+          → IsThere first (with_vectors found.system) (gpr_after found.system gpr) (pc + 37) last
+          → RowTo Aim last seen told)
+      → RowTo Aim now seen told
+  turns_on {Aim} {told} {first} {found} {gpr} {pc} {seen} may there has goes_on =
+      let cpu = cfg.cpu boot in
+      let (is_read_0, after_read_0) =
+        splits {Code = Code} {seen = seen} [ 0x0F # 8, 0x20 # 8, 0xC0 # 8 ] from_1 _ has in
+      let (is_mask_0, after_mask_0) =
+        splits {Code = Code} {seen = seen} [ 0x25 # 8, 0x33 # 8, 0x00 # 8, 0x05 # 8, 0xE0 # 8 ]
+          from_2 _ after_read_0 in
+      let (is_set_0, after_set_0) =
+        splits {Code = Code} {seen = seen} [ 0x83 # 8, 0xC8 # 8, 0x02 # 8 ] from_3 _ after_mask_0 in
+      let (is_write_0, after_write_0) =
+        splits {Code = Code} {seen = seen} [ 0x0F # 8, 0x22 # 8, 0xC0 # 8 ] from_4 _ after_set_0 in
+      let (is_read_4, after_read_4) =
+        splits {Code = Code} {seen = seen} [ 0x0F # 8, 0x20 # 8, 0xE0 # 8 ] from_5 _
+          after_write_0 in
+      let (is_set_4, after_set_4) =
+        splits {Code = Code} {seen = seen}
+          [ 0x48 # 8, 0x0D # 8, 0x00 # 8, 0x06 # 8, 0x04 # 8, 0x00 # 8 ] from_6 _ after_read_4 in
+      let (is_write_4, after_write_4) =
+        splits {Code = Code} {seen = seen} [ 0x0F # 8, 0x22 # 8, 0xE0 # 8 ] from_7 _ after_set_4 in
+      let (is_zero, after_zero) =
+        splits {Code = Code} {seen = seen} [ 0x31 # 8, 0xC9 # 8 ] from_8 _ after_write_4 in
+      let (is_read_x, after_read_x) =
+        splits {Code = Code} {seen = seen} [ 0x0F # 8, 0x01 # 8, 0xD0 # 8 ] from_9 _ after_zero in
+      let (is_set_x, after_set_x) =
+        splits {Code = Code} {seen = seen} [ 0x83 # 8, 0xC8 # 8, 0x07 # 8 ] from_10 _
+          after_read_x in
+      let is_write_x = after_set_x in
+      let s0 = found.system in
+      let s1 = cr0_on s0 in
+      let s2 = cr4_on s1 in
+      let g1 = gpr_for_cr0 s0 gpr in
+      let g2 = gpr_for_cr4 s1 g1 in
+      let g3 = gpr_for_states s2 g2 in
+      let to_s1 = sets_cr0 s0 gpr in
+      let adds_up : pc + 3 + 5 + 3 + 3 + 3 + 6 + 3 + 2 + 3 + 3 + 3 ≡ pc + 37 = omega in
+      Early.then_reads_cr0 cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+        apart aligned is_low there (from_cr0_decodes cpu) is_read_0
+        λ _ there_1.
+          Early.then_logic cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+            apart aligned is_low there_1 Logical.and false Gpr.rax
+            (Source.constant (0xE0050033 # 32)) (masks_cr0 cpu) is_mask_0
+            λ _ there_2.
+              Early.then_logic cfg boot contents Code Own Data Entry code_is_own data_is_own
+                not_data apart aligned is_low there_2 Logical.or false Gpr.rax
+                (Source.constant (2 # 32)) (sets_mp cpu) is_set_0
+                λ _ there_3.
+                  Early.then_writes_cr0 cfg boot contents Code Own Data Entry code_is_own
+                    data_is_own not_data apart aligned is_low there_3
+                    (λ at same.
+                      subst⁻¹ (λ it. IsUsualCr0 it at) (word_for_cr0 s0 gpr)
+                        (takes_cr0 may at same))
+                    (subst⁻¹ (Switches s0) to_s1 (
+                      switches_by cr0_on (λ at. fit_with_cr0 {at = at})
+                        (λ at. alike_with_cr0 {at = at}) s0 refl refl))
+                    (to_cr0_decodes cpu) is_write_0
+                    λ last there_4_as_written.
+                      let there_4 =
+                        subst (λ it. IsThere first it g1 (pc + 3 + 5 + 3 + 3) last) to_s1
+                          there_4_as_written in
+                      Early.then_reads_cr4 cfg boot contents Code Own Data Entry code_is_own
+                        data_is_own not_data apart aligned is_low there_4 (from_cr4_decodes cpu)
+                        is_read_4
+                        λ _ there_5.
+                          Early.then_logic cfg boot contents Code Own Data Entry code_is_own
+                            data_is_own not_data apart aligned is_low there_5 Logical.or true
+                            Gpr.rax (Source.constant (0x40600 # 64)) (sets_vectors cpu) is_set_4
+                            λ _ there_6.
+                              Early.then_writes_cr4 cfg boot contents Code Own Data Entry
+                                code_is_own data_is_own not_data apart aligned is_low there_6
+                                (λ at same.
+                                  subst⁻¹ (λ it. IsUsualCr4 cpu it at) (word_for_cr4 s1 g1)
+                                    (takes_cr4 may at same))
+                                (switches_by cr4_on (λ at. fit_with_cr4 {at = at})
+                                  (λ at. alike_with_cr4 {at = at}) s1 refl refl)
+                                (to_cr4_decodes cpu) is_write_4
+                                λ _ there_7.
+                                  Early.then_logic cfg boot contents Code Own Data Entry code_is_own
+                                    data_is_own not_data apart aligned is_low there_7 Logical.xor
+                                    false Gpr.rcx (Source.register Gpr.rcx) (clears_rcx cpu) is_zero
+                                    λ _ there_8.
+                                      Early.then_reads_states cfg boot contents Code Own Data Entry
+                                        code_is_own data_is_own not_data apart aligned is_low
+                                        there_8 refl (zero_in_rcx g2)
+                                        (xgetbv_decodes cpu may.has_xsave) is_read_x
+                                        λ _ there_9.
+                                          Early.then_logic cfg boot contents Code Own Data Entry
+                                            code_is_own data_is_own not_data apart aligned is_low
+                                            there_9 Logical.or false Gpr.rax
+                                            (Source.constant (7 # 32)) (sets_states cpu) is_set_x
+                                            λ _ there_10.
+                                              Early.then_writes_states cfg boot contents Code Own
+                                                Data Entry code_is_own data_is_own not_data apart
+                                                aligned is_low there_10 refl (still_zero s2 g2)
+                                                (halves_for_states s2 g2)
+                                                (usual_states cpu found.xcr0 may.is_possible.xcr0
+                                                  may.lists_states)
+                                                (switches_by states_on
+                                                  (λ at. fit_with_states {at = at})
+                                                  (λ at. alike_with_states {at = at}) s2 refl refl)
+                                                (xsetbv_decodes cpu may.has_xsave) is_write_x
+                                                λ last there_11. goes_on last (
+                                                  subst
+                                                    (λ it.
+                                                      IsThere first (with_vectors s0) g3 it last)
+                                                    adds_up there_11)

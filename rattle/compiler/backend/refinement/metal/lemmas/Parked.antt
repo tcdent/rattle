@@ -133,6 +133,24 @@ mod _ {profile : Profile} {regs : Regs} {apic : Apic} (is_bare : regs.virt ≡ V
   stays_unstarted (Accept.diverted which diverts) _ =
       absurd (cc (diverts, diverts_bare regs (rw is_bare) apic which))
 
+-- So nothing that may come is let in.
+pub parked_accepts_nothing :
+    {profile : Profile} {cpu : CpuModel} {is_ram : PAddr → Bool} {contents : Contents}
+    {IsEntry : PAddr → Type 0} {processor : Processor} {event : Accepted} {after : Apic}
+    → IsParked cpu is_ram contents IsEntry processor
+    → Accept profile processor.regs processor.apic event after
+    → Status-accepts processor.status event ≡ true
+    → ⊥
+unfolding Status-accepts
+parked_accepts_nothing {event} parked accepted admitted = elim parked.stopped [
+  | IsStopped.halted same ↦
+      stays_halted parked.is_bare parked.no_init parked.not_started (parked.is_held same) accepted
+        (subst (λ status. Status-accepts status event ≡ true) same admitted)
+  | IsStopped.unstarted same ↦
+      stays_unstarted parked.is_bare parked.no_init parked.not_started accepted
+        (subst (λ status. Status-accepts status event ≡ true) same admitted)
+]
+
 -- ## Its steps
 
 -- What memory shows it, and that no signal arrives.
@@ -143,7 +161,7 @@ IsServedAway _ _ (ProcessorEvent.receive _) = ⊥
 IsServedAway _ _ _ = Unit
 
 mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
-    (contents now : Contents) (IsEntry : PAddr → Type 0)
+    (contents now : Contents) (IsCode IsEntry : PAddr → Type 0)
     (marked : MarkedFrom IsEntry contents now) where
   abbrev Parked : Processor → Type 0
   Parked = IsParked cpu is_ram contents IsEntry
@@ -257,7 +275,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
     pub parked_steps : {event : ProcessorEvent} {after : Processor}
         → Processor-Step isa profile cpu is_ram processor event after
         → IsServedAway IsEntry now event
-        → Parked after × IsUnseen IsEntry now event
+        → Parked after × IsUnseen IsCode IsEntry now event
     unfolding Status-accepts
     parked_steps (Processor-Step.start ready) _ = absurd (not_ready ready)
     parked_steps (Processor-Step.answer asking _) _ = absurd (not_running asking)
@@ -267,14 +285,8 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
     parked_steps (Processor-Step.resume resuming) _ = absurd (not_running resuming)
     parked_steps (Processor-Step.wake waiting) _ = absurd (not_waiting waiting)
     parked_steps (Processor-Step.raise raised) _ = absurd (not_running raised)
-    parked_steps (Processor-Step.interrupt {e = event} admitted accepted) _ = elim parked.stopped [
-      | IsStopped.halted same ↦ absurd (
-          stays_halted parked.is_bare parked.no_init parked.not_started (parked.is_held same)
-            accepted (subst (λ status. Status-accepts status event ≡ true) same admitted))
-      | IsStopped.unstarted same ↦ absurd (
-          stays_unstarted parked.is_bare parked.no_init parked.not_started accepted
-            (subst (λ status. Status-accepts status event ≡ true) same admitted))
-    ]
+    parked_steps (Processor-Step.interrupt admitted accepted) _ =
+        absurd (parked_accepts_nothing parked accepted admitted)
     parked_steps Processor-Step.receive served = absurd served
     parked_steps (Processor-Step.lose _ _) served = absurd served
     parked_steps (Processor-Step.walk fill) served =

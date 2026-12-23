@@ -1,0 +1,272 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The small image of `StartingOnItsOwn`, which ends its start code with a jump to itself. It never
+-- halts, so a run of it may be as long as one likes. At every step of every run the machine isn't
+-- stuck and nothing has shown. What is followed is just the place, which is the same after each turn.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+use Rattle.metal_example.specs.Lemmas.Loading
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.StartingOnItsOwn use
+    IsReady, code_fits, every_run_starts_up, image, is_loaded, launch, start
+from Rattle.metal_image.specs.Executable use metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Compiled use
+    HasCodeAt, StandsFor, compiled_asks, compiled_is_next
+from Rattle.metal_image.specs.Lemmas.Cores use core_of, stands_for_itself
+from Rattle.metal_image.specs.Lemmas.Layout use
+    is_code_at, is_inside, only_code, only_data, only_own, permission_at, stays_inside
+from Rattle.metal_image.specs.Lemmas.LongMode use runs_code64
+from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
+from Rattle.metal_image.specs.Lemmas.Routines use Reads, on_either
+from Rattle.metal_image.specs.Lemmas.Rows use After, Between, Row, trace_joined
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Reaches, Way, told_nothing
+from Rattle.metal_image.specs.Lemmas.Turns use Turn, any_run
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.metal_image.specs.Observe use trace_of
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use known
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Inst, Rel
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from RattleDenotation.Platform use Event
+from RattleIntegers.Integer use negsuc
+from RattleLemmas.Memory use can_fetch
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Init use ◌#◌
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-NotStuck
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.State.Regs use Regs
+from X86.State.Segment use CodeSize, codeSize
+use X86.Std.BitVec
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev loop_bytes : List Byte
+loop_bytes = [ 0xEB # 8, 0xFE # 8 ]
+
+abbrev pub loops : Inst
+loops = Inst.Jmp (Rel.Short (negsuc 1))
+
+reads_loop : Reads loop_bytes loops
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_loop =
+    on_either loop_bytes loops (λ _. record { out = λ _. refl }) λ _. record { out = λ _. refl }
+
+pub stays_there :
+    (core : Core) → exec loops 0x1_2052 core ≡ some (record { core = core; pc = 0x1_2050 })
+unfolding exec
+stays_there core = refl
+
+abbrev Place : Unit {0} → Regs → Contents → Type 0
+Place _ regs seen =
+    (core : Core) × StandsFor cfg boot image launch start is_loaded code_fits core 0x1_2050 regs
+      seen
+    × HasCodeAt cfg boot image launch start is_loaded code_fits core 0x1_2050 loop_bytes
+    × (codeSize regs.cs ≡ CodeSize.code64)
+
+-- ## The loop
+
+abbrev Comes : Unit {0} → List Event → Unit {0} → Type 0
+Comes _ shown _ = shown ≡ []
+
+both_empty : (one two : List Event) → one ≡ [] → two ≡ [] → one ++ two ≡ []
+both_empty _ two first second = ap (λ it. it ++ two) first ∙ second
+
+turn : (adjust : Bits 64) (now : Unit {0}) (regs : Regs) (seen : Contents)
+    → Place now regs seen
+    → Turn cfg boot start.mem.contents
+        (Code cfg boot image launch start is_loaded code_fits)
+        (Own cfg boot image launch start is_loaded code_fits)
+        (Data cfg boot image launch start is_loaded code_fits)
+        (IsEntry cfg boot image launch start is_loaded code_fits)
+        (code_is_own cfg boot image launch start is_loaded code_fits)
+        (data_is_own cfg boot image launch start is_loaded code_fits)
+        (not_data cfg boot image launch start is_loaded code_fits)
+        (apart cfg boot image launch start is_loaded code_fits)
+        (aligned cfg boot image launch start is_loaded code_fits)
+        adjust
+        (Unit {0})
+        Place Comes
+        (λ _. Unit {0})
+        Comes
+        (λ _ _ _ comes. comes)
+        (λ _ _. ⊥)
+        (λ _ _ _ _. tt)
+        (λ _. refl)
+        (λ _ _ _. both_empty)
+        now regs seen
+turn _ _ regs seen (core, stands, has_code, is_64_bit) =
+    Turn.shows_none
+      (Row.then _
+        (compiled_is_next cfg boot image launch start is_loaded code_fits {it = loops}
+          (record { fit = omega; real = tt }) refl stands (reads_loop (cfg.cpu boot)) has_code)
+        (compiled_asks cfg boot image launch start is_loaded code_fits
+          (record { fit = omega; real = tt }) stands tt loop_bytes (reads_loop (cfg.cpu boot))
+          has_code (stays_there core) omega)
+        (λ _ _ _ ended. ended.0.0)
+        (λ last final left ended.
+          subst
+            (Row cfg boot start.mem.contents (Code cfg boot image launch start is_loaded code_fits)
+              (Own cfg boot image launch start is_loaded code_fits)
+              (Data cfg boot image launch start is_loaded code_fits)
+              (IsEntry cfg boot image launch start is_loaded code_fits)
+              (code_is_own cfg boot image launch start is_loaded code_fits)
+              (data_is_own cfg boot image launch start is_loaded code_fits)
+              (not_data cfg boot image launch start is_loaded code_fits)
+              (apart cfg boot image launch start is_loaded code_fits)
+              (aligned cfg boot image launch start is_loaded code_fits) _ last final)
+            (sym ended.1)
+            (Row.ends
+              (tt, refl, (core, ended.0.1, has_code, ap codeSize ended.0.0.same_code ∙ is_64_bit))))
+        λ _ _ _ never. absurd never.0)
+      tt
+
+-- From a state in the loop on, for as long as the run is.
+stays_in_loop :
+    (adjust : Bits 64) {regs : Regs} {seen : Contents} {between now : X86Machine 1}
+    {labels : List (Label 1)}
+    → Place tt regs seen
+    → Between cfg boot start.mem.contents
+        (Code cfg boot image launch start is_loaded code_fits)
+        (Own cfg boot image launch start is_loaded code_fits)
+        (Data cfg boot image launch start is_loaded code_fits)
+        (IsEntry cfg boot image launch start is_loaded code_fits)
+        (code_is_own cfg boot image launch start is_loaded code_fits)
+        (data_is_own cfg boot image launch start is_loaded code_fits)
+        (not_data cfg boot image launch start is_loaded code_fits)
+        (apart cfg boot image launch start is_loaded code_fits)
+        (aligned cfg boot image launch start is_loaded code_fits)
+        regs seen between
+    → Lts.Steps (metal cfg sends_none) between labels now
+    → (trace_of adjust labels ≡ [])
+      × Machine-NotStuck now
+      × IsGoing (Table.get now.processors boot).status
+stays_in_loop adjust place stands steps =
+    elim (any_run cfg boot start.mem.contents (Code cfg boot image launch start is_loaded code_fits)
+      (Own cfg boot image launch start is_loaded code_fits)
+      (Data cfg boot image launch start is_loaded code_fits)
+      (IsEntry cfg boot image launch start is_loaded code_fits)
+      (code_is_own cfg boot image launch start is_loaded code_fits)
+      (data_is_own cfg boot image launch start is_loaded code_fits)
+      (not_data cfg boot image launch start is_loaded code_fits)
+      (apart cfg boot image launch start is_loaded code_fits)
+      (aligned cfg boot image launch start is_loaded code_fits) adjust (Unit {0}) Place Comes
+      (λ _. Unit {0}) Comes (λ _ _ _ comes. comes) (λ _ _. ⊥) (λ _ _ _ _. tt) (λ _. refl)
+      (λ _ _ _. both_empty) (turn adjust) (λ _ _ _ (_, _, _, is_64_bit). is_64_bit) place stands
+      steps) [ inl it ↦ (it.comes, it.not_stuck, it.is_going) | inr it ↦ absurd it.has_ended ]
+
+-- ## From the start
+
+abbrev core_after : Regs → Contents → Core
+core_after regs seen =
+    core_of cfg boot (Code cfg boot image launch start is_loaded code_fits)
+      (Own cfg boot image launch start is_loaded code_fits)
+      (Data cfg boot image launch start is_loaded code_fits) (permission_at image launch)
+      (stays_inside image launch) (only_own image launch code_fits)
+      (only_data image launch code_fits) (only_code image launch) view (known regs.flags) regs seen
+
+may_fetch :
+    (index : ℕ) → index < 0x60 → can_fetch (permission_at image launch (0x1_2050 + index)) ≡ true
+may_fetch index small =
+    let inside : is_inside image launch (0x1_2050 + index) ≡ true = grind_qf only small in
+    let is_code : is_code_at image launch (0x1_2050 + index) ≡ true = grind_qf only small in
+    rw (inside, is_code) refl
+
+-- The two bytes are in the image, which the start code left as it was.
+loop_is_there : {regs : Regs} {seen : Contents}
+    → IsReady regs seen
+    → HasCodeAt cfg boot image launch start is_loaded code_fits
+        (core_after regs seen)
+        0x1_2050 loop_bytes
+unfolding BitVec.toNat BitVec.ofNat
+loop_is_there ready index byte listed =
+    let (inside, held) = Loading.in_file image loop_bytes 0x50 refl index byte listed in
+    let at_file = is_loaded.holds_file (0x50 + index) byte held in
+    let same : 0x1_2000 + (0x50 + index) ≡ 0x1_2050 + index = omega in
+    let below : 0x1_2050 + index < 0x1_3000 = omega only inside in
+    (may_fetch index (omega only inside),
+      ap toNat (
+        sym at_file
+        ∙ ap (Table.get start.mem.contents) same
+        ∙ sym (ready.5 (0x1_2050 + index) below)))
+
+in_loop : {regs : Regs} {seen : Contents}
+    → IsSupervisorState regs
+    → regs.systemFlags.ie ≡ false
+    → IsReady regs seen
+    → Place tt regs seen
+unfolding Table.get Table.const
+in_loop {regs} {seen} is_supervisor is_off ready = (core_after regs seen,
+    subst
+      (λ at.
+        StandsFor cfg boot image launch start is_loaded code_fits (core_after regs seen) at regs
+          seen)
+      ready.0
+      (stands_for_itself cfg boot (Code cfg boot image launch start is_loaded code_fits)
+        (Own cfg boot image launch start is_loaded code_fits)
+        (Data cfg boot image launch start is_loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view is_supervisor ready.1
+        is_off (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl })),
+    loop_is_there ready,
+    ap codeSize ready.6.same_code
+      ∙ runs_code64 _ is_loaded.is_supervisor.is_long_mode is_loaded.has_possible_settings.cs)
+
+-- However the machine orders its steps, and however many there are.
+pub runs_for_ever : (adjust : Bits 64) {now : X86Machine 1} {labels : List (Label 1)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → (trace_of adjust labels ≡ [])
+      × Machine-NotStuck now
+      × IsGoing (Table.get now.processors boot).status
+runs_for_ever adjust steps = elim (every_run_starts_up steps) [
+  | inl inside ↦ ((told_nothing (inside.showed adjust)).0, inside.not_stuck, inside.is_going)
+  | inr past ↦
+      by_way past.way past.ended past.stands past.goes_on past.splits
+        (told_nothing (past.showed adjust)).0
+]
+  where
+    by_way :
+        {last : Regs} {final : Contents} {between now : X86Machine 1}
+        {before after labels : List (Label 1)} (way : Way)
+        → Reaches IsReady way last final
+        → After cfg boot start.mem.contents
+            (Code cfg boot image launch start is_loaded code_fits)
+            (Own cfg boot image launch start is_loaded code_fits)
+            (Data cfg boot image launch start is_loaded code_fits)
+            (IsEntry cfg boot image launch start is_loaded code_fits)
+            (code_is_own cfg boot image launch start is_loaded code_fits)
+            (data_is_own cfg boot image launch start is_loaded code_fits)
+            (not_data cfg boot image launch start is_loaded code_fits)
+            (apart cfg boot image launch start is_loaded code_fits)
+            (aligned cfg boot image launch start is_loaded code_fits)
+            way last final between
+        → Lts.Steps (metal cfg sends_none) between after now
+        → labels ≡ before ++ after
+        → trace_of adjust before ≡ []
+        → (trace_of adjust labels ≡ [])
+          × Machine-NotStuck now
+          × IsGoing (Table.get now.processors boot).status
+    by_way {before} {after} Way.goes_on ready stands steps splits nothing =
+        let is_supervisor =
+          subst IsSupervisorState stands.same_regs stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (it : Regs). it.systemFlags.ie) (sym stands.same_regs)
+          ∙ stands.calm.undisturbed.interrupts_are_off in
+        let (silent, not_stuck, going) =
+          stays_in_loop adjust (in_loop is_supervisor is_off ready) stands steps in
+        (ap (trace_of adjust) splits
+            ∙ trace_joined adjust before after
+            ∙ both_empty (trace_of adjust before) (trace_of adjust after) nothing silent,
+          not_stuck, going)
+    by_way Way.halts never _ _ _ _ = absurd never

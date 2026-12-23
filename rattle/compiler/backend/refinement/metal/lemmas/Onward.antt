@@ -1,0 +1,107 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How one step moves a processor that runs an instruction. A step that fairness counts brings the
+-- instruction nearer to its end: it begins it, or answers what it asks and leaves a part of what
+-- was left. Any other step leaves it where it was.
+
+from Prim.Native.Nat use ℕ
+from X86.Base.Address use PAddr
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+from X86.Init use Bool, true, ◌≡◌
+from X86.Isa use x86Isa
+from X86.Machine.Fair use ProcessorEvent-executes
+from X86.Machine.Label use Label
+use X86.Machine.Processor
+from X86.Machine.Processor use EntryPoint, Processor, ProcessorEvent, Status
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.Machine.Step use Processor-Step
+from X86.Proofs.Bare use leases_plain, useLease_none
+from X86.State.Mode use Regs-runsPlainly
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl
+
+-- One answer leaves this of an instruction.
+pub data Below : (rest tree : Prog Regs) → Type 0 where
+  answered : {asked : Req} {next : Req-Ans asked → Prog Regs} (answer : Req-Ans asked)
+      → Below (next answer) (Prog.ask asked next)
+
+-- `Counts` says that fairness counts the step.
+pub data Onward (Counts : Type 0) (before after : Status) : Type 0 where
+  waits : ¬ Counts → after ≡ before → Onward Counts before after
+  enters : (rest : Prog Regs)
+      → before ≡ Status.ready
+      → after ≡ Status.running EntryPoint.instruction rest
+      → Onward Counts before after
+  nears : (rest tree : Prog Regs)
+      → before ≡ Status.running EntryPoint.instruction tree
+      → after ≡ Status.running EntryPoint.instruction rest
+      → Below rest tree
+      → Onward Counts before after
+
+abbrev pub Counts : {n : ℕ} → Fin n → Label n → Type 0
+Counts i label =
+    (event : ProcessorEvent) × (label ≡ Label.processor i event)
+    × (ProcessorEvent-executes event ≡ true)
+
+-- It is before an instruction, or in one.
+abbrev pub IsGoing : Status → Type 0
+IsGoing status =
+    (status ≡ Status.ready)
+    ⊎ ((rest : Prog Regs) × (status ≡ Status.running EntryPoint.instruction rest))
+
+-- The step didn't end one.
+abbrev pub IsLater : (before after : Status) → Type 0
+IsLater before after =
+    ((before ≡ Status.ready) × (after ≡ Status.ready))
+    ⊎ ((rest : Prog Regs) × (after ≡ Status.running EntryPoint.instruction rest))
+
+mod _ {profile : Profile} {cpu : CpuModel} {is_ram : PAddr → Bool} {n : ℕ} (i : Fin n) where
+  not_counted : {event : ProcessorEvent}
+      → (ProcessorEvent-executes event ≡ true → ⊥)
+      → ¬ (Counts i (Label.processor i event))
+  not_counted {event} never (other, same, executes) =
+      let is_that : event ≡ other = cc same in never (rw is_that executes)
+
+  pub moves_onward : {before : Processor} {event : ProcessorEvent} {after : Processor}
+      → Processor-Step x86Isa profile cpu is_ram before event after
+      → Regs-runsPlainly before.regs ≡ true
+      → IsGoing before.status
+      → IsLater before.status after.status
+      → Onward (Counts i (Label.processor i event)) before.status after.status
+  unfolding Processor.enter ProcessorEvent-executes
+  moves_onward (Processor-Step.start ready) _ _ _ = Onward.enters _ ready refl
+  moves_onward (Processor-Step.answer {a} asking _) _ (inl ready) _ = absurd (cc (asking, ready))
+  moves_onward (Processor-Step.answer {k} {a} asking _) _ (inr (rest, running)) _ =
+      Onward.nears _ _ (cc (asking, running)) (cc (asking, running)) (Below.answered {next = k} a)
+  moves_onward (Processor-Step.answerEarly {a} asking _ _) _ (inl ready) _ =
+      absurd (cc (asking, ready))
+  moves_onward (Processor-Step.answerEarly {k} {a} asking _ _) _ (inr (rest, running)) _ =
+      Onward.nears _ _ (cc (asking, running)) (cc (asking, running)) (Below.answered {next = k} a)
+  moves_onward (Processor-Step.commit finished) _ _ (inl (ready, _)) = absurd (cc (finished, ready))
+  moves_onward (Processor-Step.commit _) _ _ (inr (_, running)) = absurd (cc running)
+  moves_onward (Processor-Step.stop _) _ _ (inl (_, ready)) = absurd (cc ready)
+  moves_onward (Processor-Step.stop _) _ _ (inr (_, running)) = absurd (cc running)
+  moves_onward (Processor-Step.resume resuming) _ _ (inl (ready, _)) = absurd (cc (resuming, ready))
+  moves_onward (Processor-Step.resume _) _ _ (inr (_, running)) = absurd (cc running)
+  moves_onward (Processor-Step.wake waiting) _ (inl ready) _ = absurd (cc (waiting, ready))
+  moves_onward (Processor-Step.wake waiting) _ (inr (_, running)) _ = absurd (cc (waiting, running))
+  moves_onward (Processor-Step.raise _) _ _ (inl (_, ready)) = absurd (cc ready)
+  moves_onward (Processor-Step.raise _) _ _ (inr (_, running)) = absurd (cc running)
+  moves_onward (Processor-Step.interrupt _ _) _ _ (inl (_, ready)) = absurd (cc ready)
+  moves_onward (Processor-Step.interrupt _ _) _ _ (inr (_, running)) = absurd (cc running)
+  moves_onward Processor-Step.receive _ _ _ = Onward.waits (not_counted λ never. cc never) refl
+  moves_onward (Processor-Step.lose _ _) _ _ _ = Onward.waits (not_counted λ never. cc never) refl
+  moves_onward (Processor-Step.walk _) _ _ _ = Onward.waits (not_counted λ never. cc never) refl
+  moves_onward (Processor-Step.setDirty _ _ _) _ _ _ =
+      Onward.waits (not_counted λ never. cc never) refl
+  moves_onward (Processor-Step.readAhead _ _ _) _ _ _ =
+      Onward.waits (not_counted λ never. cc never) refl
+  moves_onward (Processor-Step.prefetch _ _) _ _ _ =
+      Onward.waits (not_counted λ never. cc never) refl
+  moves_onward {before} (Processor-Step.lease {e} used) plain _ _ =
+      absurd (cc (used, useLease_none before (leases_plain before plain) e))
+  moves_onward (Processor-Step.evict _) _ _ _ = Onward.waits (not_counted λ never. cc never) refl

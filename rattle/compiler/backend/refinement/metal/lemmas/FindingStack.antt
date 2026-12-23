@@ -1,0 +1,151 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two instructions with which an image finds the end of a stack of its own: `lea` of where the
+-- stack begins, and `add` of its size.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
+from Rattle.metal_image.specs.Lemmas.Logic use Source
+from Rattle.metal_image.specs.Lemmas.Moves use moves
+from Rattle.metal_image.specs.Lemmas.Routines use reg
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.parts.specs.Lay use lay_disp, lay_head
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.x64.specs.Needs use Needs
+from Rattle.x64.specs.Operand use word
+from Rattle.x64.types use Inst
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use FitsSigned, w32
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+from RattleX86Execution.User use with_flags
+from RattleX86Words.Proofs.Words use zext_self
+use X86.Arith.Scalar as Changes
+from X86.Base.Bits use Bits, Byte
+from X86.Base.Size use Size, Size16Up
+use X86.Base.Table
+from X86.Config.Config use CpuModel, Vendor
+from X86.Cycle use singleStep
+from X86.Decode.Decoder use decode
+from X86.Init use Bool, List, [], addBits, addNat, false, some, true, ◌#◌, ◌+◌, ◌∷◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+use X86.Insn.General.Arithmetic as Sums
+use X86.Insn.General.FlagChange
+use X86.Insn.General.Move as Moving
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+use X86.Insn.ReadWrite
+from X86.Insn.StepTrap use Instr-stepTrap
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>=◌, ◌>>◌
+from X86.State.Control use Flags
+from X86.State.Mode use Regs-awaitsEndbranch
+from X86.State.Regs use Gpr, Gpr-ofBits, Gpr-ofNumber, Regs, Seg, eqGpr
+use X86.Std.BitVec
+from X86.Syntax.General use AluOp, Arithmetic, FlagEffect, Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use AddrOrigin, Ndd, Reg, RegMemImm, RmwOperands
+from std.Path use refl
+
+-- The address is `far` past the next instruction.
+abbrev pub finds : Bits 64 → Instr
+finds far = Instr.move (
+    Move.lea Size16Up.b64 Gpr.rax
+      (record { seg = Seg.ds; origin = AddrOrigin.rip; disp = far; addressSize = Size16Up.b64 }))
+
+abbrev pub adds : Instr
+adds = Instr.arithmetic (
+    Arithmetic.alu AluOp.add Size.b64
+      (Ndd.inPlace (RmwOperands.reg (Reg.low Gpr.rax) (RegMemImm.reg (Reg.low Gpr.r12))))
+      FlagEffect.set)
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) where
+  pub finds_so : (far : Bits 64)
+      → Prog.bind
+          ((do run (finds far); singleStep (finds far) context.start) context regs)
+          (λ result. Prog.ret result.1)
+        ≡ Prog.ret (record regs { user.gpr = Table.set regs.gpr Gpr.rax (regs.rip + far) })
+  unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+      ExecUnit.enter ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure Sem.modifyRegs Prog.bind
+      Moving.run Registers.gpr Registers.setGpr ReadWrite.writeGpr ReadWrite.effectiveAddress
+      ReadWrite.AddrOrigin-value
+  finds_so far = simp (no_tracking, no_step, is.no_single_step, zext_self)
+
+  abbrev sum : Bits 64
+  sum = Table.get regs.gpr Gpr.rax + Table.get regs.gpr Gpr.r12
+
+  -- The arithmetic flags are what the sum makes them.
+  pub adds_so :
+      Prog.bind
+        ((do run adds; singleStep adds context.start) context regs)
+        (λ result. Prog.ret result.1)
+      ≡ Prog.ret (
+          with_flags
+            (record regs { user.gpr = Table.set regs.gpr Gpr.rax sum })
+            (Changes.addFlags
+              (Table.get regs.gpr Gpr.rax)
+              (Table.get regs.gpr Gpr.r12)
+              sum regs.flags))
+  unfolding run isBranchTarget checkEndbranch singleStep Instr-stepTrap dispatch exec Instr-unit
+      ExecUnit.enter ◌>>=◌ Sem.when Sem.regs Sem.startRegs Sem.pure Sem.modifyRegs Prog.bind
+      Sums.run Sums.AluOp-flags FlagChange.write FlagChange.FlagEffect-write Changes.AluOp-apply
+      Registers.setFlags Registers.gpr Registers.setGpr ReadWrite.Ndd-readSource ReadWrite.Ndd-dest
+      ReadWrite.Ndd-flagsFirst ReadWrite.RmwDest-flagsFirst ReadWrite.Ndd-modify
+      ReadWrite.RmwDest-modify ReadWrite.RegMemImm-read ReadWrite.readReg ReadWrite.readGpr
+      ReadWrite.writeReg ReadWrite.writeGpr
+  adds_so = simp (no_tracking, no_step, is.no_single_step, zext_self)
+
+-- The direction is not among the flags that a sum sets.
+pub same_way : {n : ℕ} (a b result : Bits n) (flags : Flags)
+    → (Changes.addFlags a b result flags).df ≡ flags.df
+unfolding Changes.addFlags Changes.resultFlags
+same_way _ _ _ _ = refl
+
+-- ## Their bytes
+
+-- `lea rax, [rip + far]`. The link fills in how far.
+pub finds_decodes : (cpu : CpuModel) (far : ℤ)
+    → FitsSigned w32 far
+    → Needs cpu (Inst.LeaRip (reg 0) far)
+    → Decodes cpu (0x48 # 8 ∷ 0x8D # 8 ∷ 0x05 # 8 ∷ distance_bytes far) (finds (word far))
+unfolding lay_head lay_disp Gpr-ofNumber Gpr-ofBits BitVec.toNat BitVec.ofNat
+finds_decodes cpu far fits has = (encodes (Inst.LeaRip (reg 0) far) fits omega).0 cpu has
+
+abbrev Reads : List Byte → Instr → Type 0
+Reads bytes instr =
+    (cpu : CpuModel) (vendor : Vendor) (has_apx : Bool)
+    → Parser-feed (decode (user_dialect (record cpu { vendor = vendor }) has_apx)) bytes
+      ≡ some (instr, [])
+
+reads_adds : Reads [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ] adds
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_adds cpu Vendor.intel true = refl
+reads_adds cpu Vendor.intel false = refl
+reads_adds cpu Vendor.amd true = refl
+reads_adds cpu Vendor.amd false = refl
+
+-- `add rax, r12`.
+pub adds_decodes : (cpu : CpuModel) → Decodes cpu [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ] adds
+adds_decodes cpu = record { out = reads_adds cpu cpu.vendor }
+
+reads_takes_stack :
+    Reads [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ] (moves Size.b64 Gpr.rsp (Source.register Gpr.rax))
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_takes_stack cpu Vendor.intel true = refl
+reads_takes_stack cpu Vendor.intel false = refl
+reads_takes_stack cpu Vendor.amd true = refl
+reads_takes_stack cpu Vendor.amd false = refl
+
+-- `mov rsp, rax`.
+pub takes_stack : (cpu : CpuModel)
+    → Decodes cpu
+        [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ]
+        (moves Size.b64 Gpr.rsp (Source.register Gpr.rax))
+takes_stack cpu = record { out = reads_takes_stack cpu cpu.vendor }

@@ -32,6 +32,8 @@ pub record IsUndisturbed (regs : Regs) (apic : Apic) : Type 0 where
   pub no_init : apic.initPending ≡ false
   pub timer_is_silent : Timer-silent apic.timer ≡ true
   pub guest_timer_is_off : apic.preemptionTimer ≡ PreemptionTimer.stopped
+  -- Nor is an interrupt of its own timer on its way.
+  pub no_timer_signal : apic.timerPending ≡ none
 
 mod _ {profile : Profile} {regs : Regs} {apic : Apic} (is_supervisor : IsSupervisorState regs)
     (is_bare : regs.virt ≡ Virt.initial) (quiet : IsUndisturbed regs apic) where
@@ -49,22 +51,23 @@ mod _ {profile : Profile} {regs : Regs} {apic : Apic} (is_supervisor : IsSupervi
         simp (IsSupervisorState-inUserMode is_supervisor, and-false) in
       absurd (cc (taken, never))
 
-  -- Between two instructions, nothing is let in.
-  pub accepts_nothing : {event : Accepted} {after : Apic}
+  -- Nothing is let in where a startup signal isn't, as between two instructions and in a halt.
+  pub accepts_nothing : {event : Accepted} {after : Apic} (status : Status)
+      → ((page : Bits 8) → Status-accepts status (Accepted.sipi page) ≡ false)
       → Accept profile regs apic event after
-      → Status-accepts Status.ready event ≡ true
+      → Status-accepts status event ≡ true
       → ⊥
   unfolding Status-accepts Virt.isBare Virt.initial
-  accepts_nothing (Accept.external _ taken _ _) _ = takes_no_interrupt taken
-  accepts_nothing (Accept.earlier _ _ _ taken _ _ _ _) _ = takes_no_interrupt taken
-  accepts_nothing (Accept.spurious taken _ _) _ = takes_no_interrupt taken
-  accepts_nothing (Accept.extInt _ taken _) _ = takes_no_interrupt taken
-  accepts_nothing (Accept.nmi _ pending) _ = absurd (cc (pending, quiet.no_nmi))
-  accepts_nothing (Accept.user taken _) _ = takes_no_user taken
-  accepts_nothing (Accept.init _ pending) _ = absurd (cc (pending, quiet.no_init))
-  accepts_nothing (Accept.ignoredInit _ _ _ pending) _ = absurd (cc (pending, quiet.no_init))
-  accepts_nothing (Accept.sipi _ _ _ _) admitted = absurd (cc admitted)
-  accepts_nothing (Accept.diverted which diverts) _ =
+  accepts_nothing _ _ (Accept.external _ taken _ _) _ = takes_no_interrupt taken
+  accepts_nothing _ _ (Accept.earlier _ _ _ taken _ _ _ _) _ = takes_no_interrupt taken
+  accepts_nothing _ _ (Accept.spurious taken _ _) _ = takes_no_interrupt taken
+  accepts_nothing _ _ (Accept.extInt _ taken _) _ = takes_no_interrupt taken
+  accepts_nothing _ _ (Accept.nmi _ pending) _ = absurd (cc (pending, quiet.no_nmi))
+  accepts_nothing _ _ (Accept.user taken _) _ = takes_no_user taken
+  accepts_nothing _ _ (Accept.init _ pending) _ = absurd (cc (pending, quiet.no_init))
+  accepts_nothing _ _ (Accept.ignoredInit _ _ _ pending) _ = absurd (cc (pending, quiet.no_init))
+  accepts_nothing _ no_startup (Accept.sipi _ _ _ _) admitted = absurd (cc (admitted, no_startup _))
+  accepts_nothing _ _ (Accept.diverted which diverts) _ =
       absurd (cc (diverts, diverts_bare regs (rw is_bare) apic which))
 
 -- ## Timers
@@ -133,6 +136,7 @@ pulse_is_silent regs apic now TimerKind.apic quiet =
       no_init = quiet.no_init;
       timer_is_silent = still_silent time apic.timer quiet.timer_is_silent;
       guest_timer_is_off = quiet.guest_timer_is_off;
+      no_timer_signal = quiet.no_timer_signal;
     }),
       asks_nothing time apic quiet.timer_is_silent)
 pulse_is_silent regs apic now TimerKind.preemption quiet =
@@ -142,6 +146,7 @@ pulse_is_silent regs apic now TimerKind.preemption quiet =
       no_init = quiet.no_init;
       timer_is_silent = quiet.timer_is_silent;
       guest_timer_is_off = rw quiet.guest_timer_is_off;
+      no_timer_signal = quiet.no_timer_signal;
     },
       refl)
 
@@ -149,6 +154,8 @@ pulse_is_silent regs apic now TimerKind.preemption quiet =
 pub record IsUntimed (apic : Apic) : Type 0 where
   pub timer_is_silent : Timer-silent apic.timer ≡ true
   pub guest_timer_is_off : apic.preemptionTimer ≡ PreemptionTimer.stopped
+  -- Nor is an interrupt of its own timer on its way.
+  pub no_timer_signal : apic.timerPending ≡ none
 
 pub pulse_keeps : (regs : Regs) (apic : Apic) (now : ℕ) (which : TimerKind)
     → IsUntimed apic
@@ -164,6 +171,7 @@ pulse_keeps regs apic now TimerKind.apic untimed =
     (subst IsUntimed (sym step) (record {
       timer_is_silent = still_silent time apic.timer untimed.timer_is_silent;
       guest_timer_is_off = untimed.guest_timer_is_off;
+      no_timer_signal = untimed.no_timer_signal;
     }),
       asks_nothing time apic untimed.timer_is_silent, ap (λ it. it.nmiPending) step,
       ap (λ it. it.initPending) step, ap (λ it. it.sipiVector) step)
@@ -171,5 +179,6 @@ pulse_keeps regs apic now TimerKind.preemption untimed =
     (record {
       timer_is_silent = untimed.timer_is_silent;
       guest_timer_is_off = rw untimed.guest_timer_is_off;
+      no_timer_signal = untimed.no_timer_signal;
     },
       refl, refl, refl, refl)

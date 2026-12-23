@@ -1,0 +1,191 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A whole program on the machine, of the runtime's own routines. It is to read a byte from a serial port,
+-- write it back, read the clock, report a message and halt with status 7. The start is by hand: it
+-- moves the operands and calls. The routines have the bytes that the assembler writes for
+-- `runtime/src/bare.rt`. So whatever is proved of each routine is met by a real state here. Behind
+-- them are the routines that it doesn't run, which `WholeParts` runs from states of their own.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.metal_example.specs.Lemmas.OneImage
+from Rattle.metal_example.specs.Lemmas.OneImage use
+    boot, cfg, contents, low_is_apart, low_is_memory, maps_low, registers, tables, usable_bounds,
+    word_at
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Lemmas.Clean use fresh_is_clean
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, IsOwn, Launch
+from RattleX86Words.Proofs.Words use ofNat-mod
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Byte, ofNat
+use X86.Base.Table
+from X86.Machine.Fresh use Machine-Fresh
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use Processor
+use X86.Proofs.Unfold
+use X86.Std.Fin
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The image
+
+abbrev pub file : List ℕ
+file = [ 0xbf, 0xf8, 0x03, 0, 0, 0xe8, 0x2e, 0, 0, 0, 0x89, 0xc6, 0xbf, 0xf8, 0x03, 0, 0, 0xe8,
+    0x2a, 0, 0, 0, 0xe8, 0x2d, 0, 0, 0, 0xbf, 0xa8, 0xe0, 0, 0, 0xbe, 0x05, 0, 0, 0, 0xe8, 0x3e, 0,
+    0, 0, 0xbf, 0x07, 0, 0, 0, 0xe8, 0x24, 0, 0, 0, 0, 0, 0, 0, 0x89, 0xfa, 0xec, 0x0f, 0xb6, 0xc0,
+    0xc3, 0, 0x89, 0xfa, 0x89, 0xf0, 0xee, 0x31, 0xc0, 0xc3, 0x0f, 0x31, 0x48, 0xc1, 0xe2, 0x20,
+    0x48, 0x09, 0xd0, 0xc3, 0, 0, 0, 0, 0, 0, 0x40, 0x0f, 0xb6, 0xd7, 0x31, 0xc0, 0xfa, 0xf4, 0xeb,
+    0xfd, 0, 0, 0, 0, 0, 0, 0xfa, 0x48, 0x8d, 0x05, 0x90, 0x0f, 0, 0, 0xb9, 0, 0x04, 0, 0, 0x48,
+    0x3b, 0xf1, 0x48, 0x0f, 0x42, 0xce, 0x48, 0x89, 0x08, 0x48, 0x83, 0xf9, 0, 0x0f, 0x84, 0x19, 0,
+    0, 0, 0x44, 0x0f, 0xb6, 0x17, 0x44, 0x88, 0x50, 0x08, 0x48, 0x83, 0xc7, 0x01, 0x48, 0x83, 0xc0,
+    0x01, 0x48, 0x83, 0xe9, 0x01, 0xe9, 0xdd, 0xff, 0xff, 0xff, 0xb8, 0, 0, 0, 0, 0xc3, 0x68, 0x65,
+    0x6c, 0x6c, 0x6f, 0, 0, 0, 0xe8, 0x13, 0, 0, 0, 0xe8, 0x16, 0, 0, 0, 0xe8, 0x21, 0, 0, 0, 0xe8,
+    0x24, 0, 0, 0, 0xeb, 0x2a, 0, 0, 0x89, 0xfa, 0x66, 0xed, 0x0f, 0xb7, 0xc0, 0xc3, 0x89, 0xfa,
+    0x89, 0xf0, 0x66, 0xef, 0x31, 0xc0, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0x89, 0xfa, 0xed, 0xc3, 0, 0, 0,
+    0, 0x89, 0xfa, 0x89, 0xf0, 0xef, 0x31, 0xc0, 0xc3, 0xfa, 0xb8, 0x01, 0, 0, 0, 0x48, 0x8d, 0x15,
+    0x03, 0x0f, 0, 0, 0x89, 0x82, 0x08, 0x04, 0, 0, 0xe9, 0x56, 0xff, 0xff, 0xff, 0xfa, 0xb8, 0x02,
+    0, 0, 0, 0x48, 0x8d, 0x15, 0xeb, 0x0e, 0, 0, 0x89, 0x82, 0x08, 0x04, 0, 0, 0xe9, 0x3e, 0xff,
+    0xff, 0xff ]
+
+abbrev pub image : Image
+image = record {
+  file = map (ofNat 8) file;
+  memory_size = 0x2000;
+  code_end = 288;
+  stack_size = 4096;
+}
+
+abbrev pub launch : Launch
+launch = record OneImage.launch { base = 0xE000 }
+
+abbrev pub processor : Processor
+processor = record OneImage.processor {
+  regs = record registers { user.rip = Bits.ofNat 64 0xE000 };
+}
+
+abbrev pub start : X86Machine 1
+start = record OneImage.start { processors = Table.const processor }
+
+-- ## Its bytes in memory
+
+abbrev pub byte_at : ℕ → ℕ
+byte_at address = word_at (address / 8 * 8) / 2 ^ (8 * (address % 8)) % 256
+
+abbrev pub are_at : List ℕ → (address : ℕ) → Bool
+are_at [] _ = true
+are_at (first ∷ rest) address = eqb first (byte_at address) && are_at rest (suc address)
+
+file_is_there : are_at file 0xE000 ≡ true
+file_is_there = refl
+
+pub held_there : (address : ℕ) → Table.get contents address ≡ ofNat 8 (byte_at address)
+unfolding Table.get Table.ofFn
+held_there address = sym (ofNat-mod 8 _)
+
+pub holds_them : (bytes : List ℕ) (address offset : ℕ) (byte : Byte)
+    → are_at bytes address ≡ true
+    → get_elem? (map (ofNat 8) bytes) offset ≡ some byte
+    → Table.get contents (address + offset) ≡ byte
+holds_them [] address offset byte _ found = absurd (cc found)
+holds_them (first ∷ rest) address zero byte there found =
+    let same : first ≡ byte_at address = grind_qf only there in
+    let at : address + 0 ≡ address = omega in
+    ap (Table.get contents) at ∙ held_there address ∙ ap (ofNat 8) (sym same) ∙ cc found
+holds_them (first ∷ rest) address (suc offset) byte there found =
+    let at : address + suc offset ≡ suc address + offset = omega in
+    ap (Table.get contents) at
+    ∙ holds_them rest (suc address) offset byte (grind_qf only there) found
+
+own_is_below : (place : PAddr) → IsOwn image launch place → place < 0x1_0000
+unfolding X86.Proofs.Unfold.all
+own_is_below place (inl within) = omega (within.0, within.1)
+own_is_below place (inr within) = omega (within.0, within.1)
+
+not_usable : (place : PAddr) → IsOwn image launch place → (0x8000 ≤ place) × (place < 0x9000) → ⊥
+unfolding X86.Proofs.Unfold.all
+not_usable place (inl within) usable = absurd (omega (within.0, usable.1))
+not_usable place (inr within) usable = absurd (omega (within.1, usable.0))
+
+is_fresh : Machine-Fresh start
+unfolding Zen.all
+is_fresh = record {
+  processors = λ _. record {
+    notRunning = λ entry rest same. absurd (cc same);
+    consistent = refl;
+    hidden = refl;
+    tlb = refl;
+    readAhead = refl;
+    guestTlb = refl;
+    virt = (refl, refl);
+    timer = refl;
+  };
+  mem = refl;
+  inFlight = refl;
+  shootdowns = refl;
+}
+
+pub is_loaded : IsLoaded cfg boot image launch start
+unfolding Zen.all
+is_loaded =
+    let one = OneImage.is_loaded in
+    record {
+      holds_file = λ offset byte. holds_them file 0xE000 offset byte file_is_there;
+      is_aligned = refl;
+      is_memory = λ place own. low_is_memory place (omega (own_is_below place own));
+      is_supervisor = record {
+        is_long_mode = refl;
+        in_ring_0 = refl;
+        no_breakpoints = refl;
+        no_single_step = refl;
+        no_pending_trap = refl;
+        no_interrupt_shadow = refl;
+        no_pointer_masking = refl;
+        no_address_split = refl;
+        no_branch_tracking = refl;
+        no_shadow_stack = refl;
+        runs_plainly = refl;
+      };
+      has_possible_settings = record {
+        cr0 = refl;
+        cet_needs_wp = refl;
+        cs = refl;
+        cr4 = refl;
+        fred = refl;
+        xcr0 = refl;
+      };
+      caches_are_on = refl;
+      is_quiet = record {
+        interrupts_are_off = refl;
+        none_is_forced = (refl, refl);
+        timer_is_silent = refl;
+      };
+      maps_itself = λ address access own.
+          maps_low address access (omega (own_is_below (Bits.toNat address) own));
+      is_low = λ place own. omega (own_is_below place own);
+      tables_in_memory = tables;
+      tables_apart = λ place own. low_is_apart place (omega (own_is_below place own));
+      is_ready = refl;
+      is_at_start = refl;
+      stack_has_room = omega;
+      stack_is_apart = λ _ inside. inl (omega (inside.0, inside.1));
+      has_stack = refl;
+      holds_input = one.holds_input;
+      input_is_memory = λ address within. absurd (omega (within.0, within.1));
+      input_is_mapped = one.input_is_mapped;
+      passes_input = (refl, refl);
+      usable_is_memory = λ address is_usable.
+          let (is_ram, low, _) = one.usable_is_memory address is_usable in
+          (is_ram, low, λ own. not_usable address own (usable_bounds address is_usable));
+      usable_is_apart = one.usable_is_apart;
+      usable_is_mapped = one.usable_is_mapped;
+      given_is_apart = one.given_is_apart;
+      is_alone = λ other differs. absurd (differs (Fin.ext other boot omega));
+      others_stay_stopped = λ other differs. absurd (differs (Fin.ext other boot omega));
+      starts_clean = fresh_is_clean cfg boot (IsOwn image launch) start is_fresh;
+      input_reads = tt;
+    }

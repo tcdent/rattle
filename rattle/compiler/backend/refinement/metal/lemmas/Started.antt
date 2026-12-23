@@ -1,0 +1,113 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The registers once the start code has run its system instructions: what the rules for compiled code
+-- ask of a processor, from what a loader leaves. The rest of what `main` is promised, such as the
+-- stack and the pointers in statics, isn't here.
+
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleX86Execution.User use HasAvx, IsProgramState
+from X86.Init use false, refl, true, ◌#◌, ◌≡◌
+from X86.State.Mode use
+    Regs-cetControl, Regs-in8086Mode, Regs-inRealMode, Regs-inUserMode, Regs-inV86Mode, Regs-mode,
+    Regs-shadowActive, Regs-shadowEnabled, Regs-tracking, Regs-trapPending
+use X86.State.Mxcsr
+from X86.State.Regs use Regs, SystemRegs
+from X86.State.Translation use Privilege
+use X86.Std.BitVec
+from std.Bool use and-false
+from std.Logic use inr
+from std.Path use subst, sym
+
+-- `enable_vectors` changes these and nothing else of the system's registers. It clears the bits of
+-- CR0 that no processor uses, since on some a write of them may fault, or keep only some.
+abbrev pub with_vectors : SystemRegs → SystemRegs
+with_vectors system = record system {
+  cr0.mp = true;
+  cr0.em = false;
+  cr0.ts = false;
+  cr0.spare = 0 # 64;
+  cr4.osfxsr = true;
+  cr4.osxmmexcpt = true;
+  cr4.osxsave = true;
+  xcr0.x87 = true;
+  xcr0.sse = true;
+  xcr0.avx = true;
+}
+
+-- What the start code has done, whatever else its instructions computed.
+pub record HasStarted (loaded now : Regs) : Type 0 where
+  pub system : now.system ≡ with_vectors loaded.system
+  pub same_code : now.cs ≡ loaded.cs
+  -- Fetching an instruction clears the resume flag.
+  pub same_flags : now.systemFlags ≡ record loaded.systemFlags { rf = false }
+  pub same_hidden : now.hidden ≡ loaded.hidden
+  -- `cld`, and `ldmxcsr` of the default.
+  pub copies_forward : now.flags.df ≡ false
+  pub has_default_floats : now.mxcsr ≡ Mxcsr.initial
+
+-- Those registers, with what was loaded in place of what is equal to it.
+abbrev in_loaded_terms : (loaded now : Regs) → Regs
+in_loaded_terms loaded now = record now {
+  system = with_vectors loaded.system;
+  user.cs = loaded.cs;
+  user.systemFlags = record loaded.systemFlags { rf = false };
+  user.flags.df = false;
+  user.mxcsr = Mxcsr.initial;
+  hidden = loaded.hidden;
+}
+
+same_registers : {loaded now : Regs} → HasStarted loaded now → in_loaded_terms loaded now ≡ now
+same_registers {now} started = λ i. record now {
+  system = sym started.system i;
+  user.cs = sym started.same_code i;
+  user.systemFlags = sym started.same_flags i;
+  user.flags.df = sym started.copies_forward i;
+  user.mxcsr = sym started.has_default_floats i;
+  hidden = sym started.same_hidden i;
+}
+
+in_ring_0 : (loaded now : Regs)
+    → IsSupervisorState loaded
+    → Regs-inUserMode (in_loaded_terms loaded now) ≡ false
+unfolding Regs-inUserMode BitVec.toNat BitVec.ofNat
+in_ring_0 _ _ is = rw is.in_ring_0 refl
+
+in_those_terms : (loaded now : Regs)
+    → IsSupervisorState loaded
+    → let regs = in_loaded_terms loaded now in
+      IsProgramState (Privilege.supervisor regs.systemFlags.ac) regs × HasAvx regs
+unfolding Regs-mode Regs-trapPending Regs-tracking Regs-cetControl Regs-in8086Mode Regs-inRealMode
+    Regs-inV86Mode Regs-shadowActive Regs-shadowEnabled Regs-inUserMode Mxcsr.initial
+in_those_terms loaded now is =
+    let supervisor = in_ring_0 loaded now is in
+    (record {
+      is_long_mode = is.is_long_mode;
+      has_privilege = rw supervisor refl;
+      no_address_split = inr is.no_address_split;
+      copies_forward = refl;
+      no_single_step = is.no_single_step;
+      no_alignment_check = rw supervisor (and-false _);
+      no_breakpoints = is.no_breakpoints;
+      no_pending_trap = is.no_pending_trap;
+      no_interrupt_shadow = is.no_interrupt_shadow;
+      no_pointer_masking = is.no_pointer_masking;
+      no_virtual_interrupts = rw supervisor (and-false _);
+      no_shadow_stack = is.no_shadow_stack;
+      no_branch_tracking = is.no_branch_tracking;
+      has_sse = refl;
+      no_emulation = refl;
+      no_task_switch = refl;
+      has_default_floats = refl;
+    },
+      record { xsave = refl; sse = refl; avx = refl })
+
+-- So compiled code's rules hold from here on, at the privilege of ring 0 with whatever AC is.
+pub it_is_program_state : {loaded now : Regs}
+    → IsSupervisorState loaded
+    → HasStarted loaded now
+    → IsProgramState (Privilege.supervisor now.systemFlags.ac) now × HasAvx now
+it_is_program_state {loaded} {now} is started =
+    subst
+      (λ (regs : Regs).
+        IsProgramState (Privilege.supervisor regs.systemFlags.ac) regs × HasAvx regs)
+      (same_registers started) (in_those_terms loaded now is)

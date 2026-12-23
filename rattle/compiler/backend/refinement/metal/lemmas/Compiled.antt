@@ -1,0 +1,296 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The compiler's own instructions, in a loaded image. `Rattle.x64.specs.Exec` says what each of
+-- them does to a simple core. A row of them does that on every run of the machine, while it tells
+-- nothing of the story.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Executable use labels_until, metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Arriving use gets_past
+from Rattle.metal_image.specs.Lemmas.Cores use
+    HasCode, Stands, core_asks, core_is_next, then_core_fixed
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.Layout use
+    only_code, only_data, only_own, permission_at, stays_inside
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext
+from Rattle.metal_image.specs.Lemmas.Rows use Between, Inside, Past, Row, StartsWithOne, row_runs
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, calm, code_is_own, data_is_own, first, not_data,
+    others, still
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Goes, Story
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Instr use instr
+from Rattle.x64.specs.Needs use state
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Inst
+from Rattle.x64_performs.specs.Lemmas.All use performs
+from Rattle.x64_performs.specs.Lemmas.Performs use Spelled, view
+from Rattle.x64_performs.specs.Lemmas.Units use units_of
+from Rattle.x86_processor.specs.Lemmas.Execute use is_special, simple_is_in_subset
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.User use IsEnabled, fixed_part
+from X86.Base.Address use Contents
+from X86.Base.Bits use Byte
+use X86.Base.Lts
+from X86.Config.Config use Config
+from X86.Init use List, false, some, ◌≡◌
+from X86.Isa use x86Isa
+from X86.Machine.Fair use Fair
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use EntryPoint
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+use X86.Std.List
+from std.Logic use inl, ◌⊎◌
+from std.Path use refl, subst, sym
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) where
+  -- The registers and what the processor sees stand for the core, whose next instruction is at
+  -- `pc`.
+  abbrev pub StandsFor : Core → (pc : ℕ) → Regs → Contents → Type 0
+  StandsFor =
+      Stands cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view
+
+  abbrev pub Instructions : (Aim : Goal) → Regs → Contents → Story → Type 1
+  Instructions =
+      Row cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits)
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+
+  -- A row of them, with one to run at least.
+  abbrev pub StartsAtOnce : (Aim : Goal) → Regs → Contents → Story → Type 1
+  StartsAtOnce =
+      StartsWithOne cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits)
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+
+  -- The program's memory has this code from `pc` on, and may run it.
+  abbrev pub HasCodeAt : Core → (pc : ℕ) → List Byte → Type 0
+  HasCodeAt =
+      HasCode cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view
+
+  -- What one of the compiler's instructions asks, and what it leaves.
+  pub compiled_asks :
+      {told : Story} {it : Inst} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents}
+      {after : State}
+      → Spelled it
+      → StandsFor core pc regs seen
+      → IsEnabled regs (state it)
+      → (bytes : List Byte) → Decodes (cfg.cpu boot) bytes (instr it)
+      → HasCodeAt core pc bytes
+      → exec it (pc + List.length bytes) core ≡ some after
+      → after.pc < 2 ^ 47
+      → Asks cfg.profile regs
+          (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (Goes told λ last final.
+            Keeps regs last
+            × StandsFor after.core after.pc last final
+            × (fixed_part last ≡ fixed_part regs))
+          regs seen told
+          (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+  compiled_asks {it} spelled stands is_enabled bytes decodes has_code ran is_low =
+      core_asks cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view (performs it spelled).out
+        (units_of it spelled.real) stands is_enabled bytes decodes has_code ran is_low
+
+  -- So the processor is about to run it.
+  pub compiled_is_next :
+      {it : Inst} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents} {bytes : List Byte}
+      → Spelled it
+      → is_special it ≡ false
+      → StandsFor core pc regs seen
+      → Decodes (cfg.cpu boot) bytes (instr it)
+      → HasCodeAt core pc bytes
+      → IsNext (cfg.cpu boot) (Code cfg boot image launch start loaded code_fits) regs seen
+  compiled_is_next {it} spelled is_simple stands =
+      core_is_next cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view stands
+        (inl (simple_is_in_subset it false spelled.real is_simple))
+
+  pub then_compiled_fixed :
+      {Aim : Goal} {told : Story} {it : Inst} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents}
+      {after : State}
+      → Spelled it
+      → is_special it ≡ false
+      → StandsFor core pc regs seen
+      → IsEnabled regs (state it)
+      → (bytes : List Byte) → Decodes (cfg.cpu boot) bytes (instr it)
+      → HasCodeAt core pc bytes
+      → exec it (pc + List.length bytes) core ≡ some after
+      → after.pc < 2 ^ 47
+      → ((last : Regs) (final : Contents)
+          → StandsFor after.core after.pc last final
+          → fixed_part last ≡ fixed_part regs
+          → Instructions Aim last final told)
+      → Instructions Aim regs seen told
+  then_compiled_fixed {it} spelled is_simple stands is_enabled bytes decodes has_code ran is_low
+        rest =
+      then_core_fixed cfg boot (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+        (stays_inside image launch) (only_own image launch code_fits)
+        (only_data image launch code_fits) (only_code image launch) view start.mem.contents
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits) (performs it spelled).out
+        (units_of it spelled.real) stands is_enabled
+        (inl (simple_is_in_subset it false spelled.real is_simple)) bytes decodes has_code ran
+        is_low rest
+
+  pub then_compiled :
+      {Aim : Goal} {told : Story} {it : Inst} {core : Core} {pc : ℕ} {regs : Regs} {seen : Contents}
+      {after : State}
+      → Spelled it
+      → is_special it ≡ false
+      → StandsFor core pc regs seen
+      → IsEnabled regs (state it)
+      → (bytes : List Byte) → Decodes (cfg.cpu boot) bytes (instr it)
+      → HasCodeAt core pc bytes
+      → exec it (pc + List.length bytes) core ≡ some after
+      → after.pc < 2 ^ 47
+      → ((last : Regs) (final : Contents)
+          → StandsFor after.core after.pc last final
+          → Instructions Aim last final told)
+      → Instructions Aim regs seen told
+  then_compiled spelled is_simple stands is_enabled bytes decodes has_code ran is_low rest =
+      then_compiled_fixed spelled is_simple stands is_enabled bytes decodes has_code ran is_low
+        λ last final here _. rest last final here
+
+  -- ## From the first byte
+
+  pub begins :
+      Between cfg boot start.mem.contents
+        (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits)
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+        (first cfg boot image launch start loaded code_fits).regs
+        start.mem.contents start
+  begins = record {
+    calm = calm cfg boot image launch start loaded code_fits;
+    still = still cfg boot image launch start loaded code_fits;
+    same_regs = refl;
+    status = loaded.is_ready;
+    others = others cfg boot image launch start loaded code_fits;
+  }
+
+  abbrev pub IsInside : Story → List (Label n) → X86Machine n → Type 0
+  IsInside told =
+      Inside cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits)
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits) told start
+
+  abbrev pub IsPast : (Aim : Goal) → Story → X86Machine n → List (Label n) → X86Machine n → Type 0
+  IsPast =
+      Past cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits)
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+
+  -- Every run of the image is inside its first instructions, or past them.
+  pub image_runs : {Aim : Goal} {told : Story} {now : X86Machine n} {labels : List (Label n)}
+      → Instructions Aim
+          (first cfg boot image launch start loaded code_fits).regs
+          start.mem.contents told
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → IsInside told labels now ⊎ IsPast Aim told start labels now
+  image_runs row steps =
+      row_runs cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits)
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits) row begins steps
+
+  -- And every fair one is past them from some time on.
+  pub image_gets_past : {Aim : Goal} {told : Story} (run : Lts.Run (metal cfg sends_none))
+      → run.state 0 ≡ start
+      → Fair run.state run.label
+      → Instructions Aim
+          (first cfg boot image launch start loaded code_fits).regs
+          start.mem.contents told
+      → (time : ℕ) × ((later : ℕ)
+          → time ≤ later
+          → IsPast Aim told start (labels_until run.label later) (run.state later))
+  image_gets_past {Aim} {told} run is_start fair row =
+      let (time, past) =
+        gets_past cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (IsEntry cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits)
+          (data_is_own cfg boot image launch start loaded code_fits)
+          (not_data cfg boot image launch start loaded code_fits)
+          (apart cfg boot image launch start loaded code_fits)
+          (aligned cfg boot image launch start loaded code_fits) run fair row
+          (subst
+            (Between cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+              (Own cfg boot image launch start loaded code_fits)
+              (Data cfg boot image launch start loaded code_fits)
+              (IsEntry cfg boot image launch start loaded code_fits)
+              (code_is_own cfg boot image launch start loaded code_fits)
+              (data_is_own cfg boot image launch start loaded code_fits)
+              (not_data cfg boot image launch start loaded code_fits)
+              (apart cfg boot image launch start loaded code_fits)
+              (aligned cfg boot image launch start loaded code_fits)
+              (first cfg boot image launch start loaded code_fits).regs start.mem.contents)
+            (sym is_start) begins) in
+      (time,
+        λ later after.
+          subst (λ it. IsPast Aim told it (labels_until run.label later) (run.state later)) is_start
+            (past later after))

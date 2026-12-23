@@ -1,0 +1,269 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The start code in order, from the image's first byte to where compiled code may run, for an image
+-- that has a stack of its own. It finds the stack's end from its own address, so it needs nothing of
+-- the stack that the loader left.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Branches use jmp_decodes, slot_of
+from Rattle.metal_image.specs.Lemmas.ClearDirection use cld_decodes
+use Rattle.metal_image.specs.Lemmas.Early as Early
+from Rattle.metal_image.specs.Lemmas.Early use IsThere, Registers
+from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode
+from Rattle.metal_image.specs.Lemmas.FindingStack use adds_decodes, finds_decodes, takes_stack
+from Rattle.metal_image.specs.Lemmas.Logic use Logical, Source, aligns_stack, result_of, value_in
+from Rattle.metal_image.specs.Lemmas.Moves use saves_stack, size_bytes, takes_size
+from Rattle.metal_image.specs.Lemmas.Preparing use
+    HasCalls, Leads, MayPrepare, Places, SameBut, aligned_down, below, code_kept, gpr_handed,
+    prepares, reset_by_start
+from Rattle.metal_image.specs.Lemmas.Routines use reg
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.StartCode use gpr_sized
+from Rattle.metal_image.specs.Lemmas.Started use with_vectors
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story
+from Rattle.metal_image.specs.Lemmas.TurnsOn use gpr_after
+from Rattle.parts.specs.Lay use little
+from Rattle.x64.specs.Needs use Needs
+from Rattle.x64.specs.Operand use word
+from Rattle.x64.types use Coding, Inst, Op-Type as Op, Rel
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use FitsSigned, w32
+from RattleX86Words.Proofs.Words use zext_self
+use X86.Arith.Scalar as Changes
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Base.Size use Size
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use [], addBits, addNat, false, true, ◌#◌, ◌+◌, ◌==◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.Std.Fin use Fin
+from X86.Std.List use ◌∈◌
+from std.Logic use ◌⊎◌
+from std.Path use refl, subst
+
+-- ## Where the code is
+
+-- `far` is how far the bottom of the stack lies from the instruction after the one that finds it.
+pub record HasOwnStart (Code : PAddr → Type 0) (size : ℕ) (far : ℤ) (it : Places) (seen : Contents)
+    : Type 0 where
+  pub jumps : IsCode Code seen it.entry (0xE9 # 8 ∷ distance_bytes it.f0)
+  pub counts_up : IsCode Code seen it.at [ 0xFC # 8 ]
+  pub saves_stack : IsCode Code seen (it.at + 1) [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ]
+  pub sizes : IsCode Code seen (it.at + 1 + 3) (size_bytes size)
+  pub finds_bottom :
+      IsCode Code seen (it.at + 1 + 3 + 6) (0x48 # 8 ∷ 0x8D # 8 ∷ 0x05 # 8 ∷ distance_bytes far)
+  pub adds_size : IsCode Code seen (it.at + 1 + 3 + 6 + 7) [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ]
+  pub takes_it : IsCode Code seen (it.at + 1 + 3 + 6 + 7 + 3) [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ]
+  pub aligns :
+      IsCode Code seen (it.at + 1 + 3 + 6 + 7 + 3 + 3) [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ]
+  pub calls : HasCalls Code (it.at + 1 + 3 + 6 + 7 + 3 + 3 + 4) it seen
+
+-- ## The run
+
+-- The end of the stack.
+abbrev pub own_top : ℕ → Bits 64 → Bits 64
+own_top size bottom = bottom + Bits.zext 64 (Bits.ofNat 32 size)
+
+-- The registers by the first call. `rbx` keeps the loader's stack.
+abbrev pub gpr_own : ℕ → Bits 64 → Registers → Registers
+gpr_own size bottom gpr =
+    let top = own_top size bottom in
+    Table.set (Table.set (gpr_sized size gpr) Gpr.rax top) Gpr.rsp (aligned_down top)
+
+-- Where the start code ends.
+abbrev pub own_started : ℕ → Bits 64 → Regs → Registers
+own_started size bottom loaded =
+    gpr_after loaded.system (gpr_handed (gpr_own size bottom loaded.gpr))
+
+rsp_own : (size : ℕ) (bottom : Bits 64) (gpr : Registers)
+    → Table.get (gpr_own size bottom gpr) Gpr.rsp ≡ aligned_down (own_top size bottom)
+unfolding Table.get Table.set
+rsp_own size bottom gpr = refl
+
+-- What the addition computes, and what the alignment leaves.
+adds_up : (size : ℕ) (bottom : Bits 64) (gpr : Registers)
+    → let found = Table.set (gpr_sized size gpr) Gpr.rax bottom in
+      Table.set found Gpr.rax (Table.get found Gpr.rax + Table.get found Gpr.r12)
+      ≡ Table.set (gpr_sized size gpr) Gpr.rax (own_top size bottom)
+unfolding Table.get Table.set
+adds_up size bottom gpr =
+    Table.ext _ _ λ name. by_cases (name == Gpr.rax) (λ yes. rw yes refl) λ no. rw no refl
+
+aligns_own : (gpr : Registers) (top : Bits 64)
+    → Table.get gpr Gpr.rax ≡ top
+    → let taken =
+        Table.set gpr Gpr.rsp
+          (Bits.zext 64 (value_in {size = Size.b64} gpr (Source.register Gpr.rax))) in
+      Table.set taken Gpr.rsp (
+        Bits.zext 64 (
+          result_of taken Logical.and Size.b64 Gpr.rsp
+            (Source.constant (0xFFFF_FFFF_FFFF_FFF0 # 64))))
+      ≡ Table.set gpr Gpr.rsp (aligned_down top)
+unfolding Table.get Table.set Changes.AluOp-apply
+aligns_own gpr top is_top = Table.ext _ _ λ name.
+    by_cases (name == Gpr.rsp)
+      (λ yes. rw (yes, zext_self, zext_self, zext_self, zext_self, is_top) refl) λ no. rw no refl
+
+rax_set : (gpr : Registers) (word : Bits 64) → Table.get (Table.set gpr Gpr.rax word) Gpr.rax ≡ word
+unfolding Table.get Table.set
+rax_set gpr word = refl
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0)
+    (is_low : (place : PAddr) → Code place → place + 1 < 2 ^ 47) where
+  abbrev RowTo : Goal → Regs → Contents → Story → Type 1
+  RowTo = Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+
+  -- What the whole run relies on, beside its code.
+  pub record MayStartOwn (size : ℕ) (far : ℤ) (bottom : Bits 64) (it : Places) (loaded : Regs)
+      : Type 0 where
+    -- The size of the stack fits its instruction.
+    pub fits : size < 2 ^ 32
+    pub needs_size : Needs (cfg.cpu boot) (Inst.Op Coding.Plain (Op.Const (reg 12) size))
+    pub needs_jump : Needs (cfg.cpu boot) (Inst.Jmp (Rel.Near it.f0))
+    pub needs_bottom : Needs (cfg.cpu boot) (Inst.LeaRip (reg 0) far)
+    -- Where the jump leads, and where the stack is.
+    pub to_start : Leads (it.entry + 5) it.f0 it.at
+    pub to_bottom : (next : Bits 64) → toNat next ≡ it.at + 1 + 3 + 6 + 7 → next + word far ≡ bottom
+    pub fits_far : FitsSigned w32 far
+    pub may_prepare :
+        MayPrepare cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned is_low
+          (it.at + 1 + 3 + 6 + 7 + 3 + 3 + 4)
+          it
+          (aligned_down (own_top size bottom))
+          loaded
+
+  pub starts_own :
+      {Aim : Goal} {told : Story} {size : ℕ} {far : ℤ} {bottom : Bits 64} {it : Places}
+      {loaded now : Regs} {seen : Contents}
+      → MayStartOwn size far bottom it loaded
+      → IsThere loaded loaded.system loaded.gpr it.entry now
+      → HasOwnStart Code size far it seen
+      → ((last : Regs) (final : Contents)
+          → IsThere
+              (reset_by_start loaded)
+              (with_vectors loaded.system)
+              (own_started size bottom loaded)
+              (it.at + 48)
+              last
+          → HasOwnStart Code size far it final
+          → SameBut (slot_of (below (own_top size bottom))) seen final
+          → RowTo Aim last final told)
+      → RowTo Aim now seen told
+  unfolding little
+  starts_own {Aim} {told} {size} {far} {bottom} {it} {loaded} {seen} may there has goes_on =
+      let cpu = cfg.cpu boot in
+      let top = own_top size bottom in
+      let code_apart =
+        λ (place : PAddr) (is_code : Code place) (here : place ∈ slot_of (below top)).
+          not_data place is_code (may.may_prepare.in_data place here) in
+      let first_1 = record loaded { user.flags.df = false } in
+      let sized = gpr_sized size loaded.gpr in
+      Early.then_jumps cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+        aligned is_low there (word it.f0) it.at may.to_start.0 may.to_start.1
+        (jmp_decodes cpu it.f0 may.to_start.2 may.needs_jump) has.jumps
+        λ _ there_1.
+          Early.then_cld cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+            apart aligned is_low there_1 (cld_decodes cpu) has.counts_up
+            λ _ there_2.
+              Early.then_move cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+                apart aligned is_low there_2 true Gpr.rbx (Source.register Gpr.rsp)
+                (saves_stack cpu) has.saves_stack
+                λ _ there_3.
+                  Early.then_move cfg boot contents Code Own Data Entry code_is_own data_is_own
+                    not_data apart aligned is_low there_3 false Gpr.r12
+                    (Source.constant (Bits.ofNat 32 size))
+                    (takes_size cpu size may.fits may.needs_size) has.sizes
+                    λ _ there_4.
+                      Early.then_finds cfg boot contents Code Own Data Entry code_is_own data_is_own
+                        not_data apart aligned is_low there_4 (word far) bottom may.to_bottom
+                        (finds_decodes cpu far may.fits_far may.needs_bottom) has.finds_bottom
+                        λ _ there_5.
+                          Early.then_adds cfg boot contents Code Own Data Entry code_is_own
+                            data_is_own not_data apart aligned is_low there_5 (adds_decodes cpu)
+                            has.adds_size
+                            λ last_6 raw_6.
+                              let there_6 =
+                                subst
+                                  (λ gpr.
+                                    IsThere first_1 loaded.system gpr (it.at + 1 + 3 + 6 + 7 + 3)
+                                      last_6)
+                                  (adds_up size bottom loaded.gpr) raw_6 in
+                              Early.then_move cfg boot contents Code Own Data Entry code_is_own
+                                data_is_own not_data apart aligned is_low there_6 true Gpr.rsp
+                                (Source.register Gpr.rax) (takes_stack cpu) has.takes_it
+                                λ _ there_7.
+                                  Early.then_logic cfg boot contents Code Own Data Entry code_is_own
+                                    data_is_own not_data apart aligned is_low there_7 Logical.and
+                                    true Gpr.rsp (Source.constant (0xFFFF_FFFF_FFFF_FFF0 # 64))
+                                    (aligns_stack cpu) has.aligns
+                                    λ last_8 raw_8.
+                                      let there_8 =
+                                        subst
+                                          (λ gpr.
+                                            IsThere first_1 loaded.system gpr
+                                              (it.at + 1 + 3 + 6 + 7 + 3 + 3 + 4) last_8)
+                                          (aligns_own (Table.set sized Gpr.rax top) top
+                                            (rax_set sized top))
+                                          raw_8 in
+                                      prepares cfg boot contents Code Own Data Entry code_is_own
+                                        data_is_own not_data apart aligned is_low
+                                        (gpr_own size bottom loaded.gpr)
+                                        (rsp_own size bottom loaded.gpr) may.may_prepare there_8
+                                        has.calls
+                                        λ last final there_9 calls same_rest.
+                                          let sums : it.at + 1 + 3 + 6 + 7 + 3 + 3 + 4 + 21
+                                              ≡ it.at + 48 =
+                                            omega in
+                                          goes_on last final
+                                            (subst
+                                              (λ at.
+                                                IsThere (reset_by_start loaded)
+                                                  (with_vectors loaded.system)
+                                                  (own_started size bottom loaded) at last)
+                                              sums there_9)
+                                            (record {
+                                              jumps =
+                                                  code_kept (0xE9 # 8 ∷ distance_bytes it.f0)
+                                                    code_apart same_rest has.jumps;
+                                              counts_up =
+                                                  code_kept [ 0xFC # 8 ] code_apart same_rest
+                                                    has.counts_up;
+                                              saves_stack =
+                                                  code_kept [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ]
+                                                    code_apart same_rest has.saves_stack;
+                                              sizes =
+                                                  code_kept (size_bytes size) code_apart same_rest
+                                                    has.sizes;
+                                              finds_bottom =
+                                                  code_kept
+                                                    (0x48 # 8
+                                                      ∷ 0x8D # 8
+                                                      ∷ 0x05 # 8
+                                                      ∷ distance_bytes far)
+                                                    code_apart same_rest has.finds_bottom;
+                                              adds_size =
+                                                  code_kept [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ]
+                                                    code_apart same_rest has.adds_size;
+                                              takes_it =
+                                                  code_kept [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ]
+                                                    code_apart same_rest has.takes_it;
+                                              aligns =
+                                                  code_kept
+                                                    [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ]
+                                                    code_apart same_rest has.aligns;
+                                              calls = calls;
+                                            })
+                                            same_rest

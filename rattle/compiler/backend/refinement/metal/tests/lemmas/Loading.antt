@@ -1,0 +1,199 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A small image in the memory of `OneImage`, as a loader left it: SSE is off, and the stack pointer
+-- is wherever it is. What holds of any such image is here, for the examples of the start code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.metal_example.specs.Lemmas.OneImage
+from Rattle.metal_example.specs.Lemmas.OneImage use
+    boot, cfg, low_is_apart, low_is_memory, maps_low, paging, tables, usable_bounds
+from Rattle.metal_example.specs.Lemmas.TurningOn use loaded
+from Rattle.metal_example.specs.Lemmas.Whole use are_at, holds_them
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Lemmas.Clean use fresh_is_clean
+from Rattle.metal_image.specs.Lemmas.FromLoader use HasInFile
+from Rattle.metal_image.specs.Lemmas.LookedUp use LooksUpAlike, looked_up, maps_alike, walks_alike
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, IsOwn, Launch
+from RattleLemmas.Proofs.Tests use lt_of_ltb
+from X86.Base.Address use PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, ofNat, toNat
+use X86.Base.Table
+from X86.Init use eqBits, ◌==◌
+from X86.Machine.Fresh use Machine-Fresh
+from X86.Machine.Machine use X86Machine
+from X86.Proofs.Basics use and_left, and_right, eq_of_beq
+from X86.State.Mode use Regs-paging
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.Fin
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (file : List ℕ) (base memory_size code_end stack_size : ℕ) (stack_top : Bits 64) where
+  abbrev pub image : Image
+  image = record {
+    file = map (ofNat 8) file;
+    memory_size = memory_size;
+    code_end = code_end;
+    stack_size = stack_size;
+  }
+
+  abbrev pub launch : Launch
+  launch = record OneImage.launch { base = base; stack_top = stack_top }
+
+  abbrev pub at_first : Regs
+  at_first = record loaded {
+    user.rip = Bits.ofNat 64 base;
+    user.gpr = Table.set loaded.gpr Gpr.rsp stack_top;
+  }
+
+  abbrev pub start : X86Machine 1
+  start = record OneImage.start {
+    processors = Table.const (record OneImage.processor { regs = at_first });
+  }
+
+  is_fresh : Machine-Fresh start
+  unfolding Zen.all
+  is_fresh = record {
+    processors = λ _. record {
+      notRunning = λ entry rest same. absurd (cc same);
+      consistent = refl;
+      hidden = refl;
+      tlb = refl;
+      readAhead = refl;
+      guestTlb = refl;
+      virt = (refl, refl);
+      timer = refl;
+    };
+    mem = refl;
+    inFlight = refl;
+    shootdowns = refl;
+  }
+
+  -- It looks addresses up as the processor of `OneImage` does.
+  alike : LooksUpAlike paging (Regs-paging at_first)
+  unfolding looked_up Zen.all
+  alike = refl
+
+  -- It lies above the memory that it may use, and its stack below.
+  mod _ (file_is_there : are_at file base ≡ true) (is_aligned : base % 4096 ≡ 0)
+      (is_above : 0x9000 ≤ base) (is_inside : base + memory_size ≤ 0x20_0000)
+      (stack_has_room : stack_size ≤ toNat stack_top)
+      (stack_is_below : toNat stack_top ≤ 0x8000) where
+    own_is_below : (place : PAddr) → IsOwn image launch place → place < 0x20_0000
+    own_is_below place (inl within) = omega only (within.1, is_inside)
+    own_is_below place (inr within) = omega only (within.1, stack_is_below)
+
+    not_usable :
+        (place : PAddr) → IsOwn image launch place → (0x8000 ≤ place) × (place < 0x9000) → ⊥
+    not_usable place (inl within) usable = absurd (omega only (within.0, usable.1, is_above))
+    not_usable place (inr within) usable = absurd (omega only (within.1, usable.0, stack_is_below))
+
+    pub is_loaded : IsLoaded cfg boot image launch start
+    unfolding Zen.all
+    is_loaded =
+        let one = OneImage.is_loaded in
+        record {
+          holds_file = λ offset byte. holds_them file base offset byte file_is_there;
+          is_aligned = is_aligned;
+          is_memory = λ place own. low_is_memory place (omega only (own_is_below place own));
+          is_supervisor = record {
+            is_long_mode = refl;
+            in_ring_0 = refl;
+            no_breakpoints = refl;
+            no_single_step = refl;
+            no_pending_trap = refl;
+            no_interrupt_shadow = refl;
+            no_pointer_masking = refl;
+            no_address_split = refl;
+            no_branch_tracking = refl;
+            no_shadow_stack = refl;
+            runs_plainly = refl;
+          };
+          has_possible_settings = record {
+            cr0 = refl;
+            cet_needs_wp = refl;
+            cs = refl;
+            cr4 = refl;
+            fred = refl;
+            xcr0 = refl;
+          };
+          caches_are_on = refl;
+          is_quiet = record {
+            interrupts_are_off = refl;
+            none_is_forced = (refl, refl);
+            timer_is_silent = refl;
+          };
+          maps_itself = λ address access own is_kernel is_plain. maps_alike alike (
+              maps_low address access (omega only (own_is_below (Bits.toNat address) own)) is_kernel
+                is_plain);
+          is_low = λ place own. omega only (own_is_below place own);
+          tables_in_memory =
+              λ address walk table gives. tables address walk table (walks_alike (sym alike) gives);
+          tables_apart = λ place own address walk table gives.
+              low_is_apart place (omega only (own_is_below place own)) address walk table
+                (walks_alike (sym alike) gives);
+          is_ready = refl;
+          is_at_start = refl;
+          stack_has_room = stack_has_room;
+          stack_is_apart = λ _ inside. inl (omega only (inside.1, stack_is_below, is_above));
+          has_stack = refl;
+          holds_input = one.holds_input;
+          input_is_memory = λ address within. absurd (omega (within.0, within.1));
+          input_is_mapped = λ address _ within. absurd (omega (within.0, within.1));
+          passes_input = (refl, refl);
+          usable_is_memory = λ address is_usable.
+              let (is_ram, low, _) = one.usable_is_memory address is_usable in
+              (is_ram, low, λ own. not_usable address own (usable_bounds address is_usable));
+          usable_is_apart = one.usable_is_apart;
+          usable_is_mapped = λ address access is_usable is_kernel no_fetch is_plain.
+              maps_alike alike
+                (one.usable_is_mapped address access is_usable is_kernel no_fetch is_plain);
+          given_is_apart = λ i is_paged place given address walk table gives.
+              one.given_is_apart i is_paged place given address walk table
+                (walks_alike (sym alike) gives);
+          is_alone = λ other differs. absurd (differs (Fin.ext other boot omega));
+          others_stay_stopped = λ other differs. absurd (differs (Fin.ext other boot omega));
+          starts_clean = fresh_is_clean cfg boot (IsOwn image launch) start is_fresh;
+          input_reads = tt;
+        }
+
+-- ## What is in its file
+
+mod _ (image : Image) where
+  abbrev is_byte : Option Byte → Byte → Bool
+  is_byte none _ = false
+  is_byte (some found) byte = found == byte
+
+  abbrev has_at : List Byte → (offset : ℕ) → Bool
+  has_at [] _ = true
+  has_at (byte ∷ rest) offset =
+      ltb offset image.code_end
+      && is_byte (get_elem? image.file offset) byte
+      && has_at rest (suc offset)
+
+  is_that : (found : Option Byte) (byte : Byte) → is_byte found byte ≡ true → found ≡ some byte
+  is_that none _ never = absurd (cc never)
+  is_that (some found) byte same = ap some (eq_of_beq _ _ same)
+
+  pub in_file :
+      (bytes : List Byte) (offset : ℕ) → has_at bytes offset ≡ true → HasInFile image offset bytes
+  in_file [] _ _ _ _ found = absurd (cc found)
+  in_file (first ∷ rest) offset has zero byte found =
+      let here = and_left _ (has_at rest (suc offset)) has in
+      let same : offset + 0 ≡ offset = omega in
+      let inside : offset < image.code_end =
+        lt_of_ltb _ _ (and_left (ltb offset image.code_end) _ here) in
+      (omega only (inside, same),
+        ap (get_elem? image.file) same
+          ∙ is_that _ first (and_right (ltb offset image.code_end) _ here)
+          ∙ cc found)
+  in_file (first ∷ rest) offset has (suc index) byte found =
+      let moves : suc offset + index ≡ offset + suc index = omega in
+      subst (λ at. (at < image.code_end) × (get_elem? image.file at ≡ some byte)) moves
+        (in_file rest (suc offset) (and_right _ (has_at rest (suc offset)) has) index byte found)

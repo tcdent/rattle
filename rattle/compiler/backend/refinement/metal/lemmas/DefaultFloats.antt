@@ -1,0 +1,315 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `reset_floats` runs in ring 0: `ldmxcsr` of the default, from the word after its `ret`. It is
+-- one load of an aligned word.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Controls use bind_assoc
+from Rattle.metal_image.specs.Lemmas.Fetching use
+    IsCode, LeadsTo, LeadsTo-bind, TreeLeadsTo-then, arrives
+from Rattle.metal_image.specs.Lemmas.Special use cycle_to
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_of_tree
+from Rattle.metal_image.specs.Lemmas.Story use End, Story
+from Rattle.metal_image.specs.Lemmas.Supervisor use IsSupervisorState-after_fetch
+from Rattle.metal_image.specs.Lemmas.WordStore use LeadsTo-locateMem, not_empty, stays_within
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from RattleLemmas.Proofs.Tests use leb_of_le
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+from RattleX86Execution.User use IsFlat
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Instructions.Operands use offset_of
+from RattleX86Words.Proofs.Lists use length-range'
+from RattleX86Words.Proofs.Words use toNat-add-ofNat_of_lt, zext_self
+from X86.Base.Address use Contents, Contents-read, Loc, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat, zext
+from X86.Base.Size use Size, Size16Up, bits, bytes
+use X86.Base.Table
+from X86.Config.Config use CpuModel, CpuModel-has, Vendor
+use X86.Config.Feature as Feature
+from X86.Config.Profile use Profile
+from X86.Cycle use singleStep
+from X86.Decode.Decoder use decode
+from X86.Init use
+    Bool, List, eqBits, false, none, refl, some, true, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌<<<◌,
+    ◌|||◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use Instr-unit
+from X86.Insn.Instr use dispatch, exec, isBranchTarget, run
+from X86.Insn.ReadWrite use AddrOrigin-value, readMem
+from X86.Insn.Simd.VecOperand use requireSimd
+from X86.Insn.StepTrap use Instr-stepTrap
+from X86.Insn.Xsave.Fields use CpuModel-mxcsrMask, parseMxcsr
+use X86.Insn.Xsave.StateInstr as States
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+use X86.Sem.Access
+from X86.Sem.ControlFlow use checkEndbranch
+use X86.Sem.Fault
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity
+use X86.Sem.Sem
+from X86.Sem.Sem use modifyRegs, pure, ◌>>=◌, ◌>>◌
+from X86.State.Mode use Regs-awaitsEndbranch
+use X86.State.Mxcsr
+from X86.State.Mxcsr use
+    FloatExceptions-ofBits, RoundMode, denormal, inexact, invalid, overflow, underflow, zeroDivide
+from X86.State.Regs use Regs, Seg
+from X86.State.Translation use Access-isShadow, AccessKind
+from X86.Std.List use [], head, headD, length, range', ◌∈◌, ◌∷◌
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use AddrOrigin, Address
+from X86.Syntax.System use StateInstr
+from std.Path use ap, subst⁻¹, ◌∙◌
+
+mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env} {regs : Regs}
+    (is_supervisor : IsSupervisorState regs) {size : Size} (address : Address)
+    (is_flat : IsFlat address.seg) (is_aligned : toNat (offset_of address regs) % bytes size ≡ 0)
+    (is_low : toNat (offset_of address regs) + bytes size ≤ 2 ^ 47) where
+  abbrev word : Loc
+  word = range' (toNat (offset_of address regs)) (bytes size)
+
+  never_tears :
+      (cpu : CpuModel) → Physical.tearing cpu Atomicity.ordinary (headD word 0) (length word) ≡ none
+  unfolding Physical.tearing Physical.within
+  never_tears cpu = rw (length-range', starts_there (bytes size) (not_empty size),
+      leb_of_le _ 8 (stays_within size _ is_aligned))
+    where
+      starts_there : (count : ℕ)
+          → 0 < count
+          → headD (range' (toNat (offset_of address regs)) count) 0 ≡ toNat (offset_of address regs)
+      starts_there zero nothing = elim nothing [ ]
+      starts_there (suc _) _ = refl
+
+  -- The word is loaded in one piece.
+  pub LeadsTo-readMem :
+      IsOwn (toNat (offset_of address regs))
+      → LeadsTo IsFetched IsOwn memory context
+          (readMem size address)
+          regs
+          (do
+            found ← Sem.ask (Req.load word)
+            pure ((0 # bits size) ||| zext (bits size) found <<< 0))
+          regs
+  unfolding readMem Access.load Access.loadAs Physical.load Physical.split Physical.tears
+      Physical.loadPieces Physical.loadPiece Prog.mapM ◌>>=◌ pure Sem.cpu Sem.lift Sem.ask Prog.bind
+      Prog.request Access-isShadow
+  LeadsTo-readMem is_own =
+      LeadsTo-bind
+        (LeadsTo-locateMem is_supervisor address is_flat is_aligned is_low AccessKind.read refl
+          is_own)
+        (record { out = arrives (rw (never_tears context.cpu) refl) })
+
+-- ## The word
+
+-- The default, 0x1F80: numbers are rounded to the nearest, and no exception faults.
+pub record HoldsDefault (memory : Contents) (first : ℕ) : Type 0 where
+  pub byte_0 : Table.get memory first ≡ 0x80 # 8
+  pub byte_1 : Table.get memory (suc first) ≡ 0x1F # 8
+  pub byte_2 : Table.get memory (suc (suc first)) ≡ 0 # 8
+  pub byte_3 : Table.get memory (suc (suc (suc first))) ≡ 0 # 8
+
+abbrev word_from : Contents → (first : ℕ) → Bits 32
+word_from memory first =
+    let places = range' first 4 in
+    (0 # 32) ||| zext 32 (Contents-read memory (8 * length places) places) <<< 0
+
+from_bytes :
+    (0 # 32) ||| zext 32 (Bits.ofBytes 32 [ 0x80 # 8, 0x1F # 8, 0 # 8, 0 # 8 ]) <<< 0 ≡ 0x1F80 # 32
+unfolding X86.Proofs.Unfold.all
+from_bytes = refl
+
+reads_default : (memory : Contents) (first : ℕ)
+    → HoldsDefault memory first
+    → word_from memory first ≡ 0x1F80 # 32
+unfolding Contents-read
+reads_default memory first holds =
+    rw (holds.byte_0, holds.byte_1, holds.byte_2, holds.byte_3) from_bytes
+
+none_raised : FloatExceptions-ofBits (Bits.slice (0x1F80 # 32) 0 6) ≡ Table.const false
+unfolding X86.Proofs.Unfold.all
+none_raised = Table.ext _ _ elim [
+  | invalid ↦ refl
+  | denormal ↦ refl
+  | zeroDivide ↦ refl
+  | overflow ↦ refl
+  | underflow ↦ refl
+  | inexact ↦ refl
+]
+
+all_masked : FloatExceptions-ofBits (Bits.slice (0x1F80 # 32) 7 6) ≡ Table.const true
+unfolding X86.Proofs.Unfold.all
+all_masked = Table.ext _ _ elim [
+  | invalid ↦ refl
+  | denormal ↦ refl
+  | zeroDivide ↦ refl
+  | overflow ↦ refl
+  | underflow ↦ refl
+  | inexact ↦ refl
+]
+
+is_default : Mxcsr.ofBits (0x1F80 # 32) ≡ Mxcsr.initial
+unfolding X86.Proofs.Unfold.all
+is_default = λ i. record {
+  raised = none_raised i;
+  masked = all_masked i;
+  mode = RoundMode.nearest;
+  denormalsAreZero = false;
+  flushToZero = false;
+  allowsMisaligned = false;
+}
+
+-- No processor refuses it.
+is_allowed : (cpu : CpuModel) → ((0x1F80 # 32) &&& ~~~ CpuModel-mxcsrMask cpu != 0 # 32) ≡ false
+unfolding X86.Proofs.Unfold.all
+is_allowed cpu = by_mask (CpuModel-has cpu Feature.misalignedSse)
+  where
+    by_mask : (wide : Bool)
+        → ((0x1F80 # 32) &&& ~~~ (if wide then 0x2FFFF # 32 else 0xFFFF # 32) != 0 # 32) ≡ false
+    by_mask true = refl
+    by_mask false = refl
+
+-- ## The instruction
+
+abbrev pub ldmxcsr : Address → Instr
+ldmxcsr address = Instr.state (StateInstr.ldmxcsr address)
+
+abbrev pub with_default_floats : Regs → Regs
+with_default_floats regs = record regs { user.mxcsr = Mxcsr.initial }
+
+mod _ (context : Sem.Env) (regs : Regs) (is : IsSupervisorState regs)
+    (no_tracking : Regs-awaitsEndbranch context.start ≡ false)
+    (no_step : context.start.systemFlags.tf ≡ false) (has_sse : regs.cr4.osfxsr ≡ true)
+    (no_emulation : regs.cr0.em ≡ false) (no_task_switch : regs.cr0.ts ≡ false)
+    (address : Address) where
+  abbrev after_word : Bits 32 → Prog Regs
+  after_word word =
+      Prog.bind
+        ((do modifyRegs (← parseMxcsr word); singleStep (ldmxcsr address) context.start) context
+          regs)
+        λ result. Prog.ret result.1
+
+  -- With the default, that is just the new register.
+  sets_default : after_word (0x1F80 # 32) ≡ Prog.ret (with_default_floats regs)
+  unfolding parseMxcsr singleStep Instr-stepTrap ◌>>=◌ ◌>>◌ Sem.when Sem.regs Sem.cpu Sem.pure
+      Sem.modifyRegs Sem.raiseIf Fault.gpIf Prog.bind
+  sets_default = simp (is_allowed, is_default, no_step, is.no_single_step)
+
+  -- Before that come the checks, which pass, and the load.
+  begins_so :
+      Prog.bind
+        ((do run (ldmxcsr address); singleStep (ldmxcsr address) context.start) context regs)
+        (λ result. Prog.ret result.1)
+      ≡ Prog.bind (readMem Size.b32 address context regs) λ found.
+        Prog.bind
+          ((do modifyRegs (← parseMxcsr found.0); singleStep (ldmxcsr address) context.start)
+            context found.1)
+          λ result. Prog.ret result.1
+  unfolding run isBranchTarget checkEndbranch dispatch exec Instr-unit ExecUnit.StateInstr-unit
+      ExecUnit.enter requireSimd States.run ◌>>=◌ ◌>>◌ Sem.when Sem.regs Sem.startRegs Sem.cpu
+      Sem.quirk Sem.showsIf Sem.pure Sem.raiseIf Fault.udIf Fault.nmIf Prog.bind
+  begins_so = simp (no_tracking, has_sse, no_emulation, no_task_switch, bind_assoc)
+
+  mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} {profile : Profile}
+      {one : Regs} {Then : End} {saved : Regs} {told : Story} (is_flat : IsFlat address.seg) where
+    abbrev AsksThis : Prog Regs → Type 0
+    AsksThis = Asks profile one IsFetched IsOwn IsData Then saved memory told
+
+    abbrev first : ℕ
+    first = toNat (offset_of address regs)
+
+    -- It loads the word, which is the default, and ends with that in MXCSR.
+    pub ldmxcsr_asks :
+        first % 4 ≡ 0
+        → first + 4 ≤ 2 ^ 47
+        → ((place : PAddr) → place ∈ range' first 4 → IsOwn place)
+        → HoldsDefault memory first
+        → AsksThis (Prog.ret (with_default_floats regs))
+        → AsksThis (
+            Prog.bind
+              ((do run (ldmxcsr address); singleStep (ldmxcsr address) context.start) context regs)
+              λ result. Prog.ret result.1)
+    unfolding Sem.ask Sem.lift Prog.bind Prog.request ◌>>=◌ Sem.pure bytes
+    ldmxcsr_asks is_aligned is_low are_own holds rest = subst⁻¹ AsksThis begins_so (
+        asks_of_tree
+          (Asks.loads are_own (
+            subst⁻¹ AsksThis (ap after_word (reads_default memory first holds) ∙ sets_default)
+              rest))
+          (TreeLeadsTo-then _
+            (LeadsTo-readMem {context = context} is {size = Size.b32} address is_flat is_aligned
+              is_low (are_own first head)).out))
+
+-- ## From its bytes
+
+-- `ldmxcsr [rip + 1]`, whose word lies after the `ret` that follows it.
+abbrev pub default_bytes : List Byte
+default_bytes = [ 0x0F # 8, 0xAE # 8, 0x15 # 8, 1 # 8, 0 # 8, 0 # 8, 0 # 8 ]
+
+abbrev pub beside : Address
+beside = record { seg = Seg.ds; origin = AddrOrigin.rip; disp = 1 # 64; addressSize = Size16Up.b64 }
+
+-- A processor without SSE would read it as something else. Some other steps of the decoder differ by
+-- the vendor.
+reads_ldmxcsr : (cpu : CpuModel) (vendor : Vendor) (has_apx : Bool)
+    → cpu.features Feature.sse ≡ true
+    → Parser-feed (decode (user_dialect (record cpu { vendor = vendor }) has_apx)) default_bytes
+      ≡ some (ldmxcsr beside, [])
+unfolding X86.Proofs.Unfold.all Parser-feed
+reads_ldmxcsr cpu Vendor.intel true has = rw has refl
+reads_ldmxcsr cpu Vendor.intel false has = rw has refl
+reads_ldmxcsr cpu Vendor.amd true has = rw has refl
+reads_ldmxcsr cpu Vendor.amd false has = rw has refl
+
+pub ldmxcsr_decodes : (cpu : CpuModel)
+    → CpuModel-has cpu Feature.sse ≡ true
+    → Decodes cpu default_bytes (ldmxcsr beside)
+unfolding CpuModel-has
+ldmxcsr_decodes cpu has = record { out = λ has_apx. reads_ldmxcsr cpu cpu.vendor has_apx has }
+
+is_beside : (regs : Regs) (next : Bits 64)
+    → toNat next + 1 < 2 ^ 64
+    → toNat (offset_of beside (after_fetch regs next)) ≡ toNat next + 1
+unfolding offset_of AddrOrigin-value
+is_beside regs next small =
+    ap toNat (zext_self _ ∙ zext_self _) ∙ toNat-add-ofNat_of_lt next 1 small
+
+pub awaits_none : {regs : Regs} → IsSupervisorState regs → Regs-awaitsEndbranch regs ≡ false
+unfolding Regs-awaitsEndbranch
+awaits_none is = rw is.no_branch_tracking
+
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents}
+    (is_low : (address : PAddr) → IsFetched address → address + 1 < 2 ^ 47)
+    (fetched_is_own : (address : PAddr) → IsFetched address → IsOwn address) (cpu : CpuModel)
+    {regs : Regs} (is : IsSupervisorState regs) {profile : Profile} {one : Regs} {Then : End}
+    {saved : Regs} {told : Story} where
+  -- In ring 0 with SSE on, from the fetch to the end. The word is after the `ret`, 8 bytes on.
+  pub runs_ldmxcsr :
+      let word = toNat regs.rip + 8 in
+      CpuModel-has cpu Feature.sse ≡ true
+      → IsCode IsFetched memory (toNat regs.rip) default_bytes
+      → (word % 4 ≡ 0) × (word + 4 ≤ 2 ^ 47)
+      → ((place : PAddr) → place ∈ range' word 4 → IsOwn place)
+      → HoldsDefault memory word
+      → (regs.cr4.osfxsr ≡ true) × (regs.cr0.em ≡ false) × (regs.cr0.ts ≡ false)
+      → ((next : Bits 64)
+          → toNat next ≡ toNat regs.rip + 7
+          → Asks profile one IsFetched IsOwn IsData Then saved memory told
+              (Prog.ret (with_default_floats (after_fetch regs next))))
+      → Asks profile one IsFetched IsOwn IsData Then saved memory told
+          (x86Isa cpu regs EntryPoint.instruction)
+  runs_ldmxcsr can is_code placed are_own holds has_sse goes =
+      let (next, ends, leads) =
+        cycle_to is_low fetched_is_own cpu is (ldmxcsr_decodes cpu can) is_code in
+      let at : toNat (offset_of beside (after_fetch regs next)) ≡ toNat regs.rip + 8 =
+        is_beside regs next (omega only (ends, placed.1)) ∙ omega only ends in
+      asks_of_tree
+        (ldmxcsr_asks (record { cpu = cpu; start = regs }) (after_fetch regs next)
+          (IsSupervisorState-after_fetch is next) (awaits_none is) is.no_single_step has_sse.0
+          has_sse.1 has_sse.2 beside IsFlat.ds (rw at placed.0) (rw at placed.1) (rw at are_own)
+          (rw at holds) (goes next ends))
+        leads

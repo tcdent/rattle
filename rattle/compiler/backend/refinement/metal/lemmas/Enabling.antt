@@ -1,0 +1,184 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `enable_vectors` computes may be written to CR0 and CR4, whatever a loader left there that
+-- a processor can hold.
+
+from Prim.Native.Nat use ◌<◌
+from Rattle.metal_image.specs.Lemmas.Controls use IsUsualCr0, IsUsualCr4, with_vector_bits
+from Rattle.metal_image.specs.Lemmas.LongMode use is_long, is_paging
+from Rattle.metal_image.specs.Lemmas.Vectors use
+    cr0_after, cr0_is_low, cr0_uses_all, cr4_after, next_cr0, next_cr4
+from Rattle.metal_image.specs.Loaded use HasPossibleSettings, IsSupervisorState
+from RattleX86Words.Proofs.Bits use
+    bit-and, bit-not, bit-ofNat, bit-or, bit-setBit, bit-zero, same_bits
+from RattleX86Words.Proofs.Equality use beq_of_eq
+use X86.Base.Bits
+from X86.Base.Bits use Bits, bit, subsetOf
+from X86.Config.Config use CpuModel, CpuModel-asReported, CpuModel-has, CpuModel-reports
+use X86.Config.Feature as Features
+from X86.Config.Feature use Feature
+from X86.Init use
+    Bool, List, Nat, [], eqBits, false, true, !◌, ~~~◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌|||◌, ◌∷◌, ◌≡◌
+from X86.Insn.System.ControlReg use Cr4-implemented, Cr4-optional
+from X86.Proofs.Basics use by_cases, eq_of_beq
+use X86.Proofs.Unfold
+from X86.State.Control use Cr0, Cr4
+from X86.State.Mode use Regs-consistent
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Std.List use head, tail, ◌∈◌
+from native.Bits use test_bit
+from native.Bool use eqb
+from std.Bool use or-true
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- Two words that are inside a third, together.
+pub both_inside : (one other all : Bits 64)
+    → subsetOf one all ≡ true
+    → subsetOf other all ≡ true
+    → subsetOf (one ||| other) all ≡ true
+unfolding subsetOf
+both_inside one other all first second =
+    let none_first = eq_of_beq _ _ first in
+    let none_second = eq_of_beq _ _ second in
+    beq_of_eq ((one ||| other) &&& ~~~ all) (0 # 64) (
+      same_bits _ _ λ i _.
+        let a : bit (one &&& ~~~ all) i ≡ false = ap (λ it. bit it i) none_first ∙ bit-zero 64 i in
+        let b : bit (other &&& ~~~ all) i ≡ false =
+          ap (λ it. bit it i) none_second ∙ bit-zero 64 i in
+        let by_a = rw bit-and at a in
+        let by_b = rw bit-and at b in rw (bit-and, bit-or, bit-zero) (grind_qf only (by_a, by_b)))
+
+-- ## The bits of CR4 that a processor has
+
+three_bits : 0x40600 # 64 ≡ Bits.setBit (Bits.setBit (Bits.setBit (0 # 64) 9 true) 10 true) 18 true
+unfolding X86.Proofs.Unfold.all
+three_bits = refl
+
+same_place : {i place : Nat} → eqb i place ≡ true → i ≡ place
+same_place same = grind_qf only same
+
+abbrev Flagged : Type 0
+Flagged = Nat × Feature
+
+mod _ (cpu : CpuModel) where
+  abbrev turned_on : Bits 64 → List Flagged → Bits 64
+  turned_on word rows =
+      List.foldl (λ (x : Bits 64) (p : Nat × Bool). Bits.setBit x p.0 p.1) word
+        (List.map (λ (x : Flagged). (x.0, true))
+          (List.filter (λ (x : Flagged). CpuModel-has cpu x.1) rows))
+
+  stays_on : (rows : List Flagged) (word : Bits 64) (i : Nat)
+      → i < 64
+      → bit word i ≡ true
+      → bit (turned_on word rows) i ≡ true
+  stays_on [] word i small on = on
+  stays_on (row ∷ rest) word i small on =
+      by_cases (CpuModel-has cpu row.1)
+        (λ yes. rw yes (
+          stays_on rest (Bits.setBit word row.0 true) i small
+            (rw (bit-setBit word row.0 true i) (grind_qf only (small, on)))))
+        λ no. rw no (stays_on rest word i small on)
+
+  is_on : (rows : List Flagged) (word : Bits 64) (place : Nat) (feature : Feature)
+      → (place, feature) ∈ rows
+      → place < 64
+      → CpuModel-has cpu feature ≡ true
+      → bit (turned_on word rows) place ≡ true
+  is_on [] _ _ _ never _ _ = elim never [ ]
+  is_on (_ ∷ rest) word place feature head small has = rw has (
+      stays_on rest (Bits.setBit word place true) place small
+        (rw (bit-setBit word place true place) (grind_qf only small)))
+  is_on (row ∷ rest) word place feature (tail later) small has =
+      by_cases (CpuModel-has cpu row.1)
+        (λ yes. rw yes (is_on rest (Bits.setBit word row.0 true) place feature later small has))
+        λ no. rw no (is_on rest word place feature later small has)
+
+  xsave_is_listed : (18, Features.xsave) ∈ Cr4-optional
+  unfolding Cr4-optional
+  xsave_is_listed = tail (tail (tail (tail (tail (tail head)))))
+
+  has_the_switch : CpuModel-has cpu Features.xsave ≡ true → bit (Cr4-implemented cpu) 18 ≡ true
+  unfolding Cr4-implemented Bits.ofFlags
+  has_the_switch has =
+      rw (bit-or (0x7FF # 64) _ 18,
+          is_on Cr4-optional (0 # 64) 18 Features.xsave xsave_is_listed omega has)
+        (or-true _)
+
+  has_the_low_ones : (bit (Cr4-implemented cpu) 9 ≡ true) × (bit (Cr4-implemented cpu) 10 ≡ true)
+  unfolding Cr4-implemented test_bit
+  has_the_low_ones = (rw (bit-or (0x7FF # 64) _ 9, bit-ofNat 64 0x7FF 9) refl,
+      rw (bit-or (0x7FF # 64) _ 10, bit-ofNat 64 0x7FF 10) refl)
+
+  -- The three bits that `enable_vectors` sets.
+  are_implemented :
+      CpuModel-has cpu Features.xsave ≡ true → subsetOf (0x40600 # 64) (Cr4-implemented cpu) ≡ true
+  unfolding subsetOf
+  are_implemented has = beq_of_eq (0x40600 # 64 &&& ~~~ Cr4-implemented cpu) (0 # 64) (
+      same_bits _ _ λ i small.
+        rw (three_bits, bit-and, bit-setBit, bit-setBit, bit-setBit, bit-not, bit-zero)
+          (by_cases (eqb i 18) (λ it. rw (same_place it, has_the_switch has) grind_qf)
+            λ no.
+              by_cases (eqb i 10) (λ it. rw (same_place it, has_the_low_ones.1) grind_qf)
+                λ not_ten.
+                  by_cases (eqb i 9) (λ it. rw (same_place it, has_the_low_ones.0) grind_qf)
+                    λ not_nine. rw (no, not_ten, not_nine) grind_qf))
+
+-- ## Both words
+
+mod _ {regs : Regs} (is : IsSupervisorState regs)
+    (is_consistent : Regs-consistent regs ≡ true) where
+  was_long : regs.efer.lma ≡ true
+  was_long = is_long regs is.is_long_mode
+
+  was_paging : regs.cr0.pg ≡ true
+  was_paging = is_paging regs is.is_long_mode is_consistent
+
+  was_protected : regs.cr0.pe ≡ true
+  unfolding X86.Proofs.Unfold.all
+  was_protected = grind_qf only is.is_long_mode
+
+  had_pae : regs.cr4.pae ≡ true
+  unfolding Regs-consistent
+  had_pae = grind_qf only (is_consistent, was_long)
+
+  mod _ {cpu : CpuModel} (settings : HasPossibleSettings cpu regs) where
+    pub usual_cr0 : regs.cr0.cd ≡ false → IsUsualCr0 (next_cr0 regs.cr0) regs
+    usual_cr0 caches =
+        let after = cr0_after regs.cr0 in
+        record {
+          is_low = cr0_is_low regs.cr0;
+          uses_all = cr0_uses_all regs.cr0;
+          is_protected = ap (λ (it : Cr0). it.pe) after ∙ was_protected;
+          is_paging = ap (λ (it : Cr0). it.pg) after ∙ was_paging;
+          was_paging = was_paging;
+          is_long = was_long;
+          caches = ap (λ (it : Cr0). it.cd) after ∙ caches;
+          writes_through = ap (λ (it : Cr0). it.nw) after ∙ grind_qf only (settings.cr0, caches);
+          cet_needs_wp =
+              ap (λ (it : Cr0). ! it.wp && regs.cr4.cet) after
+              ∙ grind_qf only settings.cet_needs_wp;
+        }
+
+    -- CR0 may have changed since, but for WP.
+    pub usual_cr4 : (now : Regs)
+        → now.cr4 ≡ regs.cr4
+        → now.efer ≡ regs.efer
+        → now.cr0.wp ≡ regs.cr0.wp
+        → CpuModel-has cpu Features.xsave ≡ true
+        → CpuModel-reports cpu Features.xsave ≡ true
+        → IsUsualCr4 cpu (next_cr4 regs.cr4) now
+    unfolding CpuModel-asReported CpuModel-has
+    usual_cr4 now same_cr4 same_efer same_wp has reports =
+        let was = settings.cr4 in
+        record {
+          sets = cr4_after regs.cr4 ∙ ap with_vector_bits (sym same_cr4);
+          is_implemented = both_inside _ _ _ (grind_qf only was) (are_implemented cpu has);
+          is_reported =
+              both_inside _ _ _ (grind_qf only was)
+                (are_implemented (CpuModel-asReported cpu) reports);
+          is_long = ap (λ it. it.lma) same_efer ∙ was_long;
+          has_pae = ap (λ (it : Cr4). it.pae) same_cr4 ∙ had_pae;
+          cet_needs_wp = rw (same_cr4, same_wp) settings.cet_needs_wp;
+          fred = rw same_cr4 settings.fred;
+        }
