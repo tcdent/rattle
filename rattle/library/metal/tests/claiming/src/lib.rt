@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a kernel does with memory that it claims, one page at a time. Its contracts are all that this knows of
+//! `metal::memory`.
+
+#![targets("x86_64-metal")]
+
+ghost { from Rattle.core.specs.Unsafe.Slot use filled };
+ghost { from Rattle.metal.specs.Memory use IsAt, MayClaim, after, claim_at, is_claimed };
+ghost { from native.List use replicate };
+
+use core::slot;
+use metal::memory::{Claimed, Unclaimed};
+
+const PAGE: usize = 4096;
+
+/// A page of zeros, whatever was there before.
+#[total]
+pub fn zeroed_page(account: &mut Unclaimed, address: usize) -> Claimed
+    requires { MayClaim address 4096 account.old }
+    ensures account { account.new ≡ after true address 4096 account.old }
+    ensures zeros { result ≡ claim_at address (filled (replicate 4096 0)) }
+{
+    let mut page = account.claim(address, PAGE);
+    slot::fill(page.bytes_mut(address, PAGE), &0);
+    page
+}
+
+/// The byte is still there when the page is lent again, and afterwards the page is as free as it was.
+#[total]
+pub fn there_and_back(account: &mut Unclaimed, address: usize) -> u8
+    requires { MayClaim address 4096 account.old }
+    ensures value { result ≡ 7 }
+    ensures frees { (a : ℕ) → is_claimed account.new a ≡ is_claimed account.old a }
+{
+    let mut page = zeroed_page(account, address);
+    page.bytes_mut(address, PAGE)[5].put(7);
+    let value = *page.bytes_mut(address, PAGE)[5].get();
+    account.release(page, address, PAGE);
+    value
+}
+
+/// Two pages at once, side by side.
+#[total]
+pub fn two_pages(account: &mut Unclaimed, address: usize) -> (Claimed, Claimed)
+    requires { MayClaim address 8192 account.old }
+    ensures { IsAt address 4096 result.0 × IsAt (address + 4096) 4096 result.1 }
+{
+    let first = zeroed_page(account, address);
+    let second = zeroed_page(account, address + PAGE);
+    (first, second)
+}
