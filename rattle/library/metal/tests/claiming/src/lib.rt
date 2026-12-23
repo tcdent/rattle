@@ -5,9 +5,9 @@
 
 #![targets("x86_64-metal")]
 
-ghost { from Rattle.core.specs.Unsafe.Slot use filled };
+ghost { from Rattle.core.specs.Unsafe.Slot use AreFull, filled };
 ghost { from Rattle.metal.specs.Memory use IsAt, MayClaim, after, claim_at, is_claimed };
-ghost { from native.List use replicate };
+ghost { from native.List use get_elem?, length, replicate };
 
 use core::slot;
 use metal::memory::{Claimed, Unclaimed};
@@ -49,4 +49,56 @@ pub fn two_pages(account: &mut Unclaimed, address: usize) -> (Claimed, Claimed)
     let first = zeroed_page(account, address);
     let second = zeroed_page(account, address + PAGE);
     (first, second)
+}
+
+// ---- As a frame table has them
+
+/// It knows its number, and its invariant says that its claim is there.
+pub struct Frame {
+    number: usize,
+    bytes: Claimed,
+    ghost placed: { IsAt (number * 4096) 4096 bytes },
+    ghost has_address: { number < 2 ^ 35 },
+}
+
+#[total]
+pub fn take(account: &mut Unclaimed, number: usize) -> Frame
+    requires { number < 2 ^ 35 }
+    requires { MayClaim (number * 4096) 4096 account.old }
+{
+    let bytes = zeroed_page(account, number * PAGE);
+    Frame { number, bytes }
+}
+
+#[total]
+pub fn put(account: &mut Unclaimed, frame: Frame)
+    ensures { account.new ≡ after false (frame.number * 4096) 4096 account.old }
+{
+    let Frame { number, bytes } = frame;
+    account.release(bytes, number * PAGE, PAGE);
+}
+
+/// One byte for each frame, in claimed memory. All of it is set, so it can be read as plain bytes.
+pub struct Table {
+    address: usize,
+    count: usize,
+    storage: Claimed,
+    ghost placed: { IsAt address count storage },
+    ghost all_set: { AreFull storage.contents },
+}
+
+#[total]
+pub fn state_of(table: &Table, index: usize) -> u8
+    requires { index < table.now.count }
+    ensures { get_elem? table.now.storage.contents index ≡ Some (Some result) }
+{
+    table.storage.bytes(table.address, table.count)[index]
+}
+
+#[total]
+pub fn states(table: &mut Table) -> &mut [u8]
+    ensures lends { table.old.storage.contents ≡ filled result.old }
+    ensures writes_back { table.new.storage.contents ≡ filled result.new }
+{
+    slot::values_mut(table.storage.bytes_mut(table.address, table.count))
 }
