@@ -16,7 +16,7 @@ from Rattle.metal_image.specs.Lemmas.AskedThere use bytes_of, has_its_bytes, is_
 from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, IsPast, image_runs
 from Rattle.metal_image.specs.Lemmas.DefaultFloats use default_bytes
 from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
-from Rattle.metal_image.specs.Lemmas.Explained use LooksAs
+from Rattle.metal_image.specs.Lemmas.Explained use LooksAs, never_stuck
 from Rattle.metal_image.specs.Lemmas.Followed use
     HasFollowed, HasRoutines, Place, StandsWith, follows_it
 from Rattle.metal_image.specs.Lemmas.FromLoader use IsLinkedOwnStart, image_starts_own
@@ -28,7 +28,7 @@ from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
 from Rattle.metal_image.specs.Lemmas.OwnStart use own_started
 from Rattle.metal_image.specs.Lemmas.Preparing use Places
 from Rattle.metal_image.specs.Lemmas.RingZero use it_follows
-from Rattle.metal_image.specs.Lemmas.Rows use After, Row
+from Rattle.metal_image.specs.Lemmas.Rows use After, Row, steps_to
 from Rattle.metal_image.specs.Lemmas.Services use
     Addresses, Asked, asked_at, asks, has_bytes, service_at
 from Rattle.metal_image.specs.Lemmas.Started use HasStarted, it_is_program_state, with_vectors
@@ -70,7 +70,7 @@ from X86.Machine.Fair use Fair, Memory-ordered
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 from X86.Machine.Memory use Agent, BufferEntry-isWrite, StoreKind
-from X86.Machine.Outcome use Outcome
+from X86.Machine.Outcome use Lts-Defined, Machine-NotStuck, Outcome
 from X86.Machine.Processor use Status
 from X86.Machine.Prog use Stop
 use X86.Proofs.Unfold
@@ -831,3 +831,43 @@ fair_run abi =
 pub this_one_is_followed : (abi : Abi) → IsFollowed abi (fair_run abi).0
 this_one_is_followed abi =
     let (run, is_start, _, fair) = fair_run abi in every_fair_run_is_followed abi run is_start fair
+
+-- On no run does the machine get to where the model has nothing to say. This is `RunsAs.is_defined`
+-- of the image. The process may be any that the theorem is given, so its `Abi` doesn't matter.
+pub is_defined : Abi → Lts-Defined (metal cfg sends_none) start
+unfolding Table.get Table.const
+is_defined abi now reached =
+    let (_, steps) = steps_to reached in
+    elim (image_runs cfg boot image launch start is_loaded code_fits row steps) [
+      | inl inside ↦ inside.not_stuck
+      | inr past ↦ by_way past past.way refl
+    ]
+  where
+    by_way :
+        {now : X86Machine 1} {labels : List (Label 1)}
+        (past : IsPast cfg boot image launch start is_loaded code_fits
+          (Reaches IsReady)
+          Story.done start labels now)
+        (way : Way)
+        → past.way ≡ way
+        → Machine-NotStuck now
+    by_way past Way.halts same =
+        absurd (subst (λ way. Reaches IsReady way past.last past.final) same past.ended)
+    by_way past Way.goes_on same =
+        let ready = subst (λ way. Reaches IsReady way past.last past.final) same past.ended in
+        let is_supervisor =
+          subst IsSupervisorState past.stands.same_regs past.stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (at : Regs). at.systemFlags.ie) (sym past.stands.same_regs)
+          ∙ past.stands.calm.undisturbed.interrupts_are_off in
+        never_stuck cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          past.last.tscAdjust (first abi ready is_supervisor is_off)
+          (follows_here abi ready is_supervisor is_off
+            (record {
+              calm = past.stands.calm;
+              still = past.stands.still;
+              same_regs = past.stands.same_regs;
+              status = past.stands.status ∙ ap status_after same;
+              others = past.stands.others;
+            })
+            past.goes_on)

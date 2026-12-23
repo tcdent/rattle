@@ -7,9 +7,13 @@ from Prim.Native.Nat use ℕ, ◌≤◌
 from Rattle.metal_image.specs.Executable use apart_from_reports
 from Rattle.metal_image.specs.Lemmas.Followed use Followed, HasFollowed
 from Rattle.metal_image.specs.Lemmas.Hosted use metal_host, on_metal
-from Rattle.metal_image.specs.Lemmas.Outcomes use has_halted, still_runs
+from Rattle.metal_image.specs.Lemmas.Outcomes use has_halted, still_runs, stopped_not_stuck
 from Rattle.metal_image.specs.Lemmas.Parked use IsStopped
+from Rattle.metal_image.specs.Lemmas.Rows use After
 from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Way
 from Rattle.metal_image.specs.Lemmas.Walked use WasRefusedNone
 from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
 from Rattle.metal_image.specs.Observe use observe, status_of, trace_of
@@ -24,13 +28,14 @@ from RattleLanguage.Options use without
 from RattleThreads.Machine use Host as Executable, Label
 from RattleThreads.Runs use FollowsSource, HasStatus, IsShown, LooksLike, ProcessSteps
 from RattleX86Words.Proofs.Equality use beq_of_eq
+from X86.Base.Address use Contents
 from X86.Base.Bits use Bits, toNat
 use X86.Base.Table
 from X86.Config.Config use Config
 from X86.Init use eqFin, ◌==◌
 from X86.Machine.Label use Label as MachineLabel
 from X86.Machine.Machine use X86Machine
-from X86.Machine.Outcome use Machine-outcome, Outcome
+from X86.Machine.Outcome use Machine-NotStuck, Machine-outcome, Outcome
 from X86.Proofs.Basics use by_cases, eq_of_beq
 from X86.State.Regs use Gpr, Regs, eqGpr
 from X86.Std.Fin use Fin
@@ -122,6 +127,27 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         (toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rax))
         (toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rdx))
 
+  all_stopped : {last : Regs} {final : Contents} {machine : X86Machine n}
+      → After cfg boot start.mem.contents
+          (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (IsEntry cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits)
+          (data_is_own cfg boot image launch start loaded code_fits)
+          (not_data cfg boot image launch start loaded code_fits)
+          (apart cfg boot image launch start loaded code_fits)
+          (aligned cfg boot image launch start loaded code_fits)
+          Way.halts last final machine
+      → (i : Fin n) → IsStopped (Table.get machine.processors i).status
+  all_stopped {machine} stands i =
+      by_cases (i == boot)
+        (λ here.
+          subst (λ at. IsStopped (Table.get machine.processors at).status)
+            (sym (eq_of_beq i boot here)) (IsStopped.halted stands.status))
+        λ elsewhere.
+          (stands.others i λ same. absurd (cc (elsewhere, beq_of_eq i boot same))).stopped
+
   -- `all` may begin with what came before the process, if that shows nothing.
   pub looks_the_same : {all labels : List (MachineLabel n)} {machine : X86Machine n}
       → without is_of_report first.trace ≡ []
@@ -144,7 +170,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       let all_shown : trace_of adjust labels
           ≡ trace_of (Table.get machine.processors boot).regs.tscAdjust all =
         sym (same_shown adjust) ∙ ap (λ clock. trace_of clock all) same_clock in
-      elim (has_halted machine stopped) [
+      elim (has_halted machine (all_stopped it.stands)) [
         | inl runs ↦
             shows running it.comes_near.steps it.was_on.goes_on it.was_on.refused_none
               (still machine runs)
@@ -161,15 +187,14 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
               (it.comes.shows ∙ ap (λ shown. shown ++ trace_of adjust labels) none_yet ∙ all_shown)
               refl
       ]
-    where
-      stopped : (i : Fin n) → IsStopped (Table.get machine.processors i).status
-      stopped i =
-          by_cases (i == boot)
-            (λ here.
-              subst (λ at. IsStopped (Table.get machine.processors at).status)
-                (sym (eq_of_beq i boot here)) (IsStopped.halted it.stands.status))
-            λ elsewhere.
-              (it.stands.others i λ same. absurd (cc (elsewhere, beq_of_eq i boot same))).stopped
+
+  -- No run gets to where the model has nothing to say.
+  pub never_stuck : {labels : List (MachineLabel n)} {machine : X86Machine n}
+      → HasFollowed cfg boot image launch start loaded code_fits block code chip abi addresses
+          adjust first labels machine
+      → Machine-NotStuck machine
+  never_stuck (inl it) = it.not_stuck
+  never_stuck {machine} (inr it) = stopped_not_stuck machine (all_stopped it.stands)
 
   -- Some run of MIR looks like this at some time, apart from reports. Here MIR may have instances, as
   -- in the theorem about processes.
