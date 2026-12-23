@@ -1,0 +1,120 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When an image of one program is an image of another. An optimizer changes the program before the
+-- backend compiles it, and the theorem about processes speaks of a program with instances. Both
+-- steps are one: whatever the new program may do, the old one may do too.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal_image.specs.Executable use
+    AllowsApart, IsExecutableOf, MayShow, RunsAs, apart_from_reports
+from Rattle.metal_image.specs.Loaded use Image, Launch
+from Rattle.metal_image.specs.Passed use ArePassed
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Behavior use Behavior, HangingCalls, Snapshot
+from RattleInstances.Behavior use Allows, IsSafe, Source
+from RattleInstances.Declaring use plain_source
+use RattleInstances.Proofs.FromMir
+from RattleInstances.Proofs.ToMir use allows, was_safe
+from RattleLanguage.Syntax use Static
+from RattleThreads.Proofs.Endless.Extend use goes_on
+from RattleThreads.Runs use IsShown
+from X86.Base.Address use PAddr
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.State.Apic use ApicMessage
+from X86.Std.Fin use Fin
+from std.Bool use Bool, true
+from std.List use List
+from std.Logic use ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- The new program does nothing that the old one may not.
+pub record StandsFor (new : Source) (old : Given.Source) : Type 0 where
+  pub is_safe : IsSafe new
+  pub allows_no_more : (may_hang : HangingCalls) (behavior : Behavior)
+      → Allows new may_hang behavior
+      → Given.Allows old may_hang behavior
+
+mod _ {new : Source} {old : Given.Source} (stands : StandsFor new old) where
+  -- A run that looks so at some time goes on as a fair one, which the old program allows.
+  pub shows_no_more : {seen : Snapshot}
+      → (whole : Snapshot) × IsShown new whole × (apart_from_reports whole ≡ seen)
+      → MayShow old seen
+  shows_no_more (whole, (run, time, starts, explains), is_seen) =
+      let (behavior, why, same) =
+        goes_on {source = new} stands.is_safe (λ _ _. true) run time whole starts explains in
+      ∥∥₁_map (stands.allows_no_more _ behavior ∣ why ∣₁) λ it. (it.run, it.clock 0, behavior 0,
+        it.starts, it.explains 0, ap apart_from_reports same ∙ is_seen)
+
+  pub allows_apart : {may_hang : HangingCalls} {seen : Behavior}
+      → (whole : Behavior) × Allows new may_hang whole
+        × ((time : ℕ) → apart_from_reports (whole time) ≡ seen time)
+      → AllowsApart old may_hang seen
+  allows_apart (whole, why, is_seen) =
+      ∥∥₁_map (stands.allows_no_more _ whole why) λ it. (whole, it, is_seen)
+
+-- ## From instances to the source
+
+pub stands_for_itself :
+    (source : Given.Source) → Given.IsSafe source → StandsFor (plain_source source) source
+stands_for_itself source safe = record {
+  is_safe = was_safe source safe;
+  allows_no_more = λ _ _. allows source;
+}
+
+-- ## From a changed program to the one that was given
+
+mod _ {new old : Given.Source} (safe : Given.IsSafe new)
+    (allows_no_more : (may_hang : HangingCalls) (behavior : Behavior)
+      → Given.Allows new may_hang behavior
+      → Given.Allows old may_hang behavior) where
+  pub changed_stands : StandsFor (plain_source new) old
+  changed_stands = record {
+    is_safe = was_safe new safe;
+    allows_no_more = λ may_hang behavior why. allows_no_more may_hang behavior (allows new why);
+  }
+
+  pub runs_as_old :
+      {n : ℕ} {cfg : Config n} {boot : Fin n} {IsItsCode : PAddr → Type 0}
+      {interrupts : ApicMessage → Bool} {may_hang : HangingCalls} {start : X86Machine n}
+      → RunsAs new cfg boot IsItsCode interrupts may_hang start
+      → RunsAs old cfg boot IsItsCode interrupts may_hang start
+  runs_as_old runs = record {
+    is_defined = runs.is_defined;
+    keeps_to_subset = runs.keeps_to_subset;
+    keeps_code = runs.keeps_code;
+    is_explained = λ labels now steps.
+        ∥∥₁_elim (runs.is_explained labels now steps) ∥∥₁_prop
+          λ (run, time, whole, starts, explains, is_seen). shows_no_more changed_stands (whole,
+            (FromMir.run {program = new.program} run, time, starts,
+              FromMir.explains new run time whole explains),
+            is_seen);
+    is_allowed = λ run begins fair.
+        ∥∥₁_elim (runs.is_allowed run begins fair) ∥∥₁_prop λ (whole, why, is_seen).
+          allows_apart changed_stands (whole, FromMir.allows new ∣ why ∣₁, is_seen);
+  }
+
+-- The image of the new program is one of the old. `added` may differ, as the loader adds each
+-- program's own statics: what was passed to the old one has to be what the new one is passed.
+pub is_image_of_old : {new old : Given.Source} {image : Image} {new_added added : List Static}
+    → (Given.IsSafe old
+        → Given.IsSafe new
+          × ((may_hang : HangingCalls) (behavior : Behavior)
+              → Given.Allows new may_hang behavior
+              → Given.Allows old may_hang behavior))
+    → ((launch : Launch)
+        → ArePassed old.program added launch.input
+        → ArePassed new.program new_added launch.input)
+    → old.program.usable ≡ new.program.usable
+    → IsExecutableOf new image new_added
+    → IsExecutableOf old image added
+is_image_of_old replaces passes same_usable built = record {
+  code_is_in_file = built.code_is_in_file;
+  file_is_in_memory = built.file_is_in_memory;
+  names_its_size = built.names_its_size;
+  runs = λ cfg boot launch may_hang start passed usable safe is_host loaded.
+      let (also_safe, allows_no_more) = replaces safe in
+      runs_as_old also_safe allows_no_more (
+        built.runs cfg boot launch may_hang start (passes launch passed) (usable ∙ same_usable)
+          also_safe is_host loaded);
+}
