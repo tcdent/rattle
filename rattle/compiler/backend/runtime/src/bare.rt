@@ -167,25 +167,44 @@ const INTERRUPTS_OFF: &str = "interrupts_off";
 /// tests for the first before it reads or writes a register that only an x2APIC has. The rest of
 /// `IA32_APIC_BASE` stays as it was. The controller has to be on before its mode can be set.
 ///
+/// Firmware may leave this processor's own timer running, which the INIT doesn't stop. So the timer is
+/// masked first, and the rest of its entry stays as it was. An entry that is masked isn't written: its
+/// vector may be 0, which a write may take for an error. An interrupt of the timer may be on its way then,
+/// which a bit of the entry shows. If that is still set after 65,536 looks, this gives 2 and sends nothing.
+///
 /// A write of the command register may overtake this processor's stores, so the fences come first, as
 /// both vendors' manuals ask.
-const STOP_OTHERS: [u8; 77] = [
+const STOP_OTHERS: [u8; 118] = [
     0x49, 0x89, 0xd8, // mov r8, rbx
     0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
     0x0f, 0xa2, // cpuid
     0x4c, 0x89, 0xc3, // mov rbx, r8
     0x0f, 0xba, 0xe1, 0x15, // bt ecx, 21: it has an x2APIC
-    0x73, 0x37, // jnc to the end
+    0x73, 0x60, // jnc to the end
     0xb9, 0x1b, 0x00, 0x00, 0x00, // mov ecx, IA32_APIC_BASE
     0x0f, 0x32, // rdmsr
     0x0f, 0xba, 0xe0, 0x08, // bt eax, 8: the machine started with this one
-    0x73, 0x2a, // jnc to the end
+    0x73, 0x53, // jnc to the end
     0x0f, 0xba, 0xe8, 0x0b, // bts eax, 11: the controller is on
     0x72, 0x02, // jc past the next
     0x0f, 0x30, // wrmsr
     0x0f, 0xba, 0xe8, 0x0a, // bts eax, 10: x2APIC mode
     0x72, 0x02, // jc past the next
     0x0f, 0x30, // wrmsr
+    0xb9, 0x32, 0x08, 0x00, 0x00, // mov ecx, the timer's entry
+    0x0f, 0x32, // rdmsr
+    0x0f, 0xba, 0xe8, 0x10, // bts eax, 16: it is masked
+    0x72, 0x02, // jc past the next
+    0x0f, 0x30, // wrmsr
+    0xbe, 0x00, 0x00, 0x01, 0x00, // mov esi, how often to look
+    0x0f, 0x32, // rdmsr
+    0x0f, 0xba, 0xe0, 0x0c, // bt eax, 12: an interrupt is on its way
+    0x73, 0x0d, // jnc past the ret
+    0xf3, 0x90, // pause
+    0x83, 0xee, 0x01, // sub esi, 1
+    0x75, 0xf1, // jnz back to the rdmsr
+    0xb8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2
+    0xc3, // ret
     0x0f, 0xae, 0xf0, // mfence
     0x0f, 0xae, 0xe8, // lfence
     0xb9, 0x30, 0x08, 0x00, 0x00, // mov ecx, the command register
@@ -324,12 +343,13 @@ pub fn object(
     launch: Option<Launch>,
 ) -> Object
     requires fits { reserve < 2 ^ 31 }
+    requires size { defaults.stack_size < 2 ^ 32 }
     requires few { AreFew fills.now.ids fills.now.holes }
 {
     let tables = crate::table_bytes(defaults.table_space());
     let start = start(
         main.symbol(),
-        defaults.stack_size(),
+        defaults.stack_size() as u32,
         tables,
         reserve as i32,
         fills,
@@ -521,7 +541,7 @@ fn plain(bytes: &[u8]) -> Code {
 /// The image's first instructions, after the jump in its first page.
 fn start(
     main: Symbol,
-    stack: u64,
+    stack: u32,
     tables: u64,
     reserve: i32,
     fills: &Fills,
@@ -535,12 +555,18 @@ fn start(
     let mut asm = Assembler::new();
     count_up(&mut asm);
     asm.emit(Mov(LOADER_STACK, Reg(Rsp)));
-    asm.emit(MovAbs(R12, stack));
-    if own_stack {
-        // Interrupts are still off, as the loader left them. The call below writes this stack, and has
+    asm.emit(MovAbs(R12, stack as u64));
+    // The calls below store words, so the stack is aligned before them: no loader promises that. The
+    // register is the one that the program's bytes of stack lie below.
+    let top = if own_stack {
+        // Interrupts are still off, as the loader left them. The calls write this stack, and have
         // returned before the zeros are cleared, which the stack is among.
         take_own_stack(&mut asm);
-    }
+        Rsp
+    } else {
+        asm.emit(Alu(And, Rsp, Imm(-16)));
+        LOADER_STACK
+    };
 
     // The loader's registers are safe from this call, which only pushes its return address.
     asm.refer(Call, own_symbol(INTERRUPTS_OFF));
@@ -553,9 +579,9 @@ fn start(
         None => {}
     }
 
-    // The loader has promised this many bytes below its own stack pointer. One that called has left that
-    // 8 short of a multiple of 16, so the limit is taken first, and rounds up.
-    asm.emit(Mov(R13, Reg(Rsp)));
+    // The loader has promised this many bytes below its own stack pointer, which may be no multiple of 16.
+    // So the limit counts from that one, and rounds up.
+    asm.emit(Mov(R13, Reg(top)));
     asm.emit(Alu(Sub, R13, Reg(R12)));
     asm.emit(Alu(Add, R13, Imm(15)));
     asm.emit(Alu(And, R13, Imm(-16)));

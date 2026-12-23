@@ -27,3 +27,10 @@ if [ "$found" != "$expected" ]; then
   echo "$found" >&2
   exit 1
 fi
+
+# `entry_register` gives the loader's own stack pointer, though the start code aligns the stack.
+found=$(CALLED=3 tests/bare/boot.sh tests/bare/hello/hello 2> /dev/null | grep -m 1 '^rsp')
+if [ "$found" != 'rsp 00000000003ffffd' ]; then
+  echo "with a stack that ends 3 bytes lower the image wrote: $found" >&2
+  exit 1
+fi

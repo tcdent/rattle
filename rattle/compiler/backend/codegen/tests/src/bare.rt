@@ -6,7 +6,7 @@ use limits::CompilationConfig;
 use link::{Error, Flat};
 use object::{Contents, Data, Declaration, Definition, Object, Pointer, Symbol};
 use pool::Pool;
-use runtime::{BareConfig, Launch};
+use runtime::{BareConfig, Launch, RuntimeConfig};
 
 /// Points to the static that has the launch value, and declares it as little as compiled code does.
 fn reader() -> Object {
@@ -20,23 +20,58 @@ fn reader() -> Object {
     Object::new(vec![Definition::new(declared, contents)], Vec::new())
 }
 
-fn first_error(launch: Option<Launch>) -> Error {
-    let stack = Stack::metal(0, 0).expect("it has room");
+/// Nothing defines `main`, so no program links.
+fn refusal(launch: Option<Launch>, config: RuntimeConfig, foreign: u32) -> BuildError {
     let linked = link_bare(
         vec![reader()],
         "app",
         Flat::Image,
         CompilationConfig::default(),
-        runtime_config(),
+        config,
         BareConfig { own_stack: true },
         launch,
-        stack,
+        Stack::metal(foreign, 0).expect("it has room"),
         &Pool::new(1),
     );
-    match linked {
-        Err(BuildError::Link(error)) => error,
-        _ => panic!("nothing defines `main`"),
+    linked.err().expect("nothing defines `main`")
+}
+
+fn first_error(launch: Option<Launch>) -> Error {
+    match refusal(launch, runtime_config(), 0) {
+        BuildError::Link(error) => error,
+        _ => panic!("the sizes are the default ones"),
     }
+}
+
+/// The room that the stack lacks, if it is too small.
+fn missed_by(size: u64, foreign: u32) -> Option<u32> {
+    match refusal(None, runtime_config().with_stack_size(size), foreign) {
+        BuildError::StackTooSmall(reserve) => Some(reserve),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_stack_is_above_its_reserve() {
+    let reserve = Stack::metal(0, 0).expect("it has room").reserve;
+    for size in [0, reserve as u64] {
+        assert_eq!(missed_by(size, 0), Some(reserve));
+    }
+    assert_eq!(missed_by(reserve as u64 + 1, 0), None);
+    assert_eq!(missed_by(1 << 20, 1 << 20), Some(1 << 20));
+}
+
+#[test]
+fn a_stack_is_below_4_gib() {
+    let is_too_large = |size: u64| -> bool {
+        matches!(
+            refusal(None, runtime_config().with_stack_size(size), 0),
+            BuildError::StackTooLarge
+        )
+    };
+    assert!(!is_too_large((1 << 32) - 1));
+    assert!(is_too_large(1 << 32));
+    assert!(is_too_large(1 << 40));
 }
 
 #[test]

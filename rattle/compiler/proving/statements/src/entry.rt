@@ -3,7 +3,9 @@
 
 //! `main`, whose contract is the program's claim.
 
-use crate::clauses::{all_clauses, has_attribute, named_clause, plain_clauses};
+use crate::clauses::{
+    all_clauses, has_attribute, named_clause, parameter_names, plain_clauses,
+};
 use crate::functions::specs::spec_of;
 use crate::names::{Library, Named, logic, name_of, quote_bool, quote_id};
 use crate::stating::{Stated, Written};
@@ -21,19 +23,26 @@ pub fn is_main(item: &Item) -> bool {
     matches!(item.kind(), ItemKind::Function(_)) && name_of(item.path()).as_str() == "main"
 }
 
-/// The program's claim is about no particular call or run, so `main`'s `this-call` has only `inputs`.
+/// The program's claim is about no particular call or run, so `main`'s `this-call` has only `inputs`, or
+/// the two words of one that is `extern "win64"`. Those have the author's names too.
 pub(crate) fn with_its_call(
     platform: &Terms,
-    item: &Item,
+    written: &Written<'_>,
     names: Named,
-    call: Term,
+    call: usize,
 ) -> Named {
-    if !is_main(item) {
+    if !is_main(written.item.get()) {
         return names;
     }
-    let ends = Term::project(call, "ends");
-    names.with("this-call", cited(platform.call).apply(ends))
+    let shown = || cited(platform.call).apply(Term::project(Term::Local(call), "ends"));
+    let mut names = names.with("this-call", shown());
+    for (name, word) in parameter_names(written.syntax).iter().zip(WORDS) {
+        names = names.with(name.as_str(), Term::project(shown(), word));
+    }
+    names
 }
+
+const WORDS: [&str; 2] = ["first", "second"];
 
 /// Nothing calls `main`, so it may only promise things.
 pub(crate) fn check_clauses(
@@ -242,15 +251,14 @@ fn define_io_clauses(written: &Written<'_>, stated: &mut Stated, promised: Term)
 
 fn with_log(platform: &Terms, written: &Written<'_>, keyword: &str, io: Term) -> Term {
     match named_clause(written.syntax, keyword, "io") {
-        Some(text) => Term::let_in(
-            "io",
-            io,
-            Term::let_in(
-                "this-call",
-                cited(platform.read).apply(Term::Local(0)),
-                written.snippet(text),
-            ),
-        ),
+        Some(text) => {
+            let shown = || cited(platform.read).apply(Term::Local(0));
+            let mut clause = written.snippet(text);
+            for (name, word) in parameter_names(written.syntax).iter().zip(WORDS) {
+                clause = Term::let_in(name.as_str(), Term::project(shown(), word), clause);
+            }
+            Term::let_in("io", io, Term::let_in("this-call", shown(), clause))
+        }
         None => logic("⊤"),
     }
 }
