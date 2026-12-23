@@ -17,13 +17,21 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/disk/EFI/BOOT"
 cp tests/bare/stops/stops "$work/disk/EFI/BOOT/BOOTX64.EFI"
 
+# Firmware takes a few seconds to start the image, and on a busy machine more than thirty.
+answered() {
+  for _ in $(seq 180); do
+    ! grep -aq 'stop_others answers [0-9].*$' "$1" 2> /dev/null || return 0
+    sleep 1
+  done
+}
+
 # check NAME ANSWER STATE TIMER QEMU-OPTIONS..: STATE is what each other processor's `CR0` has to be at the end, and
 # TIMER what the first one's entry for its timer has to be.
 check() {
   local name=$1 answer=$2 state=$3 timer=$4 out=$work/$1 found
   shift 4
-  { sleep 12; echo 'info registers -a'; echo 'info lapic 0'; sleep 1; echo quit; } |
-    timeout 40 qemu-system-x86_64 -bios "${OVMF_CODE:-/usr/share/ovmf/OVMF.fd}" -enable-kvm -smp 4 -m 512 -display none \
+  { answered "$out.serial"; sleep 2; echo 'info registers -a'; echo 'info lapic 0'; sleep 1; echo quit; } |
+    timeout 200 qemu-system-x86_64 -bios "${OVMF_CODE:-/usr/share/ovmf/OVMF.fd}" -enable-kvm -smp 4 -m 512 -display none \
       -no-reboot -net none -drive "format=raw,file=fat:rw:$work/disk" -serial "file:$out.serial" -monitor stdio "$@" \
       > "$out.monitor" 2> "$out.errors" || true
   # After the first, which made the call. A processor that was reset is at 0xfff0.

@@ -1,0 +1,91 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The calls of a program with nothing under it: a routine for each width of a port's reads and writes, if the
+-- program names it.
+
+from Prim.Native.Nat use Ordering, ℕ
+from Prim.Native.String use String, compare
+from Rattle.metal_image.specs.Observe use in_name, out_name
+from Rattle.metal_runtime.specs.Lemmas.Ports use in_bytes, out_bytes, width_of
+from Rattle.object.specs.Object use Definition
+from Rattle.runtime.specs.Bare use HasPorts, ReadsPort, WritesPort
+from Rattle.runtime.specs.Object use IsRoutineOf, call_named
+from Rattle.x64_linking.specs.Objects use system_call_id
+from RattleLemmas.Quantifiers use Any
+from RattleLemmas.Text use codes
+from RattleLists.Cases use by_test
+from RattleMetal.Calls use same_name
+from X86.Base.Size use Size32Down
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Path use refl, subst, ◌≡◌
+from text.TextEquality use path_by_compare
+
+abbrev pub names_port : (name : String) → Bool
+names_port name =
+    same_name "port_out8" name
+    || same_name "port_out16" name
+    || same_name "port_out32" name
+    || same_name "port_in8" name
+    || same_name "port_in16" name
+    || same_name "port_in32" name
+
+-- `wanted` has the ids of the calls that the program's functions make.
+abbrev pub has_port_routine : (wanted : ℕ → Bool) (name : String) → Bool
+has_port_routine wanted name = names_port name && wanted (system_call_id name)
+
+pub data PortCall : String → Type 0 where
+  writes : (width : Size32Down) → PortCall (out_name width)
+  reads : (width : Size32Down) → PortCall (in_name width)
+
+is_same : (a b : String) → same_name a b ≡ true → a ≡ b
+is_same a b same = path_by_compare a b (is_equal (compare a b) same)
+  where
+    is_equal : (order : Ordering)
+        → elim order [ Ordering.eq ↦ true | _ ↦ false ] ≡ true
+        → order ≡ Ordering.eq
+    is_equal Ordering.lt never = cc only never
+    is_equal Ordering.eq _ = refl
+    is_equal Ordering.gt never = cc only never
+
+pub port_call : (name : String) → names_port name ≡ true → PortCall name
+port_call name has =
+    by_test (same_name "port_out8" name) (known "port_out8" (PortCall.writes Size32Down.b8))
+      λ no_out8.
+        by_test (same_name "port_out16" name) (known "port_out16" (PortCall.writes Size32Down.b16))
+          λ no_out16.
+            by_test (same_name "port_out32" name)
+              (known "port_out32" (PortCall.writes Size32Down.b32))
+              λ no_out32.
+                by_test (same_name "port_in8" name)
+                  (known "port_in8" (PortCall.reads Size32Down.b8))
+                  λ no_in8.
+                    by_test (same_name "port_in16" name)
+                      (known "port_in16" (PortCall.reads Size32Down.b16))
+                      λ no_in16.
+                        known "port_in32" (PortCall.reads Size32Down.b32)
+                          (rw (no_out8, no_out16, no_out32, no_in8, no_in16) at has)
+  where
+    known : (its : String) → PortCall its → same_name its name ≡ true → PortCall name
+    known its call same = subst PortCall (is_same its name same) call
+
+mod _ {wanted : ℕ → Bool} {definitions : List Definition} (has : HasPorts wanted definitions) where
+  pub writes_there : (width : Size32Down)
+      → wanted (system_call_id (out_name width)) ≡ true
+      → Any
+          (IsRoutineOf (call_named (codes (out_name width))) (WritesPort (out_bytes width)))
+          definitions
+  writes_there Size32Down.b8 = has.writes_byte
+  writes_there Size32Down.b16 = has.writes_half
+  writes_there Size32Down.b32 = has.writes_word
+
+  pub reads_there : (width : Size32Down)
+      → wanted (system_call_id (in_name width)) ≡ true
+      → Any
+          (IsRoutineOf
+            (call_named (codes (in_name width)))
+            (ReadsPort (in_bytes width) (width_of width)))
+          definitions
+  reads_there Size32Down.b8 = has.reads_byte
+  reads_there Size32Down.b16 = has.reads_half
+  reads_there Size32Down.b32 = has.reads_word
