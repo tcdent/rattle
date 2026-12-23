@@ -10,6 +10,7 @@ from Rattle.x64.specs.State use Core, address
 from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, SyncOp
 from Rattle.x64_performs.specs.Lemmas.Performs use Spelled, view
 from Rattle.x86_processor.specs.Instruction use Host, Registers, grants_read, grants_write, is_code
+from Rattle.x86_processor.specs.Internal.Laws use Laws
 from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows, permissions
 from Rattle.x86_processor.specs.Lemmas.Execute use
     CanRun, HasInst, Suits, by_update, core_of, executes, is_special, runs_baseline, shows_its_core
@@ -250,8 +251,8 @@ has_inst _ image entry code offset i spelled can_run stays matches fits = record
 
 -- ## The proof
 
-mod _ (host : Host) (setting : Setting) (site : CallSite) (start : State (x86 host abi))
-    (entered : IsEntry (x86 host abi) setting site start) (entry : ℕ)
+mod _ (host : Host) (laws : Laws host.execution) (setting : Setting) (site : CallSite)
+    (start : State (x86 host abi)) (entered : IsEntry (x86 host abi) setting site start) (entry : ℕ)
     (code : HasCode setting.image entry) where
   abbrev given :
       PassesPointers setting
@@ -412,7 +413,7 @@ mod _ (host : Host) (setting : Setting) (site : CallSite) (start : State (x86 ho
         let target : load_le core.mem 8 rsp ≡ load_le start.cpu.bytes 8 rsp =
           load_bytes_alike _ _ 8 rsp rsp
             λ i inside. sym (shown.bytes (rsp + i)) ∙ (keeps.return_address i inside).1 in
-        let ran = executes rights has_ret shown tt (
+        let ran = executes laws rights has_ret shown tt (
           runs_ret _ (record core { perm = permissions setting.image rights }) rsp has_rsp
             (all_allowed _ 8 rsp λ i inside.
               can_read_it setting.image rights (rsp + i)
@@ -489,7 +490,7 @@ mod _ (host : Host) (setting : Setting) (site : CallSite) (start : State (x86 ho
                   let inside : in_range (range flag.address 1) flag.address ≡ true =
                     grind_qf only names in
                   let ran =
-                    executes rights has_xchg (with_bytes shown seen)
+                    executes laws rights has_xchg (with_bytes shown seen)
                       (subst (λ a. Suits core.gpr xchg (atomic (updates (range a 1)))) names
                         (by_update (λ never. cc) omega))
                       (runs_xchg _
@@ -578,7 +579,7 @@ mod _ (host : Host) (setting : Setting) (site : CallSite) (start : State (x86 ho
                 plain_rights (x86 host abi) setting
                   (record now { memory = memory; touched = touched }) in
               let first : to.address ≡ to.address + 0 = omega in
-              let ran = executes rights has_mov shown tt (
+              let ran = executes laws rights has_mov shown tt (
                 runs_mov _ (record core { perm = permissions setting.image rights }) to.address
                   names
                   (can_write_it setting.image rights _ (
@@ -647,7 +648,7 @@ mod _ (host : Host) (setting : Setting) (site : CallSite) (start : State (x86 ho
               let rights = plain_rights (x86 host abi) setting middle in
               let first : from.address ≡ from.address + 0 = omega in
               let ran =
-                executes rights has_movzx
+                executes laws rights has_movzx
                   (subst (λ pc. Shows host view (core_of start.cpu) pc start.cpu) is_at
                     (shows_its_core host start.cpu))
                   tt
@@ -681,12 +682,14 @@ mod _ (host : Host) (setting : Setting) (site : CallSite) (start : State (x86 ho
                         loaded_encodes (PointsToCode setting.image) start.memory start.cpu.bytes
                           from 1 1 value entered.is_call.in_sync is_shared is_loaded 0 omega))))
 
-pub code_implements_publish : (host : Host) (setting : Setting) (id entry : ℕ)
+pub code_implements_publish : (host : Host) → Laws host.execution
+    → (setting : Setting) (id entry : ℕ)
     → HasCode setting.image entry
     → ((site : CallSite) → site.callee.id ≡ id → setting.image.entry (routine_of site) ≡ some entry)
     → HasTree setting id publish
     → Implements (x86 host abi) setting id
-code_implements_publish host setting _ entry code is_linked has_tree site start has_id entered =
+code_implements_publish host laws setting _ entry code is_linked has_tree site start has_id
+      entered =
     record {
       Invariant = λ now. start ≡ now;
       at_start = refl;
@@ -695,7 +698,7 @@ code_implements_publish host setting _ entry code is_linked has_tree site start 
           let Otherwise = λ (next : State (x86 host abi)).
             BothMoved (x86 host abi) setting now next
             × ((start ≡ next) ⊎ CallsThen (x86 host abi) setting (λ other. start ≡ other) next) in
-          let Goes = Ends host setting site start entered entry code Otherwise in
+          let Goes = Ends host laws setting site start entered entry code Otherwise in
           let rest = λ (_ : Unit {0}). loads it.from it.to it.flag in
           let tree_of = λ (own : ℕ).
             enter (program_in setting)
@@ -717,5 +720,5 @@ code_implements_publish host setting _ entry code is_linked has_tree site start 
                     Goes
                       (record start { thread = at_node top site.callers; steps = suc start.steps }))
                   (root-node _)
-                  (at_movzx host setting site start entered entry code Otherwise omega))));
+                  (at_movzx host laws setting site start entered entry code Otherwise omega))));
     }

@@ -31,18 +31,16 @@ from X86.Sem.Segmentation use canonical
 use X86.Sem.Sem
 from X86.State.Control use Flags
 from X86.State.Interrupt use Exception
-from X86.State.Mode use
-    Mode, Regs-mode, Regs-shadowActive, Regs-tracking, Regs-trapPending
+from X86.State.Mode use Mode
 use X86.State.Mxcsr
-from X86.State.Regs use Gpr, InterruptShadow, KReg, Regs, UserRegs, VReg
+from X86.State.Regs use Gpr, KReg, Regs, UserRegs, VReg
 use X86.State.Segment
 from X86.State.Segment use CodeSize
-from X86.State.Translation use
-    Access as PageAccess, Access-isShadow, Access-isUser, AccessKind, Privilege, TlbOp, Translation
+from X86.State.Translation use Access as PageAccess, Access-isShadow, AccessKind, TlbOp, Translation
 use X86.Std.List
 from X86.Syntax.Instr use Instr
-from X86User.Machine.Entry use NothingPending, nullDataSegments, readsBreakpointGate
-from X86User.Machine.UserConfig use Supports, UserConfig, UserMode
+from X86User.Machine.Entry use nullDataSegments
+from X86User.Machine.UserConfig use Supports, UserConfig
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
@@ -109,63 +107,31 @@ control_state r = record r {
   };
 }
 
--- ## Modes
+-- ## Platforms
 
--- How the program runs: as a process of Linux, or in ring 0 with no kernel under it.
-pub data ProgramMode : Type 0 where
-  as_process : ProgramMode
-  in_ring_0 : ProgramMode
-
--- The registers of a program in ring 0: as its loader leaves them, and with what it turns on as it
--- starts.
-pub record IsRingZero (config : UserConfig) (r : Regs) : Type 0 where
-  pub is_long_mode : Regs-mode r ≡ Mode.long64
-  pub is_in_ring_0 : r.cpl ≡ Bits.ofNat 2 0
-  pub copies_forward : r.flags.df ≡ false
-  pub has_no_traps :
-      (r.systemFlags.tf ≡ false)
-      × (r.debug.dr7.enables ≡ Bits.ofNat 8 0)
-      × (Regs-trapPending r ≡ false)
-      × (r.interruptShadow ≡ InterruptShadow.none)
-  pub has_default_floats : record r.mxcsr { raised = Table.const false } ≡ Mxcsr.initial
-  pub sse : (r.cr4.osfxsr ≡ true) × (r.cr0.em ≡ false) × (r.cr0.ts ≡ false)
-  pub osxsave : r.cr4.osxsave ≡ config.osxsave
-  pub xcr0 : r.xcr0 ≡ config.xcr0
-  -- These extensions are off.
-  pub no_extensions :
-      (r.efer.uaie ≡ false)
-      × (r.cr4.lass ≡ false)
-      × (Regs-shadowActive r ≡ false)
-      × (Regs-tracking r ≡ false)
-
--- What the mode says of the registers, and of whether anything may be paged out.
-abbrev pub SuitsMode : ProgramMode → UserConfig → Regs → (may_page : Bool) → Type 0
-SuitsMode as_process config r _ =
-    IsOrdinary r.user × UserMode config r.system × NothingPending r.hidden
-SuitsMode in_ring_0 config r may_page = IsRingZero config r × (may_page ≡ false)
-
--- The program's own accesses.
-abbrev pub IsOwnAccess : ProgramMode → Regs → PageAccess → Type 0
-IsOwnAccess as_process _ access = Access-isUser access ≡ true
-IsOwnAccess in_ring_0 r access = access.privilege ≡ Privilege.supervisor r.systemFlags.ac
+-- How a platform runs a program, as far as one instruction can tell. Each platform gives its own.
+pub record Execution : Type 1 where
+  -- The registers that an attempt begins with, and whether anything may be paged out then.
+  pub Suits : UserConfig → Regs → (may_page : Bool) → Type 0
+  -- The look-ups that count as the program's own.
+  pub IsOwnAccess : Regs → PageAccess → Type 0
+  -- The look-ups at which something under the program takes over. They never give an address.
+  pub TakesOver : Bits 64 → PageAccess → Type 0
 
 -- ## Processors
 
--- The processors and Linux's settings for them. Every x86-64 processor has these features.
+-- The processors and the system's settings for them. Every x86-64 processor has these features.
 pub record Chip : Type 0 where
   pub config : UserConfig
   pub has_baseline : Supports config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
   pub uses_avx512 : Bool  -- whether the program may
   pub has_avx512 : uses_avx512 ≡ true → HasAvx512 config
 
--- And how the program runs on them.
-pub record Host : Type 0 where
+-- And the platform that runs the program on them.
+pub record Host : Type 1 where
   pub toChip : Chip
   pub open toChip use *
-  pub mode : ProgramMode
-
-abbrev pub process_on : Chip → Host
-process_on chip = record { toChip = chip; mode = as_process }
+  pub execution : Execution
 
 -- ## Memory
 
@@ -195,16 +161,6 @@ physical frame_of address = frame_of (address / 4096) * 4096 + address % 4096
 
 -- ## Instructions
 
--- `int3` reads the table of interrupts. That always faults, and Linux emulates the rest.
-abbrev pub ReadsGate : Bits 64 → PageAccess → Type 0
-ReadsGate address access =
-    (readsBreakpointGate address access ≡ true) × (access.kind ≡ AccessKind.read)
-
--- In ring 0 nothing takes over there, so no instruction may read it.
-abbrev pub MayReadGate : ProgramMode → Bits 64 → PageAccess → Type 0
-MayReadGate as_process address access = ReadsGate address access
-MayReadGate in_ring_0 _ _ = ⊥
-
 -- An instruction under way.
 pub record Progress : Type 0 where
   pub rest : Prog Regs
@@ -227,7 +183,7 @@ mod _ (host : Host) (image : Image) (rights : Rights) where
     pub has_registers : registers_with cpu.registers.resumes start.user ≡ cpu.registers
     pub resumes : MayResume cpu.registers.resumes start.user
     pub may_page : Bool  -- whether anything is paged out
-    pub is_ordinary : SuitsMode host.mode host.config start may_page
+    pub is_ordinary : host.execution.Suits host.config start may_page
     pub frame_of : (page : ℕ) → ℕ
     pub contents : Contents
     pub has_bytes : (address : ℕ)
@@ -252,7 +208,7 @@ mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
   Translates address access (Translation.ok found) =
       (grants image rights access.kind (Bits.toNat address) ≡ true
         → found ≡ physical attempt.frame_of (Bits.toNat address))
-      × ¬ ReadsGate address access
+      × ¬ host.execution.TakesOver address access
   Translates address access (Translation.pageFault _) =
       grants image rights access.kind (Bits.toNat address) ≡ true → attempt.may_page ≡ true
   Translates _ _ Translation.unmodelled = ⊥
@@ -328,11 +284,11 @@ mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
   IsAllowed (Prog.exit (Exit.raise (Exception.pageFault address access _))) =
       (grants image rights access.kind (Bits.toNat address) ≡ true) × (attempt.may_page ≡ true)
   IsAllowed (Prog.ask (Req.translate address access) _) =
-      (IsOwnAccess host.mode attempt.start access
+      (host.execution.IsOwnAccess attempt.start access
         × (Access-isShadow access ≡ false)
         × ((canonical attempt.start address ≡ true)
             × (grants image rights access.kind (Bits.toNat address) ≡ true)))
-      ⊎ MayReadGate host.mode address access
+      ⊎ host.execution.TakesOver address access
   IsAllowed (Prog.ask (Req.fetch loc) _) = IsGranted AccessKind.execute loc
   IsAllowed (Prog.ask (Req.load loc) _) = IsGranted AccessKind.read loc
   IsAllowed (Prog.ask (Req.store StoreKind.nonTemporal _) _) = ⊥

@@ -10,10 +10,11 @@ from Rattle.x86_processor.specs.Instruction use
     Progress, Registers, Retries, Step, after_fault, at_first, beginning, begins, continues, fences,
     fetches, grants_write, is_access, is_kernel_entry, left_by, loads, location, modifies, picks,
     retires, stores, translates
+from Rattle.x86_processor.specs.Internal.Laws use Laws
 pub from Rattle.x86_processor.specs.Internal.Showing use Shows
 from Rattle.x86_processor.specs.Lemmas.Attempt use
     IsOnTrack, can_is_granted, control_is_kernel, environment, granted, on_track_is_allowed,
-    has_its_registers, permissions, space_of, stays_on_track
+    permissions, space_of, stays_on_track
 from Rattle.x86_processor.specs.Lemmas.Text use
     HasInstruction, enters_kernel, is_at_subset, is_no_entry
 from Rattle.x86_processor.specs.Subset use IsInSubset
@@ -64,220 +65,228 @@ Enables host Encoding.evex =
 
 mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
     (attempt : Attempt host image rights cpu) where
-  is_on : (encoding : Encoding) → Enables host encoding → IsEnabled attempt.start encoding
-  is_on Encoding.legacy _ = tt
-  is_on Encoding.vex enabled =
-      let own = rw (← (has_its_registers host.mode attempt.is_ordinary).0) at enabled in
-      grind_qf ((has_its_registers host.mode attempt.is_ordinary).1, own)
-  is_on Encoding.evex enabled =
-      let own = rw (← (has_its_registers host.mode attempt.is_ordinary).0) at enabled in
-      (grind_qf ((has_its_registers host.mode attempt.is_ordinary).1, own.0), grind_qf own.1)
-
-  same_width : attempt.start.xcr0.zmmHi256 ≡ host.config.xcr0.zmmHi256
-  same_width = ap (λ (on : Xcr0). on.zmmHi256) (has_its_registers host.mode attempt.is_ordinary).0
-
   pub keeps_control : (r : Regs) → fixed_part r ≡ fixed_part attempt.start → KeepsControl attempt r
   keeps_control r same = control_is_kernel r ∙ same ∙ sym (control_is_kernel attempt.start)
 
-  mod _ (Again : Contents → Type 0) (Spoils : (Regs → Regs) → Type 0) where
-    holds_at_start : (mem : ℕ → ℕ)
-        → ((address : ℕ) → cpu.bytes address ≡ mem address)
-        → HasBytes (environment attempt Again Spoils) mem attempt.contents
-    unfolding to_physical
-    holds_at_start mem same = record {
-      out = λ address may.
-          (attempt.has_bytes address (granted attempt AccessKind.read address may)).0
-          ∙ same address;
-    }
+  mod _ (laws : Laws host.execution) where
+    is_on : (encoding : Encoding) → Enables host encoding → IsEnabled attempt.start encoding
+    is_on Encoding.legacy _ = tt
+    is_on Encoding.vex enabled =
+        let own = rw (← (laws.has_its_registers attempt.is_ordinary).0) at enabled in
+        grind_qf ((laws.has_its_registers attempt.is_ordinary).1, own)
+    is_on Encoding.evex enabled =
+        let own = rw (← (laws.has_its_registers attempt.is_ordinary).0) at enabled in
+        (grind_qf ((laws.has_its_registers attempt.is_ordinary).1, own.0), grind_qf own.1)
 
-    pub at_start : {instruction : Instr} {pc next : ℕ}
-        → toNat cpu.registers.rip ≡ pc
-        → HasInstruction host image pc instruction next
-        → IsAt (environment attempt Again Spoils) attempt.start attempt.contents instruction next
-    at_start {pc} is_at code =
-        let here : toNat attempt.start.rip ≡ pc =
-          ap (λ (it : Registers). toNat it.rip) attempt.has_registers ∙ is_at in
-        record {
-          mem = cpu.bytes;
-          has_bytes = holds_at_start cpu.bytes λ _. refl;
-          bytes = code.bytes;
-          is_code =
-              subst⁻¹ (λ it. IsCode (environment attempt Again Spoils) cpu.bytes it code.bytes) here
-                λ i b listed.
-                  let found = code.in_image i b listed in
-                  (can_is_granted attempt AccessKind.execute (pc + i) ∙ rw (found.0, found.1),
-                    sym (attempt.has_image (pc + i) (toNat b) found.0 found.1).0);
-          decodes = code.decodes attempt.core;
-          ends = code.ends ∙ ap (◌+ L.length code.bytes) (sym here);
-        }
+    same_width : attempt.start.xcr0.zmmHi256 ≡ host.config.xcr0.zmmHi256
+    same_width = ap (λ (on : Xcr0). on.zmmHi256) (laws.has_its_registers attempt.is_ordinary).0
 
-    mod _ {view : View} {core : Core view.isa} {pc : ℕ} where
-      pub related_at_start :
-          Shows host view core pc cpu
-          → core.perm ≡ permissions image rights
-          → Represents view
-              (environment attempt Again Spoils)
-              core pc attempt.start attempt.contents
-      related_at_start shown has_rights =
-          let own =
-            subst⁻¹ (λ it. Shows host view core pc (record cpu { registers = it }))
-              attempt.has_registers shown in
-          record {
-            same_fixed = refl;
-            rip = own.rip;
-            gpr = own.gpr;
-            flags = own.flags;
-            vec = λ n small. rw same_width (own.vec n small).0;
-            mask = own.mask;
-            perm = has_rights;
-            mem = holds_at_start core.mem own.bytes;
-            vec_fits = λ n small. (own.vec n small).1;
-          }
-
-      pub shows_what_is_left : {r : Regs} {contents : Contents}
-          → Represents view (environment attempt Again Spoils) core pc r contents
-          → ((address : ℕ)
-              → grants_write rights address ≡ false
-              → cpu.bytes address ≡ core.mem address)
-          → Shows host view core pc (left_by attempt r contents)
+    mod _ (Again : Contents → Type 0) (Spoils : (Regs → Regs) → Type 0) where
+      holds_at_start : (mem : ℕ → ℕ)
+          → ((address : ℕ) → cpu.bytes address ≡ mem address)
+          → HasBytes (environment attempt laws Again Spoils) mem attempt.contents
       unfolding to_physical
-      shows_what_is_left related unwritten = record {
-        rip = related.rip;
-        gpr = related.gpr;
-        flags = related.flags;
-        vec = λ n small. (rw (← same_width) (related.vec n small), related.vec_fits n small);
-        mask = related.mask;
-        bytes = λ address.
-            by_test (grants_write rights address)
-              (λ may.
-                cond_of_true _ _ _ may
-                ∙ related.mem.out address (can_is_granted attempt AccessKind.read address ∙ rw may))
-              λ may_not. cond_of_false _ _ _ may_not ∙ unwritten address may_not;
+      holds_at_start mem same = record {
+        out = λ address may.
+            (attempt.has_bytes address (granted attempt AccessKind.read address may)).0
+            ∙ same address;
       }
 
-  -- One attempt. If it faults, it has changed only the bytes that the instruction overwrites.
-  mod _ {view : View} {encoding : Encoding} {f : ℕ → Core view.isa → Option (State view.isa)}
-      {instruction : Instr} (row : ExecutesRestartably view encoding f instruction)
-      {core : Core view.isa} {pc next : ℕ} {after : State view.isa}
-      (shown : Shows host view core pc cpu) (has_rights : core.perm ≡ permissions image rights)
-      (ran : f next core ≡ some after) where
-    abbrev KeepsOthers : Contents → Type 0
-    KeepsOthers contents =
-        ((address : ℕ)
-          → can_read (permissions image rights address) ≡ true
-          → row.overwrites.is_written (without_memory core) address ≡ false
-          → Table.get contents (to_physical attempt.frame_of address)
-            ≡ Table.get attempt.contents (to_physical attempt.frame_of address))
-        × (attempt.may_page ≡ true)
-
-    abbrev IsRestartable : Regs → Type 0
-    IsRestartable r =
-        Represents view (environment attempt (λ _. Unit {0}) λ _. ⊥) core pc r attempt.contents
-
-    abbrev IsHarmless : (Regs → Regs) → Type 0
-    IsHarmless change = (r : Regs) → IsRestartable r → IsRestartable (change r)
-
-    abbrev own_environment : Environment
-    own_environment = environment attempt KeepsOthers IsHarmless
-
-    abbrev Faulted : Exception → Regs → Contents → Type 0
-    Faulted fault saved contents = IsPaging own_environment contents fault × IsRestartable saved
-
-    abbrev Retired : Regs → Regs → Contents → Type 0
-    Retired r _ contents = Represents view own_environment after.core after.pc r contents
-
-    row_is_on_track :
-        enables_unit encoding (Instr-unit instruction) ≡ true
-        → Enables host encoding
-        → HasInstruction host image pc instruction next
-        → view.forget row.is_lost core.flags ≡ core.flags
-        → after.pc < 2 ^ 47
-        → (now : Progress) → GetsTo attempt now
-        → IsOnTrack attempt IsHarmless Faulted Retired now
-    row_is_on_track unit enabled code dulled low =
-        stays_on_track attempt IsHarmless Faulted Retired (refl,
-          saving_wp-TreeWp {space = space_of attempt IsHarmless} IsRestartable
-            (λ change r harmless related.
-              (keeps_control _ (harmless r related).same_fixed, harmless r related))
-            {Faults = Faulted} {Then = Retired} (related_at_start _ _ shown has_rights)
-            (TreeWp_weaken_both
-              (TreeWp-run (
-                Wp-instructionCycle {env = own_environment} row unit (is_on encoding enabled)
-                  (related_at_start _ _ shown has_rights)
-                  (record {
-                    out = λ contents outside. record {
-                      can_page = record { out = λ paging. (outside.out, paging) };
-                      can_raise = λ flags r related. Represents-with_raised related (flags r);
-                    };
-                  })
-                  (record {
-                    out = λ flags forward is_known r related.
-                        Represents-with_flags related
-                          (forward ∙ sym (Represents_is_program related).copies_forward)
-                          (rw dulled at is_known);
-                  })
-                  (at_start _ _ shown.rip code) ran low))
-              (λ fault contents raised _ related. (raised, related))
-              λ r contents related _ _. related))
-
-    is_paging : (fault : Exception) (contents : Contents)
-        → IsPaging own_environment contents fault
-        → IsAllowed attempt (Prog.exit (Exit.raise fault)) × KeepsOthers contents
-    is_paging _ _ (IsPaging.paged_out {kind} may kept) =
-        ((granted attempt kind _ may, kept.1), kept)
-
-    row_is_allowed : (now : Progress)
-        → IsOnTrack attempt IsHarmless Faulted Retired now
-        → IsAllowed attempt now.rest
-    row_is_allowed now on_track =
-        on_track_is_allowed attempt IsHarmless Faulted Retired
-          (λ fault _ contents faulted. (is_paging fault contents faulted.0).0)
-          (λ _ _ _ related. keeps_control _ related.same_fixed) now.rest now.saved now.contents
-          on_track.1
-
-    can_restart : (fault : Exception) (saved : Regs) (contents : Contents)
-        → Faulted fault saved contents
-        → let left = left_by attempt saved contents in
-          Shows host view (set_mem core left.bytes) pc left
-          × ((address : ℕ)
-              → row.overwrites.is_written (without_memory core) address ≡ false
-              → left.bytes address ≡ core.mem address)
-    unfolding to_physical
-    can_restart fault saved contents (raised, related) =
-        let left = left_by attempt saved contents in
-        let old =
-          λ (address : ℕ) (may : can_read (permissions image rights address) ≡ true)
-              (other : row.overwrites.is_written (without_memory core) address ≡ false).
-            ap toNat ((is_paging fault contents raised).1.0 address may other)
-            ∙ related.mem.out address may in
-        let is_other : (address : ℕ)
-            → grants_write rights address ≡ false
-            → row.overwrites.is_written (without_memory core) address ≡ false =
-          λ address may_not.
-            by_test (row.overwrites.is_written (without_memory core) address)
-              (λ overwritten. absurd (false≢true (
-                  sym may_not
-                  ∙ granted attempt AccessKind.write address (
-                      ap (λ it. can_write (it address)) (sym has_rights)
-                      ∙ row.overwrites.writable next core after ran address overwritten))))
-              λ other. other in
-        let in_memory : HasBytes (environment attempt (λ _. Unit {0}) λ _. ⊥) left.bytes contents =
+      pub at_start : {instruction : Instr} {pc next : ℕ}
+          → toNat cpu.registers.rip ≡ pc
+          → HasInstruction host image pc instruction next
+          → IsAt
+              (environment attempt laws Again Spoils)
+              attempt.start attempt.contents instruction next
+      at_start {pc} is_at code =
+          let here : toNat attempt.start.rip ≡ pc =
+            ap (λ (it : Registers). toNat it.rip) attempt.has_registers ∙ is_at in
           record {
-            out = λ address may.
-                by_test (grants_write rights address)
-                  (λ writable. sym (cond_of_true _ _ _ writable))
-                  λ may_not.
-                    old address may (is_other address may_not)
-                    ∙ sym (cond_of_false _ _ _ may_not ∙ shown.bytes address);
-          } in
-        (shows_what_is_left _ _ (Represents-set_mem related in_memory)
-            λ address may_not. sym (cond_of_false _ _ _ may_not),
-          λ address other.
-            by_test (grants_write rights address)
-              (λ may.
-                cond_of_true _ _ _ may
-                ∙ old address (can_is_granted attempt AccessKind.read address ∙ rw may) other)
-              λ may_not. cond_of_false _ _ _ may_not ∙ shown.bytes address)
+            mem = cpu.bytes;
+            has_bytes = holds_at_start cpu.bytes λ _. refl;
+            bytes = code.bytes;
+            is_code =
+                subst⁻¹
+                  (λ it. IsCode (environment attempt laws Again Spoils) cpu.bytes it code.bytes)
+                  here
+                  λ i b listed.
+                    let found = code.in_image i b listed in
+                    (can_is_granted attempt AccessKind.execute (pc + i) ∙ rw (found.0, found.1),
+                      sym (attempt.has_image (pc + i) (toNat b) found.0 found.1).0);
+            decodes = code.decodes attempt.core;
+            ends = code.ends ∙ ap (◌+ L.length code.bytes) (sym here);
+          }
+
+      mod _ {view : View} {core : Core view.isa} {pc : ℕ} where
+        pub related_at_start :
+            Shows host view core pc cpu
+            → core.perm ≡ permissions image rights
+            → Represents view
+                (environment attempt laws Again Spoils)
+                core pc attempt.start attempt.contents
+        related_at_start shown has_rights =
+            let own =
+              subst⁻¹ (λ it. Shows host view core pc (record cpu { registers = it }))
+                attempt.has_registers shown in
+            record {
+              same_fixed = refl;
+              rip = own.rip;
+              gpr = own.gpr;
+              flags = own.flags;
+              vec = λ n small. rw same_width (own.vec n small).0;
+              mask = own.mask;
+              perm = has_rights;
+              mem = holds_at_start core.mem own.bytes;
+              vec_fits = λ n small. (own.vec n small).1;
+            }
+
+        pub shows_what_is_left : {r : Regs} {contents : Contents}
+            → Represents view (environment attempt laws Again Spoils) core pc r contents
+            → ((address : ℕ)
+                → grants_write rights address ≡ false
+                → cpu.bytes address ≡ core.mem address)
+            → Shows host view core pc (left_by attempt r contents)
+        unfolding to_physical
+        shows_what_is_left related unwritten = record {
+          rip = related.rip;
+          gpr = related.gpr;
+          flags = related.flags;
+          vec = λ n small. (rw (← same_width) (related.vec n small), related.vec_fits n small);
+          mask = related.mask;
+          bytes = λ address.
+              by_test (grants_write rights address)
+                (λ may.
+                  cond_of_true _ _ _ may
+                  ∙ related.mem.out address
+                      (can_is_granted attempt AccessKind.read address ∙ rw may))
+                λ may_not. cond_of_false _ _ _ may_not ∙ unwritten address may_not;
+        }
+
+    -- One attempt. If it faults, it has changed only the bytes that the instruction overwrites.
+    mod _ {view : View} {encoding : Encoding} {f : ℕ → Core view.isa → Option (State view.isa)}
+        {instruction : Instr} (row : ExecutesRestartably view encoding f instruction)
+        {core : Core view.isa} {pc next : ℕ} {after : State view.isa}
+        (shown : Shows host view core pc cpu) (has_rights : core.perm ≡ permissions image rights)
+        (ran : f next core ≡ some after) where
+      abbrev KeepsOthers : Contents → Type 0
+      KeepsOthers contents =
+          ((address : ℕ)
+            → can_read (permissions image rights address) ≡ true
+            → row.overwrites.is_written (without_memory core) address ≡ false
+            → Table.get contents (to_physical attempt.frame_of address)
+              ≡ Table.get attempt.contents (to_physical attempt.frame_of address))
+          × (attempt.may_page ≡ true)
+
+      abbrev IsRestartable : Regs → Type 0
+      IsRestartable r =
+          Represents view (environment attempt laws (λ _. Unit {0}) λ _. ⊥) core pc r
+            attempt.contents
+
+      abbrev IsHarmless : (Regs → Regs) → Type 0
+      IsHarmless change = (r : Regs) → IsRestartable r → IsRestartable (change r)
+
+      abbrev own_environment : Environment
+      own_environment = environment attempt laws KeepsOthers IsHarmless
+
+      abbrev Faulted : Exception → Regs → Contents → Type 0
+      Faulted fault saved contents = IsPaging own_environment contents fault × IsRestartable saved
+
+      abbrev Retired : Regs → Regs → Contents → Type 0
+      Retired r _ contents = Represents view own_environment after.core after.pc r contents
+
+      row_is_on_track :
+          enables_unit encoding (Instr-unit instruction) ≡ true
+          → Enables host encoding
+          → HasInstruction host image pc instruction next
+          → view.forget row.is_lost core.flags ≡ core.flags
+          → after.pc < 2 ^ 47
+          → (now : Progress) → GetsTo attempt now
+          → IsOnTrack attempt laws IsHarmless Faulted Retired now
+      row_is_on_track unit enabled code dulled low =
+          stays_on_track attempt laws IsHarmless Faulted Retired (refl,
+            saving_wp-TreeWp {space = space_of attempt laws IsHarmless} IsRestartable
+              (λ change r harmless related.
+                (keeps_control _ (harmless r related).same_fixed, harmless r related))
+              {Faults = Faulted} {Then = Retired} (related_at_start _ _ shown has_rights)
+              (TreeWp_weaken_both
+                (TreeWp-run (
+                  Wp-instructionCycle {env = own_environment} row unit (is_on encoding enabled)
+                    (related_at_start _ _ shown has_rights)
+                    (record {
+                      out = λ contents outside. record {
+                        can_page = record { out = λ paging. (outside.out, paging) };
+                        can_raise = λ flags r related. Represents-with_raised related (flags r);
+                      };
+                    })
+                    (record {
+                      out = λ flags forward is_known r related.
+                          Represents-with_flags related
+                            (forward ∙ sym (Represents_is_program related).copies_forward)
+                            (rw dulled at is_known);
+                    })
+                    (at_start _ _ shown.rip code) ran low))
+                (λ fault contents raised _ related. (raised, related))
+                λ r contents related _ _. related))
+
+      is_paging : (fault : Exception) (contents : Contents)
+          → IsPaging own_environment contents fault
+          → IsAllowed attempt (Prog.exit (Exit.raise fault)) × KeepsOthers contents
+      is_paging _ _ (IsPaging.paged_out {kind} may kept) =
+          ((granted attempt kind _ may, kept.1), kept)
+
+      row_is_allowed : (now : Progress)
+          → IsOnTrack attempt laws IsHarmless Faulted Retired now
+          → IsAllowed attempt now.rest
+      row_is_allowed now on_track =
+          on_track_is_allowed attempt laws IsHarmless Faulted Retired
+            (λ fault _ contents faulted. (is_paging fault contents faulted.0).0)
+            (λ _ _ _ related. keeps_control _ related.same_fixed) now.rest now.saved now.contents
+            on_track.1
+
+      can_restart : (fault : Exception) (saved : Regs) (contents : Contents)
+          → Faulted fault saved contents
+          → let left = left_by attempt saved contents in
+            Shows host view (set_mem core left.bytes) pc left
+            × ((address : ℕ)
+                → row.overwrites.is_written (without_memory core) address ≡ false
+                → left.bytes address ≡ core.mem address)
+      unfolding to_physical
+      can_restart fault saved contents (raised, related) =
+          let left = left_by attempt saved contents in
+          let old =
+            λ (address : ℕ) (may : can_read (permissions image rights address) ≡ true)
+                (other : row.overwrites.is_written (without_memory core) address ≡ false).
+              ap toNat ((is_paging fault contents raised).1.0 address may other)
+              ∙ related.mem.out address may in
+          let is_other : (address : ℕ)
+              → grants_write rights address ≡ false
+              → row.overwrites.is_written (without_memory core) address ≡ false =
+            λ address may_not.
+              by_test (row.overwrites.is_written (without_memory core) address)
+                (λ overwritten. absurd (false≢true (
+                    sym may_not
+                    ∙ granted attempt AccessKind.write address (
+                        ap (λ it. can_write (it address)) (sym has_rights)
+                        ∙ row.overwrites.writable next core after ran address overwritten))))
+                λ other. other in
+          let in_memory : HasBytes (environment attempt laws (λ _. Unit {0}) λ _. ⊥) left.bytes
+              contents =
+            record {
+              out = λ address may.
+                  by_test (grants_write rights address)
+                    (λ writable. sym (cond_of_true _ _ _ writable))
+                    λ may_not.
+                      old address may (is_other address may_not)
+                      ∙ sym (cond_of_false _ _ _ may_not ∙ shown.bytes address);
+            } in
+          (shows_what_is_left _ _ (Represents-set_mem related in_memory)
+              λ address may_not. sym (cond_of_false _ _ _ may_not),
+            λ address other.
+              by_test (grants_write rights address)
+                (λ may.
+                  cond_of_true _ _ _ may
+                  ∙ old address (can_is_granted attempt AccessKind.read address ∙ rw may) other)
+                λ may_not. cond_of_false _ _ _ may_not ∙ shown.bytes address)
 
 -- Under atomic rights, every attempt at the instruction at `pc` makes just that access.
 abbrev pub KeepsAtomicity : Host → Image → Rights → (pc : ℕ) (gpr : ℕ → ℕ) → Type 0
@@ -289,8 +298,8 @@ KeepsAtomicity host image rights pc gpr =
     → (attempt : Attempt host image rights cpu) (now : Progress) → GetsTo attempt now
     → IsAtomic attempt access now.has_accessed now.rest
 
-mod _ {host : Host} {image : Image} (rights : Rights) {view : View} {encoding : Encoding}
-    {f : ℕ → Core view.isa → Option (State view.isa)} {instruction : Instr}
+mod _ {host : Host} (laws : Laws host.execution) {image : Image} (rights : Rights) {view : View}
+    {encoding : Encoding} {f : ℕ → Core view.isa → Option (State view.isa)} {instruction : Instr}
     (row : ExecutesRestartably view encoding f instruction)
     (unit : enables_unit encoding (Instr-unit instruction) ≡ true) (enabled : Enables host encoding)
     {core : Core view.isa} {pc next : ℕ} {after : State view.isa} {cpu : Cpu Registers}
@@ -313,13 +322,14 @@ mod _ {host : Host} {image : Image} (rights : Rights) {view : View} {encoding : 
       {last : Cpu Registers} (due : IsStillDue last) (attempt : Attempt host image rights last)
       (now : Progress)
       → GetsTo attempt now
-      → IsOnTrack attempt
-          (IsHarmless attempt row due.1 has_rights (runs_again due))
-          (Faulted attempt row due.1 has_rights (runs_again due))
-          (Retired attempt row due.1 has_rights (runs_again due))
+      → IsOnTrack attempt laws
+          (IsHarmless attempt laws row due.1 has_rights (runs_again due))
+          (Faulted attempt laws row due.1 has_rights (runs_again due))
+          (Retired attempt laws row due.1 has_rights (runs_again due))
           now
   retry_is_on_track due attempt =
-      row_is_on_track attempt row due.1 has_rights (runs_again due) unit enabled code dulled low
+      row_is_on_track attempt laws row due.1 has_rights (runs_again due) unit enabled code dulled
+        low
 
   stays_due : (last : Cpu Registers) → Retries host image rights cpu last → IsStillDue last
   stays_due _ at_first = (core.mem, shown, λ _ _. refl)
@@ -327,7 +337,7 @@ mod _ {host : Host} {image : Image} (rights : Rights) {view : View} {encoding : 
       let due = stays_due _ earlier in
       let ended = subst (λ rest. GetsTo attempt (record now { rest = rest })) faulted gets in
       let again =
-        can_restart attempt row due.1 has_rights (runs_again due) fault now.saved now.contents
+        can_restart attempt laws row due.1 has_rights (runs_again due) fault now.saved now.contents
           (retry_is_on_track due attempt _ ended).1 in
       (_, again.0, λ address other. again.1 address other ∙ due.2 address other)
 
@@ -342,7 +352,8 @@ mod _ {host : Host} {image : Image} (rights : Rights) {view : View} {encoding : 
         λ last attempt now earlier gets.
           let due = stays_due last earlier in
           let on_track = retry_is_on_track due attempt now gets in
-          (on_track.0, row_is_allowed attempt row due.1 has_rights (runs_again due) now on_track,
+          (on_track.0,
+            row_is_allowed attempt laws row due.1 has_rights (runs_again due) now on_track,
             λ access same. is_atomic access same last due.1.rip due.1.gpr attempt now gets),
         λ last earlier.
           subst⁻¹ (IsAtSubset host image) (stays_due last earlier).1.rip (is_at_subset code is_in))
@@ -356,27 +367,28 @@ mod _ {host : Host} {image : Image} (rights : Rights) {view : View} {encoding : 
   row_steps unwritten _ (retires attempt now r earlier gets retired) =
       let due = stays_due _ earlier in
       let ended = subst (λ rest. GetsTo attempt (record now { rest = rest })) retired gets in
-      shows_what_is_left attempt _ _ (retry_is_on_track due attempt _ ended).1 λ address may_not.
-        let cannot : can_write (core.perm address) ≡ false =
-          ap (λ it. can_write (it address)) has_rights
-          ∙ can_is_granted attempt AccessKind.write address
-          ∙ may_not in
-        due.1.bytes address
-        ∙ due.2 address (
-            by_test (row.overwrites.is_written (without_memory core) address)
-              (λ overwritten. absurd (false≢true
-                  (sym cannot ∙ row.overwrites.writable next core after ran address overwritten)))
-              λ other. other)
-        ∙ sym (unwritten address cannot)
+      shows_what_is_left attempt laws _ _ (retry_is_on_track due attempt _ ended).1
+        λ address may_not.
+          let cannot : can_write (core.perm address) ≡ false =
+            ap (λ it. can_write (it address)) has_rights
+            ∙ can_is_granted attempt AccessKind.write address
+            ∙ may_not in
+          due.1.bytes address
+          ∙ due.2 address (
+              by_test (row.overwrites.is_written (without_memory core) address)
+                (λ overwritten. absurd (false≢true
+                    (sym cannot ∙ row.overwrites.writable next core after ran address overwritten)))
+                λ other. other)
+          ∙ sym (unwritten address cannot)
 
 -- ## Instructions that make at most one access
 
 mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
-    (attempt : Attempt host image rights cpu) where
+    (attempt : Attempt host image rights cpu) (laws : Laws host.execution) where
   abbrev pub AsksOnce :
       (Touch : Req → Type 0) (in_the_end : Bool) → Prog Regs → (has_accessed : Bool) → Type 0
   AsksOnce Touch in_the_end =
-      at_most_once (space_of attempt λ _. ⊥) Touch attempt.contents
+      at_most_once (space_of attempt laws λ _. ⊥) Touch attempt.contents
         λ _ touched. touched ≡ in_the_end
 
   mod _ (Touch : Req → Type 0) (in_the_end : Bool)

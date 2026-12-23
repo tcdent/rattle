@@ -84,7 +84,9 @@ from Rattle.x64_refinement.specs.Convention use reserved_stack
 from Rattle.x64_refinement.specs.Interface use abi_for, symbol_in
 use Rattle.x86_processor.specs.Instruction as Processor
 from Rattle.x86_processor.specs.Lemmas.SameCode use has_same_code
+from Rattle.x86_processor.specs.Lemmas.UserMode use user_mode_laws
 use Rattle.x86_processor.specs.Processor as X86
+from Rattle.x86_processor.specs.UserMode use process_on
 use RattleBehavior.Behavior
 from RattleBehavior.Budget use bytes_for
 from RattleDenotation.Platform use Event
@@ -125,11 +127,12 @@ from std.Option use Option, bind, some, some-injective
 from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
-    (follows : Follows (x86_chip (Processor.process_on host))) (runtime : IsServed given mapped.objects) (size : ℕ)
-    (has_room : locals_size (linked_of mapped) ≤ bytes_for size)
+    (follows : Follows (x86_chip (process_on host))) (runtime : IsServed given mapped.objects)
+    (size : ℕ) (has_room : locals_size (linked_of mapped) ≤ bytes_for size)
     (compiled : IsBacked
       (launched mapped.launch size given)
-      (Processor.process_on host) mapped runtime.main runtime.entry runtime.is_runtime.ids runtime.is_runtime.holes)
+      (process_on host)
+      mapped runtime.main runtime.entry runtime.is_runtime.ids runtime.is_runtime.holes)
     (is_announced : IsAnnounced mapped.process mapped.vdso.bytes
       (ReadsClock (declaring (launched mapped.launch size given) mapped.instances)))
     (same_tables : mapped.tables ≡ runtime.is_runtime.tables)
@@ -187,21 +190,22 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
   abbrev clock : Clock
   clock = clock_of mapped clock_routine.0
 
-  abbrev first_abi : Running.Abi (x86_chip (Processor.process_on host))
-  first_abi = abi_for (x86_chip (Processor.process_on host)) compiled.interface
+  abbrev first_abi : Running.Abi (x86_chip (process_on host))
+  first_abi = abi_for (x86_chip (process_on host)) compiled.interface
 
   mod _ (space : Space) (cache : Cache compiled.interface.Tables) where
-    abbrev abi_at : Running.Abi (x86_chip (Processor.process_on host))
-    abi_at = abi_for (x86_chip (Processor.process_on host)) (with_cache compiled.interface cache)
+    abbrev abi_at : Running.Abi (x86_chip (process_on host))
+    abi_at = abi_for (x86_chip (process_on host)) (with_cache compiled.interface cache)
 
-    abbrev build_at : Build (processor_of (x86_chip (Processor.process_on host)) abi_at)
+    abbrev build_at : Build (processor_of (x86_chip (process_on host)) abi_at)
     build_at =
         build_of mapped space symbol_for
-          (linux_kernel (Processor.process_on host) abi_at clock (image_of mapped space symbol_for)) source
+          (linux_kernel (process_on host) abi_at clock (image_of mapped space symbol_for)) source
 
   first_memory :
       {Describes : Provenance → Type 0} {late : List Entry} {HasTables : Type 0}
-      (it : HasStatics source (Processor.process_on host) mapped Describes late HasTables) (space : Space) (ram : ℕ → ℕ)
+      (it : HasStatics source (process_on host) mapped Describes late HasTables) (space : Space)
+      (ram : ℕ → ℕ)
       → (memory : Memory) × (initial_memory
             (Behavior.as_loaded source.config given.program)
             it.placement
@@ -218,12 +222,15 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
     abbrev cache_at : Cache compiled.interface.Tables
     cache_at = compiled.cache space is_space
 
-    abbrev build_in : Build (processor_of (x86_chip (Processor.process_on host)) (abi_at space cache_at))
+    abbrev build_in : Build (processor_of (x86_chip (process_on host)) (abi_at space cache_at))
     build_in = build_at space cache_at
 
     is_built :
         IsClock (load 8 (settings_address linked + 24) space.told)
-        → IsBuilt (x86_chip (Processor.process_on host)) (with_cache compiled.interface cache_at) linked build_in
+        → IsBuilt
+            (x86_chip (process_on host))
+            (with_cache compiled.interface cache_at)
+            linked build_in
     unfolding bind
     is_built holds =
         let it = runtime.is_runtime in
@@ -233,7 +240,8 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
         let in_image = settings_are_in_image mapped space symbol_for in
         record {
           follows = follows;
-          is_linux = model_is_linux (Processor.process_on host) (abi_at space cache_at) clock build_in.host.image;
+          is_linux =
+              model_is_linux (process_on host) (abi_at space cache_at) clock build_in.host.image;
           is_for_x86 = compiled.is_for_x86;
           has_calls = compiled.has_calls;
           has_code = image_has_code mapped space symbol_for;
@@ -285,7 +293,7 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
                     λ address inside. has_image.1 address _ (in_image address inside)).2);
           clock = clock;
           has_clock =
-              model_has_clock (Processor.process_on host) (abi_at space cache_at) clock build_in.host.image
+              model_has_clock (process_on host) (abi_at space cache_at) clock build_in.host.image
                 λ address is_entry.
                   let inside : in_range mapped.vdso.bytes address ≡ true = grind_qf only is_entry in
                   (omega only (mapped.vdso.is_low address inside),
@@ -326,8 +334,8 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
 
   abbrev WasClaimed : Space → Type 0
   WasClaimed =
-      IsClaimed (x86_chip (Processor.process_on host)) first_abi (linux_host host abi loading) linked main Fills
-        given.config.stack_size runtime.is_runtime.tables reserve (ram_of mapped.process)
+      IsClaimed (x86_chip (process_on host)) first_abi (linux_host host abi loading) linked main
+        Fills given.config.stack_size runtime.is_runtime.tables reserve (ram_of mapped.process)
         (bounds_of mapped.is_valid) IsClock
 
   size_is_small : usual_size loading.stack_limit given.config.stack_size ≤ 2 ^ 46
@@ -360,7 +368,7 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
             (code_stays mapped no_space symbol_for place.0) i;
     };
     has_same_code = λ place.
-        has_same_code (Processor.process_on host) abi loading.image (image_of mapped place.0 symbol_for)
+        has_same_code (process_on host) abi loading.image (image_of mapped place.0 symbol_for)
           (code_stays mapped no_space symbol_for place.0);
   }
 
@@ -390,7 +398,7 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
 
   can_start :
       CanStart
-        (x86_chip (Processor.process_on host))
+        (x86_chip (process_on host))
         first_abi
         (linux_host host abi loading)
         linked main Fills given.config.stack_size runtime.is_runtime.tables reserve
@@ -419,12 +427,12 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
         has_strings valid (is_present mapped) λ _ above below. grind_qf only (above, below) in
       record {
         follows = follows;
-        is_linux = model_is_linux (Processor.process_on host) first_abi clock loading.image;
+        is_linux = model_is_linux (process_on host) first_abi clock loading.image;
         has_code = image_has_code mapped no_space symbol_for;
         has_bytes = image_has_bytes mapped no_space symbol_for;
         are_bytes = ram_has_bytes mapped.process;
         has_clock = wants_clock runtime.wanted;
-        can_look_up = rw (stack_pointer (Processor.process_on host) mapped.process) (record {
+        can_look_up = rw (stack_pointer (process_on host) mapped.process) (record {
           bounds = bounds_of valid;
           end = lists.0;
           strings = lists.1;
@@ -457,10 +465,10 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
         };
         has_sizes = (runtime.is_runtime.reserve_fits, omega only bounds.is_above_null);
         end = end;
-        has_strings = rw (stack_pointer (Processor.process_on host) mapped.process) strings;
-        has_room = omega only (stack_pointer (Processor.process_on host) mapped.process, room_ends_at_pointer valid,
-            floor_is_high valid, size_fits valid, same_largest, is_near, valid.stackSize.0,
-            pointer_is_below_top valid, top_is_low valid);
+        has_strings = rw (stack_pointer (process_on host) mapped.process) strings;
+        has_room = omega only (stack_pointer (process_on host) mapped.process,
+            room_ends_at_pointer valid, floor_is_high valid, size_fits valid, same_largest, is_near,
+            valid.stackSize.0, pointer_is_below_top valid, top_is_low valid);
       }
 
   mod _ (space : Space) (claimed : WasClaimed space) where
@@ -497,7 +505,7 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
               → in_cache (image_of mapped space symbol_for) address ≡ true
               → final address ≡ cache.bytes tables address)
           → IsFinal
-              (x86_chip (Processor.process_on host))
+              (x86_chip (process_on host))
               first_abi
               (linux_host host abi loading)
               linked main Fills given.config.stack_size runtime.is_runtime.tables reserve
@@ -535,13 +543,14 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
                     (omega only (claimed.has_stack, is_space.is_inside,
                       room_ends_at_pointer mapped.is_valid, pointer_is_aligned mapped.is_valid))
                     λ readable writable may_write. rw is_ours at (
-                      calls_main site main code readable writable (core_of (x86_chip (Processor.process_on host)) cpu)
-                        (main_stack linked reserve space) (rw is_ours on_stack) may_write))));
+                      calls_main site main code readable writable
+                        (core_of (x86_chip (process_on host)) cpu) (main_stack linked reserve space)
+                        (rw is_ours on_stack) may_write))));
         }
 
   can_finish : (place : layouts.Place)
       → CanFinish
-          (x86_chip (Processor.process_on host))
+          (x86_chip (process_on host))
           first_abi
           (linux_host host abi loading)
           linked main Fills given.config.stack_size runtime.is_runtime.tables reserve
@@ -654,9 +663,9 @@ mod _ (given : Behavior.Source) {host : Processor.Chip} {mapped : Mapped}
           statics = (first_memory compiled.are_typed no_space λ _. 0).0;
           is_initial = (first_memory compiled.are_typed no_space λ _. 0).1;
           prepares =
-              prepares (x86_chip (Processor.process_on host)) first_abi (linux_host host abi loading) linked main Fills
-                given.config.stack_size runtime.is_runtime.tables reserve (ram_of mapped.process)
-                (bounds_of mapped.is_valid) IsClock can_start _
+              prepares (x86_chip (process_on host)) first_abi (linux_host host abi loading) linked
+                main Fills given.config.stack_size runtime.is_runtime.tables reserve
+                (ram_of mapped.process) (bounds_of mapped.is_valid) IsClock can_start _
                 λ space claimed. can_finish (space, claimed);
         };
       }
@@ -697,13 +706,13 @@ pub backed_is_executable :
     → (instances : Instances)
     → ((host : Linux.Host) (launch : Launch) (size : ℕ)
           (is_host : IsHost (declaring (launched launch size given) instances) host launch)
-        → Follows (x86_chip (Processor.process_on (chip_of is_host)))
+        → Follows (x86_chip (process_on (chip_of is_host)))
         → (mapped : Mapped) → mapped.objects ≡ objects
         → mapped.instances ≡ instances
         → HasOffsets Known mapped.program.offset
         → IsBacked
             (launched mapped.launch size given)
-            (Processor.process_on (chip_of is_host))
+            (process_on (chip_of is_host))
             mapped runtime.main runtime.entry runtime.is_runtime.ids runtime.is_runtime.holes)
     → IsExecutableOf (declaring given instances) (Loading.file_of bytes)
 unfolding boot
@@ -714,9 +723,10 @@ backed_is_executable given objects bytes can_link is_pie Known when_loaded runti
     linked_is_executable (declaring given instances) (Loading.file_of bytes)
       (static_pie_is_loadable is_pie) (has_no_writable_code is_pie) size needed
       λ host process launch is_host safe is_valid well_formed.
-        let follows = x86_follows (Processor.process_on (chip_of is_host)) (record {
+        let follows = x86_follows (process_on (chip_of is_host)) (record {
           has_features = λ core. grind_qf only (is_host.has_features core);
           enables_avx = is_host.enables_avx;
+          keeps_laws = user_mode_laws;
         }) in
         let settings =
           linked_item runtime (IsSettings runtime.is_runtime.tables) runtime.is_runtime.settings in
