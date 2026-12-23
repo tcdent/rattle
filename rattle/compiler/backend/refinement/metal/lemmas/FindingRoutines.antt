@@ -1,0 +1,159 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- With what the link says of the three routines that a program ends or reports by, they are where a
+-- followed process asks for them, `Followed.HasRoutines`, and the block is out of its reach.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Executable use IsHost
+from Rattle.metal_image.specs.Lemmas.AskedThere use is_at_its
+from Rattle.metal_image.specs.Lemmas.Compiled use HasCodeAt
+from Rattle.metal_image.specs.Lemmas.EndingBytes use
+    end_bytes, is_end, is_report, leaves_bytes, needs_met, to_rdx
+from Rattle.metal_image.specs.Lemmas.Endings use IsEnd
+from Rattle.metal_image.specs.Lemmas.Followed use HasRoutines, HoldsCode
+from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, may_write_block
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use
+    AreNamed, EndsAt, Holds, IsLinkedRoutines, Reaches, Routines, placed_at
+from Rattle.metal_image.specs.Lemmas.Reporting use IsReport, takes_less
+from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.x64.specs.Needs use Needs
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Chip
+from Rattle.x86_processor.specs.Processor use Abi
+use RattleFunction.Processor as Compiler
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Words use displace
+from X86.Base.Bits use Byte
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (it : Routines)
+    (linked : IsLinkedRoutines image it) where
+  abbrev block : ℕ
+  block = launch.base + it.block
+
+  -- Both are whole pages, so what lies below the lower half's end lies a page below it.
+  ends_low : launch.base + image.memory_size ≤ 2 ^ 47 - 4096
+  ends_low =
+      let in_image = linked.is_in_image in
+      let last =
+        loaded.is_low (launch.base + (image.memory_size - 1)) (inl (omega, omega only in_image)) in
+      let pages = linked.are_pages in
+      let aligned = loaded.is_aligned in omega only (in_image, last, pages, aligned)
+
+  pub is_block : IsBlock image launch block
+  is_block =
+      let in_image = linked.is_in_image in
+      let past_code = linked.is_past_code in
+      let past_start = linked.is_past_start in
+      let low = ends_low in
+      record {
+        is_past_code = omega only past_code;
+        is_in_image = omega only in_image;
+        is_inside = (omega only past_start, omega only (in_image, low));
+      }
+
+  -- What the link says of offsets holds of addresses.
+  reaches_there : {from to : ℕ} {far : ℤ}
+      → Reaches from far to
+      → launch.base + to < 2 ^ 47
+      → displace (launch.base + from) far ≡ launch.base + to
+  reaches_there (same, _) low = omega only (same, low)
+
+  is_below : {offset : ℕ} → offset < image.code_end → launch.base + offset + 64 < 2 ^ 47
+  is_below inside =
+      let past_code = linked.is_past_code in
+      let in_image = linked.is_in_image in
+      let low = ends_low in omega only (inside, past_code, in_image, low)
+
+  mod _ (host : IsHost cfg) (code : Compiler.Image) (chip : Chip) (abi : Abi)
+      (named : AreNamed code launch.base it) where
+    abbrev pub addresses : Addresses
+    addresses = placed_at launch.base it
+
+    has_all : Needs (cfg.cpu boot) takes_less
+    has_all = needs_met boot host.is_modeled
+
+    block_is_low : launch.base + it.block < 2 ^ 47
+    block_is_low =
+        let in_image = linked.is_in_image in let low = ends_low in omega only (in_image, low)
+
+    mod _ {core : Core}
+        (holds : HoldsCode cfg boot image launch start loaded code_fits block code chip abi
+          addresses core) where
+      abbrev HasIt : ℕ → List Byte → Type 0
+      HasIt = HasCodeAt cfg boot image launch start loaded code_fits core
+
+      has_it : {address : ℕ} {bytes : List Byte} → Holds code address bytes → HasIt address bytes
+      has_it {address} has =
+          subst (HasIt address) has.are_these (holds has.numbers address has.has_them)
+
+      its_report :
+          let pc = launch.base + it.report in
+          IsReport cfg boot image launch start loaded code_fits core pc
+            (pc + 23)
+            (pc + 58)
+            (pc + 63)
+            block
+      its_report =
+          let from : launch.base + it.report + 8 ≡ launch.base + (it.report + 8) = omega in
+          is_report cfg boot image launch start loaded code_fits core (launch.base + it.report)
+            it.report_to_block linked.finds_block.1 has_all block (has_it named.holds_report)
+            (ap (λ at. displace at it.report_to_block) from
+              ∙ reaches_there linked.finds_block block_is_low)
+            (is_below (omega only (linked.has_report 0 _ refl).0))
+
+      its_end : {at value : ℕ} {to_block to_stop : ℤ}
+          → EndsAt image at value to_block to_stop it
+          → Holds code (launch.base + at) (end_bytes to_block value to_stop)
+          → IsEnd cfg boot image launch start loaded code_fits core
+              (launch.base + at)
+              value
+              (to_rdx to_block)
+              (leaves_bytes to_stop)
+              block
+              (launch.base + it.stop)
+      its_end {at} {value} {to_block} {to_stop} ends has =
+          let to : launch.base + at + 13 ≡ launch.base + (at + 13) = omega in
+          let further : launch.base + at + 24 ≡ launch.base + (at + 24) = omega in
+          let stop_is_low = is_below {offset = it.stop} (omega only (linked.has_stop 0 _ refl).0) in
+          is_end cfg boot image launch start loaded code_fits core (launch.base + at) to_block
+            ends.finds_block.1 has_all value to_stop block (launch.base + it.stop) ends.leaves.1
+            (has_it has) (has_it named.holds_stop)
+            (ap (λ here. displace here to_block) to ∙ reaches_there ends.finds_block block_is_low)
+            (ap (λ here. displace here to_stop) further
+              ∙ reaches_there ends.leaves (omega only stop_is_low))
+            (may_write_block image launch block is_block) (omega only is_block.is_inside.1)
+
+    pub has_routines :
+        HasRoutines cfg boot image launch start loaded code_fits block code chip abi addresses
+    has_routines = record {
+      has_report = λ {pc} {core} asked holds.
+          subst
+            (λ at.
+              (loop : ℕ) × (out : ℕ) × (ret : ℕ) × IsReport cfg boot image launch start loaded
+                code_fits core at loop out ret block
+              × (ret ≡ at + addresses.report_end))
+            (sym (is_at_its addresses code pc asked)) (_, _, _, its_report holds, refl);
+      has_panic = λ {pc} {core} asked holds.
+          subst
+            (λ at.
+              (points : List Byte) × (leaves : List Byte) × (stop : ℕ) × IsEnd cfg boot image launch
+                start loaded code_fits core at 1 points leaves block stop)
+            (sym (is_at_its addresses code pc asked))
+            (_, _, _, its_end holds linked.has_panic named.holds_panic);
+      has_overflow = λ {pc} {core} asked holds.
+          subst
+            (λ at.
+              (points : List Byte) × (leaves : List Byte) × (stop : ℕ) × IsEnd cfg boot image launch
+                start loaded code_fits core at 2 points leaves block stop)
+            (sym (is_at_its addresses code pc asked))
+            (_, _, _, its_end holds linked.has_overflow named.holds_overflow);
+    }
