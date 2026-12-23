@@ -1,0 +1,198 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Metal's host lets a program touch is enough for how the program is laid out. The block that says
+-- why the program ended is the kernel's, so it may be neither a constant nor lie in the settings or the
+-- cache. As an item of its own it is apart from all of them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.link.specs.Link use definitions_of, is_cache
+from Rattle.link.specs.Memory use rights_of
+from Rattle.metal_image.specs.Lemmas.Hosted use in_block, is_loaded_at, is_writable_at, metal_host
+from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_runtime.specs.Lemmas.Permitted use reads_image, writes_data
+from Rattle.metal_runtime.specs.Lemmas.Routines use image
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.specs.Bare use IsEnding, ending_symbol
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime_theory.specs.Lemmas.Flat.Given use lies_past_code
+from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Layout use Allows
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Owns, Placed, address_of, cache_range, in_an_item, is_fixed, is_outside_cache, item_is_inside,
+    same_owner, which_item
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x86_processor.specs.Instruction use Chip
+from Rattle.x86_processor.specs.Processor use Abi
+use RattleFunction.Processor as Compiled
+from RattleFunction.Processor use Routine
+from RattleInstances.Program use Instances
+from RattleLanguage.Bytes use in_range, range
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (are_pages : image.memory_size % 4096 ≡ 0) (has_memory : 0 < image.memory_size)
+    (code_fits : image.code_end ≤ image.memory_size) (block : ℕ) where
+  -- A place in the image that isn't the block's may be read, and what lies past the code written.
+  pub is_loaded_there : (address : ℕ)
+      → launch.base ≤ address
+      → address < launch.base + image.memory_size
+      → in_block image launch block address ≡ false
+      → is_loaded_at image launch block address ≡ true
+  is_loaded_there address from until outside =
+      rw
+        (reads_image cfg boot image launch start loaded are_pages has_memory code_fits address from
+            until,
+          outside)
+        refl
+
+  pub is_writable_there : (address : ℕ)
+      → launch.base + image.code_end ≤ address
+      → address < launch.base + image.memory_size
+      → in_block image launch block address ≡ false
+      → is_writable_at image launch block address ≡ true
+  is_writable_there address from until outside =
+      rw
+        (writes_data cfg boot image launch start loaded are_pages has_memory code_fits address from
+            until,
+          outside)
+        refl
+
+  pub loaded_is_low : (address : ℕ)
+      → is_loaded_at image launch block address ≡ true
+      → (4096 ≤ address) × (address + 4096 < 2 ^ 47)
+  loaded_is_low address is_loaded = grind_qf only is_loaded
+
+  pub writable_is_loaded : (address : ℕ)
+      → is_writable_at image launch block address ≡ true
+      → is_loaded_at image launch block address ≡ true
+  writable_is_loaded address may = grind_qf only may
+
+-- ## For a linked program
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) {base : ℕ} (is_base : IsBase base it.memory_size)
+    (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) {ending : Definition}
+    (has_ending : IsIn (definitions_of objects) ending × IsEnding ending) where
+  abbrev its : Placed
+  its = placed can_link it is_base tables settings has_settings instances
+
+  abbrev block : ℕ
+  block = address_of its ending_symbol
+
+  in_the_block :
+      (address : ℕ) → in_range (range block 1040) address ≡ true → Owns its ending address
+  in_the_block address inside = record {
+    is_item = has_ending.0;
+    is_inside =
+        grind_qf only (inside, ap (address_of its) has_ending.1.0, ap size_of has_ending.1.1);
+  }
+
+  -- Another item's bytes aren't the block's.
+  pub is_apart : {own : Definition} {address : ℕ}
+      → Owns its own address
+      → ¬ (own.contents ≡ ending.contents) ⊎ ¬ (symbol_of own ≡ ending_symbol)
+      → in_range (range block 1040) address ≡ false
+  is_apart {address = address} owns differs =
+      let never : ¬ (in_range (range block 1040) address ≡ true) = λ inside.
+        let same = same_owner its owns (in_the_block address inside) in
+        elim differs [
+          | inl other ↦ other (ap (λ (one : Definition). one.contents) same)
+          | inr other ↦ other (ap symbol_of same ∙ has_ending.1.0)
+        ] in
+      grind_qf only never
+
+  mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (stack_size : ℕ) (launch : Launch)
+      (start : X86Machine n)
+      (loaded : IsLoaded cfg boot (image can_link it stack_size) launch start)
+      (same_base : launch.base ≡ base) where
+    abbrev linked : Image
+    linked = image can_link it stack_size
+
+    has_memory : 0 < it.memory_size
+    has_memory = omega only it.is_in_order
+
+    code_fits : it.code_end ≤ it.memory_size
+    code_fits = omega only it.is_in_order
+
+    -- Any item but the block may be read, and written if its rights say so.
+    pub item_is_loaded : {own : Definition} {address : ℕ}
+        → Owns its own address
+        → in_range (range block 1040) address ≡ false
+        → is_loaded_at linked launch block address ≡ true
+    item_is_loaded {address = address} owns outside =
+        let bounds = item_is_inside its owns.is_item in
+        is_loaded_there cfg boot linked launch start loaded it.are_pages.2 has_memory code_fits
+          block address (omega only (same_base, bounds, owns.is_inside))
+          (omega only (same_base, bounds, owns.is_inside, it.ends)) outside
+
+    pub item_is_writable : {own : Definition} {address : ℕ}
+        → Owns its own address
+        → (rights_of own.contents).may_write ≡ true
+        → in_range (range block 1040) address ≡ false
+        → is_writable_at linked launch block address ≡ true
+    item_is_writable {address = address} owns may_write outside =
+        let bounds =
+          lies_past_code can_link it is_base tables settings has_settings instances owns.is_item
+            may_write in
+        is_writable_there cfg boot linked launch start loaded it.are_pages.2 has_memory code_fits
+          block address (omega only (same_base, bounds, owns.is_inside))
+          (omega only (same_base, bounds, owns.is_inside)) outside
+
+    pub constants_are_loaded : (address : ℕ)
+        → in_an_item its is_fixed address ≡ true
+        → is_loaded_at linked launch block address ≡ true
+    constants_are_loaded address found =
+        let (own, owns, fixed) = which_item its is_fixed address found in
+        item_is_loaded owns (
+          is_apart owns (inl λ same. cc only (fixed, ap is_fixed same, ap is_fixed has_ending.1.1)))
+
+    pub settings_are_writable : (address : ℕ)
+        → Owns its settings address
+        → is_writable_at linked launch block address ≡ true
+    settings_are_writable address owns =
+        item_is_writable owns (ap (λ contents. (rights_of contents).may_write) has_settings.1.1)
+          (is_apart owns (inr λ same. cc only (same, has_settings.1.0)))
+
+    pub cache_is_writable : (address : ℕ)
+        → in_range (cache_range its) address ≡ true
+        → is_writable_at linked launch block address ≡ true
+    cache_is_writable address inside =
+        let never : ¬ (in_range (range block 1040) address ≡ true) = λ also.
+          cc only (inside,
+            is_outside_cache its (in_the_block address also) (ap is_cache has_ending.1.1)) in
+        is_writable_there cfg boot linked launch start loaded it.are_pages.2 has_memory code_fits
+          block address (grind_qf only (inside, same_base, it.ranges_are_zeros, it.is_in_order))
+          (grind_qf only (inside, same_base, it.has_cache.is_in_range, it.has_locals, it.ends))
+          (grind_qf only never)
+
+    -- So this is all that the layout asks of Metal's host.
+    pub metal_allows :
+        (space : Space) (symbol_for : Routine → Option Symbol) (chip : Chip) (abi : Abi)
+        (addresses : Addresses) (code : Compiled.Image)
+        → Allows its space symbol_for (metal_host linked launch block chip abi addresses code)
+    metal_allows _ _ _ _ _ _ = record {
+      is_low =
+          loaded_is_low cfg boot linked launch start loaded it.are_pages.2 has_memory code_fits
+            block;
+      writable_is_loaded =
+          writable_is_loaded cfg boot linked launch start loaded it.are_pages.2 has_memory code_fits
+            block;
+      constants_are_loaded = constants_are_loaded;
+      settings_are_writable = settings_are_writable;
+      cache_is_writable = cache_is_writable;
+    }

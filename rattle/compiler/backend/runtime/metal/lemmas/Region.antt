@@ -1,0 +1,64 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The main thread's region: its stack, as the start code leaves it, and its copy of the thread locals,
+-- which the link laid out. The link's 64 bytes besides the reserve are just enough for it: rounding both
+-- ends and leaving out 16 at the top takes 46 at most, and a first call takes 16.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.metal_runtime.specs.Lemmas.Standing use stack_from
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Built use first_local
+from Rattle.runtime_theory.specs.Lemmas.Memory.Layout use build_on, has_align, locals_bounds
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use Placed, linked_of, locals_range
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+use RattleBehavior.Behavior
+from RattleFunction.Processor use Processor, Routine
+from RattleLanguage.Bytes use end_of, range
+from RattleThreads.Build use IsRegion, Region
+from RattleThreads.Machine use Host
+from std.Logic use ◌⊎◌
+from std.Option use Option
+
+mod _ (placed : Placed) (top size reserve : ℕ) where
+  abbrev pub region_from : Region
+  region_from =
+      let stack = stack_from top size reserve (first_local (linked_of placed)) in
+      record {
+        stack = range stack.base (stack.top - stack.base);
+        locals = (locals_range placed).start;
+        first_local = first_local (linked_of placed);
+      }
+
+  -- All of it lies among the program's bytes of stack, and so does the byte after it, which counts as
+  -- part of the region.
+  pub stack_is_inside :
+      reserve + 64 ≤ size
+      → size ≤ top
+      → (top - size ≤ region_from.stack.start)
+        × (end_of region_from.stack + 16 ≤ top)
+        × (reserve + 16 ≤ region_from.stack.size)
+  stack_is_inside enough fits =
+      (omega only fits, omega only (enough, fits), omega only (enough, fits))
+
+  pub is_region :
+      (space : Space) (symbol_for : Routine → Option Symbol) {processor : Processor}
+      (host : Host processor) (source : Behavior.Source)
+      → reserved_stack source.program ≤ reserve
+      → reserve + 64 ≤ size
+      → size ≤ top
+      → (4096 ≤ top - size) × (top + 4096 ≤ 2 ^ 47)
+      -- The stack is the loader's, or an item of the image's own.
+      → (top ≤ (locals_range placed).start) ⊎ (end_of (locals_range placed) ≤ top - size)
+      → IsRegion (build_on placed space symbol_for host source) region_from
+  is_region _ _ _ source reserves enough fits is_low apart =
+      let bounds = placed.program.has_bounds in
+      let inside = stack_is_inside enough fits in
+      record {
+        has_stack = omega only (inside, is_low);
+        has_room = omega only (inside, reserves);
+        has_locals = omega only (bounds.is_aligned, bounds.is_above_null, locals_bounds placed);
+        has_first_local = rw (has_align placed) (bounds.has_first_local.2,
+            omega only bounds.has_first_local.3, omega only bounds.has_first_local.4);
+        are_apart = omega only (inside, apart);
+      }
