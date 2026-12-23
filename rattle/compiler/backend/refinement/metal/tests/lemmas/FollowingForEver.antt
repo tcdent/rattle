@@ -2,8 +2,8 @@
 
 -- A process on Metal's host, followed for ever. The image is the one of `LoopingForEver`: its start
 -- code ends with a jump to itself. The process begins at that jump, with the registers that the start
--- code left on that run. It is sound for ever, so at every step of every run, however long, the
--- machine has shown what some state of the process has.
+-- code left on that run. It is sound for ever, so at every step of every run, however long, what
+-- `Observe` shows of the machine is what some state of the process looks like.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.metal_example.specs.Lemmas.LoopingForEver use loops, stays_there
@@ -15,19 +15,20 @@ from Rattle.metal_example.specs.Lemmas.StayingPut use
 use Rattle.metal_example.specs.Lemmas.Zen
 from Rattle.metal_image.specs.Executable use metal, sends_none
 from Rattle.metal_image.specs.Lemmas.Compiled use IsInside
+from Rattle.metal_image.specs.Lemmas.Explained use IsShownBy, looks_the_same
 from Rattle.metal_image.specs.Lemmas.Followed use
     HasFollowed, HasRoutines, Place, StandsWith, follows_it
 from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
 from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, is_loaded_at, metal_host, on_metal
 from Rattle.metal_image.specs.Lemmas.RingZero use it_follows
-from Rattle.metal_image.specs.Lemmas.Rows use After
+from Rattle.metal_image.specs.Lemmas.Rows use After, trace_joined
 from Rattle.metal_image.specs.Lemmas.Services use Asked, asked_at
 from Rattle.metal_image.specs.Lemmas.Started use with_vectors
 from Rattle.metal_image.specs.Lemmas.Starting use
     Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
 from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story, Way, told_nothing
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
-from Rattle.metal_image.specs.Observe use trace_of
+from Rattle.metal_image.specs.Observe use observe, trace_of
 from Rattle.parts.specs.Lay use lay_head
 from Rattle.parts.specs.Lemmas.Rows use encodes
 from Rattle.x64_performs.specs.Lemmas.Performs use view
@@ -281,6 +282,7 @@ mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
       none_mapped = λ _. refl;
       goes_on = refl;
       same_trace = refl;
+      refused_none = (λ _. refl, refl);
       agrees = λ address _.
           let there : address / 4096 * 4096 + address % 4096 ≡ address = omega in
           ap (λ at. toNat (Table.get seen at)) there;
@@ -327,6 +329,11 @@ pub record IsFollowed (abi : Abi) (labels : List (Label 1)) (now : X86Machine 1)
         regs.tscAdjust
         (first abi ready is_supervisor is_off)
         after now
+  -- What `Observe` shows of the whole run, a state of the process looks like.
+  pub is_shown :
+      IsShownBy cfg boot image launch start is_loaded code_fits block code chip abi 0 regs.tscAdjust
+        (first abi ready is_supervisor is_off)
+        (observe boot labels now)
 
 pub every_run_is_followed : (abi : Abi) {now : X86Machine 1} {labels : List (Label 1)}
     → Lts.Steps (metal cfg sends_none) start labels now
@@ -358,12 +365,14 @@ every_run_is_followed abi steps = elim (every_run_starts_up steps) [
         → labels ≡ before ++ after
         → ((adjust : Bits 64) → trace_of adjust before ≡ [])
         → IsFollowed abi labels now
-    by_way {last} {final} Way.goes_on ready stands steps splits nothing =
+    by_way {last} {final} {before = before} {after = after} {labels = labels} Way.goes_on ready
+          stands steps splits nothing =
         let is_supervisor =
           subst IsSupervisorState stands.same_regs stands.calm.setting.is_supervisor in
         let is_off =
           ap (λ (it : Regs). it.systemFlags.ie) (sym stands.same_regs)
           ∙ stands.calm.undisturbed.interrupts_are_off in
+        let follows = follows_for_ever abi ready is_supervisor is_off stands steps in
         record {
           before = _;
           after = _;
@@ -374,6 +383,14 @@ every_run_is_followed abi steps = elim (every_run_starts_up steps) [
           ready = ready;
           is_supervisor = is_supervisor;
           is_off = is_off;
-          follows = follows_for_ever abi ready is_supervisor is_off stands steps;
+          follows = follows;
+          is_shown =
+              looks_the_same cfg boot image launch start is_loaded code_fits block code chip abi 0
+                last.tscAdjust (first abi ready is_supervisor is_off) {all = labels} refl
+                (λ adjust.
+                  ap (trace_of adjust) splits
+                  ∙ trace_joined adjust before after
+                  ∙ ap (λ it. it ++ trace_of adjust after) (nothing adjust))
+                follows;
         }
     by_way Way.halts never _ _ _ _ = absurd never

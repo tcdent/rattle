@@ -1,0 +1,170 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the machine shows on any run, a state of the process shows too, but for its reports: the same
+-- status, the same trace, and nothing refused. So whatever explains the process explains the image.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.metal_image.specs.Executable use apart_from_reports
+from Rattle.metal_image.specs.Lemmas.Followed use Followed, HasFollowed
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host, on_metal
+from Rattle.metal_image.specs.Lemmas.Outcomes use has_halted, still_runs
+from Rattle.metal_image.specs.Lemmas.Parked use IsStopped
+from Rattle.metal_image.specs.Lemmas.Walked use WasRefusedNone
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.Observe use observe, status_of, trace_of
+from Rattle.x86_processor.specs.Instruction use Chip
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use
+    Ledger, Snapshot, Status, crashed, exited, overflowed, panicked, running
+use RattleFunction.Processor as Compiler
+from RattleGuarantees.Calls use is_of_report
+from RattleInstances.Behavior use Source
+from RattleLanguage.Options use without
+from RattleThreads.Machine use Host as Executable, Label
+from RattleThreads.Runs use FollowsSource, HasStatus, IsShown, LooksLike, ProcessSteps
+from RattleX86Words.Proofs.Equality use beq_of_eq
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use eqFin, ◌==◌
+from X86.Machine.Label use Label as MachineLabel
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-outcome, Outcome
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.Std.Fin use Fin
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The program asks for no pages or threads.
+abbrev nothing_asked : Ledger
+nothing_asked = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 }
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (block : ℕ) (code : Compiler.Image)
+    (chip : Chip) (abi : Abi) (report_end : ℕ) (adjust : Bits 64)
+    (first : Followed cfg boot image launch start loaded code_fits block code chip abi
+      report_end) where
+  abbrev its_host : Executable (x86 (on_metal chip) abi)
+  its_host = metal_host image launch block chip abi report_end code
+
+  abbrev Processes : Type 0
+  Processes = Followed cfg boot image launch start loaded code_fits block code chip abi report_end
+
+  -- Some state of the process looks like what is seen, apart from reports.
+  pub record IsShownBy (seen : Snapshot) : Type 0 where
+    pub labels : List Label
+    pub now : Processes
+    pub steps : ProcessSteps its_host first labels now
+    pub whole : Snapshot
+    pub looks : LooksLike now whole
+    pub is_seen : apart_from_reports whole ≡ seen
+
+  shows : {seen : Snapshot} {labels : List Label} {now : Processes} (status : Status)
+      → ProcessSteps its_host first labels now
+      → HasStatus now status
+      → WasRefusedNone its_host now
+      → status ≡ seen.status
+      → without is_of_report now.trace ≡ seen.trace
+      → nothing_asked ≡ seen.ledger
+      → IsShownBy seen
+  shows {seen} {labels} {now} status steps has_status refused_none same_status same_trace
+        same_ledger =
+      record {
+        labels = labels;
+        now = now;
+        steps = steps;
+        whole = record { status = status; trace = now.trace; ledger = nothing_asked };
+        looks = record {
+          status = has_status;
+          trace = refl;
+          asked = λ _. omega;
+          refused_maps =
+              λ has_size. let none_refused = refused_none.0 has_size in omega only none_refused;
+          refused_threads = let none_refused = refused_none.1 in omega only none_refused;
+        };
+        is_seen =
+            λ i. record { status = same_status i; trace = same_trace i; ledger = same_ledger i };
+      }
+
+  -- An end is no status of a process that still runs.
+  has_ended_with : {now : Processes} (one two three : Bool) (code : ℕ)
+      → let status = cond one (exited code) (cond two panicked (cond three overflowed crashed)) in
+        now.ended ≡ some status → HasStatus now status
+  has_ended_with true _ _ _ ended = ended
+  has_ended_with false true _ _ ended = ended
+  has_ended_with false false true _ ended = ended
+  has_ended_with false false false _ ended = ended
+
+  still : (machine : X86Machine n)
+      → Machine-outcome machine ≡ Outcome.running
+      → running ≡ (observe boot [] machine).status
+  still machine runs i =
+      status_of (sym runs i)
+        (toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rax))
+        (toNat (Table.get (Table.get machine.processors boot).regs.gpr Gpr.rdx))
+
+  -- `all` may begin with what came before the process, if that shows nothing.
+  pub looks_the_same : {all labels : List (MachineLabel n)} {machine : X86Machine n}
+      → without is_of_report first.trace ≡ []
+      → ((adjust : Bits 64) → trace_of adjust all ≡ trace_of adjust labels)
+      → HasFollowed cfg boot image launch start loaded code_fits block code chip abi report_end
+          adjust first labels machine
+      → IsShownBy (observe boot all machine)
+  looks_the_same {all} {labels} {machine} none_yet same_shown (inl it) =
+      let runs = still_runs machine it.not_stuck it.is_going in
+      shows running it.comes.steps it.is_on.0 it.is_on.1 (still machine runs)
+        (it.comes.shows
+          ∙ ap (λ shown. shown ++ trace_of adjust labels) none_yet
+          ∙ sym (same_shown adjust)
+          ∙ ap (λ clock. trace_of clock all) (sym it.same_clock))
+        refl
+  looks_the_same {all} {labels} {machine} none_yet same_shown (inr it) =
+      let same_regs = it.stands.same_regs in
+      let same_clock : adjust ≡ (Table.get machine.processors boot).regs.tscAdjust =
+        sym (ap (λ (regs : Regs). regs.tscAdjust) same_regs ∙ it.same_clock) in
+      let all_shown : trace_of adjust labels
+          ≡ trace_of (Table.get machine.processors boot).regs.tscAdjust all =
+        sym (same_shown adjust) ∙ ap (λ clock. trace_of clock all) same_clock in
+      elim (has_halted machine stopped) [
+        | inl runs ↦
+            shows running it.comes_near.steps it.was_on.0 it.was_on.1 (still machine runs)
+              (it.comes_near.shows
+                ∙ ap (λ shown. shown ++ trace_of adjust labels) none_yet
+                ∙ all_shown)
+              refl
+        | inr halts ↦
+            shows _ it.comes.steps (has_ended_with {now = it.next} _ _ _ _ it.has_ended.0)
+              it.has_ended.1
+              (λ i.
+                status_of (sym halts i) (toNat (Table.get (sym same_regs i).gpr Gpr.rax))
+                  (toNat (Table.get (sym same_regs i).gpr Gpr.rdx)))
+              (it.comes.shows ∙ ap (λ shown. shown ++ trace_of adjust labels) none_yet ∙ all_shown)
+              refl
+      ]
+    where
+      stopped : (i : Fin n) → IsStopped (Table.get machine.processors i).status
+      stopped i =
+          by_cases (i == boot)
+            (λ here.
+              subst (λ at. IsStopped (Table.get machine.processors at).status)
+                (sym (eq_of_beq i boot here)) (IsStopped.halted it.stands.status))
+            λ elsewhere.
+              (it.stands.others i λ same. absurd (cc (elsewhere, beq_of_eq i boot same))).stopped
+
+  -- Some run of MIR looks like this at some time, apart from reports. Here MIR may have instances, as
+  -- in the theorem about processes.
+  abbrev pub MayShowIt : Source → Snapshot → Type 0
+  MayShowIt source seen =
+      (whole : Snapshot) × IsShown source whole × (apart_from_reports whole ≡ seen)
+
+  pub is_explained : {source : Source} {seen : Snapshot}
+      → FollowsSource its_host source first
+      → IsShownBy seen
+      → MayShowIt source seen
+  is_explained follows it =
+      (it.whole, follows.is_explained it.labels it.now it.steps it.whole it.looks, it.is_seen)

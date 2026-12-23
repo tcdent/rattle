@@ -94,17 +94,27 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
 
   -- ## Any run
 
+  -- What the clock of the machine's processor is counted from.
+  abbrev pub clock_of : X86Machine n → Bits 64
+  clock_of machine = (Table.get machine.processors boot).regs.tscAdjust
+
   -- The machine goes on, and what is followed has come this far with it.
-  pub record IsSomewhere (now : State) (labels : List (Label n)) (machine : X86Machine n)
-      : Type 0 where
+  pub record IsSomewhere (clock : Bits 64) (now : State) (labels : List (Label n))
+      (machine : X86Machine n) : Type 0 where
     pub next : State
     pub comes : Comes now (trace_of adjust labels) next
     pub is_on : IsOn next
     pub not_stuck : Machine-NotStuck machine
     pub is_going : IsGoing (Table.get machine.processors boot).status
+    pub same_clock : clock_of machine ≡ clock
 
-  -- The machine has halted, and what is followed has ended.
-  pub record IsDone (now : State) (labels : List (Label n)) (machine : X86Machine n) : Type 0 where
+  -- The processor has halted, and what is followed has ended. Until its last stores have landed the
+  -- machine still runs. Then what is followed is where it was before the end, with the same shown.
+  pub record IsDone (clock : Bits 64) (now : State) (labels : List (Label n))
+      (machine : X86Machine n) : Type 0 where
+    pub before_end : State
+    pub comes_near : Comes now (trace_of adjust labels) before_end
+    pub was_on : IsOn before_end
     pub next : State
     pub comes : Comes now (trace_of adjust labels) next
     pub last : Regs
@@ -113,21 +123,26 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     pub stands :
         After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
           Way.halts last final machine
+    pub same_clock : last.tscAdjust ≡ clock
 
-  abbrev pub Result : State → List (Label n) → X86Machine n → Type 0
-  Result now labels machine = IsSomewhere now labels machine ⊎ IsDone now labels machine
+  abbrev pub Result : (clock : Bits 64) → State → List (Label n) → X86Machine n → Type 0
+  Result clock now labels machine =
+      IsSomewhere clock now labels machine ⊎ IsDone clock now labels machine
 
   abbrev Middle : Regs → Contents → X86Machine n → Type 0
   Middle =
       Between cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
 
   -- What came before is put in front.
-  after_that : (now next : State) {before after labels : List (Label n)} {machine : X86Machine n}
+  after_that :
+      (now next : State) {clock later_clock : Bits 64} {before after labels : List (Label n)}
+      {machine : X86Machine n}
       → labels ≡ before ++ after
       → Comes now (trace_of adjust before) next
-      → Result next after machine
-      → Result now labels machine
-  after_that now next {before} {after} {labels} splits comes result =
+      → later_clock ≡ clock
+      → Result later_clock next after machine
+      → Result clock now labels machine
+  after_that now next {before} {after} {labels} splits comes same_clock result =
       let whole : trace_of adjust labels ≡ trace_of adjust before ++ trace_of adjust after =
         ap (trace_of adjust) splits ∙ trace_joined adjust before after in
       let further = λ (last : State) (later : Comes next (trace_of adjust after) last).
@@ -140,14 +155,19 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           is_on = it.is_on;
           not_stuck = it.not_stuck;
           is_going = it.is_going;
+          same_clock = it.same_clock ∙ same_clock;
         })
         | inr it ↦ inr (record {
+          before_end = it.before_end;
+          comes_near = further it.before_end it.comes_near;
+          was_on = it.was_on;
           next = it.next;
           comes = further it.next it.comes;
           last = it.last;
           final = it.final;
           has_ended = it.has_ended;
           stands = it.stands;
+          same_clock = it.same_clock ∙ same_clock;
         })
       ]
 
@@ -199,11 +219,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         → Place next last final
         → Middle last final between
         → Lts.Steps (metal cfg sends_none) between after machine
-        → Result next after machine
+        → Result last.tscAdjust next after machine
 
     next_turn :
-        {now next : State} {last : Regs} {final : Contents} {between machine : X86Machine n}
-        {before after labels : List (Label n)}
+        {clock : Bits 64} {now next : State} {last : Regs} {final : Contents}
+        {between machine : X86Machine n} {before after labels : List (Label n)}
         → ForShorter labels machine
         → labels ≡ before ++ after
         → (before ≡ [] → ⊥)
@@ -211,10 +231,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         → Place next last final
         → Middle last final between
         → Lts.Steps (metal cfg sends_none) between after machine
-        → Result now labels machine
+        → last.tscAdjust ≡ clock
+        → Result clock now labels machine
     next_turn {now} {next} {before = before} {after = after} {labels = labels} later splits moved
-          comes place stands steps =
-        after_that now next splits comes
+          comes place stands steps same_clock =
+        after_that now next splits comes same_clock
           (later next _ _ _ after (shorter before after labels splits moved) place stands steps)
 
     one_turn :
@@ -225,7 +246,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         → Turn now regs seen
         → Middle regs seen start
         → Lts.Steps (metal cfg sends_none) start labels machine
-        → Result now labels machine
+        → Result regs.tscAdjust now labels machine
     one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter _
           (Turn.shows_one Then told asks keeps inside at_end) stands steps =
         elim (follows cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
@@ -240,6 +261,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   is_on = on;
                   not_stuck = under_way_not_stuck machine stays_in.under_way;
                   is_going = going;
+                  same_clock = stays_in.under_way.kept.same_clock;
                 })
             | inr passes ↦
                 let over = passes.over in
@@ -255,6 +277,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                     others = over.others;
                   })
                   passes.goes_on
+                  (keeps over.last over.final over.left (
+                    subst (λ it. Then it over.last over.final over.left) goes
+                      over.ended)).same_clock
           ]
     one_turn _ _ (Turn.shows_none (Row.ends _) never) _ _ = absurd never
     one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter on
@@ -269,10 +294,12 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               is_on = on;
               not_stuck = inside.not_stuck;
               is_going = inside.is_going;
+              same_clock = inside.same_clock ∙ ap (λ (it : Regs). it.tscAdjust) stands.same_regs;
             })
             | inr (past, moved) ↦
                 let nothing = (told_nothing (past.showed adjust)).0 in
                 by_way past.way past.ended past.stands past.goes_on past.splits moved nothing
+                  (past.same_clock ∙ ap (λ (it : Regs). it.tscAdjust) stands.same_regs)
           ]
       where
         by_way :
@@ -285,25 +312,34 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             → labels ≡ before ++ after
             → (before ≡ [] → ⊥)
             → trace_of adjust before ≡ []
-            → Result now labels machine
-        by_way Way.goes_on (next, comes, place) there later splits moved nothing =
+            → last.tscAdjust ≡ regs.tscAdjust
+            → Result regs.tscAdjust now labels machine
+        by_way Way.goes_on (next, comes, place) there later splits moved nothing same_clock =
             next_turn for_shorter splits moved
               (subst (λ shown. Comes now shown next) (sym nothing) comes) place there later
+              same_clock
         by_way {last} {final} {before = before} {after = after} Way.halts (next, comes, ended) there
-              later splits _ nothing =
+              later splits _ nothing same_clock =
             let (lasts, silent) =
               halt_lasts cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
                 apart aligned there later in
-            after_that now next {before = before} {after = after} splits
-              (subst (λ shown. Comes now shown next) (sym nothing) comes)
-              (inr (record {
-                next = next;
-                comes = subst (λ shown. Comes next shown next) (sym (silent adjust)) (stays next);
-                last = last;
-                final = final;
-                has_ended = ended;
-                stands = lasts;
-              }))
+            let shows_nothing : trace_of adjust labels ≡ [] =
+              ap (trace_of adjust) splits
+              ∙ trace_joined adjust before after
+              ∙ ap (λ it. it ++ trace_of adjust after) nothing
+              ∙ silent adjust in
+            inr (record {
+              before_end = now;
+              comes_near = subst (λ shown. Comes now shown now) (sym shows_nothing) (stays now);
+              was_on = on;
+              next = next;
+              comes = subst (λ shown. Comes now shown next) (sym shows_nothing) comes;
+              last = last;
+              final = final;
+              has_ended = ended;
+              stands = lasts;
+              same_clock = same_clock;
+            })
 
     within :
         (most : ℕ) {now : State} {regs : Regs} {seen : Contents} {start machine : X86Machine n}
@@ -312,7 +348,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         → Place now regs seen
         → Middle regs seen start
         → Lts.Steps (metal cfg sends_none) start labels machine
-        → Result now labels machine
+        → Result regs.tscAdjust now labels machine
     within zero small place stands steps =
         one_turn (λ _ _ _ _ _ less. absurd (omega only (small, less))) (place_is_on _ _ _ place)
           (turn _ _ _ place) stands steps
@@ -329,5 +365,5 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         → Place now regs seen
         → Middle regs seen start
         → Lts.Steps (metal cfg sends_none) start labels machine
-        → Result now labels machine
+        → Result regs.tscAdjust now labels machine
     any_run {labels} place stands steps = within (length labels) omega place stands steps

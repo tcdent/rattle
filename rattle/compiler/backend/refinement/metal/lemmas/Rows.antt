@@ -116,7 +116,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             → Row Aim between seen_between left)
         → ((last : Regs) (final : Contents) (left : Story)
             → Then Way.halts last final left
-            → Aim Way.halts last final × (left ≡ Story.done))
+            → Aim Way.halts last final × (left ≡ Story.done) × (last.tscAdjust ≡ one.tscAdjust))
         → Row Aim one seen told
 
   -- After an instruction with just one end.
@@ -137,12 +137,18 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             (subst (λ it. Row Aim it seen_between left) (sym ended.0.0) rest)))
         λ _ _ _ never. absurd never.0
 
+  -- What this processor's clock is counted from. No instruction of an image changes it.
+  abbrev pub clock_of : X86Machine n → Bits 64
+  clock_of machine = (Table.get machine.processors boot).regs.tscAdjust
+
   -- The run is still inside the row, and has told some of the story.
-  pub record Inside (told : Story) (labels : List (Label n)) (now : X86Machine n) : Type 0 where
+  pub record Inside (told : Story) (start : X86Machine n) (labels : List (Label n))
+      (now : X86Machine n) : Type 0 where
     pub left : Story
     pub showed : TellsBy labels told left
     pub not_stuck : Machine-NotStuck now
     pub is_going : IsGoing (Table.get now.processors boot).status
+    pub same_clock : clock_of now ≡ clock_of start
 
   -- It has gone past the row, or halted at its end, and had told all of it by then.
   pub record Past (Aim : Goal) (told : Story) (start : X86Machine n) (labels : List (Label n))
@@ -159,6 +165,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     pub ended : Aim way last final
     pub stands : After way last final at_end
     pub goes_on : Lts.Steps (metal cfg sends_none) at_end after now
+    pub same_clock : last.tscAdjust ≡ clock_of start
 
   forgets : {A B : Type 0} {C : B → Type 0} → A ⊎ ((it : B) × C it) → A ⊎ B
   forgets (inl it) = inl it
@@ -182,7 +189,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       Row.then Then asks keeps
         (λ between seen_between left ended. row_weaken goes (rest between seen_between left ended))
         λ last final left ended.
-          let (aim, is_done) = halted last final left ended in (goes _ last final aim, is_done)
+          let (aim, is_done, same_clock) = halted last final left ended in
+          (goes _ last final aim, is_done, same_clock)
 
   pub starts_weaken : {One Other : Goal} {one : Regs} {seen : Contents} {told : Story}
       → ((way : Way) (last : Regs) (final : Contents) → One way last final → Other way last final)
@@ -206,7 +214,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       {labels : List (Label n)} (row : Row Aim one seen told)
       → Between one seen start
       → Lts.Steps (metal cfg sends_none) start labels now
-      → Inside told labels now ⊎ ((past : Past Aim told start labels now) × Moves row past.before)
+      → Inside told start labels now
+        ⊎ ((past : Past Aim told start labels now) × Moves row past.before)
   row_moves_on {one} {seen} {start} {labels} (Row.ends reached) stands steps =
       inr
         (record {
@@ -222,6 +231,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           ended = reached;
           stands = stands;
           goes_on = steps;
+          same_clock = ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs);
         },
           tt)
   row_moves_on {Aim} {start} {now} {labels}
@@ -247,6 +257,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               | Stage.begins ready _ _ ↦ inl ready
               | Stage.runs rest running _ ↦ inr (rest, running)
             ];
+            same_clock =
+                stays.under_way.kept.same_clock
+                ∙ ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs);
           })
           | inr passes ↦ by_way passes passes.over.way refl λ last final left ended here.
               forgets (row_moves_on (rest last final left ended) here passes.goes_on)
@@ -274,13 +287,15 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           → ((last : Regs) (final : Contents) (left : Story)
               → Then Way.goes_on last final left
               → Between last final passes.between
-              → Inside left passes.after now ⊎ Past Aim left passes.between passes.after now)
-          → Inside told labels now
+              → Inside left passes.between passes.after now
+                ⊎ Past Aim left passes.between passes.after now)
+          → Inside told start labels now
             ⊎ ((past : Past Aim told start labels now) × (past.before ≡ [] → ⊥))
       by_way passes Way.halts same _ =
-          let (reached, all_told) = halted passes.over.last passes.over.final passes.over.left (
-            subst (λ it. Then it passes.over.last passes.over.final passes.over.left) same
-              passes.over.ended) in
+          let (reached, all_told, same_clock) =
+            halted passes.over.last passes.over.final passes.over.left (
+              subst (λ it. Then it passes.over.last passes.over.final passes.over.left) same
+                passes.over.ended) in
           inr
             (record {
               before = passes.before;
@@ -295,12 +310,17 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               ended = reached;
               stands = after_it passes Way.halts same;
               goes_on = passes.goes_on;
+              same_clock = same_clock ∙ ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs);
             },
               passes.moved)
       by_way passes Way.goes_on same goes =
           let ended =
             subst (λ it. Then it passes.over.last passes.over.final passes.over.left) same
               passes.over.ended in
+          let same_clock : clock_of passes.between ≡ clock_of start =
+            ap (λ (it : Regs). it.tscAdjust) passes.over.regs
+            ∙ (keeps passes.over.last passes.over.final passes.over.left ended).same_clock
+            ∙ ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs) in
           elim (goes passes.over.last passes.over.final passes.over.left ended
             (after_it passes Way.goes_on same)) [
               | inl inside ↦ inl (record {
@@ -311,6 +331,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                         inside.showed);
                 not_stuck = inside.not_stuck;
                 is_going = inside.is_going;
+                same_clock = inside.same_clock ∙ same_clock;
               })
               | inr past ↦
                   inr
@@ -332,6 +353,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                       ended = past.ended;
                       stands = past.stands;
                       goes_on = past.goes_on;
+                      same_clock = past.same_clock ∙ same_clock;
                     },
                       λ never. passes.moved (first_is_empty passes.before past.before never))
             ]
@@ -342,7 +364,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       → Row Aim one seen told
       → Between one seen start
       → Lts.Steps (metal cfg sends_none) start labels now
-      → Inside told labels now ⊎ Past Aim told start labels now
+      → Inside told start labels now ⊎ Past Aim told start labels now
   row_runs row stands steps = forgets (row_moves_on row stands steps)
 
   -- After a halt nothing more happens. The processor stays halted with those registers, the program

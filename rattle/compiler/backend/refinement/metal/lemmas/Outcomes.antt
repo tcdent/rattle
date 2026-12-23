@@ -1,0 +1,178 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The outcome of the whole machine, which `Observe` shows as a status. While the program's processor
+-- goes on, the machine runs. Once it has halted, the machine still runs for as long as a store or a
+-- signal is under way, and then it has halted.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
+from Rattle.metal_image.specs.Lemmas.Parked use IsStopped
+use X86.Base.Table
+from X86.Init use Bool, false, true, if◌then◌else◌, ◌&&◌, ◌||◌
+from X86.Machine.Accept use Regs-takes
+from X86.Machine.Guest.Arrival use Arrival
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use
+    Machine-NotStuck, Machine-outcome, Machine-quiescent, Outcome, Processor-initOrDivertedReady,
+    Processor-interruptReady, Processor-nmiOrInitReady, Processor-outcome, join
+from X86.Machine.Processor use EntryPoint, Processor, Status
+from X86.Machine.Prog use Exit, Prog, Unmodelled
+from X86.Proofs.Basics use mem_finRange
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from X86.Std.Option use isSome
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- It runs, or has halted.
+abbrev pub IsQuiet : Outcome → Type 0
+IsQuiet it = (it ≡ Outcome.running) ⊎ (it ≡ Outcome.halted)
+
+abbrev pub IsKnown : Outcome → Type 0
+IsKnown it = (reason : Unmodelled) → it ≢ Outcome.stuck reason
+
+known_together : (it rest : Outcome) → IsKnown it → IsKnown rest → IsKnown (join it rest)
+unfolding join
+known_together (Outcome.stuck reason) _ known _ _ _ = known reason refl
+known_together Outcome.running (Outcome.stuck reason) _ known _ _ = known reason refl
+known_together Outcome.halted (Outcome.stuck reason) _ known _ _ = known reason refl
+known_together Outcome.shutdown (Outcome.stuck reason) _ known _ _ = known reason refl
+known_together Outcome.running Outcome.running _ _ _ never = cc never
+known_together Outcome.running Outcome.halted _ _ _ never = cc never
+known_together Outcome.running Outcome.shutdown _ _ _ never = cc never
+known_together Outcome.halted Outcome.running _ _ _ never = cc never
+known_together Outcome.halted Outcome.halted _ _ _ never = cc never
+known_together Outcome.halted Outcome.shutdown _ _ _ never = cc never
+known_together Outcome.shutdown Outcome.running _ _ _ never = cc never
+known_together Outcome.shutdown Outcome.halted _ _ _ never = cc never
+known_together Outcome.shutdown Outcome.shutdown _ _ _ never = cc never
+
+runs_first : (rest : Outcome) → IsKnown rest → join Outcome.running rest ≡ Outcome.running
+unfolding join
+runs_first (Outcome.stuck reason) known = absurd (known reason refl)
+runs_first Outcome.running _ = refl
+runs_first Outcome.halted _ = refl
+runs_first Outcome.shutdown _ = refl
+
+runs_later : (it : Outcome) → IsKnown it → join it Outcome.running ≡ Outcome.running
+unfolding join
+runs_later (Outcome.stuck reason) known = absurd (known reason refl)
+runs_later Outcome.running _ = refl
+runs_later Outcome.halted _ = refl
+runs_later Outcome.shutdown _ = refl
+
+quiet_together : (it rest : Outcome) → IsQuiet it → IsQuiet rest → IsQuiet (join it rest)
+unfolding join
+quiet_together it rest (inl one) (inl two) = inl (rw (one, two) refl)
+quiet_together it rest (inl one) (inr two) = inl (rw (one, two) refl)
+quiet_together it rest (inr one) (inl two) = inl (rw (one, two) refl)
+quiet_together it rest (inr one) (inr two) = inr (rw (one, two) refl)
+
+mod _ {A : Type 0} (outcome : A → Outcome) (last : Outcome) where
+  abbrev together : List A → Outcome
+  together = List.foldr (λ i rest. join (outcome i) rest) last
+
+  all_known :
+      IsKnown last → ((i : A) → IsKnown (outcome i)) → (list : List A) → IsKnown (together list)
+  all_known known _ [] = known
+  all_known known each (first ∷ rest) =
+      known_together (outcome first) (together rest) (each first) (all_known known each rest)
+
+  one_runs : {i : A} {list : List A}
+      → IsKnown last
+      → ((i : A) → IsKnown (outcome i))
+      → i ∈ list
+      → outcome i ≡ Outcome.running
+      → together list ≡ Outcome.running
+  one_runs {list = []} _ _ never _ = elim never [ ]
+  one_runs {list = _ ∷ rest} known each ◌∈◌.head runs =
+      ap (λ it. join it (together rest)) runs ∙ runs_first _ (all_known known each rest)
+  one_runs {list = first ∷ _} known each (◌∈◌.tail later) runs =
+      ap (join (outcome first)) (one_runs known each later runs)
+      ∙ runs_later (outcome first) (each first)
+
+  all_quiet :
+      IsQuiet last → ((i : A) → IsQuiet (outcome i)) → (list : List A) → IsQuiet (together list)
+  all_quiet quiet _ [] = quiet
+  all_quiet quiet each (first ∷ rest) =
+      quiet_together (outcome first) (together rest) (each first) (all_quiet quiet each rest)
+
+either : (test : Bool) → IsQuiet (if test then Outcome.running else Outcome.halted)
+either true = inl refl
+either false = inr refl
+
+or_not : (test : Bool) → IsQuiet (if test then Outcome.halted else Outcome.running)
+or_not true = inr refl
+or_not false = inl refl
+
+quiet_is_known : {it : Outcome} → IsQuiet it → IsKnown it
+quiet_is_known (inl runs) _ never = cc (runs, never)
+quiet_is_known (inr halts) _ never = cc (halts, never)
+
+goes_unless_stuck : (processor : Processor) (rest : Prog Regs)
+    → processor.status ≡ Status.running EntryPoint.instruction rest
+    → IsKnown (Processor-outcome processor)
+    → Processor-outcome processor ≡ Outcome.running
+unfolding Processor-outcome
+goes_unless_stuck _ (Prog.exit (Exit.stuck reason)) running known =
+    absurd (known reason (rw running refl))
+goes_unless_stuck _ (Prog.exit (Exit.raise _)) running _ = rw running refl
+goes_unless_stuck _ (Prog.exit (Exit.stop _)) running _ = rw running refl
+goes_unless_stuck _ (Prog.exit Exit.resume) running _ = rw running refl
+goes_unless_stuck _ (Prog.ret _) running _ = rw running refl
+goes_unless_stuck _ (Prog.ask _ _) running _ = rw running refl
+
+goes : (processor : Processor)
+    → IsGoing processor.status
+    → IsKnown (Processor-outcome processor)
+    → Processor-outcome processor ≡ Outcome.running
+unfolding Processor-outcome
+goes _ (inl ready) _ = rw ready refl
+goes processor (inr (rest, running)) known = goes_unless_stuck processor rest running known
+
+at_rest :
+    (processor : Processor) → IsStopped processor.status → IsQuiet (Processor-outcome processor)
+unfolding Processor-outcome
+at_rest processor (IsStopped.halted same) =
+    let is : Processor-outcome processor ≡ (
+        if Processor-nmiOrInitReady processor || Processor-interruptReady processor
+        then Outcome.running
+        else Outcome.halted) =
+      rw same refl in
+    subst IsQuiet (sym is) (either _)
+at_rest processor (IsStopped.unstarted same) =
+    let is : Processor-outcome processor ≡ (
+        if Processor-initOrDivertedReady processor
+          || (Regs-takes processor.regs processor.apic Arrival.sipi
+              && isSome processor.apic.sipiVector)
+        then Outcome.running
+        else Outcome.halted) =
+      rw same refl in
+    subst IsQuiet (sym is) (either _)
+
+-- ## The machine
+
+mod _ {n : ℕ} (machine : X86Machine n) where
+  abbrev outcome_at : Fin n → Outcome
+  outcome_at i = Processor-outcome (Table.get machine.processors i)
+
+  pub still_runs : {boot : Fin n}
+      → Machine-NotStuck machine
+      → IsGoing (Table.get machine.processors boot).status
+      → Machine-outcome machine ≡ Outcome.running
+  unfolding Machine-outcome
+  still_runs {boot} not_stuck going =
+      one_runs outcome_at _ (quiet_is_known (or_not (Machine-quiescent machine))) not_stuck
+        (mem_finRange n boot.val boot.isLt)
+        (goes (Table.get machine.processors boot) going (not_stuck boot))
+
+  pub has_halted :
+      ((i : Fin n) → IsStopped (Table.get machine.processors i).status)
+      → IsQuiet (Machine-outcome machine)
+  unfolding Machine-outcome
+  has_halted stopped =
+      all_quiet outcome_at _ (or_not (Machine-quiescent machine))
+        (λ i. at_rest (Table.get machine.processors i) (stopped i)) (List.finRange n)
