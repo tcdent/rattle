@@ -53,6 +53,11 @@ No program can claim memory by its address yet. For one that will, the loader sa
 
 **Nothing checks this, and nothing fails if it is wrong.** The verdict is then not false of that start, but says nothing about it.
 
+The GDT and the IDT that the processor has loaded may lie in it. The start code loads neither, and a proved program never has the processor read them, since interrupts are off and it has no fault. But if the program claims that memory and writes to it, then:
+
+- A machine check or an NMI, which the verdict assumes away, finds no handler. A loader that wants its own handler to say something leaves both tables out.
+- A program that launches another image leaves it a GDT that may be gone, so that image has to load its own before it loads a segment register or returns from an interrupt.
+
 ## What the start code does
 
 It turns interrupts off, turns on SSE and AVX, clears the memory after the file, keeps the loader's registers for the routine `entry_register`, fills in the pointers in statics, and calls `main`. The processor needs AVX2, as every Rattle program does, and nothing checks for it.
