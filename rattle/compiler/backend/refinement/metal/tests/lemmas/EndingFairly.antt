@@ -1,0 +1,833 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process through a fair run, from the first byte of an image to its end. The image is the one of
+-- `StartingOnItsOwn`, but the start code ends in `cli; hlt`, which ends the program, with whatever
+-- status the registers then say. The process is ready at the `cli`, and asks for that end. A fair run of the
+-- image exists, and at each time of any of them the process looks as `Observe` shows the machine.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.metal_example.specs.Lemmas.Loading
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.OneStep use follow, follow_sound, schedule
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Executable use labels_until, metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Allowed use Beside, StartsUp, beside, looks_at, starts_up
+from Rattle.metal_image.specs.Lemmas.AskedThere use bytes_of, has_its_bytes, is_at_its
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, IsPast, image_runs
+from Rattle.metal_image.specs.Lemmas.DefaultFloats use default_bytes
+from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
+from Rattle.metal_image.specs.Lemmas.Explained use LooksAs
+from Rattle.metal_image.specs.Lemmas.Followed use
+    HasFollowed, HasRoutines, Place, StandsWith, follows_it
+from Rattle.metal_image.specs.Lemmas.FromLoader use IsLinkedOwnStart, image_starts_own
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, is_loaded_at, metal_host, on_metal
+from Rattle.metal_image.specs.Lemmas.Idling use halted_run_is_fair
+from Rattle.metal_image.specs.Lemmas.Moves use size_bytes
+from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
+from Rattle.metal_image.specs.Lemmas.OwnStart use own_started
+from Rattle.metal_image.specs.Lemmas.Preparing use Places
+from Rattle.metal_image.specs.Lemmas.RingZero use it_follows
+from Rattle.metal_image.specs.Lemmas.Rows use After, Row
+from Rattle.metal_image.specs.Lemmas.Services use
+    Addresses, Asked, asked_at, asks, has_bytes, service_at
+from Rattle.metal_image.specs.Lemmas.Started use HasStarted, it_is_program_state, with_vectors
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story, Way, status_after
+from Rattle.metal_image.specs.Lemmas.Timeline use Going
+from Rattle.metal_image.specs.Lemmas.TurnsOn use turning_on
+from Rattle.metal_image.specs.Lemmas.Walked use others_stay
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, IsSupervisorState, Launch
+from Rattle.metal_image.specs.Observe use observe, status_of, trace_of
+from Rattle.parts.specs.Lay use little
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, registers_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use Status as ExitStatus
+use RattleFunction.Processor as Compiler
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use any, bind, is_some
+from RattleLemmas.Proofs.Tests use by_equality, not-eqb_of_ne
+from RattleThreads.Buffers use Holds, Log, Store, seen_by
+from RattleThreads.Kernel use
+    Service, Transfer, changes_pages, claims_stack, ends_process, found_in, transfers
+from RattleThreads.Machine use
+    Host as Executable, KernelStep, Label as ProcessLabel, Phase, Process, ProcessStep, Task,
+    UserStep, absent, code_bytes, in_kernel, is_new
+from RattleThreads.Runs use
+    IsSound, ProcessSteps, is_being_filled, is_pinned, is_unmapping, is_waiting_on, service_of,
+    stays, then_steps
+from RattleX86Execution.User use HasAvx, IsProgramState
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, ofNat, toNat
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Config.Feature as Feature
+from X86.Init use eqBits, !◌
+from X86.Machine.Fair use Fair, Memory-ordered
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Memory use Agent, BufferEntry-isWrite, StoreKind
+from X86.Machine.Outcome use Outcome
+from X86.Machine.Processor use Status
+from X86.Machine.Prog use Stop
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Translation use Privilege
+from X86.Std.BitVec use toNat_lt, ◌#◌
+use X86.Std.List
+from X86User.Machine.UserConfig use Supports, UserConfig
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The image
+
+abbrev file : List ℕ
+file = [ 0xe9, 0x1b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0xfc, 0x48, 0x8b, 0xdc, 0x41, 0xbc, 0, 0x10, 0, 0, 0x48, 0x8d, 0x05, 0xcf, 0x0f, 0,
+    0, 0x49, 0x03, 0xc4, 0x48, 0x8b, 0xe0, 0x48, 0x83, 0xe4, 0xf0, 0xe8, 0x20, 0, 0, 0, 0x4c, 0x8b,
+    0xe9, 0x4c, 0x8b, 0xf2, 0xe8, 0x25, 0, 0, 0, 0xe8, 0x50, 0, 0, 0, 0xfa, 0xf4, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0xfa, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f, 0x20, 0xc0,
+    0x25, 0x33, 0, 0x05, 0xe0, 0x83, 0xc8, 0x02, 0x0f, 0x22, 0xc0, 0x0f, 0x20, 0xe0, 0x48, 0x0d, 0,
+    0x06, 0x04, 0, 0x0f, 0x22, 0xe0, 0x31, 0xc9, 0x0f, 0x01, 0xd0, 0x83, 0xc8, 0x07, 0x0f, 0x01,
+    0xd1, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f, 0xae, 0x15, 0x01, 0, 0, 0, 0xc3, 0x80, 0x1f, 0,
+    0, 0, 0, 0, 0 ]
+
+abbrev pub image : Image
+image = Loading.image file 0x1_4000 0x2000 0xB0 0 (5 # 64)
+
+abbrev pub launch : Launch
+launch = Loading.launch file 0x1_4000 0x2000 0xB0 0 (5 # 64)
+
+abbrev pub at_first : Regs
+at_first = Loading.at_first file 0x1_4000 0x2000 0xB0 0 (5 # 64)
+
+abbrev pub start : X86Machine 1
+start = Loading.start file 0x1_4000 0x2000 0xB0 0 (5 # 64)
+
+top_is : toNat (5 # 64) ≡ 5
+unfolding X86.Proofs.Unfold.all
+top_is = refl
+
+pub is_loaded : IsLoaded cfg boot image launch start
+is_loaded =
+    Loading.is_loaded file 0x1_4000 0x2000 0xB0 0 (5 # 64) refl refl omega omega (omega only top_is)
+      (omega only top_is)
+
+-- ## Where its code is
+
+abbrev places : Places
+places = record {
+  entry = 0;
+  at = 0x20;
+  off = 0x60;
+  vectors = 0x70;
+  floats = 0xA0;
+  f0 = pos 0x1B;
+  f1 = pos 0x20;
+  f2 = pos 0x25;
+  f3 = pos 0x50;
+}
+
+is_linked : IsLinkedOwnStart image 0x1000 0x1000 (pos 0xFCF) places
+unfolding little X86.Proofs.Unfold.all
+is_linked = record {
+  is_first = refl;
+  jumps = Loading.in_file image (0xE9 # 8 ∷ distance_bytes (pos 0x1B)) 0 refl;
+  counts_up = Loading.in_file image [ 0xFC # 8 ] 0x20 refl;
+  saves_stack = Loading.in_file image [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ] 0x21 refl;
+  sizes = Loading.in_file image (size_bytes 0x1000) 0x24 refl;
+  finds_bottom =
+      Loading.in_file image (0x48 # 8 ∷ 0x8D # 8 ∷ 0x05 # 8 ∷ distance_bytes (pos 0xFCF)) 0x2A refl;
+  adds_size = Loading.in_file image [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ] 0x31 refl;
+  takes_it = Loading.in_file image [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ] 0x34 refl;
+  aligns = Loading.in_file image [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ] 0x37 refl;
+  calls = record {
+    calls_off = Loading.in_file image (0xE8 # 8 ∷ distance_bytes (pos 0x20)) 0x3B refl;
+    saves_rcx = Loading.in_file image [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ] 0x40 refl;
+    saves_rdx = Loading.in_file image [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ] 0x43 refl;
+    calls_vectors = Loading.in_file image (0xE8 # 8 ∷ distance_bytes (pos 0x25)) 0x46 refl;
+    calls_floats = Loading.in_file image (0xE8 # 8 ∷ distance_bytes (pos 0x50)) 0x4B refl;
+    turns_off = Loading.in_file image [ 0xFA # 8 ] 0x60 refl;
+    off_returns = Loading.in_file image [ 0xC3 # 8 ] 0x61 refl;
+    turns_on = Loading.in_file image turning_on 0x70 refl;
+    vectors_return = Loading.in_file image [ 0xC3 # 8 ] 0x95 refl;
+    resets = Loading.in_file image default_bytes 0xA0 refl;
+    floats_return = Loading.in_file image [ 0xC3 # 8 ] 0xA7 refl;
+    has_default = Loading.in_file image [ 0x80 # 8, 0x1F # 8, 0 # 8, 0 # 8 ] 0xA8 refl;
+    to_off = (refl, omega);
+    to_vectors = (refl, omega);
+    to_floats = (refl, omega);
+    floats_are_aligned = refl;
+  };
+  to_start = (refl, omega);
+  to_bottom = (refl, omega);
+  has_room = (omega, omega);
+  is_past_code = omega;
+  is_inside = omega;
+}
+
+pub code_fits : image.code_end ≤ image.memory_size
+code_fits = omega
+
+-- ## Every run
+
+-- After the last call. The rules for compiled code hold, the stack pointer is at the end of the
+-- image's own stack, `rbx` has the loader's, and the image below its stack is as it was loaded. The
+-- system's registers are as the start code says.
+abbrev pub IsReady : Regs → Contents → Type 0
+IsReady last seen =
+    (toNat last.rip ≡ 0x1_4050)
+    × IsProgramState (Privilege.supervisor last.systemFlags.ac) last
+    × HasAvx last
+    × (Table.get last.gpr Gpr.rsp ≡ 0x1_6000 # 64)
+    × (Table.get last.gpr Gpr.rbx ≡ 5 # 64)
+    × ((place : PAddr)
+        → place < 0x1_5000
+        → Table.get seen place ≡ Table.get start.mem.contents place)
+    × HasStarted at_first last
+
+ends_with :
+    let last = own_started 0x1000 (Bits.ofNat 64 0x1_5000) at_first in
+    (Table.get last Gpr.rsp ≡ 0x1_6000 # 64) × (Table.get last Gpr.rbx ≡ 5 # 64)
+unfolding X86.Proofs.Unfold.all
+ends_with = (refl, refl)
+
+row :
+    Instructions cfg boot image launch start is_loaded code_fits
+      (Reaches IsReady)
+      at_first start.mem.contents Story.done
+unfolding Table.get Table.const
+row =
+    image_starts_own cfg boot image launch start is_loaded code_fits (Zen.is_host 0 omega) 0x1000
+      0x1000 (pos 0xFCF) places is_linked
+      λ last _ started is_at same_gpr _ same_rest.
+        let state = it_is_program_state is_loaded.is_supervisor started in
+        Row.ends (is_at, state.0, state.1, ap (λ it. Table.get it Gpr.rsp) same_gpr ∙ ends_with.0,
+          ap (λ it. Table.get it Gpr.rbx) same_gpr ∙ ends_with.1,
+          λ place below. same_rest place λ stack. absurd (omega only (below, stack.0)), started)
+
+-- ## A fair run
+
+abbrev halted : List (Label 1) × X86Machine 1
+halted = follow cfg schedule 0 1500 start
+
+has_halted : (Table.get halted.1.processors boot).status ≡ Status.stopped Stop.halted
+unfolding Zen.all
+has_halted = refl
+
+-- ## What the process has
+
+abbrev pub byte_of : Option (Bits 8) → Option ℕ
+byte_of (some byte) = some (toNat byte)
+byte_of none = none
+
+abbrev code : Compiler.Image
+code = record {
+  bytes = λ address. byte_of (get_elem? image.file (address - 0x1_4000));
+  code = range 0x1_4000 0xB0;
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+-- It has none of the kernel's routines, and no code at address 0.
+abbrev pub addresses : Addresses
+addresses = record { report = 0; report_end = 0; panic = 0; overflow = 0 }
+
+-- Where a link could put it: past the code, and in the image's memory.
+abbrev block : ℕ
+block = 0x1_4400
+
+abbrev settings : UserConfig
+settings = record Zen.settings { xcr0 = (with_vectors at_first.system).xcr0 }
+
+pub is_baseline : Supports settings [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
+unfolding Zen.all
+is_baseline _ = refl
+
+abbrev chip : Chip
+chip = record {
+  config = settings;
+  has_baseline = is_baseline;
+  uses_avx512 = false;
+  has_avx512 = λ never. absurd (false≢true never);
+}
+
+loaded_there : (address : ℕ)
+    → is_some (code_bytes code address) ≡ true
+    → is_loaded_at image launch block address ≡ true
+loaded_there address may =
+    let there : (0x1_4000 ≤ address) × (address < 0x1_40B0) = grind_qf only may in
+    grind_qf only (there.0, there.1)
+
+is_block : IsBlock image launch block
+is_block = record { is_past_code = omega; is_in_image = omega; is_inside = (omega, omega) }
+
+has_code : HasItsCode image launch block code
+has_code = record { is_code = λ address there. grind_qf only there; is_inside = (omega, omega) }
+
+-- No code is at address 0, so there is no routine to show.
+no_routine : {A : Type 0} (pc : ℕ) (it : Asked)
+    → pc ≡ 0
+    → has_bytes code 0 (bytes_of it) ≡ false
+    → asked_at addresses code pc ≡ some it
+    → A
+no_routine _ it is_at has_none asked =
+    let has =
+      subst (λ at. has_bytes code at (bytes_of it) ≡ true) is_at
+        (has_its_bytes addresses code _ asked) in
+    absurd (cc (has_none, has))
+
+needs_none : (abi : Abi)
+    → HasRoutines cfg boot image launch start is_loaded code_fits block code chip abi addresses
+needs_none _ = record {
+  has_report =
+      λ {pc} asked _. no_routine pc Asked.reports (is_at_its addresses code _ asked) refl asked;
+  has_panic =
+      λ {pc} asked _. no_routine pc Asked.panics (is_at_its addresses code _ asked) refl asked;
+  has_overflow =
+      λ {pc} asked _. no_routine pc Asked.overflows (is_at_its addresses code _ asked) refl asked;
+}
+
+asks_to_end : asked_at addresses code 0x1_4050 ≡ some Asked.ends
+unfolding X86.Proofs.Unfold.all
+asks_to_end = refl
+
+-- ## The process at the `cli`
+
+of_byte : (it : Option (Bits 8)) (byte : ℕ)
+    → byte_of it ≡ some byte
+    → (held : Bits 8) × (it ≡ some held) × (toNat held ≡ byte)
+of_byte (some held) _ found = (held, refl, cc found)
+of_byte none _ never = absurd (cc never)
+
+mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
+    (is_supervisor : IsSupervisorState regs) (is_off : regs.systemFlags.ie ≡ false) where
+  abbrev its_host : Executable (x86 (on_metal chip) abi)
+  its_host = metal_host image launch block chip abi addresses code
+
+  abbrev ram : ℕ → ℕ
+  ram address = toNat (Table.get seen address)
+
+  abbrev tasks : ℕ → Task (x86 (on_metal chip) abi)
+  tasks zero = Task.ready (registers_of regs.user)
+  tasks (suc _) = absent
+
+  abbrev pub first : Process (x86 (on_metal chip) abi)
+  first = record {
+    tasks = tasks;
+    task_count = 1;
+    memory = record { ram = ram; buffers = λ _. [] };
+    mapped = λ _. false;
+    leaving = λ _. false;
+    stable = λ _ _. false;
+    trace = [];
+    ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+    is_set_up = true;
+    has_stack = true;
+    main_stack = range 0 0;
+    ended = none;
+  }
+
+  elsewhere : (other : ℕ) → eqb other 0 ≡ false → tasks other ≡ absent
+  elsewhere zero never = absurd (cc never)
+  elsewhere (suc _) _ = refl
+
+  -- The start code left the image as it was loaded.
+  holds : Holds ram (code_bytes code)
+  holds address byte found =
+      let there : (0x1_4000 ≤ address) × (address < 0x1_40B0) = grind_qf only found in
+      let is_byte : byte_of (get_elem? image.file (address - 0x1_4000)) ≡ some byte =
+        grind_qf only found in
+      let (held, in_file, same) = of_byte _ byte is_byte in
+      let at : 0x1_4000 + (address - 0x1_4000) ≡ address = omega only there.0 in
+      ap toNat (
+        ready.5 address (omega only there.1)
+        ∙ ap (Table.get start.mem.contents) (sym at)
+        ∙ is_loaded.holds_file (address - 0x1_4000) held in_file)
+      ∙ same
+
+  is_byte : (address : ℕ) → ram address < 256
+  is_byte address = toNat_lt (Table.get seen address)
+
+  abbrev Processes : Type 0
+  Processes = Process (x86 (on_metal chip) abi)
+
+  abbrev at_cli : Registers
+  at_cli = registers_of regs.user
+
+  abbrev its_status : ExitStatus
+  its_status =
+      status_of Outcome.halted (toNat (Table.get at_cli.gpr Gpr.rax))
+        (toNat (Table.get at_cli.gpr Gpr.rdx))
+
+  is_service : service_at addresses code at_cli ≡ some (ends_process its_status)
+  unfolding service_at
+  is_service =
+      ap (λ at. bind (asked_at addresses code at) λ it. asks it at_cli) ready.0
+      ∙ ap (λ asked. bind asked λ it. asks it at_cli) asks_to_end
+
+  -- Ready, or having asked.
+  data IsAt (task : Task (x86 (on_metal chip) abi)) : Type 0 where
+    waits_there : task ≡ Task.ready at_cli → IsAt task
+    has_asked : task ≡ in_kernel at_cli (ends_process its_status) Phase.entered → IsAt task
+
+  record IsEnding (now : Processes) : Type 0 where
+    is_at : IsAt (now.tasks 0)
+    no_others : (other : ℕ) → eqb other 0 ≡ false → now.tasks other ≡ absent
+    no_stores : (other : ℕ) → now.memory.buffers other ≡ []
+
+  nothing_waits : {A : Type 0} (older newer : List A) {one : A} → older ++ one ∷ newer ≡ [] → ⊥
+  nothing_waits [] _ never = cc never
+  nothing_waits (_ ∷ _) _ never = cc never
+
+  -- What the kernel does for it touches no memory.
+  TouchesNone : Task (x86 (on_metal chip) abi) → Type 0
+  TouchesNone task =
+      (address : ℕ)
+      → (is_pinned task address ≡ false)
+        × (is_being_filled task address ≡ false)
+        × (is_waiting_on task address ≡ false)
+        × (is_new task address ≡ false)
+        × (is_unmapping task address ≡ false)
+
+  touches_none : {now : Processes} → IsEnding now → (other : ℕ) → TouchesNone (now.tasks other)
+  unfolding TouchesNone
+  touches_none {now} it other address =
+      by_equality other 0
+        (λ same.
+          subst (λ at. TouchesNone (now.tasks at)) (sym same)
+            (elim it.is_at [
+              | waits_there there ↦ λ _. rw there (refl, refl, refl, refl, refl)
+              | has_asked asked ↦ λ _. rw asked (refl, refl, refl, refl, refl)
+            ])
+            address)
+        λ differs.
+          rw (it.no_others other (not-eqb_of_ne other 0 differs)) (refl, refl, refl, refl, refl)
+
+  -- The only service that it is ever in.
+  serves : {now : Processes} {registers : Registers} {service : Service} {phase : Phase}
+      → IsEnding now
+      → now.tasks 0 ≡ in_kernel registers service phase
+      → (at_cli ≡ registers) × (ends_process its_status ≡ service) × (Phase.entered ≡ phase)
+  serves it is_task = elim it.is_at [
+    | waits_there there ↦ absurd (cc (there, is_task))
+    | has_asked asked ↦ (cc (asked, is_task), cc (asked, is_task), cc (asked, is_task))
+  ]
+
+  is_there : {now : Processes} (id : ℕ) {task : Task (x86 (on_metal chip) abi)}
+      → IsEnding now
+      → now.tasks id ≡ task
+      → (task ≡ absent → ⊥)
+      → id ≡ 0
+  is_there id it is_task is_some_task =
+      by_equality id 0 (λ same. same)
+        λ differs.
+          absurd (is_some_task (sym is_task ∙ it.no_others id (not-eqb_of_ne id 0 differs)))
+
+  -- It goes on so, or has ended.
+  abbrev Goes : Processes → Type 0
+  Goes after = IsEnding after ⊎ (after.ended ≡ some its_status)
+
+  user_goes : {now after : Processes} {task : Task (x86 (on_metal chip) abi)} {label : ProcessLabel}
+      → IsEnding now
+      → now.tasks 0 ≡ task
+      → UserStep its_host now 0 task label after
+      → Goes after
+  user_goes {now} it is_task (UserStep.enters {registers} {service} asks_it) = elim it.is_at [
+    | waits_there there ↦
+        let same : at_cli ≡ registers = cc (there, is_task) in
+        let found : some (ends_process its_status) ≡ some service =
+          sym is_service ∙ ap (service_at addresses code) same ∙ asks_it in
+        let is_that : ends_process its_status ≡ service = cc found in
+        inl (record {
+          is_at = has_asked λ i.
+              in_kernel (sym same i) (found_in (seen_by now.memory 0) (sym is_that i))
+                Phase.entered;
+          no_others = others_stay its_host {now = now} _ it.no_others;
+          no_stores = it.no_stores;
+        })
+    | has_asked asked ↦ absurd (cc (asked, is_task))
+  ]
+  user_goes it is_task (UserStep.begins {start = registers} none_there) = elim it.is_at [
+    | waits_there there ↦
+        let same : at_cli ≡ registers = cc (there, is_task) in
+        absurd (cc (is_service, ap (service_at addresses code) same, none_there))
+    | has_asked asked ↦ absurd (cc (asked, is_task))
+  ]
+  user_goes it is_task (UserStep.acts _ _ _) = elim it.is_at [
+    | waits_there there ↦ absurd (cc (there, is_task))
+    | has_asked asked ↦ absurd (cc (asked, is_task))
+  ]
+  user_goes it is_task (UserStep.retires _ _ _ _) = elim it.is_at [
+    | waits_there there ↦ absurd (cc (there, is_task))
+    | has_asked asked ↦ absurd (cc (asked, is_task))
+  ]
+  user_goes it is_task (UserStep.resumes _) =
+      let (_, _, phase) = serves it is_task in absurd (cc phase)
+  user_goes it is_task UserStep.leaves =
+      let (_, service, _) = serves it is_task in absurd (cc service)
+
+  kernel_ends : {now after : Processes} {next : Phase}
+      → KernelStep its_host now 0 at_cli (ends_process its_status) Phase.entered next after
+      → after.ended ≡ some its_status
+  kernel_ends KernelStep.ends = refl
+
+  acts_is_there :
+      {now : Processes} {id : ℕ} {task : Task (x86 (on_metal chip) abi)} {label : ProcessLabel}
+      {after : Processes}
+      → UserStep its_host now id task label after
+      → task ≡ absent
+      → ⊥
+  acts_is_there (UserStep.begins _) never = cc never
+  acts_is_there (UserStep.acts _ _ _) never = cc never
+  acts_is_there (UserStep.retires _ _ _ _) never = cc never
+  acts_is_there (UserStep.enters _) never = cc never
+  acts_is_there (UserStep.resumes _) never = cc never
+  acts_is_there UserStep.leaves never = cc never
+
+  step_goes : {now : Processes} (id : ℕ) {label : ProcessLabel} {after : Processes}
+      → IsEnding now
+      → ProcessStep its_host now id label after
+      → Goes after
+  step_goes id it (ProcessStep.flushes _ _ held) = absurd (cc (it.no_stores id, held))
+  step_goes id it (ProcessStep.flushes_early older _ newer _ held _) =
+      absurd (nothing_waits older newer (sym held ∙ it.no_stores id))
+  step_goes {now} id {label} it (ProcessStep.by_user {task} {after} is_task step) =
+      let same = is_there id it is_task (acts_is_there step) in
+      user_goes it (subst (λ at. now.tasks at ≡ task) same is_task)
+        (subst (λ at. UserStep its_host now at task label after) same step)
+  step_goes {now} id it
+        (ProcessStep.by_kernel {registers} {service} {phase} {next} {after} is_task step) =
+      let same = is_there id it is_task λ never. cc never in
+      let (one, two, three) =
+        serves it (subst (λ at. now.tasks at ≡ in_kernel registers service phase) same is_task) in
+      inr (
+        kernel_ends {next = next} (
+          subst
+            (λ at.
+              KernelStep its_host now at at_cli (ends_process its_status) Phase.entered next after)
+            same
+            (subst (λ at. KernelStep its_host now id at_cli (ends_process its_status) at next after)
+              (sym three)
+              (subst (λ at. KernelStep its_host now id at_cli at phase next after) (sym two)
+                (subst (λ at. KernelStep its_host now id at service phase next after) (sym one)
+                  step)))))
+
+  goes_later : {now later : Processes} {labels : List ProcessLabel}
+      → IsEnding now
+      → ProcessSteps its_host now labels later
+      → Goes later
+  goes_later it stays = inl it
+  goes_later it (then_steps id _ step rest) = elim (step_goes id it step) [
+    | inl still ↦ goes_later still rest
+    | inr ended ↦ inr (ended_stays ended rest)
+  ]
+    where
+      ended_stays : {now later : Processes} {labels : List ProcessLabel}
+          → now.ended ≡ some its_status
+          → ProcessSteps its_host now labels later
+          → later.ended ≡ some its_status
+      ended_stays ended stays = ended
+      ended_stays ended (then_steps _ on _ _) = absurd (cc (ended, on))
+
+  is_sound : {now : Processes} → IsEnding now → IsSound its_host now 0
+  unfolding TouchesNone
+  is_sound {now} it =
+      let of = touches_none it in
+      record {
+        instruction = λ registers log runs. absurd (never_runs it runs);
+        update = λ registers _ log _ _ runs _ _ _ _ _. absurd (never_runs it runs);
+        is_set_up = λ transfer asks. absurd (never_transfers it asks);
+        has_stack = λ changes. absurd (never_changes it changes);
+        claims_once = λ _ _ asks. let (_, never, _) = serves it asks in absurd (cc never);
+        main_stays = λ _. elim it.is_at [
+          | waits_there there ↦ rw there refl
+          | has_asked asked ↦ rw asked refl
+        ];
+        buffer = λ address waits_for. absurd (
+            cc
+              (ap (λ held. any (λ (one : Store). is_some (one.patch address)) held)
+                  (it.no_stores 0),
+                waits_for));
+        pins = λ address pinned. absurd (cc ((of 0 address).0, pinned));
+        fills = λ address filled. absurd (cc ((of 0 address).1, filled));
+        is_found = λ _ _ _ asks. let (_, never, _) = serves it asks in absurd (cc never);
+        lends = λ _ _ asks. let (_, never, _) = serves it asks in absurd (cc never);
+        gathered = λ _ _ _ asks. let (_, never, _) = serves it asks in absurd (cc never);
+        futex = λ address waits_on. absurd (cc ((of 0 address).2, waits_on));
+        unmapping = λ address unmaps_it. absurd (cc ((of 0 address).4, unmaps_it));
+        discarding = λ _ _ _ asks. let (_, never, _) = serves it asks in absurd (cc never);
+        still_leaving = λ _ _ _ asks. let (_, never, _) = serves it asks in absurd (cc never);
+        remapping = λ _ _ _ asks. let (_, never, _) = serves it asks in absurd (cc never);
+        uses_delivered =
+            λ address used. absurd (grind_qf only (used, (of 0 address).0, (of 0 address).2));
+        claims_alone = λ _ _ asks. absurd (never_claims it asks);
+      }
+    where
+      never_runs : {now : Processes} {registers : Registers} {log : Log}
+          → IsEnding now
+          → now.tasks 0 ≡ Task.executing registers log
+          → ⊥
+      never_runs it runs = elim it.is_at [
+        | waits_there there ↦ cc (there, runs)
+        | has_asked asked ↦ cc (asked, runs)
+      ]
+
+      never_transfers : {now : Processes} {transfer : Transfer}
+          → IsEnding now
+          → service_of (now.tasks 0) ≡ transfers transfer
+          → ⊥
+      never_transfers it asks = elim it.is_at [
+        | waits_there there ↦ cc (ap (λ task. service_of task) (sym there) ∙ asks)
+        | has_asked asked ↦ cc (ap (λ task. service_of task) (sym asked) ∙ asks)
+      ]
+
+      never_changes :
+          {now : Processes} → IsEnding now → changes_pages (service_of (now.tasks 0)) ≡ true → ⊥
+      never_changes it changes = elim it.is_at [
+        | waits_there there ↦
+            cc (ap (λ task. changes_pages (service_of task)) (sym there) ∙ changes)
+        | has_asked asked ↦ cc (ap (λ task. changes_pages (service_of task)) (sym asked) ∙ changes)
+      ]
+
+      never_claims : {now : Processes} {probe : ℕ}
+          → IsEnding now
+          → service_of (now.tasks 0) ≡ claims_stack probe
+          → ⊥
+      never_claims it asks = elim it.is_at [
+        | waits_there there ↦ cc (ap (λ task. service_of task) (sym there) ∙ asks)
+        | has_asked asked ↦ cc (ap (λ task. service_of task) (sym asked) ∙ asks)
+      ]
+
+  is_ending : IsEnding first
+  is_ending = record { is_at = waits_there refl; no_others = elsewhere; no_stores = λ _. refl }
+
+  always_sound : (labels : List ProcessLabel) (later : Processes)
+      → ProcessSteps its_host first labels later
+      → later.ended ≡ none
+      → IsSound its_host later 0
+  always_sound _ _ steps on = elim (goes_later is_ending steps) [
+    | inl it ↦ is_sound it
+    | inr ended ↦ absurd (cc (ended, on))
+  ]
+
+  starts_there :
+      Place cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust first first regs seen
+  unfolding Table.get Table.const
+  starts_there = record {
+    labels = [];
+    steps = stays;
+    stands = record {
+      is_task = refl;
+      no_others = elsewhere;
+      none_waits = refl;
+      no_other_waits = λ _ _. refl;
+      none_mapped = λ _. refl;
+      goes_on = refl;
+      same_trace = refl;
+      refused_none = (λ _. refl, refl);
+      agrees = λ address _.
+          let there : address / 4096 * 4096 + address % 4096 ≡ address = omega in
+          ap (λ at. toNat (Table.get seen at)) there;
+      has_image = holds;
+    };
+    in_ring_zero =
+        (it_follows is_loaded.is_supervisor ready.6
+          (record { osxsave = refl; xcr0 = ap (λ it. it.xcr0) (sym ready.6.system) })).0;
+    is_supervisor = is_supervisor;
+    interrupts_are_off = is_off;
+    has_clock = refl;
+  }
+
+  -- ## Any run
+
+  follows_here : {between now : X86Machine 1} {labels : List (Label 1)}
+      → StandsWith cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          regs.tscAdjust first regs seen between
+      → Lts.Steps (metal cfg sends_none) between labels now
+      → HasFollowed cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          regs.tscAdjust first labels now
+  follows_here stands steps =
+      follows_it cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust first is_block has_code refl boot refl always_sound (needs_none abi)
+        starts_there stands steps
+
+  -- ## Any fair run
+
+  pub beside_it : (run : Lts.Run (metal cfg sends_none)) (origin : ℕ)
+      → Fair run.state run.label
+      → StandsWith cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          regs.tscAdjust first regs seen
+          (run.state origin)
+      → ((time : ℕ) → time ≤ origin → trace_of regs.tscAdjust (labels_until run.label time) ≡ [])
+      → ((time : ℕ) → time < origin → Going boot run.state regs.tscAdjust time)
+      → Beside cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          regs.tscAdjust first run
+  beside_it run origin fair stands silent goes =
+      beside cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust first run origin is_block has_code refl boot refl always_sound
+        (needs_none abi) fair starts_there stands silent goes
+
+-- From the first byte on: the process, and that it always looks as `Observe` shows the machine.
+pub record IsFollowed (abi : Abi) (run : Lts.Run (metal cfg sends_none)) : Type 0 where
+  pub regs : Regs
+  pub seen : Contents
+  pub ready : IsReady regs seen
+  pub is_supervisor : IsSupervisorState regs
+  pub is_off : regs.systemFlags.ie ≡ false
+  pub its_run :
+      Beside cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust
+        (first abi ready is_supervisor is_off)
+        run
+  pub looks : (time : ℕ)
+      → LooksAs cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          regs.tscAdjust
+          (first abi ready is_supervisor is_off)
+          (its_run.state_at time)
+          (observe boot (labels_until run.label time) (run.state time))
+
+pub every_fair_run_is_followed : (abi : Abi) (run : Lts.Run (metal cfg sends_none))
+    → run.state 0 ≡ start
+    → Fair run.state run.label
+    → IsFollowed abi run
+unfolding Table.get Table.const
+every_fair_run_is_followed abi run is_start fair =
+    let it = starts_up cfg boot image launch start is_loaded code_fits run is_start fair row in
+    by_way it it.way refl
+  where
+    by_way :
+        (it : StartsUp cfg boot image launch start is_loaded code_fits (Reaches IsReady) run)
+        (way : Way)
+        → it.way ≡ way
+        → IsFollowed abi run
+    by_way it Way.halts same =
+        absurd (subst (λ way. Reaches IsReady way it.last it.final) same it.ended)
+    by_way it Way.goes_on same =
+        let ready = subst (λ way. Reaches IsReady way it.last it.final) same it.ended in
+        let is_supervisor =
+          subst IsSupervisorState it.stands.same_regs it.stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (at : Regs). at.systemFlags.ie) (sym it.stands.same_regs)
+          ∙ it.stands.calm.undisturbed.interrupts_are_off in
+        let its_run =
+          beside_it abi ready is_supervisor is_off run it.origin fair
+            (record {
+              calm = it.stands.calm;
+              still = it.stands.still;
+              same_regs = it.stands.same_regs;
+              status = it.stands.status ∙ ap status_after same;
+              others = it.stands.others;
+            })
+            (it.silent it.last.tscAdjust) it.goes in
+        record {
+          regs = it.last;
+          seen = it.final;
+          ready = ready;
+          is_supervisor = is_supervisor;
+          is_off = is_off;
+          its_run = its_run;
+          looks =
+              looks_at cfg boot image launch start is_loaded code_fits block code chip abi addresses
+                it.last.tscAdjust (first abi ready is_supervisor is_off) {run = run} its_run refl;
+        }
+
+-- And there is one: the run above, and then the clock and the timers for ever.
+buffer_is_empty : Table.get halted.1.mem.buffer (Agent.processor boot) ≡ []
+unfolding Zen.all
+buffer_is_empty = refl
+
+abbrev HaltsAt : Regs → Contents → Type 0
+HaltsAt last final =
+    After cfg boot start.mem.contents (Code cfg boot image launch start is_loaded code_fits)
+      (Own cfg boot image launch start is_loaded code_fits)
+      (Data cfg boot image launch start is_loaded code_fits)
+      (IsEntry cfg boot image launch start is_loaded code_fits)
+      (code_is_own cfg boot image launch start is_loaded code_fits)
+      (data_is_own cfg boot image launch start is_loaded code_fits)
+      (not_data cfg boot image launch start is_loaded code_fits)
+      (apart cfg boot image launch start is_loaded code_fits)
+      (aligned cfg boot image launch start is_loaded code_fits) Way.halts last final halted.1
+
+its_steps : Lts.Steps (metal cfg sends_none) start halted.0 halted.1
+its_steps = follow_sound cfg schedule 0 1500 start
+
+-- The process has ended by then, so the machine has halted as it says.
+it_halts : Abi → (last : Regs) × (final : Contents) × HaltsAt last final
+unfolding Table.get Table.const
+it_halts abi = elim (image_runs cfg boot image launch start is_loaded code_fits row its_steps) [
+  | inl inside ↦ absurd (never_goes inside.is_going)
+  | inr past ↦ by_way past past.way refl
+]
+  where
+    never_goes : IsGoing (Table.get halted.1.processors boot).status → ⊥
+    never_goes (inl ready) = cc (ready, has_halted)
+    never_goes (inr (_, runs)) = cc (runs, has_halted)
+
+    by_way :
+        (past : IsPast cfg boot image launch start is_loaded code_fits
+          (Reaches IsReady)
+          Story.done start halted.0 halted.1)
+        (way : Way)
+        → past.way ≡ way
+        → (last : Regs) × (final : Contents) × HaltsAt last final
+    by_way past Way.halts same =
+        absurd (subst (λ way. Reaches IsReady way past.last past.final) same past.ended)
+    by_way past Way.goes_on same =
+        let ready = subst (λ way. Reaches IsReady way past.last past.final) same past.ended in
+        let is_supervisor =
+          subst IsSupervisorState past.stands.same_regs past.stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (at : Regs). at.systemFlags.ie) (sym past.stands.same_regs)
+          ∙ past.stands.calm.undisturbed.interrupts_are_off in
+        elim (follows_here abi ready is_supervisor is_off
+          (record {
+            calm = past.stands.calm;
+            still = past.stands.still;
+            same_regs = past.stands.same_regs;
+            status = past.stands.status ∙ ap status_after same;
+            others = past.stands.others;
+          })
+          past.goes_on) [
+            | inl it ↦ absurd (never_goes it.is_going)
+            | inr it ↦ (it.last, it.final, it.stands)
+          ]
+
+pub fair_run : (abi : Abi)
+    → (run : Lts.Run (metal cfg sends_none)) × (run.state 0 ≡ start)
+      × (run.state (List.length halted.0) ≡ halted.1)
+      × Fair run.state run.label
+unfolding Memory-ordered
+fair_run abi =
+    let (_, _, there) = it_halts abi in
+    halted_run_is_fair cfg boot start.mem.contents
+      (Code cfg boot image launch start is_loaded code_fits)
+      (Own cfg boot image launch start is_loaded code_fits)
+      (Data cfg boot image launch start is_loaded code_fits)
+      (IsEntry cfg boot image launch start is_loaded code_fits)
+      (code_is_own cfg boot image launch start is_loaded code_fits)
+      (data_is_own cfg boot image launch start is_loaded code_fits)
+      (not_data cfg boot image launch start is_loaded code_fits)
+      (apart cfg boot image launch start is_loaded code_fits)
+      (aligned cfg boot image launch start is_loaded code_fits) its_steps there
+      (ap
+        (λ waiting.
+          List.filter (λ entry. ! BufferEntry-isWrite StoreKind.nonTemporal entry) waiting)
+        buffer_is_empty)
+
+pub this_one_is_followed : (abi : Abi) → IsFollowed abi (fair_run abi).0
+this_one_is_followed abi =
+    let (run, is_start, _, fair) = fair_run abi in every_fair_run_is_followed abi run is_start fair

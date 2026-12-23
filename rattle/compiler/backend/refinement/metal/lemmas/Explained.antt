@@ -41,7 +41,7 @@ from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- The program asks for no pages or threads.
-abbrev nothing_asked : Ledger
+abbrev pub nothing_asked : Ledger
 nothing_asked = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 }
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
@@ -56,14 +56,38 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   abbrev Processes : Type 0
   Processes = Followed cfg boot image launch start loaded code_fits block code chip abi addresses
 
-  -- Some state of the process looks like what is seen, apart from reports.
+  -- This state of the process looks like what is seen, apart from reports.
+  pub record LooksAs (now : Processes) (seen : Snapshot) : Type 0 where
+    pub whole : Snapshot
+    pub looks : LooksLike now whole
+    pub is_seen : apart_from_reports whole ≡ seen
+
+  -- Some state that it may come to does.
   pub record IsShownBy (seen : Snapshot) : Type 0 where
     pub labels : List Label
     pub now : Processes
     pub steps : ProcessSteps its_host first labels now
-    pub whole : Snapshot
-    pub looks : LooksLike now whole
-    pub is_seen : apart_from_reports whole ≡ seen
+    pub looks_as : LooksAs now seen
+
+  pub looks_so : {seen : Snapshot} {now : Processes} (status : Status)
+      → HasStatus now status
+      → WasRefusedNone its_host now
+      → status ≡ seen.status
+      → without is_of_report now.trace ≡ seen.trace
+      → nothing_asked ≡ seen.ledger
+      → LooksAs now seen
+  looks_so {now} status has_status refused_none same_status same_trace same_ledger = record {
+    whole = record { status = status; trace = now.trace; ledger = nothing_asked };
+    looks = record {
+      status = has_status;
+      trace = refl;
+      asked = λ _. omega;
+      refused_maps =
+          λ has_size. let none_refused = refused_none.0 has_size in omega only none_refused;
+      refused_threads = let none_refused = refused_none.1 in omega only none_refused;
+    };
+    is_seen = λ i. record { status = same_status i; trace = same_trace i; ledger = same_ledger i };
+  }
 
   shows : {seen : Snapshot} {labels : List Label} {now : Processes} (status : Status)
       → ProcessSteps its_host first labels now
@@ -73,27 +97,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → without is_of_report now.trace ≡ seen.trace
       → nothing_asked ≡ seen.ledger
       → IsShownBy seen
-  shows {seen} {labels} {now} status steps has_status refused_none same_status same_trace
-        same_ledger =
+  shows {labels} {now} status steps has_status refused_none same_status same_trace same_ledger =
       record {
         labels = labels;
         now = now;
         steps = steps;
-        whole = record { status = status; trace = now.trace; ledger = nothing_asked };
-        looks = record {
-          status = has_status;
-          trace = refl;
-          asked = λ _. omega;
-          refused_maps =
-              λ has_size. let none_refused = refused_none.0 has_size in omega only none_refused;
-          refused_threads = let none_refused = refused_none.1 in omega only none_refused;
-        };
-        is_seen =
-            λ i. record { status = same_status i; trace = same_trace i; ledger = same_ledger i };
+        looks_as = looks_so status has_status refused_none same_status same_trace same_ledger;
       }
 
   -- An end is no status of a process that still runs.
-  has_ended_with : {now : Processes} (one two three : Bool) (code : ℕ)
+  pub has_ended_with : {now : Processes} (one two three : Bool) (code : ℕ)
       → let status = cond one (exited code) (cond two panicked (cond three overflowed crashed)) in
         now.ended ≡ some status → HasStatus now status
   has_ended_with true _ _ _ ended = ended
@@ -101,7 +114,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   has_ended_with false false true _ ended = ended
   has_ended_with false false false _ ended = ended
 
-  still : (machine : X86Machine n)
+  pub still : (machine : X86Machine n)
       → Machine-outcome machine ≡ Outcome.running
       → running ≡ (observe boot [] machine).status
   still machine runs i =
@@ -118,7 +131,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → IsShownBy (observe boot all machine)
   looks_the_same {all} {labels} {machine} none_yet same_shown (inl it) =
       let runs = still_runs machine it.not_stuck it.is_going in
-      shows running it.comes.steps it.is_on.0 it.is_on.1 (still machine runs)
+      shows running it.comes.steps it.is_on.goes_on it.is_on.refused_none (still machine runs)
         (it.comes.shows
           ∙ ap (λ shown. shown ++ trace_of adjust labels) none_yet
           ∙ sym (same_shown adjust)
@@ -133,7 +146,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         sym (same_shown adjust) ∙ ap (λ clock. trace_of clock all) same_clock in
       elim (has_halted machine stopped) [
         | inl runs ↦
-            shows running it.comes_near.steps it.was_on.0 it.was_on.1 (still machine runs)
+            shows running it.comes_near.steps it.was_on.goes_on it.was_on.refused_none
+              (still machine runs)
               (it.comes_near.shows
                 ∙ ap (λ shown. shown ++ trace_of adjust labels) none_yet
                 ∙ all_shown)
@@ -168,4 +182,6 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → IsShownBy seen
       → MayShowIt source seen
   is_explained follows it =
-      (it.whole, follows.is_explained it.labels it.now it.steps it.whole it.looks, it.is_seen)
+      let found = it.looks_as in
+      (found.whole, follows.is_explained it.labels it.now it.steps found.whole found.looks,
+        found.is_seen)

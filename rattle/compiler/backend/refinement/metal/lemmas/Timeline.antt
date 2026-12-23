@@ -1,0 +1,898 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is followed, through a whole fair run, with a state for each time and a way from each to the
+-- next. In a fair run each turn ends at a known time. Until something shows, what is followed is
+-- where the turn began, and from then on where it ends. A turn shows what it shows at once, so what
+-- is followed has always shown just what the machine has. After a halt it is where it was before the
+-- end until the last store has landed, and then it has ended.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.metal_image.specs.Executable use labels_until, metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Arriving use
+    Stretch, before_or_from, instruction_ends, row_arrives, steps_of, stretch_to
+from Rattle.metal_image.specs.Lemmas.ComingToRest use lands_all
+from Rattle.metal_image.specs.Lemmas.Idling use counts_as_halted, counts_as_running
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_itself
+from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
+from Rattle.metal_image.specs.Lemmas.Outcomes use still_runs
+from Rattle.metal_image.specs.Lemmas.Rows use
+    After, Between, halt_lasts, halt_stores_no_more, trace_joined
+from Rattle.metal_image.specs.Lemmas.Running use Stage
+from Rattle.metal_image.specs.Lemmas.Starting use under_way_not_stuck
+from Rattle.metal_image.specs.Lemmas.Story use Way, status_after, told_nothing
+from Rattle.metal_image.specs.Lemmas.Turns use NextPlace, Turn
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.metal_image.specs.Observe use trace_of
+from RattleDenotation.Platform use Event
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Fair use Fair
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Memory use Agent, BufferEntry
+from X86.Machine.Outcome use Machine-NotStuck, Machine-outcome, Outcome
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+use X86.Std.List
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+none_before : {A : Type 0} (one two : List A) → one ++ two ≡ [] → one ≡ []
+none_before [] _ _ = refl
+none_before (_ ∷ _) _ never = absurd (cc never)
+
+none_behind : {A : Type 0} (one two : List A) → one ++ two ≡ [] → two ≡ []
+none_behind [] _ none = none
+none_behind (_ ∷ _) _ never = absurd (cc never)
+
+is_none : {A : Type 0} (items : List A) → List.isEmpty items ≡ true → items ≡ []
+is_none [] _ = refl
+is_none (_ ∷ _) never = absurd (cc never)
+
+no_items : {A : Type 0} (items : List A) → List.length items ≤ 0 → items ≡ []
+no_items [] _ = refl
+no_items (_ ∷ _) never = absurd (omega only never)
+
+-- ## What there is in the end
+
+mod _ {n : ℕ} (boot : Fin n) (state : ℕ → X86Machine n) (clock : Bits 64) where
+  -- The machine goes on.
+  pub record Going (time : ℕ) : Type 0 where
+    pub not_stuck : Machine-NotStuck (state time)
+    pub is_going : IsGoing (Table.get (state time).processors boot).status
+    pub same_clock : (Table.get (state time).processors boot).regs.tscAdjust ≡ clock
+
+mod _ {State : Type 0} (Comes Moves : State → List Event → State → Type 0) where
+  -- How it gets from one time to the next.
+  pub data WayOn (one two : State) : Type 0 where
+    by_moving : (events : List Event) → Moves one events two → WayOn one two
+    by_waiting : (events : List Event) → Comes one events two → WayOn one two
+
+  abbrev pub IsMove : {one two : State} → WayOn one two → Type 0
+  IsMove (WayOn.by_moving _ _) = Unit
+  IsMove (WayOn.by_waiting _ _) = ⊥
+
+mod _ {n : ℕ} (boot : Fin n) (state : ℕ → X86Machine n) (label : ℕ → Label n) (adjust : Bits 64)
+    {State : Type 0} (Comes Moves : State → List Event → State → Type 0) (IsOn : State → Type 0)
+    (HasEnded : State → Regs → Type 0) (first : State) (clock : Bits 64) where
+  -- What `Observe` shows of the machine at this time is what this state says.
+  pub record Agrees (time : ℕ) (now : State) : Type 0 where
+    pub so_far : Comes first (trace_of adjust (labels_until label time)) now
+    pub same_clock : (Table.get (state time).processors boot).regs.tscAdjust ≡ clock
+    pub how :
+        (IsOn now × (Machine-outcome (state time) ≡ Outcome.running))
+        ⊎ ((last : Regs) × HasEnded now last
+            × ((Table.get (state time).processors boot).regs ≡ last)
+            × (Machine-outcome (state time) ≡ Outcome.halted))
+
+  -- A state for each time, and a way from each to the next. Again and again one of them moves, or it
+  -- has ended.
+  pub record Timeline : Type 0 where
+    pub state_at : ℕ → State
+    pub begins : state_at 0 ≡ first
+    pub way_on : (time : ℕ) → WayOn Comes Moves (state_at time) (state_at (suc time))
+    pub agrees : (time : ℕ) → Agrees time (state_at time)
+    pub often : (time : ℕ)
+        → (later : ℕ) × (time ≤ later)
+          × (IsMove Comes Moves (way_on later) ⊎ ((last : Regs) × HasEnded (state_at later) last))
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0) (adjust : Bits 64) (State : Type 0)
+    (Place : State → Regs → Contents → Type 0) (Comes : State → List Event → State → Type 0)
+    (IsOn : State → Type 0) (Moves : State → List Event → State → Type 0)
+    (moves_come : (one two : State) (shown : List Event)
+      → Moves one shown two
+      → Comes one shown two)
+    (HasEnded : State → Regs → Type 0)
+    (place_is_on : (now : State) (regs : Regs) (seen : Contents) → Place now regs seen → IsOn now)
+    (stays : (now : State) → Comes now [] now)
+    (goes_on : (one two three : State) (before after : List Event)
+      → Comes one before two
+      → Comes two after three
+      → Comes one (before ++ after) three)
+    (turn : (now : State) (regs : Regs) (seen : Contents)
+      → Place now regs seen
+      → Turn cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          adjust State Place Comes IsOn Moves moves_come HasEnded place_is_on stays goes_on now regs
+          seen)
+    (run : Lts.Run (metal cfg sends_none)) (fair : Fair run.state run.label) where
+  -- ## What shows from one time to another
+
+  labels_from : (gap from : ℕ) → List (Label n)
+  labels_from zero _ = []
+  labels_from (suc gap) from = run.label from ∷ labels_from gap (suc from)
+
+  shown : (from until : ℕ) → List Event
+  shown from until = trace_of adjust (labels_from (until - from) from)
+
+  labels_split : (one two from : ℕ)
+      → labels_from (one + two) from ≡ labels_from one from ++ labels_from two (from + one)
+  unfolding labels_from
+  labels_split zero two from =
+      let same : from ≡ from + 0 = omega in
+      let all : 0 + two ≡ two = omega in
+      ap (λ gap. labels_from gap from) all ∙ ap (labels_from two) same
+  labels_split (suc one) two from =
+      let next : suc one + two ≡ suc (one + two) = omega in
+      let same : suc from + one ≡ from + suc one = omega in
+      ap (λ gap. labels_from gap from) next
+      ∙ ap (λ rest. run.label from ∷ rest)
+          (labels_split one two (suc from)
+            ∙ ap (λ at. labels_from one (suc from) ++ labels_from two at) same)
+
+  shown_split : (from between until : ℕ)
+      → from ≤ between
+      → between ≤ until
+      → shown from until ≡ shown from between ++ shown between until
+  unfolding shown
+  shown_split from between until first second =
+      let gap : until - from ≡ (between - from) + (until - between) = omega only (first, second) in
+      let at : from + (between - from) ≡ between = omega only first in
+      ap (λ it. trace_of adjust (labels_from it from)) gap
+      ∙ ap (trace_of adjust) (labels_split (between - from) (until - between) from)
+      ∙ trace_joined adjust (labels_from (between - from) from) _
+      ∙ ap
+          (λ it.
+            trace_of adjust (labels_from (between - from) from)
+            ++ trace_of adjust (labels_from (until - between) it))
+          at
+
+  shown_here : (time : ℕ) → shown time time ≡ []
+  unfolding shown labels_from
+  shown_here time =
+      let none_yet : time - time ≡ 0 = omega in
+      ap (λ gap. trace_of adjust (labels_from gap time)) none_yet
+
+  by_stretch : {from until : ℕ} {labels : List (Label n)}
+      → Stretch cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          run fair from labels until
+      → (labels ≡ labels_from (until - from) from) × (from ≤ until)
+  unfolding labels_from
+  by_stretch (Stretch.stays {time}) =
+      let none_yet : 0 ≡ time - time = omega in (ap (λ gap. labels_from gap time) none_yet, omega)
+  by_stretch (Stretch.on {time} {until} rest) =
+      let (same, after) = by_stretch rest in
+      let gap : suc (until - suc time) ≡ until - time = omega only after in
+      (ap (λ it. run.label time ∷ it) same ∙ ap (λ it. labels_from it time) gap, omega only after)
+
+  shown_by : {from until : ℕ} {labels : List (Label n)}
+      → Stretch cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          run fair from labels until
+      → trace_of adjust labels ≡ shown from until
+  unfolding shown
+  shown_by stretch = ap (trace_of adjust) (by_stretch stretch).0
+
+  shown_until : (time : ℕ) → shown 0 time ≡ trace_of adjust (labels_until run.label time)
+  unfolding shown labels_from
+  shown_until time =
+      let all : time - 0 ≡ time = omega in
+      ap (λ gap. trace_of adjust (labels_from gap 0)) all ∙ ap (trace_of adjust) (each time)
+    where
+      each : (time : ℕ) → labels_from time 0 ≡ labels_until run.label time
+      each zero = refl
+      each (suc time) =
+          let next : suc time ≡ time + 1 = omega in
+          let here : 0 + time ≡ time = omega in
+          ap (λ gap. labels_from gap 0) next
+          ∙ labels_split time 1 0
+          ∙ ap (λ at. labels_from time 0 ++ [ run.label at ]) here
+          ∙ ap (λ it. it ++ [ run.label time ]) (each time)
+
+  -- ## A turn in a fair run
+
+  clock_of : ℕ → Bits 64
+  clock_of time = (Table.get (run.state time).processors boot).regs.tscAdjust
+
+  abbrev Middle : Regs → Contents → ℕ → Type 0
+  Middle regs seen time =
+      Between cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+        regs seen (run.state time)
+
+  abbrev HaltedAt : Regs → Contents → ℕ → Type 0
+  HaltedAt last final time =
+      After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+        Way.halts last final (run.state time)
+
+  data Ending (now : State) (clock : Bits 64) (from until : ℕ) (next : State) : Type 0 where
+    comes_on : (last : Regs) (final : Contents)
+        → Moves now (shown from until) next
+        → Place next last final
+        → Middle last final until
+        → last.tscAdjust ≡ clock
+        → Ending now clock from until next
+    comes_to_end : (last : Regs) (final : Contents)
+        → Comes now [] next
+        → HasEnded next last
+        → HaltedAt last final until
+        → last.tscAdjust ≡ clock
+        → shown from until ≡ []
+        → Ending now clock from until next
+
+  record Taken (now : State) (clock : Bits 64) (from : ℕ) : Type 0 where
+    until : ℕ
+    takes_time : from < until
+    next : State
+    ending : Ending now clock from until next
+    -- At any time before that, nothing has shown or all of it has.
+    meanwhile : (time : ℕ)
+        → from ≤ time
+        → time < until
+        → Going boot run.state clock time × ((shown from time ≡ []) ⊎ (shown time until ≡ []))
+
+  clock_at : {regs : Regs} {seen : Contents} {time : ℕ}
+      → Middle regs seen time
+      → clock_of time ≡ regs.tscAdjust
+  unfolding clock_of
+  clock_at stands = ap (λ (it : Regs). it.tscAdjust) stands.same_regs
+
+  take : {now : State} {regs : Regs} {seen : Contents} (from : ℕ)
+      → Turn cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          adjust State Place Comes IsOn Moves moves_come HasEnded place_is_on stays goes_on now regs
+          seen
+      → Middle regs seen from
+      → Taken now regs.tscAdjust from
+  unfolding clock_of
+  take {now} {regs} from (Turn.shows_one Then told asks keeps _ at_once at_end) stands =
+      let is_supervisor =
+        subst IsSupervisorState stands.same_regs stands.calm.setting.is_supervisor in
+      let ends =
+        instruction_ends cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+          apart aligned run fair regs Then keeps from
+          (record {
+            calm = stands.calm;
+            still = stands.still;
+            kept = subst (Keeps regs) (sym stands.same_regs) (keeps_itself is_supervisor);
+            stage = Stage.begins stands.status stands.same_regs asks;
+            others = stands.others;
+          }) in
+      let over = ends.over in
+      let (goes, next, moves, place) =
+        at_end over.way over.last over.final over.left _ (ends.showed adjust) over.ended in
+      let ended = subst (λ way. Then way over.last over.final over.left) goes over.ended in
+      record {
+        until = ends.until;
+        takes_time = ends.takes_time;
+        next = next;
+        ending =
+            Ending.comes_on over.last over.final
+              (subst (λ it. Moves now it next) (shown_by ends.stretch) moves) place
+              (record {
+                calm = over.calm;
+                still = over.still;
+                same_regs = over.regs;
+                status = over.status ∙ ap status_after goes;
+                others = over.others;
+              })
+              (keeps over.last over.final over.left ended).same_clock;
+        meanwhile = λ time after before.
+            let (still, rest, onward, tells_rest) = ends.meanwhile time after before in
+            (record {
+              not_stuck = under_way_not_stuck _ still.under_way;
+              is_going = elim still.under_way.stage [
+                | Stage.begins ready _ _ ↦ inl ready
+                | Stage.runs left running _ ↦ inr (left, running)
+              ];
+              same_clock = still.under_way.kept.same_clock;
+            },
+              elim (at_once over.last over.final still.left over.left _ _ (still.showed adjust)
+                (tells_rest adjust) ended) [
+                  | inl none ↦ inl (sym (shown_by still.stretch) ∙ none)
+                  | inr none ↦ inr (sym (shown_by onward) ∙ none)
+                ]);
+      }
+  take {now} {regs} from (Turn.shows_none row begins) stands =
+      let (arrives, takes_time) =
+        row_arrives cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned run fair row from stands in
+      let nothing : shown from arrives.until ≡ [] =
+        sym (shown_by arrives.stretch) ∙ (told_nothing (arrives.showed adjust)).0 in
+      let (next, ending) =
+        ends_so arrives.until arrives.way arrives.ended arrives.stands
+          (arrives.same_clock ∙ clock_at stands) nothing in
+      record {
+        until = arrives.until;
+        takes_time = takes_time begins;
+        next = next;
+        ending = ending;
+        meanwhile = λ time after before.
+            let there = arrives.meanwhile time after before in
+            (record {
+              not_stuck = there.inside.not_stuck;
+              is_going = there.inside.is_going;
+              same_clock = there.inside.same_clock ∙ clock_at stands;
+            },
+              inl (sym (shown_by there.stretch) ∙ (told_nothing (there.inside.showed adjust)).0));
+      }
+    where
+      ends_so : (until : ℕ) (way : Way) {last : Regs} {final : Contents}
+          → NextPlace cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+              aligned adjust State Place Comes IsOn Moves moves_come HasEnded place_is_on stays
+              goes_on now way last final
+          → After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+              aligned way last final
+              (run.state until)
+          → last.tscAdjust ≡ regs.tscAdjust
+          → shown from until ≡ []
+          → (next : State) × Ending now regs.tscAdjust from until next
+      ends_so until Way.goes_on (next, moves, place) there same_clock nothing = (next,
+          Ending.comes_on _ _ (subst (λ it. Moves now it next) (sym nothing) moves) place there
+            same_clock)
+      ends_so until Way.halts (next, comes, ended) there same_clock nothing =
+          (next, Ending.comes_to_end _ _ comes ended there same_clock nothing)
+
+  -- ## One time after another
+
+  waiting : ℕ → List BufferEntry
+  waiting time = Table.get (run.state time).mem.buffer (Agent.processor boot)
+
+  -- `clock` is what the processor's clock is counted from. It all begins with `first`, at the time
+  -- `origin`. Before that the machine went on, and had shown nothing.
+  mod _ (first : State) (clock : Bits 64) (origin : ℕ) {regs : Regs} {seen : Contents}
+      (place : Place first regs seen) (stands : Middle regs seen origin)
+      (its_clock : regs.tscAdjust ≡ clock)
+      (silent : (time : ℕ) → time ≤ origin → trace_of adjust (labels_until run.label time) ≡ [])
+      (goes : (time : ℕ) → time < origin → Going boot run.state clock time) where
+    data Moment (time : ℕ) : State → Type 0 where
+      early : time < origin → Moment time first
+      -- In a turn, of which nothing has shown.
+      before : {now : State} (from : ℕ)
+          → from ≤ time
+          → (taken : Taken now clock from) → time < taken.until
+          → Comes first (shown 0 time) now
+          → IsOn now
+          → shown from time ≡ []
+          → Moment time now
+      -- In a turn that has shown all it shows.
+      past : {next : State} (last : Regs) (final : Contents) (until : ℕ)
+          → time < until
+          → Place next last final
+          → Middle last final until
+          → last.tscAdjust ≡ clock
+          → shown time until ≡ []
+          → ((at : ℕ) → time ≤ at → at < until → Going boot run.state clock at)
+          → Comes first (shown 0 time) next
+          → Moment time next
+      -- After the halt, with a store still waiting.
+      writes : {was next : State} (last : Regs) (final : Contents)
+          → HaltedAt last final time
+          → last.tscAdjust ≡ clock
+          → Comes first (shown 0 time) was
+          → IsOn was
+          → Comes was [] next
+          → HasEnded next last
+          → List.isEmpty (waiting time) ≡ false
+          → Moment time was
+      ended : {next : State} (last : Regs) (final : Contents)
+          → HaltedAt last final time
+          → last.tscAdjust ≡ clock
+          → Comes first (shown 0 time) next
+          → HasEnded next last
+          → List.isEmpty (waiting time) ≡ true
+          → Moment time next
+
+    IsResting : {time : ℕ} {now : State} → Moment time now → Type 0
+    IsResting (Moment.early _) = ⊥
+    IsResting (Moment.before _ _ _ _ _ _ _) = ⊥
+    IsResting (Moment.past _ _ _ _ _ _ _ _ _ _) = ⊥
+    IsResting (Moment.writes _ _ _ _ _ _ _ _ _) = Unit
+    IsResting (Moment.ended _ _ _ _ _ _ _) = Unit
+
+    stage : {time : ℕ} {now : State} → Moment time now → ℕ
+    stage (Moment.early _) = 3
+    stage (Moment.before _ _ _ _ _ _ _) = 1
+    stage (Moment.past _ _ _ _ _ _ _ _ _ _) = 2
+    stage (Moment.writes _ _ _ _ _ _ _ _ _) = 0
+    stage (Moment.ended _ _ _ _ _ _ _) = 0
+
+    left : {time : ℕ} {now : State} → Moment time now → ℕ
+    left {time} (Moment.early _) = origin - time
+    left {time} (Moment.before _ _ taken _ _ _ _) = taken.until - time
+    left {time} (Moment.past _ _ until _ _ _ _ _ _ _) = until - time
+    left (Moment.writes _ _ _ _ _ _ _ _ _) = 0
+    left (Moment.ended _ _ _ _ _ _ _) = 0
+
+    record Next {time : ℕ} {now : State} (moment : Moment time now) : Type 0 where
+      state : State
+      then : Moment (suc time) state
+      way : WayOn Comes Moves now state
+      gets_on :
+          IsMove Comes Moves way
+          ⊎ (stage then < stage moment)
+          ⊎ ((stage then ≡ stage moment) × (left then < left moment))
+          ⊎ IsResting then
+
+    clock_moves : {now : State} {from : ℕ} {one two : Bits 64}
+        → one ≡ two
+        → Taken now one from
+        → Taken now two from
+    clock_moves {now} {from} same = subst (λ it. Taken now it from) same
+
+    begin_turn : (time : ℕ) {now : State} {regs : Regs} {seen : Contents}
+        → Place now regs seen
+        → Middle regs seen time
+        → regs.tscAdjust ≡ clock
+        → Comes first (shown 0 time) now
+        → Moment time now
+    begin_turn time place stands same_clock so_far =
+        let taken = clock_moves same_clock (take time (turn _ _ _ place) stands) in
+        Moment.before time omega taken taken.takes_time so_far (place_is_on _ _ _ place)
+          (shown_here time)
+
+    none_yet : (time : ℕ) → time ≤ origin → Comes first (shown 0 time) first
+    none_yet time in_time =
+        subst (λ it. Comes first it first) (sym (shown_until time ∙ silent time in_time))
+          (stays first)
+
+    grows : (time until : ℕ) {now next : State} {events : List Event}
+        → shown 0 until ≡ shown 0 time ++ events
+        → Comes first (shown 0 time) now
+        → Comes now events next
+        → Comes first (shown 0 until) next
+    grows time until {now} {next} same so_far more =
+        subst (λ it. Comes first it next) (sym same) (goes_on first now next _ _ so_far more)
+
+    -- What a turn shows, shows between these two times.
+    all_shown : (from time until last : ℕ)
+        → from ≤ time
+        → time ≤ until
+        → until ≤ last
+        → shown from time ≡ []
+        → shown until last ≡ []
+        → shown 0 until ≡ shown 0 time ++ shown from last
+    all_shown from time until last one two three nothing none_left =
+        let early : shown 0 time ≡ shown 0 from =
+          shown_split 0 from time omega one
+          ∙ ap (λ it. shown 0 from ++ it) nothing
+          ∙ append-nil _ in
+        let late : shown from last ≡ shown from until =
+          shown_split from until last (omega only (one, two)) three
+          ∙ ap (λ it. shown from until ++ it) none_left
+          ∙ append-nil _ in
+        shown_split 0 from until omega (omega only (one, two))
+        ∙ ap (λ it. it ++ shown from until) (sym early)
+        ∙ ap (λ it. shown 0 time ++ it) (sym late)
+
+    unchanged :
+        (time until : ℕ) → time ≤ until → shown time until ≡ [] → shown 0 until ≡ shown 0 time
+    unchanged time until after nothing =
+        shown_split 0 time until omega after ∙ ap (λ it. shown 0 time ++ it) nothing ∙ append-nil _
+
+    halt_here : (time : ℕ) {was next : State} {last : Regs} {final : Contents} (is_empty : Bool)
+        → List.isEmpty (waiting time) ≡ is_empty
+        → HaltedAt last final time
+        → last.tscAdjust ≡ clock
+        → Comes first (shown 0 time) was
+        → IsOn was
+        → Comes was [] next
+        → HasEnded next last
+        → (state : State) × (there : Moment time state) × WayOn Comes Moves was state
+          × IsResting there
+    unfolding IsResting
+    halt_here time {was} {next} true is halted same_clock so_far _ comes has_ended = (next,
+        Moment.ended _ _ halted same_clock (grows time time (sym (append-nil _)) so_far comes)
+          has_ended is,
+        WayOn.by_waiting [] comes, tt)
+    halt_here time {was} false is halted same_clock so_far on comes has_ended = (was,
+        Moment.writes _ _ halted same_clock so_far on comes has_ended is,
+        WayOn.by_waiting [] (stays was), tt)
+
+    -- One step after a halt.
+    halted_on : (time : ℕ) {last : Regs} {final : Contents}
+        → HaltedAt last final time
+        → HaltedAt last final (suc time)
+          × (List.length (waiting (suc time)) ≤ List.length (waiting time))
+          × (shown time (suc time) ≡ [])
+    unfolding waiting
+    halted_on time halted =
+        let (_, stretch) =
+          stretch_to cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+            aligned run fair 1 time (suc time) omega in
+        let steps =
+          steps_of cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+            aligned run fair stretch in
+        let (still, silent) =
+          halt_lasts cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+            aligned halted steps in
+        (still,
+          halt_stores_no_more cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+            apart aligned halted steps,
+          sym (shown_by stretch) ∙ silent adjust)
+
+    step : {time : ℕ} {now : State} (moment : Moment time now) → Next moment
+    unfolding IsResting stage left begin_turn
+    step {time} (Moment.early in_time) = elim (before_or_from (suc time) origin) [
+      | inl still ↦ record {
+        state = first;
+        then = Moment.early still;
+        way = WayOn.by_waiting [] (stays first);
+        gets_on = inr (inr (inl (refl, omega only in_time)));
+      }
+      | inr over ↦
+          let begins_now : origin ≡ suc time = omega only (over, in_time) in
+          record {
+            state = first;
+            then =
+                begin_turn (suc time) place (subst (Middle regs seen) begins_now stands) its_clock
+                  (none_yet (suc time) (omega only begins_now));
+            way = WayOn.by_waiting [] (stays first);
+            gets_on = inr (inl omega);
+          }
+    ]
+    step {time} {now} (Moment.before from after taken in_time so_far on nothing) =
+        elim taken.ending [
+          | Ending.comes_on last final moved place stands same_clock ↦
+              elim (before_or_from (suc time) taken.until) [
+                | inl in_it ↦
+                    let (_, shows) = taken.meanwhile (suc time) (omega only after) in_it in
+                    elim shows [
+                      | inl still_nothing ↦ record {
+                        state = now;
+                        then =
+                            Moment.before from (omega only after) taken in_it
+                              (subst (λ it. Comes first it now)
+                                (sym (
+                                  unchanged time (suc time) omega (
+                                    none_behind (shown from time) _ (
+                                      sym (shown_split from time (suc time) after omega)
+                                      ∙ still_nothing))))
+                                so_far)
+                              on still_nothing;
+                        way = WayOn.by_waiting [] (stays now);
+                        gets_on = inr (inr (inl (refl, omega only in_time)));
+                      }
+                      | inr none_left ↦ record {
+                        state = taken.next;
+                        then =
+                            Moment.past last final taken.until in_it place stands same_clock
+                              none_left
+                              (λ at from_then in_time.
+                                (taken.meanwhile at (omega only (after, from_then)) in_time).0)
+                              (grows time (suc time)
+                                (all_shown from time (suc time) taken.until after omega
+                                  (omega only in_it) nothing none_left)
+                                so_far (moves_come _ _ _ moved));
+                        way = WayOn.by_moving _ moved;
+                        gets_on = inl tt;
+                      }
+                    ]
+                | inr over ↦
+                    let ends_now : taken.until ≡ suc time = omega only (over, in_time) in
+                    record {
+                      state = taken.next;
+                      then =
+                          begin_turn (suc time) place (subst (Middle last final) ends_now stands)
+                            same_clock
+                            (grows time (suc time)
+                              (all_shown from time (suc time) taken.until after omega
+                                (omega only ends_now) nothing
+                                (ap (shown (suc time)) ends_now ∙ shown_here (suc time)))
+                              so_far (moves_come _ _ _ moved));
+                      way = WayOn.by_moving _ moved;
+                      gets_on = inl tt;
+                    }
+              ]
+          | Ending.comes_to_end last final comes has_ended halted same_clock none_at_all ↦
+              let none_so_far : (at : ℕ) → from ≤ at → at ≤ taken.until → shown from at ≡ [] =
+                λ at one two.
+                  none_before _ (shown at taken.until)
+                    (sym (shown_split from at taken.until one two) ∙ none_at_all) in
+              let so_far_then : Comes first (shown 0 (suc time)) now =
+                subst (λ it. Comes first it now)
+                  (sym (
+                    unchanged time (suc time) omega (
+                      none_behind (shown from time) _ (
+                        sym (shown_split from time (suc time) after omega)
+                        ∙ none_so_far (suc time) (omega only after) (omega only in_time)))))
+                  so_far in
+              elim (before_or_from (suc time) taken.until) [
+                | inl in_it ↦ record {
+                  state = now;
+                  then =
+                      Moment.before from (omega only after) taken in_it so_far_then on
+                        (none_so_far (suc time) (omega only after) (omega only in_time));
+                  way = WayOn.by_waiting [] (stays now);
+                  gets_on = inr (inr (inl (refl, omega only in_time)));
+                }
+                | inr over ↦
+                    let ends_now : taken.until ≡ suc time = omega only (over, in_time) in
+                    let (state, there, way, rests) =
+                      halt_here (suc time) _ refl (subst (HaltedAt last final) ends_now halted)
+                        same_clock so_far_then on comes has_ended in
+                    record {
+                      state = state;
+                      then = there;
+                      way = way;
+                      gets_on = inr (inr (inr rests));
+                    }
+              ]
+        ]
+    step {time} {now}
+          (Moment.past last final until in_time place stands same_clock none_left going so_far) =
+        let nothing : shown time (suc time) ≡ [] =
+          none_before _ (shown (suc time) until)
+            (sym (shown_split time (suc time) until omega (omega only in_time)) ∙ none_left) in
+        let so_far_then : Comes first (shown 0 (suc time)) now =
+          subst (λ it. Comes first it now) (sym (unchanged time (suc time) omega nothing)) so_far in
+        elim (before_or_from (suc time) until) [
+          | inl in_it ↦ record {
+            state = now;
+            then =
+                Moment.past last final until in_it place stands same_clock
+                  (none_behind (shown time (suc time)) _ (
+                    sym (shown_split time (suc time) until omega (omega only in_time)) ∙ none_left))
+                  (λ at from_then before. going at (omega only from_then) before) so_far_then;
+            way = WayOn.by_waiting [] (stays now);
+            gets_on = inr (inr (inl (refl, omega only in_time)));
+          }
+          | inr over ↦
+              let ends_now : until ≡ suc time = omega only (over, in_time) in
+              record {
+                state = now;
+                then =
+                    begin_turn (suc time) place (subst (Middle last final) ends_now stands)
+                      same_clock so_far_then;
+                way = WayOn.by_waiting [] (stays now);
+                gets_on = inr (inl omega);
+              }
+        ]
+    step {time} {now} (Moment.writes last final halted same_clock so_far on comes has_ended _) =
+        let (still, _, nothing) = halted_on time halted in
+        let (state, there, way, rests) =
+          halt_here (suc time) _ refl still same_clock
+            (subst (λ it. Comes first it now) (sym (unchanged time (suc time) omega nothing))
+              so_far)
+            on comes has_ended in
+        record { state = state; then = there; way = way; gets_on = inr (inr (inr rests)) }
+    step {time} {now} (Moment.ended last final halted same_clock so_far has_ended is_empty) =
+        let (still, fewer, nothing) = halted_on time halted in
+        let count = ap (λ it. List.length it) (is_none (waiting time) is_empty) in
+        record {
+          state = now;
+          then =
+              Moment.ended last final still same_clock
+                (subst (λ it. Comes first it now) (sym (unchanged time (suc time) omega nothing))
+                  so_far)
+                has_ended
+                (ap (λ it. List.isEmpty it)
+                  (no_items (waiting (suc time)) (omega only (fewer, count))));
+          way = WayOn.by_waiting [] (stays now);
+          gets_on = inr (inr (inr tt));
+        }
+
+    -- ## All times
+
+    agrees : {time : ℕ} {now : State}
+        → Moment time now
+        → Agrees boot run.state run.label adjust Comes Moves IsOn HasEnded first clock time now
+    unfolding waiting clock_of
+    agrees {time} (Moment.early in_time) =
+        let going = goes time in_time in
+        record {
+          so_far =
+              subst (λ it. Comes first it first) (shown_until time)
+                (none_yet time (omega only in_time));
+          same_clock = going.same_clock;
+          how =
+              inl (place_is_on _ _ _ place,
+                still_runs (run.state time) going.not_stuck going.is_going);
+        }
+    agrees {time} {now} (Moment.before _ after taken in_time so_far on _) =
+        let (going, _) = taken.meanwhile time after in_time in
+        record {
+          so_far = subst (λ it. Comes first it now) (shown_until time) so_far;
+          same_clock = going.same_clock;
+          how = inl (on, still_runs (run.state time) going.not_stuck going.is_going);
+        }
+    agrees {time} {now} (Moment.past _ _ _ in_time place_then _ _ _ meanwhile so_far) =
+        let going = meanwhile time omega in_time in
+        record {
+          so_far = subst (λ it. Comes first it now) (shown_until time) so_far;
+          same_clock = going.same_clock;
+          how = inl (place_is_on _ _ _ place_then,
+              still_runs (run.state time) going.not_stuck going.is_going);
+        }
+    agrees {time} {now} (Moment.writes _ _ halted same_clock so_far on _ _ still_waits) = record {
+      so_far = subst (λ it. Comes first it now) (shown_until time) so_far;
+      same_clock = ap (λ (it : Regs). it.tscAdjust) halted.same_regs ∙ same_clock;
+      how = inl (on,
+          counts_as_running cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+            apart aligned halted still_waits);
+    }
+    agrees {time} {now} (Moment.ended last _ halted same_clock so_far has_ended is_empty) = record {
+      so_far = subst (λ it. Comes first it now) (shown_until time) so_far;
+      same_clock = ap (λ (it : Regs). it.tscAdjust) halted.same_regs ∙ same_clock;
+      how = inr (last, has_ended, halted.same_regs,
+          counts_as_halted cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+            apart aligned halted (is_none (waiting time) is_empty));
+    }
+
+    moment_at : (time : ℕ) → (now : State) × Moment time now
+    moment_at zero = elim (before_or_from 0 origin) [
+      | inl still ↦ (first, Moment.early still)
+      | inr over ↦
+          let begins_now : origin ≡ 0 = omega only over in
+          (first,
+            begin_turn 0 place (subst (Middle regs seen) begins_now stands) its_clock
+              (none_yet 0 omega))
+    ]
+    moment_at (suc time) = let next = step (moment_at time).1 in (next.state, next.then)
+
+    state_at : ℕ → State
+    state_at time = (moment_at time).0
+
+    begins_there : state_at 0 ≡ first
+    unfolding state_at moment_at
+    begins_there =
+        elim (before_or_from 0 origin)
+          as (λ it.
+            (elim it as (λ _. (now : State) × Moment 0 now) [
+              | inl still ↦ (first, Moment.early still)
+              | inr over ↦
+                  let begins_now : origin ≡ 0 = omega only over in
+                  (first,
+                    begin_turn 0 place (subst (Middle regs seen) begins_now stands) its_clock
+                      (none_yet 0 omega))
+            ]).0
+            ≡ first) [ inl _ ↦ refl | inr _ ↦ refl ]
+
+    way_on : (time : ℕ) → WayOn Comes Moves (state_at time) (state_at (suc time))
+    unfolding state_at moment_at
+    way_on time = (step (moment_at time).1).way
+
+    agrees_at : (time : ℕ)
+        → Agrees boot run.state run.label adjust Comes Moves IsOn HasEnded first clock time
+            (state_at time)
+    unfolding state_at
+    agrees_at time = agrees (moment_at time).1
+
+    abbrev Rests : ℕ → Type 0
+    Rests time = IsResting (moment_at time).1
+
+    rests_on : {time : ℕ} {now : State} (moment : Moment time now)
+        → IsResting moment
+        → IsResting (step moment).then
+    unfolding IsResting step
+    rests_on (Moment.early _) never = absurd never
+    rests_on (Moment.before _ _ _ _ _ _ _) never = absurd never
+    rests_on (Moment.past _ _ _ _ _ _ _ _ _ _) never = absurd never
+    rests_on {time} {now} (Moment.writes last final halted same_clock so_far on comes has_ended _)
+          _ =
+        let (still, _, nothing) = halted_on time halted in
+        (halt_here (suc time) _ refl still same_clock
+          (subst (λ it. Comes first it now) (sym (unchanged time (suc time) omega nothing)) so_far)
+          on comes has_ended).3
+    rests_on (Moment.ended _ _ _ _ _ _ _) _ = tt
+
+    halted_then : {time : ℕ} {now : State} (moment : Moment time now)
+        → IsResting moment
+        → (last : Regs) × (final : Contents) × HaltedAt last final time
+    unfolding IsResting
+    halted_then (Moment.early _) never = absurd never
+    halted_then (Moment.before _ _ _ _ _ _ _) never = absurd never
+    halted_then (Moment.past _ _ _ _ _ _ _ _ _ _) never = absurd never
+    halted_then (Moment.writes last final halted _ _ _ _ _ _) _ = (last, final, halted)
+    halted_then (Moment.ended last final halted _ _ _ _) _ = (last, final, halted)
+
+    ended_then : {time : ℕ} {now : State} (moment : Moment time now)
+        → IsResting moment
+        → waiting time ≡ []
+        → (last : Regs) × HasEnded now last
+    unfolding IsResting
+    ended_then (Moment.early _) never _ = absurd never
+    ended_then (Moment.before _ _ _ _ _ _ _) never _ = absurd never
+    ended_then (Moment.past _ _ _ _ _ _ _ _ _ _) never _ = absurd never
+    ended_then (Moment.writes _ _ _ _ _ _ _ _ still_waits) _ empty =
+        absurd (cc (sym (ap (λ it. List.isEmpty it) empty) ∙ still_waits))
+    ended_then (Moment.ended last _ _ _ _ has_ended _) _ _ = (last, has_ended)
+
+    rests_from : (gap time : ℕ) → Rests time → Rests (time + gap)
+    unfolding moment_at
+    rests_from zero time rests = let same : time ≡ time + 0 = omega in subst Rests same rests
+    rests_from (suc gap) time rests =
+        let same : suc time + gap ≡ time + suc gap = omega in
+        subst Rests same (rests_from gap (suc time) (rests_on (moment_at time).1 rests))
+
+    -- Again and again it moves, or it has ended.
+    HasMovedOrEnded : ℕ → Type 0
+    HasMovedOrEnded time =
+        IsMove Comes Moves (way_on time) ⊎ ((last : Regs) × HasEnded (state_at time) last)
+
+    ends_from : (time : ℕ) → Rests time → (later : ℕ) × (time ≤ later) × HasMovedOrEnded later
+    unfolding HasMovedOrEnded state_at waiting
+    ends_from time rests =
+        let (last, final, halted) = halted_then (moment_at time).1 rests in
+        let (later, after, empty) =
+          lands_all cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+            aligned run fair (List.length (waiting time)) time halted omega in
+        let same : time + (later - time) ≡ later = omega only after in
+        let still = subst Rests same (rests_from (later - time) time rests) in
+        (later, after, inr (ended_then (moment_at later).1 still empty))
+
+    one_later : {time : ℕ}
+        → (later : ℕ) × (suc time ≤ later) × HasMovedOrEnded later
+        → (later : ℕ) × (time ≤ later) × HasMovedOrEnded later
+    one_later (later, after, found) = (later, omega only after, found)
+
+    -- By how far the turn has got, and how long it still takes.
+    search : (most_stage most_left time : ℕ)
+        → stage (moment_at time).1 ≤ most_stage
+        → left (moment_at time).1 ≤ most_left
+        → (later : ℕ) × (time ≤ later) × HasMovedOrEnded later
+    unfolding HasMovedOrEnded way_on moment_at
+    search zero zero time few near = elim (step (moment_at time).1).gets_on [
+      | inl moved ↦ (time, omega, inl moved)
+      | inr (inl lower) ↦ absurd (omega only (few, lower))
+      | inr (inr (inl (_, nearer))) ↦ absurd (omega only (near, nearer))
+      | inr (inr (inr rests)) ↦ one_later (ends_from (suc time) rests)
+    ]
+    search zero (suc most_left) time few near = elim (step (moment_at time).1).gets_on [
+      | inl moved ↦ (time, omega, inl moved)
+      | inr (inl lower) ↦ absurd (omega only (few, lower))
+      | inr (inr (inl (same, nearer))) ↦
+          one_later
+            (search zero most_left (suc time) (omega only (few, same)) (omega only (near, nearer)))
+      | inr (inr (inr rests)) ↦ one_later (ends_from (suc time) rests)
+    ]
+    search (suc most_stage) zero time few near = elim (step (moment_at time).1).gets_on [
+      | inl moved ↦ (time, omega, inl moved)
+      | inr (inl lower) ↦ one_later (
+          search most_stage (left (step (moment_at time).1).then) (suc time)
+            (omega only (few, lower)) omega)
+      | inr (inr (inl (_, nearer))) ↦ absurd (omega only (near, nearer))
+      | inr (inr (inr rests)) ↦ one_later (ends_from (suc time) rests)
+    ]
+    search (suc most_stage) (suc most_left) time few near = elim (step (moment_at time).1).gets_on [
+      | inl moved ↦ (time, omega, inl moved)
+      | inr (inl lower) ↦ one_later (
+          search most_stage (left (step (moment_at time).1).then) (suc time)
+            (omega only (few, lower)) omega)
+      | inr (inr (inl (same, nearer))) ↦ one_later (
+          search (suc most_stage) most_left (suc time) (omega only (few, same))
+            (omega only (near, nearer)))
+      | inr (inr (inr rests)) ↦ one_later (ends_from (suc time) rests)
+    ]
+
+    often : (time : ℕ) → (later : ℕ) × (time ≤ later) × HasMovedOrEnded later
+    often time = search (stage (moment_at time).1) (left (moment_at time).1) time omega omega
+
+    pub timeline : Timeline boot run.state run.label adjust Comes Moves IsOn HasEnded first clock
+    unfolding HasMovedOrEnded
+    timeline = record {
+      state_at = state_at;
+      begins = begins_there;
+      way_on = way_on;
+      agrees = agrees_at;
+      often = often;
+    }

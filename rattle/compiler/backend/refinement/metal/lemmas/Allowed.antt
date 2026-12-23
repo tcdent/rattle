@@ -1,0 +1,384 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A fair run of the machine is a fair run of the process. At each time a state of the process looks
+-- as `Observe` shows the machine, apart from reports, and each state leads to the next. So whatever
+-- MIR allows the process, it allows the image.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.metal_image.specs.Executable use apart_from_reports, labels_until, metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Arriving use before_or_from, row_arrives, until_of
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, begins
+from Rattle.metal_image.specs.Lemmas.Explained use LooksAs, has_ended_with, looks_so, still
+from Rattle.metal_image.specs.Lemmas.Followed use
+    Comes, Followed, HasEnded, HasRoutines, IsOn, Moves, Place, StandsWith, comes_nowhere, comes_on,
+    its_turn, moves_come, place_is_on
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, metal_host, on_metal
+from Rattle.metal_image.specs.Lemmas.Rows use After, Between
+from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, first as first_of, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story, Way, told_nothing
+from Rattle.metal_image.specs.Lemmas.Timeline use Going, IsMove, Timeline, WayOn, timeline
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.Observe use observe, status_of, trace_of
+from Rattle.x86_processor.specs.Instruction use Chip
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use Behavior, HangingCalls, running
+from RattleDenotation.Platform use Event
+use RattleFunction.Processor as Compiler
+from RattleGuarantees.Calls use is_of_report
+from RattleInstances.Behavior use Allows, Source
+from RattleLanguage.Options use any, is_some, without
+from RattleLemmas.Proofs.Tests use by_equality, not-eqb_of_ne
+from RattleThreads.Machine use Host as Executable, Label
+from RattleThreads.Runs use
+    FairRun, FollowsSource, IsSound, ProcessSteps, is_advance_of, is_landing_of, may_stay
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Fair use Fair
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.Std.Fin use Fin
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+or_true : (one two : Bool) → two ≡ true → one || two ≡ true
+or_true true _ _ = refl
+or_true false _ same = same
+
+true_or : (one two : Bool) → one ≡ true → one || two ≡ true
+true_or _ _ same = rw same refl
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (block : ℕ) (code : Compiler.Image)
+    (chip : Chip) (abi : Abi) (addresses : Addresses) (adjust : Bits 64)
+    (first : Followed cfg boot image launch start loaded code_fits block code chip abi
+      addresses) where
+  abbrev its_host : Executable (x86 (on_metal chip) abi)
+  its_host = metal_host image launch block chip abi addresses code
+
+  abbrev Processes : Type 0
+  Processes = Followed cfg boot image launch start loaded code_fits block code chip abi addresses
+
+  abbrev GoesTo : Processes → List Event → Processes → Type 0
+  GoesTo = Comes cfg boot image launch start loaded code_fits block code chip abi addresses
+
+  abbrev MovesTo : Processes → List Event → Processes → Type 0
+  MovesTo = Moves cfg boot image launch start loaded code_fits block code chip abi addresses
+
+  abbrev GoesOn : Processes → Type 0
+  GoesOn = IsOn cfg boot image launch start loaded code_fits block code chip abi addresses
+
+  abbrev HasStopped : Processes → Regs → Type 0
+  HasStopped = HasEnded cfg boot image launch start loaded code_fits block code chip abi addresses
+
+  -- The process beside this run of the machine, at each time.
+  abbrev pub Beside : Lts.Run (metal cfg sends_none) → Type 0
+  Beside run =
+      Timeline boot run.state run.label adjust GoesTo MovesTo GoesOn HasStopped first adjust
+
+  -- The process begins at `origin`, where the start code has ended.
+  pub beside : (run : Lts.Run (metal cfg sends_none)) (origin : ℕ) {regs : Regs} {seen : Contents}
+      → IsBlock image launch block
+      → HasItsCode image launch block code
+      → chip.config.cfg.profile ≡ cfg.profile
+      → (core : Fin (suc chip.config.lastCore)) → chip.config.cfg.cpu core ≡ cfg.cpu boot
+      → ((labels : List Label) (later : Processes)
+          → ProcessSteps its_host first labels later
+          → later.ended ≡ none
+          → IsSound its_host later 0)
+      → HasRoutines cfg boot image launch start loaded code_fits block code chip abi addresses
+      → Fair run.state run.label
+      → Place cfg boot image launch start loaded code_fits block code chip abi addresses adjust
+          first first regs seen
+      → StandsWith cfg boot image launch start loaded code_fits block code chip abi addresses adjust
+          first regs seen
+          (run.state origin)
+      → ((time : ℕ) → time ≤ origin → trace_of adjust (labels_until run.label time) ≡ [])
+      → ((time : ℕ) → time < origin → Going boot run.state adjust time)
+      → Beside run
+  beside run origin is_block has_code same_profile core same_model sound routines fair place stands
+        silent goes =
+      timeline cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits)
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits) adjust Processes
+        (Place cfg boot image launch start loaded code_fits block code chip abi addresses adjust
+          first)
+        GoesTo GoesOn MovesTo
+        (moves_come cfg boot image launch start loaded code_fits block code chip abi addresses)
+        HasStopped
+        (place_is_on cfg boot image launch start loaded code_fits block code chip abi addresses
+          adjust first)
+        (comes_nowhere cfg boot image launch start loaded code_fits block code chip abi addresses)
+        (comes_on cfg boot image launch start loaded code_fits block code chip abi addresses)
+        (λ _ _ _ here.
+          its_turn cfg boot image launch start loaded code_fits block code chip abi addresses adjust
+            first here is_block has_code same_profile core same_model sound routines)
+        run fair first adjust origin place stands place.has_clock silent goes
+
+  mod _ {run : Lts.Run (metal cfg sends_none)} (it : Beside run) where
+    labels_of : {one two : Processes} → WayOn GoesTo MovesTo one two → List Label
+    labels_of (WayOn.by_moving _ moved) = moved.0.labels
+    labels_of (WayOn.by_waiting _ waited) = waited.labels
+
+    goes_by : {one two : Processes} (way : WayOn GoesTo MovesTo one two)
+        → ProcessSteps its_host one (labels_of way) two
+    unfolding labels_of
+    goes_by (WayOn.by_moving _ moved) = moved.0.steps
+    goes_by (WayOn.by_waiting _ waited) = waited.steps
+
+    advances : {one two : Processes} (way : WayOn GoesTo MovesTo one two)
+        → IsMove GoesTo MovesTo way
+        → any (is_advance_of 0) (labels_of way) ≡ true
+    unfolding labels_of
+    advances (WayOn.by_moving _ moved) _ = moved.1
+    advances (WayOn.by_waiting _ _) never = absurd never
+
+    has_stopped : (now : Processes) (last : Regs) (one two : Bool)
+        → HasStopped now last
+        → is_some now.ended || one || two ≡ true
+    has_stopped _ _ _ _ ended = rw ended.0 refl
+
+    abbrev Progresses : HangingCalls → (id time : ℕ) → Type 0
+    Progresses may_hang id time =
+        (later : ℕ) × time ≤ later
+        × (is_some (it.state_at later).ended
+              || any (is_advance_of id) (labels_of (it.way_on later))
+              || may_stay may_hang ((it.state_at later).tasks id)
+            ≡ true)
+
+    main_progresses : (may_hang : HangingCalls) (time : ℕ) → Progresses may_hang 0 time
+    main_progresses _ time =
+        let (later, after, found) = it.often time in
+        (later, after,
+          elim found [
+            | inl moved ↦ true_or _ _ (or_true _ _ (advances (it.way_on later) moved))
+            | inr (last, ended) ↦ has_stopped (it.state_at later) last _ _ ended
+          ])
+
+    -- There is no other thread.
+    other_progresses :
+        (may_hang : HangingCalls) (id time : ℕ) → eqb id 0 ≡ false → Progresses may_hang id time
+    other_progresses may_hang id time other = (time, omega,
+        elim (it.agrees time).how [
+          | inl (on, _) ↦ or_true _ _ (ap (λ task. may_stay may_hang task) (on.no_others id other))
+          | inr (last, ended, _, _) ↦ has_stopped (it.state_at time) last _ _ ended
+        ])
+
+    -- No store waits at any of these times.
+    stores_land : (id time : ℕ)
+        → (later : ℕ) × time ≤ later
+          × (is_some (it.state_at later).ended
+                || any (is_landing_of id) (labels_of (it.way_on later))
+                || eqb (length ((it.state_at later).memory.buffers id)) 0
+              ≡ true)
+    stores_land id time = (time, omega,
+        elim (it.agrees time).how [
+          | inl (on, _) ↦ or_true _ _ (
+              ap (λ waiting. eqb (length waiting) 0)
+                (by_equality id 0
+                  (λ same.
+                    subst (λ at. (it.state_at time).memory.buffers at ≡ []) (sym same)
+                      on.none_waits)
+                  λ differs. on.no_other_waits id (not-eqb_of_ne id 0 differs)))
+          | inr (last, ended, _, _) ↦ has_stopped (it.state_at time) last _ _ ended
+        ])
+
+    pub process_runs : (may_hang : HangingCalls) → FairRun its_host may_hang
+    process_runs may_hang = record {
+      state = it.state_at;
+      labels = λ time. labels_of (it.way_on time);
+      steps = λ time. goes_by (it.way_on time);
+      to_threads = λ id time.
+          by_equality id 0
+            (λ same.
+              subst (λ at. Progresses may_hang at time) (sym same) (main_progresses may_hang time))
+            λ differs. other_progresses may_hang id time (not-eqb_of_ne id 0 differs);
+      to_stores = stores_land;
+    }
+
+    -- What `Observe` shows at each time, the process then looks like, apart from reports.
+    pub looks_at :
+        without is_of_report first.trace ≡ []
+        → (time : ℕ)
+        → LooksAs cfg boot image launch start loaded code_fits block code chip abi addresses adjust
+            first
+            (it.state_at time)
+            (observe boot (labels_until run.label time) (run.state time))
+    looks_at none_yet time =
+        let agrees = it.agrees time in
+        let same_trace : without is_of_report (it.state_at time).trace
+            ≡ trace_of (Table.get (run.state time).processors boot).regs.tscAdjust
+                (labels_until run.label time) =
+          agrees.so_far.shows
+          ∙ ap (λ shown. shown ++ trace_of adjust (labels_until run.label time)) none_yet
+          ∙ ap (λ clock. trace_of clock (labels_until run.label time)) (sym agrees.same_clock) in
+        elim agrees.how [
+          | inl (on, runs) ↦
+              looks_so cfg boot image launch start loaded code_fits block code chip abi addresses
+                adjust first running on.goes_on on.refused_none
+                (still cfg boot image launch start loaded code_fits block code chip abi addresses
+                  adjust first (run.state time) runs)
+                same_trace refl
+          | inr (_, ended, same_regs, halts) ↦
+              looks_so cfg boot image launch start loaded code_fits block code chip abi addresses
+                adjust first _
+                (has_ended_with cfg boot image launch start loaded code_fits block code chip abi
+                  addresses adjust first {now = it.state_at time} _ _ _ _ ended.0)
+                ended.1
+                (λ i.
+                  status_of (sym halts i) (toNat (Table.get (sym same_regs i).gpr Gpr.rax))
+                    (toNat (Table.get (sym same_regs i).gpr Gpr.rdx)))
+                same_trace refl
+        ]
+
+    -- One fair run of MIR looks like the whole of this, apart from reports. Here MIR may have
+    -- instances, as in the theorem about processes.
+    abbrev pub AllowsIt : Source → HangingCalls → Type 0
+    AllowsIt source may_hang =
+        (whole : Behavior) × Allows source may_hang whole
+        × ((time : ℕ)
+            → apart_from_reports (whole time)
+              ≡ observe boot (labels_until run.label time) (run.state time))
+
+    pub is_allowed : {source : Source} (may_hang : HangingCalls)
+        → without is_of_report first.trace ≡ []
+        → FollowsSource its_host source first
+        → AllowsIt source may_hang
+    unfolding process_runs
+    is_allowed may_hang none_yet follows = (λ time. (looks_at none_yet time).whole,
+        follows.is_allowed may_hang (process_runs may_hang) _ it.begins
+          λ time. (looks_at none_yet time).looks,
+        λ time. (looks_at none_yet time).is_seen)
+
+-- ## The start code, in a fair run
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) where
+  -- The program stands so at a state of the machine, ready for its next instruction.
+  abbrev pub StandsHere : Regs → Contents → X86Machine n → Type 0
+  StandsHere =
+      Between cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits)
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits)
+
+  -- When it is over, and that until then the machine went on and showed nothing.
+  pub record StartsUp (Aim : Goal) (run : Lts.Run (metal cfg sends_none)) : Type 0 where
+    pub origin : ℕ
+    pub way : Way
+    pub last : Regs
+    pub final : Contents
+    pub ended : Aim way last final
+    pub stands :
+        After cfg boot start.mem.contents
+          (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (IsEntry cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits)
+          (data_is_own cfg boot image launch start loaded code_fits)
+          (not_data cfg boot image launch start loaded code_fits)
+          (apart cfg boot image launch start loaded code_fits)
+          (aligned cfg boot image launch start loaded code_fits)
+          way last final
+          (run.state origin)
+    pub silent : (adjust : Bits 64) (time : ℕ)
+        → time ≤ origin
+        → trace_of adjust (labels_until run.label time) ≡ []
+    pub goes : (time : ℕ) → time < origin → Going boot run.state last.tscAdjust time
+
+  pub starts_up : {Aim : Goal} (run : Lts.Run (metal cfg sends_none))
+      → run.state 0 ≡ start
+      → Fair run.state run.label
+      → Instructions cfg boot image launch start loaded code_fits Aim
+          (first_of cfg boot image launch start loaded code_fits).regs
+          start.mem.contents Story.done
+      → StartsUp Aim run
+  starts_up {Aim} run is_start fair row =
+      let begins_there =
+        subst
+          (StandsHere (first_of cfg boot image launch start loaded code_fits).regs
+            start.mem.contents)
+          (sym is_start) (begins cfg boot image launch start loaded code_fits) in
+      let arrives =
+        (row_arrives cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits)
+          (IsEntry cfg boot image launch start loaded code_fits)
+          (code_is_own cfg boot image launch start loaded code_fits)
+          (data_is_own cfg boot image launch start loaded code_fits)
+          (not_data cfg boot image launch start loaded code_fits)
+          (apart cfg boot image launch start loaded code_fits)
+          (aligned cfg boot image launch start loaded code_fits) run fair row 0 begins_there).0 in
+      record {
+        origin = arrives.until;
+        way = arrives.way;
+        last = arrives.last;
+        final = arrives.final;
+        ended = arrives.ended;
+        stands = arrives.stands;
+        silent = λ adjust time in_time. elim (before_or_from time arrives.until) [
+          | inl still ↦
+              let there = arrives.meanwhile time omega still in
+              ap (trace_of adjust) (
+                sym (
+                  until_of cfg boot start.mem.contents
+                    (Code cfg boot image launch start loaded code_fits)
+                    (Own cfg boot image launch start loaded code_fits)
+                    (Data cfg boot image launch start loaded code_fits)
+                    (IsEntry cfg boot image launch start loaded code_fits)
+                    (code_is_own cfg boot image launch start loaded code_fits)
+                    (data_is_own cfg boot image launch start loaded code_fits)
+                    (not_data cfg boot image launch start loaded code_fits)
+                    (apart cfg boot image launch start loaded code_fits)
+                    (aligned cfg boot image launch start loaded code_fits) run fair there.stretch))
+              ∙ (told_nothing (there.inside.showed adjust)).0
+          | inr over ↦
+              let same : arrives.until ≡ time = omega only (over, in_time) in
+              subst (λ at. trace_of adjust (labels_until run.label at) ≡ []) same
+                (ap (trace_of adjust) (
+                    sym (
+                      until_of cfg boot start.mem.contents
+                        (Code cfg boot image launch start loaded code_fits)
+                        (Own cfg boot image launch start loaded code_fits)
+                        (Data cfg boot image launch start loaded code_fits)
+                        (IsEntry cfg boot image launch start loaded code_fits)
+                        (code_is_own cfg boot image launch start loaded code_fits)
+                        (data_is_own cfg boot image launch start loaded code_fits)
+                        (not_data cfg boot image launch start loaded code_fits)
+                        (apart cfg boot image launch start loaded code_fits)
+                        (aligned cfg boot image launch start loaded code_fits) run fair
+                        arrives.stretch))
+                  ∙ (told_nothing (arrives.showed adjust)).0)
+        ];
+        goes = λ time in_time.
+            let there = (arrives.meanwhile time omega in_time).inside in
+            record {
+              not_stuck = there.not_stuck;
+              is_going = there.is_going;
+              same_clock = there.same_clock ∙ sym arrives.same_clock;
+            };
+      }
