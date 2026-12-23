@@ -60,6 +60,10 @@ steps_joined :
 steps_joined Lts.Steps.nil after = after
 steps_joined (Lts.Steps.cons step rest) after = Lts.Steps.cons step (steps_joined rest after)
 
+first_is_empty : {A : Type 0} (one two : List A) → one ++ two ≡ [] → one ≡ []
+first_is_empty [] _ _ = refl
+first_is_empty (_ ∷ _) _ never = absurd (cc never)
+
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
     (data_is_own : (place : PAddr) → Data place → Own place)
@@ -156,29 +160,43 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     pub stands : After way last final at_end
     pub goes_on : Lts.Steps (metal cfg sends_none) at_end after now
 
-  pub row_runs :
-      {Aim : Goal} {one : Regs} {seen : Contents} {told : Story} {start now : X86Machine n}
-      {labels : List (Label n)}
+  forgets : {A B : Type 0} {C : B → Type 0} → A ⊎ ((it : B) × C it) → A ⊎ B
+  forgets (inl it) = inl it
+  forgets (inr (it, _)) = inr it
+
+  -- A row that begins with an instruction isn't past without a step.
+  abbrev pub Moves : {Aim : Goal} {one : Regs} {seen : Contents} {told : Story}
       → Row Aim one seen told
+      → List (Label n)
+      → Type 0
+  Moves (Row.ends _) _ = Unit
+  Moves (Row.then _ _ _ _ _) before = before ≡ [] → ⊥
+
+  pub row_moves_on :
+      {Aim : Goal} {one : Regs} {seen : Contents} {told : Story} {start now : X86Machine n}
+      {labels : List (Label n)} (row : Row Aim one seen told)
       → Between one seen start
       → Lts.Steps (metal cfg sends_none) start labels now
-      → Inside told labels now ⊎ Past Aim told start labels now
-  row_runs {one} {seen} {start} {labels} (Row.ends reached) stands steps = inr (record {
-    before = [];
-    after = labels;
-    splits = refl;
-    at_end = start;
-    gets_there = Lts.Steps.nil;
-    showed = λ _. Tells.nothing refl;
-    way = Way.goes_on;
-    last = one;
-    final = seen;
-    ended = reached;
-    stands = stands;
-    goes_on = steps;
-  })
-  row_runs {Aim} {start} {now} {labels} (Row.then {one} {seen} {told} Then asks keeps rest halted)
-        stands steps =
+      → Inside told labels now ⊎ ((past : Past Aim told start labels now) × Moves row past.before)
+  row_moves_on {one} {seen} {start} {labels} (Row.ends reached) stands steps =
+      inr
+        (record {
+          before = [];
+          after = labels;
+          splits = refl;
+          at_end = start;
+          gets_there = Lts.Steps.nil;
+          showed = λ _. Tells.nothing refl;
+          way = Way.goes_on;
+          last = one;
+          final = seen;
+          ended = reached;
+          stands = stands;
+          goes_on = steps;
+        },
+          tt)
+  row_moves_on {Aim} {start} {now} {labels}
+        (Row.then {one} {seen} {told} Then asks keeps rest halted) stands steps =
       let is_supervisor = stands.calm.setting.is_supervisor in
       elim (follows cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
         aligned one Then keeps
@@ -202,7 +220,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             ];
           })
           | inr passes ↦ by_way passes passes.over.way refl λ last final left ended here.
-              row_runs (rest last final left ended) here passes.goes_on
+              forgets (row_moves_on (rest last final left ended) here passes.goes_on)
         ]
     where
       after_it :
@@ -228,25 +246,28 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               → Then Way.goes_on last final left
               → Between last final passes.between
               → Inside left passes.after now ⊎ Past Aim left passes.between passes.after now)
-          → Inside told labels now ⊎ Past Aim told start labels now
+          → Inside told labels now
+            ⊎ ((past : Past Aim told start labels now) × (past.before ≡ [] → ⊥))
       by_way passes Way.halts same _ =
           let (reached, all_told) = halted passes.over.last passes.over.final passes.over.left (
             subst (λ it. Then it passes.over.last passes.over.final passes.over.left) same
               passes.over.ended) in
-          inr (record {
-            before = passes.before;
-            after = passes.after;
-            splits = passes.splits;
-            at_end = passes.between;
-            gets_there = passes.gets_there;
-            showed = subst (TellsBy passes.before told) all_told passes.showed;
-            way = Way.halts;
-            last = passes.over.last;
-            final = passes.over.final;
-            ended = reached;
-            stands = after_it passes Way.halts same;
-            goes_on = passes.goes_on;
-          })
+          inr
+            (record {
+              before = passes.before;
+              after = passes.after;
+              splits = passes.splits;
+              at_end = passes.between;
+              gets_there = passes.gets_there;
+              showed = subst (TellsBy passes.before told) all_told passes.showed;
+              way = Way.halts;
+              last = passes.over.last;
+              final = passes.over.final;
+              ended = reached;
+              stands = after_it passes Way.halts same;
+              goes_on = passes.goes_on;
+            },
+              passes.moved)
       by_way passes Way.goes_on same goes =
           let ended =
             subst (λ it. Then it passes.over.last passes.over.final passes.over.left) same
@@ -262,26 +283,38 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 not_stuck = inside.not_stuck;
                 is_going = inside.is_going;
               })
-              | inr past ↦ inr (record {
-                before = passes.before ++ past.before;
-                after = past.after;
-                splits =
-                    passes.splits
-                    ∙ ap (λ it. passes.before ++ it) past.splits
-                    ∙ sym (joined passes.before past.before past.after);
-                at_end = past.at_end;
-                gets_there = steps_joined passes.gets_there past.gets_there;
-                showed =
-                    told_by_both {one = passes.before} {two = past.before} passes.showed
-                      past.showed;
-                way = past.way;
-                last = past.last;
-                final = past.final;
-                ended = past.ended;
-                stands = past.stands;
-                goes_on = past.goes_on;
-              })
+              | inr past ↦
+                  inr
+                    (record {
+                      before = passes.before ++ past.before;
+                      after = past.after;
+                      splits =
+                          passes.splits
+                          ∙ ap (λ it. passes.before ++ it) past.splits
+                          ∙ sym (joined passes.before past.before past.after);
+                      at_end = past.at_end;
+                      gets_there = steps_joined passes.gets_there past.gets_there;
+                      showed =
+                          told_by_both {one = passes.before} {two = past.before} passes.showed
+                            past.showed;
+                      way = past.way;
+                      last = past.last;
+                      final = past.final;
+                      ended = past.ended;
+                      stands = past.stands;
+                      goes_on = past.goes_on;
+                    },
+                      λ never. passes.moved (first_is_empty passes.before past.before never))
             ]
+
+  pub row_runs :
+      {Aim : Goal} {one : Regs} {seen : Contents} {told : Story} {start now : X86Machine n}
+      {labels : List (Label n)}
+      → Row Aim one seen told
+      → Between one seen start
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → Inside told labels now ⊎ Past Aim told start labels now
+  row_runs row stands steps = forgets (row_moves_on row stands steps)
 
   -- After a halt nothing more happens. The processor stays halted with those registers, the program
   -- sees the same, and nothing shows, however long the run goes on.
