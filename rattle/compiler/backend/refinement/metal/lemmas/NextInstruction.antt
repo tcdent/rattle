@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the processor is about to run is one of the instructions that an image may run, by the bytes
+-- of its code. Where the processor is ready, that is what the trusted `KeepsToSubset` asks.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode as HasBytesAt
+from Rattle.metal_image.specs.Subset use IsInMetalSubset, KeepsToSubset, decode_at
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Config.Config use Config, CpuModel
+from X86.Decode.Decoder use decode
+from X86.Decode.Parser use Parser
+from X86.Init use eqFin, ◌==◌
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Processor use Status
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.State.Regs use Regs
+from X86.State.Segment use CodeSize, codeSize
+from X86.Std.Fin use Fin
+from X86.Syntax.Instr use Instr
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record IsNext (cpu : CpuModel) (IsCode : PAddr → Type 0) (regs : Regs) (seen : Contents)
+    : Type 0 where
+  pub instruction : Instr
+  pub in_subset : IsInMetalSubset instruction
+  pub bytes : List Byte
+  pub decodes : Decodes cpu bytes instruction
+  pub has_code : HasBytesAt IsCode seen (toNat regs.rip) bytes
+
+decodes_there :
+    (IsCode : PAddr → Type 0) (memory : Contents) {result : Instr × List Byte}
+    (parser : Parser Instr) (bytes : List Byte) (address : ℕ)
+    → HasBytesAt IsCode memory address bytes
+    → Parser-feed parser bytes ≡ some result
+    → decode_at memory parser address ≡ some result.0
+unfolding Parser-feed
+decodes_there _ _ (Parser.ret _) _ _ _ fed =
+    ap some (ap (λ (it : _ × _). it.0) (some-injective _ _ fed))
+decodes_there IsCode memory (Parser.next rest) (byte ∷ bytes) address has fed =
+    let here : address + 0 ≡ address = omega in
+    let is_byte : Table.get memory address ≡ byte =
+      ap (Table.get memory) (sym here) ∙ (has 0 byte refl).1 in
+    ap (λ it. decode_at memory (rest it) (suc address)) is_byte
+    ∙ decodes_there IsCode memory (rest byte) bytes (suc address)
+        (λ index other listed.
+          let shift : address + suc index ≡ suc address + index = omega in
+          subst (λ at. IsCode at × (Table.get memory at ≡ other)) shift
+            (has (suc index) other listed))
+        fed
+decodes_there _ _ (Parser.next _) [] _ _ never = absurd (cc never)
+decodes_there _ _ _ _ _ _ never = absurd (cc never)
+
+mod _ {IsCode : PAddr → Type 0} where
+  -- The code's bytes are all that it looks at.
+  pub is_next_too : {cpu : CpuModel} {regs : Regs} {seen memory : Contents}
+      → ((place : PAddr) → IsCode place → Table.get memory place ≡ Table.get seen place)
+      → IsNext cpu IsCode regs seen
+      → IsNext cpu IsCode regs memory
+  is_next_too same it = record {
+    instruction = it.instruction;
+    in_subset = it.in_subset;
+    bytes = it.bytes;
+    decodes = it.decodes;
+    has_code = λ index byte listed.
+        let (is_code, is_byte) = it.has_code index byte listed in
+        (is_code, same _ is_code ∙ is_byte);
+  }
+
+  -- One processor runs the image, and no other is ever ready.
+  pub keeps_to_subset : {n : ℕ} (cfg : Config n) (boot : Fin n) (machine : X86Machine n)
+      → ((i : Fin n)
+          → (i == boot) ≡ false
+          → (Table.get machine.processors i).status ≡ Status.ready
+          → ⊥)
+      → codeSize (Table.get machine.processors boot).regs.cs ≡ CodeSize.code64
+      → ((Table.get machine.processors boot).status ≡ Status.ready
+          → IsNext
+              (cfg.cpu boot)
+              IsCode
+              (Table.get machine.processors boot).regs
+              machine.mem.contents)
+      → KeepsToSubset cfg machine
+  keeps_to_subset cfg boot machine others is_64_bit next i has_apx is_ready =
+      by_cases (i == boot)
+        (λ same.
+          let is_boot : i ≡ boot = eq_of_beq i boot same in
+          subst
+            (λ who.
+              (Table.get machine.processors who).status ≡ Status.ready
+              → (codeSize (Table.get machine.processors who).regs.cs ≡ CodeSize.code64)
+                × ((it : Instr) × IsInMetalSubset it
+                    × (decode_at machine.mem.contents (decode (user_dialect (cfg.cpu who) has_apx))
+                          (toNat (Table.get machine.processors who).regs.rip)
+                        ≡ some it)))
+            (sym is_boot)
+            (λ ready.
+              let it = next ready in
+              (is_64_bit, (it.instruction, it.in_subset,
+                decodes_there IsCode machine.mem.contents
+                  (decode (user_dialect (cfg.cpu boot) has_apx)) it.bytes _ it.has_code
+                  (it.decodes.out has_apx))))
+            is_ready)
+        λ other. absurd (others i other is_ready)

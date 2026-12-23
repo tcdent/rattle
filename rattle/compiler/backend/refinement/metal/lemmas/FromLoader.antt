@@ -6,13 +6,15 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.metal_image.specs.Executable use IsHost
 from Rattle.metal_image.specs.Lemmas.Baseline use reports
-from Rattle.metal_image.specs.Lemmas.Branches use IsSlot, slot_of
+from Rattle.metal_image.specs.Lemmas.Branches use IsSlot, jmp, jmp_decodes, slot_of
 from Rattle.metal_image.specs.Lemmas.Compiled use Instructions
 from Rattle.metal_image.specs.Lemmas.DefaultFloats use default_bytes
 from Rattle.metal_image.specs.Lemmas.Early use IsThere
 from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes, needs_met
 from Rattle.metal_image.specs.Lemmas.Fetching use IsCode as HasBytesAt
+from Rattle.metal_image.specs.Lemmas.LongMode use runs_code64
 from Rattle.metal_image.specs.Lemmas.Moves use size_bytes
+from Rattle.metal_image.specs.Lemmas.NextInstruction use keeps_to_subset
 from Rattle.metal_image.specs.Lemmas.OwnStart use
     HasOwnStart, MayStartOwn, own_started, own_top, starts_own
 from Rattle.metal_image.specs.Lemmas.Preparing use
@@ -24,13 +26,16 @@ from Rattle.metal_image.specs.Lemmas.Starting use
 from Rattle.metal_image.specs.Lemmas.Story use Goal, Story
 from Rattle.metal_image.specs.Lemmas.TurnsOn use turning_on
 from Rattle.metal_image.specs.Loaded use Image, IsCode, IsLoaded, IsOwn, IsStack, Launch
+from Rattle.metal_image.specs.Subset use KeepsToSubset
 from Rattle.parts.specs.Lay use little
 from Rattle.x64.specs.Needs use Needs
 from Rattle.x64.specs.Operand use word
 from Rattle.x64.types use Inst
+from Rattle.x86_processor.specs.Subset use IsInSubset
 from RattleIntegers.Integer use pos, ℤ
 from RattleLemmas.Widths use FitsSigned, of_ℤ, w32, w64
 from RattleLemmas.Words use displace
+from RattleX86Words.Proofs.Equality use beq_of_eq
 from RattleX86Words.Proofs.Words use toNat-add, toNat-zext
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
@@ -38,15 +43,19 @@ from X86.Base.Bits use Bits, Byte, toNat
 use X86.Base.Table
 from X86.Config.Config use Config, CpuModel, CpuModel-has
 use X86.Config.Feature as Feature
-from X86.Init use List, [], addBits, addNat, some, true, ◌#◌, ◌+◌, ◌∷◌, ◌≡◌
+from X86.Init use List, [], addBits, addNat, eqFin, false, some, true, ◌#◌, ◌+◌, ◌==◌, ◌∷◌, ◌≡◌
+from X86.Insn.ExecUnit use Instr-unit
 from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Outcome, Processor-outcome
+from X86.Machine.Processor use Processor, Status
 from X86.State.Regs use Gpr, Regs
 use X86.Std.BitVec
 from X86.Std.BitVec use ext, toNat_ofNat
 from X86.Std.Fin use Fin
 from X86.Std.List use all, get?, head, range', tail, ◌∈◌
 from native.List use get_elem?
-from std.Logic use inl, inr
+from std.Bool use false≢true
+from std.Logic use inl, inr, ◌≢◌
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
 in_row :
@@ -157,6 +166,20 @@ has_xsave : {cpu : CpuModel}
       ≡ true
     → CpuModel-has cpu Feature.xsave ≡ true
 has_xsave has = grind_qf only has
+
+never_ready : (processor : Processor)
+    → processor.status ≡ Status.ready
+    → Processor-outcome processor ≡ Outcome.halted
+    → ⊥
+unfolding Processor-outcome
+never_ready processor is_ready halted = absurd (cc (rw is_ready at halted))
+
+jump_is_plain : (far : ℤ) → IsInSubset false (jmp (word far))
+unfolding Instr-unit
+jump_is_plain far = inl (refl, refl)
+
+is_other : {n : ℕ} {boot : Fin n} (i : Fin n) → (i == boot) ≡ false → i ≢ boot
+is_other {boot} i other same = absurd (false≢true (sym other ∙ beq_of_eq _ _ same))
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
@@ -318,6 +341,28 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         }
 
     -- ## On the loader's stack
+
+    -- The first instruction is one that an image may run, and no other processor is ready for any. So
+    -- the state that the loader leaves keeps to the subset.
+    pub starts_in_subset : (far : ℤ)
+        → HasInFile image 0 (0xE9 # 8 ∷ distance_bytes far)
+        → FitsSigned w32 far
+        → KeepsToSubset cfg start
+    starts_in_subset far jumps is_short =
+        keeps_to_subset {IsCode = IsCode image launch} cfg boot start
+          (λ i other is_ready.
+            let halted = loaded.is_alone i (is_other i other) in
+            absurd (never_ready (Table.get start.processors i) is_ready halted))
+          (runs_code64 regs loaded.is_supervisor.is_long_mode loaded.has_possible_settings.cs)
+          λ _. record {
+            instruction = jmp (word far);
+            in_subset = inl (jump_is_plain far);
+            bytes = 0xE9 # 8 ∷ distance_bytes far;
+            decodes = jmp_decodes (cfg.cpu boot) far is_short has_baseline;
+            has_code =
+                in_memory (0xE9 # 8 ∷ distance_bytes far) 0
+                  (is_at_base (omega only (jumps 0 _ refl).0) ∙ omega) jumps;
+          }
 
     mod _ (it : Places) (linked : IsLinkedStart image it) where
       has_code :
