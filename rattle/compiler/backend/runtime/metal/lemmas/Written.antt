@@ -1,0 +1,142 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the start code's stores leave, byte by byte, in the words of `memory_at_main`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use stored
+from Rattle.metal_runtime.specs.Lemmas.AtMain use with_entry, with_zeros
+from Rattle.metal_runtime.specs.Lemmas.Clearing use cleared
+from Rattle.metal_runtime.specs.Lemmas.UpToMain use recorded_words
+from RattleLanguage.Bytes use in_range, range
+from RattleLists.Cases use by_test
+from native.Bool use eqb
+from native.List use get_or
+from native.Nat use div-div-eq-div-mul, pow-add, zero-div
+from std.Bool use cond, false, true
+from std.List use List
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## One word
+
+-- One word's bytes, the lowest first.
+abbrev byte_in : (word index : ℕ) → ℕ
+byte_in word index = word / 2 ^ (8 * index) % 256
+
+next_byte : (word index : ℕ) → byte_in (word / 256) index ≡ byte_in word (index + 1)
+next_byte word index =
+    let more : 8 * (index + 1) ≡ 8 + 8 * index = omega in
+    ap (λ n. n % 256)
+      (div-div-eq-div-mul word 256 (2 ^ (8 * index))
+        ∙ ap (λ n. word / n) (sym (ap (λ n. 2 ^ n) more ∙ pow-add 2 8 (8 * index))))
+
+pub stored_is : (count at word : ℕ) (bytes : ℕ → ℕ) (address : ℕ)
+    → stored count at word bytes address
+      ≡ cond (in_range (range at count) address) (byte_in word (address - at)) (bytes address)
+unfolding stored
+stored_is zero at _ _ address =
+    let outside : in_range (range at 0) address ≡ false = grind_qf in rw outside refl
+stored_is (suc count) at word bytes address =
+    by_test (eqb address at)
+      (λ same.
+        let is_it : address ≡ at = grind_qf only same in
+        let inside : in_range (range at (suc count)) address ≡ true = grind_qf only is_it in
+        let first : address - at ≡ 0 = omega only is_it in
+        let whole : word / 2 ^ (8 * 0) ≡ word = omega in rw (same, inside, first, whole) refl)
+      λ other.
+        let rest = stored_is count (at + 1) (word / 256) bytes address in
+        by_test (in_range (range (at + 1) count) address)
+          (λ inside.
+            let within : in_range (range at (suc count)) address ≡ true = grind_qf only inside in
+            let above : at + 1 ≤ address = grind_qf only inside in
+            let index : address - (at + 1) + 1 ≡ address - at = omega only above in
+            rw (other, within)
+              (rest
+                ∙ ap (λ test. cond test (byte_in (word / 256) (address - (at + 1))) (bytes address))
+                    inside
+                ∙ next_byte word (address - (at + 1))
+                ∙ ap (byte_in word) index))
+          λ outside.
+            let without : in_range (range at (suc count)) address ≡ false =
+              grind_qf only (outside, other) in
+            rw (other, without)
+              (rest
+                ∙ ap (λ test. cond test (byte_in (word / 256) (address - (at + 1))) (bytes address))
+                    outside)
+
+-- ## The zeros
+
+pub cleared_is : (count at : ℕ) (bytes : ℕ → ℕ)
+    → cleared count at bytes ≡ with_zeros (range at (8 * count)) bytes
+cleared_is count at bytes = λ i address. each count at bytes address i
+  where
+    no_bits : (index : ℕ) → byte_in 0 index ≡ 0
+    no_bits index = ap (λ n. n % 256) (zero-div (2 ^ (8 * index)))
+
+    each : (count at : ℕ) (bytes : ℕ → ℕ) (address : ℕ)
+        → cleared count at bytes address ≡ with_zeros (range at (8 * count)) bytes address
+    each zero at _ address =
+        let outside : in_range (range at (8 * 0)) address ≡ false = grind_qf in rw outside refl
+    each (suc count) at bytes address =
+        let word = stored_is 8 at 0 bytes address in
+        let none = no_bits (address - at) in
+        let rest = each count (at + 8) (stored 8 at 0 bytes) address in
+        grind_qf only (rest, word, none)
+
+-- ## The loader's registers
+
+abbrev place_of : (settings index : ℕ) → ℕ
+place_of settings index = settings + 32 + 8 * index
+
+mod _ (settings : ℕ) (words : List ℕ) (bytes : ℕ → ℕ) (address : ℕ) where
+  abbrev wanted : ℕ
+  wanted = with_entry settings words bytes address
+
+  is_word : (index : ℕ)
+      → index < 7
+      → in_range (range (place_of settings index) 8) address ≡ true
+      → wanted ≡ byte_in (get_or words index 0) (address - place_of settings index)
+  is_word index small inside =
+      let from : (place_of settings index ≤ address) × (address < place_of settings index + 8) =
+        grind_qf only inside in
+      let within : in_range (range (settings + 32) 56) address ≡ true =
+        grind_qf only (from.0, from.1, small) in
+      let which : (address - (settings + 32)) / 8 ≡ index = omega only from in
+      let part : (address - (settings + 32)) % 8 ≡ address - place_of settings index =
+        omega only from in
+      rw (within, which, part) refl
+
+  peel : (index at : ℕ) (rest : ℕ → ℕ)
+      → (at ≡ place_of settings index) × index < 7
+      → (in_range (range (place_of settings index) 8) address ≡ false → rest address ≡ wanted)
+      → stored 8 at (get_or words index 0) rest address ≡ wanted
+  peel index at rest (same, small) next =
+      subst⁻¹ (λ at. stored 8 at (get_or words index 0) rest address ≡ wanted) same
+        (stored_is 8 (place_of settings index) (get_or words index 0) rest address
+          ∙ by_test (in_range (range (place_of settings index) 8) address)
+              (λ inside. rw inside (sym (is_word index small inside)))
+              λ outside. rw outside (next outside))
+
+  recorded_byte : recorded_words settings words bytes address ≡ wanted
+  recorded_byte =
+      peel 6 _ _ (omega, omega)
+        λ six.
+          peel 5 _ _ (omega, omega)
+            λ five.
+              peel 4 _ _ (omega, omega)
+                λ four.
+                  peel 3 _ _ (omega, omega)
+                    λ three.
+                      peel 2 _ _ (omega, omega)
+                        λ two.
+                          peel 1 _ _ (omega, omega)
+                            λ one.
+                              peel 0 _ _ (omega, omega)
+                                λ none.
+                                  let outside : in_range (range (settings + 32) 56) address
+                                      ≡ false =
+                                    grind_qf only (six, five, four, three, two, one, none) in
+                                  rw outside refl
+
+pub recorded_is : (settings : ℕ) (words : List ℕ) (bytes : ℕ → ℕ)
+    → recorded_words settings words bytes ≡ with_entry settings words bytes
+recorded_is settings words bytes = λ i address. recorded_byte settings words bytes address i

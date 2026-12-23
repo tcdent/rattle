@@ -1,0 +1,115 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the start code left when it calls `main`, as `IsAtMain` states it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, stored
+from Rattle.assembler.types use R12, R13, R14
+from Rattle.metal_runtime.specs.Lemmas.AtMain use
+    Began, IsAtMain, memory_at_main, with_entry, with_sizes, with_words, with_zeros
+from Rattle.metal_runtime.specs.Lemmas.Calling use IsCalled
+from Rattle.metal_runtime.specs.Lemmas.Clearing use cleared
+from Rattle.metal_runtime.specs.Lemmas.UpToMain use
+    before_pointers, entry_of, kept_words, recorded_words
+from Rattle.metal_runtime.specs.Lemmas.Written use cleared_is, recorded_is, stored_is
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.specs.Bare use launch_symbol
+from Rattle.runtime_theory.specs.Built use settings_address
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes
+from Rattle.runtime_theory.specs.Lemmas.Regions use Stack
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, filled_in, load_address
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLists.Cases use by_test
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use none, some
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- What the start code began with, from its registers and memory before the compiler's part.
+abbrev pub began_as :
+    (linked : Linked) (has_words : Bool) (tables count start : ℕ) (entries : List Entry)
+    → Core
+    → Began
+began_as linked has_words tables count start entries s = record {
+  loaded = s.bytes;
+  zeros = range (load_address linked + start) (8 * count);
+  entry = entry_of s;
+  words = cond has_words (some (s.register R13, s.register R14)) none;
+  tables = tables;
+  stack_size = s.register R12;
+  base = load_address linked;
+  entries = entries;
+}
+
+pub same_memory :
+    (linked : Linked) (has_words : Bool) (tables count start : ℕ) (entries : List Entry) (s : Core)
+    → filled_in
+        (load_address linked)
+        entries
+        (before_pointers linked has_words tables count start s)
+      ≡ memory_at_main linked (began_as linked has_words tables count start entries s)
+same_memory linked has_words tables count start entries s = λ i.
+    filled_in (load_address linked) entries
+      (with_sizes (settings_address linked) tables (s.register R12) (by_words has_words i))
+  where
+    recorded :
+        recorded_words
+          (settings_address linked)
+          (entry_of s)
+          (cleared count (load_address linked + start) s.bytes)
+        ≡ with_entry
+            (settings_address linked)
+            (entry_of s)
+            (with_zeros (range (load_address linked + start) (8 * count)) s.bytes)
+    recorded =
+        recorded_is (settings_address linked) (entry_of s) _
+        ∙ ap (with_entry (settings_address linked) (entry_of s))
+            (cleared_is count (load_address linked + start) s.bytes)
+
+    by_words : (has_words : Bool)
+        → kept_words has_words (linked.address launch_symbol) (entry_of s) (
+            recorded_words
+              (settings_address linked)
+              (entry_of s)
+              (cleared count (load_address linked + start) s.bytes))
+          ≡ with_words linked (cond has_words (some (s.register R13, s.register R14)) none) (
+              with_entry
+                (settings_address linked)
+                (entry_of s)
+                (with_zeros (range (load_address linked + start) (8 * count)) s.bytes))
+    by_words false = recorded
+    by_words true =
+        ap
+          (λ bytes.
+            stored 8 (linked.address launch_symbol + 8) (s.register R14)
+              (stored 8 (linked.address launch_symbol) (s.register R13) bytes))
+          recorded
+
+pub is_at_main :
+    {image : Image} {linked : Linked} {main : Symbol} {stack : Stack} {began : Began}
+    {wanted : ℕ → ℕ} {pc : ℕ} {last : Core} (own used : Range)
+    → wanted ≡ memory_at_main linked began
+    → ((address : ℕ)
+        → in_range (range (stack.top - 8) 8) address ≡ true
+        → in_range used address ≡ true)
+    → AreBytes last.bytes
+    → IsCalled image linked main stack wanted pc last
+    → IsAtMain image linked main stack own used began pc last
+is_at_main {stack = stack} {wanted = wanted} own used same pushes_there are_bytes called = record {
+  calls = called.calls;
+  no_frame = called.no_frame;
+  are_bytes = are_bytes;
+  has_memory = λ address _ unused.
+      let outside : in_range (range (stack.top - 8) 8) address ≡ false =
+        by_test (in_range (range (stack.top - 8) 8) address)
+          (λ inside. absurd (cc (pushes_there address inside, unused))) λ outside. outside in
+      ap (λ (bytes : ℕ → ℕ). bytes address) called.has_bytes
+      ∙ stored_is 8 (stack.top - 8) called.next wanted address
+      ∙ ap
+          (λ test.
+            cond test (called.next / 2 ^ (8 * (address - (stack.top - 8))) % 256) (wanted address))
+          outside
+      ∙ ap (λ (bytes : ℕ → ℕ). bytes address) same;
+}

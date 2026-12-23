@@ -9,11 +9,10 @@ from Rattle.assembler.specs.Machine use load
 from Rattle.link.specs.Link use is_cache
 from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
 from Rattle.runtime_theory.specs.Built use first_local
-from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    Mapped, cache_range, image_of, is_outside_cache, items, linked_of, settings_range
-from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use settings_pass
-from Rattle.runtime_theory.specs.Lemmas.Memory.Space use
-    IsSpace, holds_settings, settings_are_in_image, tables_are_owned, tables_fit
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    FitsSpace, Placed, cache_range, image_of, is_outside_cache, items, linked_of,
+    settings_are_in_image, settings_are_low, settings_range, tables_are_owned
+from Rattle.runtime_theory.specs.Lemmas.Memory.Space use settings_hold
 from Rattle.runtime_theory.specs.Lemmas.Start use Space
 from Rattle.table_linking.specs.Loaded use Loaded, executable_of
 from Rattle.tables.specs.Linking use HasConstant, HasSettings
@@ -30,9 +29,8 @@ from RattleThreads.Build use Region
 from native.List use get_elem?
 from std.Bool use false, true
 from std.List use [], ◌∷◌
-from std.Logic use ◌⊎◌
 from std.Option use Option, none
-from std.Path use ap, ◌∙◌, ◌≡◌
+from std.Path use ap, ◌≡◌
 
 abbrev pub IsConstantIn : Choices → Linked → Provenance → Type 0
 IsConstantIn choices linked (to_function origin callee) =
@@ -47,21 +45,21 @@ share_nothing : (a b : Range)
     → overlap a b ≡ false
 share_nothing a b apart = grind_qf only (apart a.start, apart b.start)
 
-abbrev pub symbols_in : Choices → Mapped → Routine → Option Symbol
-symbols_in choices mapped =
+abbrev pub symbols_in : Choices → Placed → Routine → Option Symbol
+symbols_in choices placed =
     Backend.symbol_for system_call_id choices.tables.has_thunk
-      λ callee choice. get_elem? (callee.id ∷ mapped.instances callee) choice
+      λ callee choice. get_elem? (callee.id ∷ placed.instances callee) choice
 
-abbrev pub image_in : Choices → Mapped → Space → Image
-image_in choices mapped space = image_of mapped space (symbols_in choices mapped)
+abbrev pub image_in : Choices → Placed → Space → Image
+image_in choices placed space = image_of placed space (symbols_in choices placed)
 
-mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : Space) where
+mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) (space : Space) where
   abbrev pub setting_at : Region → Setting
   setting_at region = record {
     program = source.program;
-    image = image_in choices mapped space;
+    image = image_in choices placed space;
     stack = region.stack;
-    thread_pointer = region.first_local + (2 ^ 64 - first_local (linked_of mapped));
+    thread_pointer = region.first_local + (2 ^ 64 - first_local (linked_of placed));
   }
 
   abbrev pub any_setting : Setting
@@ -70,51 +68,50 @@ mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : 
   abbrev pub loaded_for : Loaded
   loaded_for = record {
     program = source.program;
-    linked = linked_of mapped;
+    linked = linked_of placed;
     cache = range space.start space.table_size;
-    shortcut_words = cache_range mapped;
-    byte = (image_in choices mapped space).bytes;
+    shortcut_words = cache_range placed;
+    byte = (image_in choices placed space).bytes;
   }
 
   abbrev pub linking_for : Growth → Linking
   linking_for growth = record {
     declared = choices.declared;
-    executable = record (executable_of loaded_for choices.tables (items mapped)) {
-      copies = mapped.instances;
+    executable = record (executable_of loaded_for choices.tables (items placed)) {
+      copies = placed.instances;
     };
     growth = growth;
-    IsConstant = IsConstantIn choices (linked_of mapped);
+    IsConstant = IsConstantIn choices (linked_of placed);
     system_call_id = system_call_id;
     has_thunk = choices.tables.has_thunk;
   }
 
-  mod _ (is_space : IsSpace mapped space) where
+  mod _ (is_space : FitsSpace placed space) where
     abbrev constants : (address : ℕ) → ℕ
-    constants address = or_zero ((image_in choices mapped space).bytes address)
+    constants address = or_zero ((image_in choices placed space).bytes address)
 
     has_setting : (address n : ℕ)
-        → ((settings_range mapped).start ≤ address) × (address ≤ (settings_range mapped).start + 16)
+        → ((settings_range placed).start ≤ address) × (address ≤ (settings_range placed).start + 16)
         → load 8 address constants ≡ n
-        → HasConstant (image_in choices mapped space) 8 address n
+        → HasConstant (image_in choices placed space) 8 address n
     has_setting _ _ inside holds = record {
       is_there = λ other above below. ap is_some (
-          settings_are_in_image mapped space (λ _. none) other
+          settings_are_in_image placed space (λ _. none) other
             (grind_qf only (inside, above, below)));
       value = holds;
       is_mapped =
-          omega only
-            (inside, mapped.program.has_bounds.is_above_null, (settings_pass mapped).0.is_low);
+          omega only (inside, placed.program.has_bounds.is_above_null, settings_are_low placed);
     }
 
-    pub has_settings : HasSettings (image_in choices mapped space) (linked_of mapped)
+    pub has_settings : HasSettings (image_in choices placed space) (linked_of placed)
     has_settings =
-        let holds = holds_settings mapped space is_space constants λ address inside.
-          ap or_zero (settings_are_in_image mapped space (λ _. none) address inside) in
+        let holds = settings_hold placed space is_space constants λ address inside.
+          ap or_zero (settings_are_in_image placed space (λ _. none) address inside) in
         (has_setting _ _ omega holds.0, has_setting _ _ omega holds.1)
 
-    pub tables_are_apart : overlap (range space.start space.table_size) (cache_range mapped) ≡ false
+    pub tables_are_apart : overlap (range space.start space.table_size) (cache_range placed) ≡ false
     tables_are_apart =
-        share_nothing (range space.start space.table_size) (cache_range mapped)
+        share_nothing (range space.start space.table_size) (cache_range placed)
           λ address in_tables in_file. cc only (in_file,
-            is_outside_cache mapped (tables_are_owned mapped space is_space address in_tables).0
-              (ap is_cache mapped.has_settings.1.1))
+            is_outside_cache placed (tables_are_owned placed space is_space address in_tables).0
+              (ap is_cache placed.has_settings.1.1))

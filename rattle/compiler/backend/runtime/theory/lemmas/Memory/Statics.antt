@@ -3,16 +3,16 @@
 
 -- The blocks of a program's own statics, each where the linker put it.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
 from Rattle.assembler.specs.Machine use test
 from Rattle.link.specs.Lemmas.Alignment use aligned-add
 from Rattle.object.specs.Contents use align_of, size_of
 from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbols
-from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    Mapped, address_of, final_bytes, has_item, item_is_inside, items, place_of, same_or_apart
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Placed, address_of, final_bytes, has_item, items, place_is_real, place_of, same_or_apart
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, filled_in
 from RattleDenotation.Context use Context, type_layout
 from RattleDenotation.Program use Program
@@ -95,15 +95,7 @@ MayHold _ (Kinds.Zeroed _ _) = Unit
 MayHold is_writable (Kinds.Constant _) = is_writable ≡ false
 MayHold _ _ = ⊥
 
-pub place_is_real : (mapped : Mapped) {it : Definition}
-    → IsIn (items mapped) it
-    → (4096 ≤ (place_of mapped it).start) × (end_of (place_of mapped it) + 4096 ≤ 2 ^ 47)
-place_is_real mapped is_item =
-    let bounds = mapped.program.has_bounds in
-    omega only
-      (item_is_inside mapped is_item, bounds.first, bounds.has_locals, bounds.in_user_space)
-
-mod _ (mapped : Mapped) (program : Program) (placement : Placement program.declarations.target)
+mod _ (placed : Placed) (program : Program) (placement : Placement program.declarations.target)
     (Describes : Provenance → Type 0) (late : List Entry) (HasTables : Type 0) where
   -- What the backend has to show of a static's definition. `late` has the tables' addresses, once there are tables.
   pub record IsEmitted (item : Static) : Type 0 where
@@ -121,7 +113,7 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
           (layout.encode (placement.of_nans item.id))
         ≡ some bytes
     pub it : Definition
-    pub is_item : IsIn (items mapped) it
+    pub is_item : IsIn (items placed) it
     pub has_symbol : symbol_of it ≡ Symbols.Static item.id
     pub has_shape :
         (size_of it.contents ≡ layout.size)
@@ -134,11 +126,11 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
         → i < layout.size
         → Encodes Describes memory
             (bytes i)
-            (filled_in 0 late (final_bytes mapped it) ((place_of mapped it).start + i))
+            (filled_in 0 late (final_bytes placed it) ((place_of placed it).start + i))
 
   abbrev pub block_of : (item : Static) → IsEmitted item → Bytes → Block
   block_of item emitted bytes =
-      let addresses = place_of mapped emitted.it in
+      let addresses = place_of placed emitted.it in
       record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
         writable = item.writable;
       }
@@ -151,7 +143,7 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
     pub differs : Each (λ (other : Static). ¬ (item.id ≡ other.id)) rest
 
   mod _
-      (is_placed : (id : StaticId) → placement.of_static id ≡ address_of mapped (Symbols.Static id))
+      (is_placed : (id : StaticId) → placement.of_static id ≡ address_of placed (Symbols.Static id))
       (is_for_x86 : IsOnX86 program.declarations.target) where
     mod _ (contents : Static → Context → Layout → Option Bytes) (fill : Bytes → Bytes)
         (has_contents : (item : Static) (emitted : IsEmitted item)
@@ -162,7 +154,7 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
           → add_static program placement contents item memory
             ≡ done (memory ++ [ block_of item emitted (fill emitted.bytes) ])
       adds_static item emitted rest memory earlier =
-          let addresses = place_of mapped emitted.it in
+          let addresses = place_of placed emitted.it in
           let is_at : placement.of_static item.id ≡ addresses.start =
             is_placed item.id ∙ rw emitted.has_symbol in
           let is_context : Path Context
@@ -177,12 +169,12 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
               (λ _ old. rw old.is_block (grind_qf only old.differs.0)) memory earlier in
           let is_clear =
             each_passes (IsStatic fill (item ∷ rest)) (is_clear_of addresses)
-              (λ _ old. elim (same_or_apart mapped old.emitted.is_item emitted.is_item) [
+              (λ _ old. elim (same_or_apart placed old.emitted.is_item emitted.is_item) [
                 | inl same ↦ absurd (old.differs.0 (
                       cc only
                         (sym old.emitted.has_symbol ∙ ap symbol_of same ∙ emitted.has_symbol)))
                 | inr apart ↦
-                    let is_apart : overlap (place_of mapped old.emitted.it) addresses ≡ false =
+                    let is_apart : overlap (place_of placed old.emitted.it) addresses ≡ false =
                       grind_qf only apart in
                     rw (old.is_block, is_apart)
               ])
@@ -191,12 +183,12 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
             each_passes (IsStatic fill (item ∷ rest)) (is_outside addresses)
               (λ _ old. rw old.is_block) memory earlier in
           let is_aligned : addresses.start % emitted.layout.align ≡ 0 =
-            let has = has_item mapped emitted.is_item in
+            let has = has_item placed emitted.is_item in
             rw (← emitted.has_shape.1) (aligned-add _ _ _ has.base_is_aligned has.is_aligned) in
           let is_above : ltb 0 addresses.start ≡ true =
-            grind_qf only (place_is_real mapped emitted.is_item) in
+            grind_qf only (place_is_real placed emitted.is_item) in
           let is_below : ltb (end_of addresses) (address_space program.declarations.target) ≡ true =
-            rw is_for_x86 (grind_qf only (place_is_real mapped emitted.is_item)) in
+            rw is_for_x86 (grind_qf only (place_is_real placed emitted.is_item)) in
           let with_bytes = λ (layout : Layout) (bytes : Bytes).
             let own = range (placement.of_static item.id) layout.size in
             allocate program.declarations.target
@@ -211,7 +203,8 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
             required (type_layout context item.type) >>= with_layout context in
           let allocates : with_bytes emitted.layout (fill emitted.bytes)
               ≡ done (memory ++ [ block_of item emitted (fill emitted.bytes) ]) =
-            rw (is_at, ← emitted.has_shape.0) (rw (is_above, is_aligned, is_below, is_clear, is_apart)) in
+            rw (is_at, ← emitted.has_shape.0)
+              (rw (is_above, is_aligned, is_below, is_clear, is_apart)) in
           rw is_new (
             with_required
               (λ environment.

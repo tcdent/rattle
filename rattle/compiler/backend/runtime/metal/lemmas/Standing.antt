@@ -1,0 +1,114 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The stack that the compiler's part of the start code finds, from the registers that the system
+-- instructions leave. The stack may be the loader's, or the image's own.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use R12, R13, R14, R8, R9, Rbx, Rdi, Rsi, Rsp
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.metal_image.specs.Lemmas.Early use Registers
+from Rattle.metal_image.specs.Lemmas.Handing use seen_by
+from Rattle.metal_image.specs.Lemmas.OwnStart use own_started, own_top
+from Rattle.metal_image.specs.Lemmas.Preparing use aligned_down
+from Rattle.metal_image.specs.Lemmas.StartCode use gpr_started
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Straight use limit_of
+from Rattle.runtime_theory.specs.Lemmas.Regions use IsStack, Stack
+from Rattle.x86_processor.specs.Instruction use Chip
+from RattleX86Words.Proofs.Words use toNat-zext
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr, Regs
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Where the program's bytes of stack end is `top`. The first call's stack starts at the multiple of
+-- 16 at or below it, less the 16 bytes that no loader need have promised.
+abbrev pub stack_from : (top size reserve locals : ℕ) → Stack
+stack_from top size reserve locals = record {
+  base = limit_of top size;
+  reserve = reserve;
+  top = top / 16 * 16 - 16;
+  locals = locals;
+}
+
+pub is_stack_from : (top size reserve locals : ℕ)
+    → reserve + 64 ≤ size
+    → size ≤ top
+    → top < 2 ^ 47
+    → IsStack (stack_from top size reserve locals)
+is_stack_from _ _ _ _ enough fits is_low = (omega only (enough, fits), omega only is_low)
+
+-- All of it lies among the program's bytes of stack.
+pub lies_inside : (top size reserve locals : ℕ)
+    → reserve + 64 ≤ size
+    → size ≤ top
+    → let it = stack_from top size reserve locals in
+      (top - size ≤ it.base) × (it.top + 16 ≤ top) × (it.base + 8 ≤ it.top)
+lies_inside _ _ _ _ enough fits =
+    (omega only fits, omega only (enough, fits), omega only (enough, fits))
+
+-- ## The registers
+
+-- In the small machine's words: what the loader had, the stack's size, and the first stack pointer.
+abbrev pub handed_over : (size : ℕ) (first : Bits 64) → Registers → List ℕ
+handed_over size first loaded =
+    let had = λ (name : Gpr). toNat (Table.get loaded name) in
+    [ had Gpr.rdi, had Gpr.rsi, had Gpr.rdx, had Gpr.rcx, had Gpr.r8, had Gpr.r9, had Gpr.rsp, size,
+      toNat first ]
+
+abbrev pub taken_over : Core → List ℕ
+taken_over s = [ s.register Rdi, s.register Rsi, s.register R14, s.register R13, s.register R8,
+    s.register R9, s.register Rbx, s.register R12, s.register Rsp ]
+
+sized : (size : ℕ) → size < 2 ^ 32 → toNat (Bits.zext 64 (Bits.ofNat 32 size)) ≡ size
+sized size fits = toNat-zext 64 (Bits.ofNat 32 size) ∙ rw (toNat_ofNat 32 size) (omega only fits)
+
+-- By the names of the processor's registers.
+abbrev words_of : Registers → List ℕ
+words_of gpr =
+    let has = λ (name : Gpr). toNat (Table.get gpr name) in
+    [ has Gpr.rdi, has Gpr.rsi, has Gpr.r14, has Gpr.r13, has Gpr.r8, has Gpr.r9, has Gpr.rbx,
+      has Gpr.r12, has Gpr.rsp ]
+
+by_names : (chip : Chip) (last : Regs) (seen : Contents)
+    → taken_over (core_of (x86_chip (on_metal chip)) (seen_by last seen)) ≡ words_of last.gpr
+unfolding X86.Proofs.Unfold.all
+by_names _ _ _ = refl
+
+-- A move of 64 bits keeps the number.
+all_of_it : (word : Bits 64) → toNat (Bits.zext 64 word) ≡ toNat word
+all_of_it word = let small = toNat_lt word in toNat-zext 64 word ∙ omega only small
+
+-- The model widens such a value when it is read, and when it is written.
+moved : (word : Bits 64) → toNat (Bits.zext 64 (Bits.zext 64 word)) ≡ toNat word
+moved word = all_of_it (Bits.zext 64 word) ∙ all_of_it word
+
+mod _ (chip : Chip) (size : ℕ) (loaded last : Regs) (seen : Contents) (fits : size < 2 ^ 32) where
+  abbrev had : Gpr → Bits 64
+  had = Table.get loaded.gpr
+
+  pub on_loaders_stack :
+      last.gpr ≡ gpr_started size loaded
+      → taken_over (core_of (x86_chip (on_metal chip)) (seen_by last seen))
+        ≡ handed_over size (aligned_down (had Gpr.rsp)) loaded.gpr
+  unfolding Table.get Table.set
+  on_loaders_stack same = by_names chip last seen ∙ ap words_of same ∙ λ i. [ toNat (had Gpr.rdi),
+      toNat (had Gpr.rsi), moved (had Gpr.rdx) i, moved (had Gpr.rcx) i, toNat (had Gpr.r8),
+      toNat (had Gpr.r9), moved (had Gpr.rsp) i, sized size fits i,
+      toNat (aligned_down (had Gpr.rsp)) ]
+
+  pub on_its_own_stack : (bottom : Bits 64)
+      → last.gpr ≡ own_started size bottom loaded
+      → taken_over (core_of (x86_chip (on_metal chip)) (seen_by last seen))
+        ≡ handed_over size (aligned_down (own_top size bottom)) loaded.gpr
+  unfolding Table.get Table.set
+  on_its_own_stack bottom same = by_names chip last seen ∙ ap words_of same ∙ λ i.
+      [ toNat (had Gpr.rdi), toNat (had Gpr.rsi), moved (had Gpr.rdx) i, moved (had Gpr.rcx) i,
+        toNat (had Gpr.r8), toNat (had Gpr.r9), moved (had Gpr.rsp) i, sized size fits i,
+        toNat (aligned_down (own_top size bottom)) ]

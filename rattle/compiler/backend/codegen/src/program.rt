@@ -3,7 +3,10 @@
 
 //! Linking a whole program.
 
+ghost { from Rattle.codegen.specs.Internal.Bare use AreBareRuntime, IsBareLink };
 ghost { from Rattle.codegen.specs.Internal.Definitions use AreRuntime, HasByteRoutines };
+ghost { from Rattle.link.specs.Link use definitions_of };
+ghost { from Rattle.link.types use Image };
 ghost { from Rattle.runtime.specs.Object use CountsReserve, IsRuntimeWith, wanted_by };
 ghost { from Rattle.runtime.specs.Routines use AreFew };
 ghost { from RattleLemmas.Results use IfOk };
@@ -149,7 +152,9 @@ pub fn link_bare(
 /// No crate declares the static that has the launch value, so an object can't either. Where the link has
 /// no such value, it refuses code that names the static.
 #[never_panics]
-fn declaring_launch(objects: &[Object]) -> Vec<Object> {
+fn declaring_launch(objects: &[Object]) -> Vec<Object>
+    ensures { definitions_of result ≡ definitions_of objects.now }
+{
     let mut declaring = Vec::with_capacity(objects.len());
     for object in objects {
         let mut imports = object.imports().to_vec();
@@ -191,6 +196,12 @@ pub(crate) fn link_on_nothing(
     pool: &Pool,
 ) -> Result<Rope, BuildError>
     requires { AreFew fills.now.ids fills.now.holes }
+    ensures {
+        format ≡ Image
+        → IfOk result (
+          IsBareLink (definitions_of objects) fills.now.ids fills.now.holes bare launch limits
+            main.symbol config stack.reserve)
+    }
 {
     let reserve = stack.reserve;
     if reserve > i32::MAX as u32 {
@@ -206,18 +217,8 @@ pub(crate) fn link_on_nothing(
     if launch.is_some() {
         objects = declaring_launch(&objects);
     }
-    objects.push(runtime::bare_object(
-        main,
-        fills,
-        config,
-        reserve,
-        link::ZEROS_START_OFFSET,
-        link::MEMORY_END_OFFSET,
-        bare,
-        launch,
-    ));
-    objects.push(tables::object(limits, stack));
-    objects.push(byte_routines());
+    let mut added = bare_runtime(main, fills, limits, config, bare, launch, stack);
+    objects.append(&mut added);
 
     let linked = link::link_flat(&objects, format, runtime::ending_symbol(), pool);
     let mut batches = Vec::new();
@@ -225,7 +226,47 @@ pub(crate) fn link_on_nothing(
         batches.append(&mut object.into_batches());
     }
     parallel::leave(pool, batches);
-    linked.map_err(|error| BuildError::Link(error))
+    match linked {
+        Ok(image) => Ok(image),
+        Err(error) => Err(BuildError::Link(error)),
+    }
+}
+
+#[never_panics]
+fn bare_runtime(
+    main: Declaration,
+    fills: &Fills,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    bare: BareConfig,
+    launch: Option<Launch>,
+    stack: tables::Stack,
+) -> Vec<Object>
+    requires fits { stack.reserve < 2 ^ 31 }
+    requires size { config.stack_size < 2 ^ 32 }
+    requires few { AreFew fills.now.ids fills.now.holes }
+    ensures {
+        AreBareRuntime fills.now.ids fills.now.holes bare launch limits main.symbol config
+          stack.reserve result
+    }
+{
+    let start = runtime::bare_object(
+        main,
+        fills,
+        config,
+        stack.reserve,
+        link::ZEROS_START_OFFSET,
+        link::MEMORY_END_OFFSET,
+        bare,
+        launch,
+    );
+    note_depth(limits);
+
+    let mut objects = Vec::new();
+    objects.push(start);
+    objects.push(tables::object(limits, stack));
+    objects.push(byte_routines());
+    objects
 }
 
 /// Like [`link_program`], for a program that libc starts. `objects` has its image's stubs too. A
