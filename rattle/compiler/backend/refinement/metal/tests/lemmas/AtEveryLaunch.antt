@@ -1,0 +1,739 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An image that runs as its source on every host and wherever a loader puts it, `IsExecutableOf`.
+-- It has the start code of a built image, on a stack of its own, and the runtime's three routines.
+-- Between them is one instruction, a jump from the start code's end to `_overflow`. The source is
+-- `LoopingSource`, which calls itself for ever and may overflow its stack at any call.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.metal_example.specs.Lemmas.Loading
+use Rattle.metal_example.specs.Lemmas.LoopingSource
+from Rattle.metal_image.specs.Executable use IsExecutableOf, IsHost, memory_size_offset
+from Rattle.metal_image.specs.Lemmas.Carried use stands_for_itself
+from Rattle.metal_image.specs.Lemmas.DefaultFloats use default_bytes
+from Rattle.metal_image.specs.Lemmas.EachLaunch use IsCompiled, StartCode, is_executable, on_its_own
+from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes, end_bytes, report_bytes
+from Rattle.metal_image.specs.Lemmas.FromLoader use IsLinkedOwnStart
+from Rattle.metal_image.specs.Lemmas.Handing use process_at, seen_by
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.ItsCalls use rows_ignore_trace
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use
+    AreNamed, IsLinkedRoutines, Routines, placed_at
+from Rattle.metal_image.specs.Lemmas.Moves use size_bytes
+from Rattle.metal_image.specs.Lemmas.NoService use no_service
+from Rattle.metal_image.specs.Lemmas.Preparing use Places
+from Rattle.metal_image.specs.Lemmas.RingZero use ring_0_laws
+from Rattle.metal_image.specs.Lemmas.Services use has_bytes, service_at
+from Rattle.metal_image.specs.Lemmas.Stretching use
+    StretchOf, arrives, goes_on, is_readable_at, is_writable_at
+from Rattle.metal_image.specs.Lemmas.TurnsOn use turning_on
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, little
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Inst, Rel
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, has_byte
+from Rattle.x86_processor.specs.Lemmas.Execute use
+    HasInst, core_of, executes, runs_baseline, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use overflowed, panicked
+from RattleBehavior.Budget use bytes_for
+from RattleDenotation.Operations use Builtin, for_frame, reserve
+from RattleDenotation.Platform use calls_in
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use Implements
+from RattleFunction.Operations use IsRoutine, calls_system, maps, spawns, unmaps, waits, wakes
+use RattleFunction.Processor as Compiled
+from RattleFunction.Processor use Cpu, Processor, Routine, Setting, plain
+from RattleFunction.Simulation use State, aborts
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Proofs.ToMir use was_safe
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Value use Value
+from RattleLemmas.Proofs.Tests use lt_of_ltb
+from RattleLemmas.Words use displace
+from RattleLists.Cases use by_test
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use at_node
+from RattleMetal.Calls use same_name
+from RattleThreads.Buffers use Holds
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Kernel use ends_process
+use RattleThreads.Machine
+from RattleThreads.Proofs.Prepared use IsReadyToRun, it_follows_source
+from RattleThreads.Runs use FollowsSource
+from RattleThreads.Stubs use IsCalled, Knowledge, has_run
+from RattleThreads.Theorem use IsLinked
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use eqBits, ◌#◌
+from X86.Machine.Machine use X86Machine
+use X86.Proofs.Unfold
+from X86.State.Regs use Regs, eqGpr
+from X86.Std.BitVec use toNat_lt, toNat_ofNat, ◌#◌
+from X86.Std.Fin use Fin
+use X86.Std.List
+from native.Bool use all_below, eqb, ltb, of_all_below
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The file
+
+abbrev code_bytes : List ℕ
+code_bytes = [ 0xe9, 0x1b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x40, 0, 0, 0, 0, 0, 0, 0xfc, 0x48, 0x8b, 0xdc, 0x41, 0xbc, 0, 0x10, 0, 0, 0x48, 0x8d, 0x05,
+    0xcf, 0x2f, 0, 0, 0x49, 0x03, 0xc4, 0x48, 0x8b, 0xe0, 0x48, 0x83, 0xe4, 0xf0, 0xe8, 0x20, 0, 0,
+    0, 0x4c, 0x8b, 0xe9, 0x4c, 0x8b, 0xf2, 0xe8, 0x25, 0, 0, 0, 0xe8, 0x50, 0, 0, 0, 0xe9, 0x0b,
+    0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfa, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0x0f, 0x20, 0xc0, 0x25, 0x33, 0, 0x05, 0xe0, 0x83, 0xc8, 0x02, 0x0f, 0x22, 0xc0, 0x0f, 0x20,
+    0xe0, 0x48, 0x0d, 0, 0x06, 0x04, 0, 0x0f, 0x22, 0xe0, 0x31, 0xc9, 0x0f, 0x01, 0xd0, 0x83, 0xc8,
+    0x07, 0x0f, 0x01, 0xd1, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0f, 0xae, 0x15, 0x01, 0, 0, 0,
+    0xc3, 0x80, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfa, 0xf4, 0xeb, 0xfd, 0, 0, 0, 0, 0, 0,
+    0xfa, 0x48, 0x8d, 0x05, 0x38, 0x0f, 0, 0, 0xb9, 0, 0x04, 0, 0, 0x48, 0x3b, 0xf1, 0x48, 0x0f,
+    0x42, 0xce, 0x48, 0x89, 0x08, 0x48, 0x83, 0xf9, 0, 0x0f, 0x84, 0x19, 0, 0, 0, 0x44, 0x0f, 0xb6,
+    0x17, 0x44, 0x88, 0x50, 0x08, 0x48, 0x83, 0xc7, 0x01, 0x48, 0x83, 0xc0, 0x01, 0x48, 0x83, 0xe9,
+    0x01, 0xe9, 0xdd, 0xff, 0xff, 0xff, 0xb8, 0, 0, 0, 0, 0xc3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfa, 0xb8,
+    0x01, 0, 0, 0, 0x48, 0x8d, 0x15, 0xab, 0x0e, 0, 0, 0x89, 0x82, 0x08, 0x04, 0, 0, 0xe9, 0x56,
+    0xff, 0xff, 0xff, 0xfa, 0xb8, 0x02, 0, 0, 0, 0x48, 0x8d, 0x15, 0x93, 0x0e, 0, 0, 0x89, 0x82,
+    0x08, 0x04, 0, 0, 0xe9, 0x3e, 0xff, 0xff, 0xff ]
+
+abbrev zeros : (count : ℕ) → List ℕ
+zeros zero = []
+zeros (suc count) = 0 ∷ zeros count
+
+-- Zeros up to the stack, since a loader promises nothing of the memory past the file.
+abbrev file : List ℕ
+file = code_bytes ++ zeros 0x2E88
+
+abbrev pub image : Image
+image = record { file = map (ofNat 8) file; memory_size = 0x4000; code_end = 0x178; stack_size = 0 }
+
+abbrev pub places : Places
+places = record {
+  entry = 0;
+  at = 0x20;
+  off = 0x60;
+  vectors = 0x70;
+  floats = 0xA0;
+  f0 = pos 0x1B;
+  f1 = pos 0x20;
+  f2 = pos 0x25;
+  f3 = pos 0x50;
+}
+
+pub starts_linked : IsLinkedOwnStart image 0x1000 0x3000 (pos 0x2FCF) places
+unfolding little X86.Proofs.Unfold.all
+starts_linked = record {
+  is_first = refl;
+  jumps = Loading.in_file image (0xE9 # 8 ∷ distance_bytes (pos 0x1B)) 0 refl;
+  counts_up = Loading.in_file image [ 0xFC # 8 ] 0x20 refl;
+  saves_stack = Loading.in_file image [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ] 0x21 refl;
+  sizes = Loading.in_file image (size_bytes 0x1000) 0x24 refl;
+  finds_bottom =
+      Loading.in_file image (0x48 # 8 ∷ 0x8D # 8 ∷ 0x05 # 8 ∷ distance_bytes (pos 0x2FCF)) 0x2A
+        refl;
+  adds_size = Loading.in_file image [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ] 0x31 refl;
+  takes_it = Loading.in_file image [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ] 0x34 refl;
+  aligns = Loading.in_file image [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ] 0x37 refl;
+  calls = record {
+    calls_off = Loading.in_file image (0xE8 # 8 ∷ distance_bytes (pos 0x20)) 0x3B refl;
+    saves_rcx = Loading.in_file image [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ] 0x40 refl;
+    saves_rdx = Loading.in_file image [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ] 0x43 refl;
+    calls_vectors = Loading.in_file image (0xE8 # 8 ∷ distance_bytes (pos 0x25)) 0x46 refl;
+    calls_floats = Loading.in_file image (0xE8 # 8 ∷ distance_bytes (pos 0x50)) 0x4B refl;
+    turns_off = Loading.in_file image [ 0xFA # 8 ] 0x60 refl;
+    off_returns = Loading.in_file image [ 0xC3 # 8 ] 0x61 refl;
+    turns_on = Loading.in_file image turning_on 0x70 refl;
+    vectors_return = Loading.in_file image [ 0xC3 # 8 ] 0x95 refl;
+    resets = Loading.in_file image default_bytes 0xA0 refl;
+    floats_return = Loading.in_file image [ 0xC3 # 8 ] 0xA7 refl;
+    has_default = Loading.in_file image [ 0x80 # 8, 0x1F # 8, 0 # 8, 0 # 8 ] 0xA8 refl;
+    to_off = (refl, omega);
+    to_vectors = (refl, omega);
+    to_floats = (refl, omega);
+    floats_are_aligned = refl;
+  };
+  to_start = (refl, omega);
+  to_bottom = (refl, omega);
+  has_room = (omega, omega);
+  is_past_code = omega;
+  is_inside = omega;
+}
+
+abbrev pub its_routines : Routines
+its_routines = record {
+  report = 0xC0;
+  panic = 0x148;
+  overflow = 0x160;
+  stop = 0xB6;
+  block = 0x1000;
+  report_to_block = pos 3896;
+  panic_to_block = pos 3755;
+  panic_to_stop = negsuc 169;
+  overflow_to_block = pos 3731;
+  overflow_to_stop = negsuc 193;
+}
+
+pub routines_linked : IsLinkedRoutines image its_routines
+unfolding little X86.Proofs.Unfold.all
+routines_linked = record {
+  has_report = Loading.in_file image (report_bytes (pos 3896)) 0xC0 refl;
+  finds_block = (refl, omega);
+  has_panic = record {
+    has_bytes = Loading.in_file image (end_bytes (pos 3755) 1 (negsuc 169)) 0x148 refl;
+    finds_block = (refl, omega);
+    leaves = (refl, omega);
+  };
+  has_overflow = record {
+    has_bytes = Loading.in_file image (end_bytes (pos 3731) 2 (negsuc 193)) 0x160 refl;
+    finds_block = (refl, omega);
+    leaves = (refl, omega);
+  };
+  has_stop = Loading.in_file image [ 0xFA # 8, 0xF4 # 8 ] 0xB6 refl;
+  is_past_code = omega;
+  is_past_start = omega;
+  is_in_image = omega;
+  are_pages = refl;
+}
+
+-- ## The image as the compiler has it, at any address
+
+abbrev report_numbers : List ℕ
+report_numbers = [ 0xFA, 0x48, 0x8D, 0x05, 0x38, 0x0F, 0x00, 0x00, 0xB9, 0x00, 0x04, 0x00, 0x00,
+    0x48, 0x3B, 0xF1, 0x48, 0x0F, 0x42, 0xCE, 0x48, 0x89, 0x08, 0x48, 0x83, 0xF9, 0x00, 0x0F, 0x84,
+    0x19, 0x00, 0x00, 0x00, 0x44, 0x0F, 0xB6, 0x17, 0x44, 0x88, 0x50, 0x08, 0x48, 0x83, 0xC7, 0x01,
+    0x48, 0x83, 0xC0, 0x01, 0x48, 0x83, 0xE9, 0x01, 0xE9, 0xDD, 0xFF, 0xFF, 0xFF, 0xB8, 0x00, 0x00,
+    0x00, 0x00, 0xC3 ]
+
+abbrev panic_numbers : List ℕ
+panic_numbers = [ 0xFA, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x15, 0xAB, 0x0E, 0x00, 0x00,
+    0x89, 0x82, 0x08, 0x04, 0x00, 0x00, 0xE9, 0x56, 0xFF, 0xFF, 0xFF ]
+
+abbrev overflow_numbers : List ℕ
+overflow_numbers = [ 0xFA, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x93, 0x0E, 0x00, 0x00,
+    0x89, 0x82, 0x08, 0x04, 0x00, 0x00, 0xE9, 0x3E, 0xFF, 0xFF, 0xFF ]
+
+mod _ (base : ℕ) where
+  abbrev entry : Routine → Option ℕ
+  entry (Routine.function _ _ _) = some (base + 0x160)
+  entry Routine.overflow = some (base + 0x160)
+  entry Routine.panic = some (base + 0x148)
+  entry (Routine.system_call name) = cond (same_name name "report") (some (base + 0xC0)) none
+  entry _ = none
+
+  abbrev pub code : Compiled.Image
+  code = record {
+    bytes = λ address.
+        cond (in_range (range base 0x178) address) (some (get_or code_bytes (address - base) 0))
+          none;
+    code = range base 0x178;
+    entry = entry;
+    static_address = λ _. 0;
+    thread_local_offset = λ _ _ _. none;
+    cache_words = range 0 0;
+    table_space = range 0 0;
+    instance = λ _. [];
+  }
+
+  is_byte_at : (offset byte : ℕ)
+      → ltb offset 0x178 && eqb (get_or code_bytes offset 0) byte ≡ true
+      → has_byte code (base + offset) byte ≡ true
+  is_byte_at offset byte there =
+      let same : base + offset - base ≡ offset = omega in
+      let inside : offset < 0x178 = grind_qf only there in
+      let within : in_range (range base 0x178) (base + offset) ≡ true = grind_qf only inside in
+      let is_it : eqb (get_or code_bytes offset 0) byte ≡ true = grind_qf only there in
+      rw (within, same) is_it
+
+  abbrev are_at : List ℕ → (offset : ℕ) → Bool
+  are_at [] _ = true
+  are_at (first ∷ rest) offset =
+      (ltb offset 0x178 && eqb (get_or code_bytes offset 0) first) && are_at rest (offset + 1)
+
+  has_there : (bytes : List ℕ) (offset : ℕ)
+      → are_at bytes offset ≡ true
+      → has_bytes code (base + offset) bytes ≡ true
+  has_there [] _ _ = refl
+  has_there (first ∷ rest) offset there =
+      let next : base + offset + 1 ≡ base + (offset + 1) = omega in
+      let here = is_byte_at offset first (grind_qf only there) in
+      let further = has_there rest (offset + 1) (grind_qf only there) in rw (here, next) further
+
+  pub are_named : AreNamed code base its_routines
+  unfolding little
+  are_named =
+      let is_report : has_byte code (base + 0xC0) 0xFA ≡ true = is_byte_at 0xC0 0xFA refl in
+      let is_panic : has_byte code (base + 0x148) 0xFA ≡ true = is_byte_at 0x148 0xFA refl in
+      let is_overflow : has_byte code (base + 0x160) 0xFA ≡ true = is_byte_at 0x160 0xFA refl in
+      let one : eqb (base + 0x148) (base + 0xC0) ≡ false = grind_qf in
+      let two : eqb (base + 0x160) (base + 0xC0) ≡ false = grind_qf in
+      let three : eqb (base + 0x160) (base + 0x148) ≡ false = grind_qf in
+      let same : (address : ℕ) → eqb address address ≡ true = λ _. grind_qf in
+      record {
+        are_these = refl;
+        reports = rw (is_report, same (base + 0xC0)) refl;
+        panics = rw (is_panic, one, same (base + 0x148)) refl;
+        overflows = rw (is_overflow, two, three, same (base + 0x160)) refl;
+        holds_report = record {
+          numbers = report_numbers;
+          are_these = refl;
+          has_them = has_there report_numbers 0xC0 refl;
+        };
+        holds_panic = record {
+          numbers = panic_numbers;
+          are_these = refl;
+          has_them = has_there panic_numbers 0x148 refl;
+        };
+        holds_overflow = record {
+          numbers = overflow_numbers;
+          are_these = refl;
+          has_them = has_there overflow_numbers 0x160 refl;
+        };
+        holds_stop = record {
+          numbers = [ 0xFA, 0xF4 ];
+          are_these = refl;
+          has_them = has_there [ 0xFA, 0xF4 ] 0xB6 refl;
+        };
+      }
+
+-- ## What the file has
+
+-- The code's bytes, and zeros after them.
+reads_zeros : (count offset : ℕ)
+    → offset < count
+    → get_elem? (map (ofNat 8) (zeros count)) offset ≡ some (ofNat 8 0)
+reads_zeros zero _ never = absurd (omega only never)
+reads_zeros (suc count) zero _ = refl
+reads_zeros (suc count) (suc offset) inside = reads_zeros count offset (omega only inside)
+
+reads_file : (bytes : List ℕ) (count offset : ℕ)
+    → offset < length bytes + count
+    → get_elem? (map (ofNat 8) (bytes ++ zeros count)) offset
+      ≡ some (ofNat 8 (get_or bytes offset 0))
+reads_file [] count offset inside = reads_zeros count offset (omega only inside)
+reads_file (first ∷ rest) count zero _ = refl
+reads_file (first ∷ rest) count (suc offset) inside =
+    reads_file rest count offset (omega only inside)
+
+past_it : (bytes : List ℕ) (offset : ℕ) → length bytes ≤ offset → get_or bytes offset 0 ≡ 0
+past_it [] _ _ = refl
+past_it (_ ∷ rest) zero never = absurd (omega only never)
+past_it (_ ∷ rest) (suc offset) past = past_it rest offset (omega only past)
+
+all_small : all_below 0x178 (λ offset. ltb (get_or code_bytes offset 0) 256) ≡ true
+all_small = refl
+
+is_small : (offset : ℕ) → get_or code_bytes offset 0 < 256
+is_small offset =
+    by_test (ltb offset 0x178)
+      (λ inside. lt_of_ltb _ _ (
+        of_all_below 0x178 (λ offset. ltb (get_or code_bytes offset 0) 256) all_small offset
+          (lt_of_ltb _ _ inside)))
+      λ outside.
+        let past : length code_bytes ≤ offset = grind_qf only outside in
+        let none = past_it code_bytes offset past in omega only none
+
+-- ## The source, and how the program is called
+
+-- Only `main` is ever called.
+abbrev abi : Abi
+abi = record {
+  Tables = Unit {0};
+  Passes = λ _ _ _ _ routine _ _. elim routine [ Routine.function _ _ _ ↦ Unit {0} | _ ↦ ⊥ ];
+  Returns = λ _ _ _ _ _ _ _. ⊥;
+  frame_top = λ _ _ _ _. 0;
+  is_lent = λ _ _ _ _ _. false;
+  cache = λ _ _. record {
+    empty = tt;
+    bytes = λ _ _. 0;
+    Update = λ _ _ _. ⊥;
+    is_fixed = λ _ _. false;
+    Describes = λ _ _. Unit;
+    stays_fixed = λ _ _ _ _ never. absurd never;
+    stays_described = λ _ _ _ _ never. absurd never;
+  };
+}
+
+abbrev jumps : Inst
+jumps = Inst.Jmp (Rel.Near (pos 0x10B))
+
+-- ## At one launch
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch) (start : X86Machine n)
+    (loaded : IsLoaded cfg boot image launch start) (not_null : 4096 ≤ launch.base) where
+  is_below : launch.base + 0x4000 ≤ 2 ^ 47
+  is_below = let last = loaded.is_low (launch.base + 0x3FFF) (inl (omega, omega)) in omega only last
+
+  pub has_code : HasItsCode image launch (launch.base + 0x1000) (code launch.base)
+  has_code = record {
+    is_code = λ address there. grind_qf only there;
+    is_past_start = λ address there. grind_qf only (there, not_null);
+    is_low = omega only is_below;
+  }
+
+  -- Where the file is, memory holds it.
+  loaded_byte : (address : ℕ)
+      → launch.base ≤ address
+      → address < launch.base + 0x3000
+      → toNat (Table.get start.mem.contents address) ≡ get_or code_bytes (address - launch.base) 0
+  loaded_byte address from until =
+      let at : launch.base + (address - launch.base) ≡ address = omega only from in
+      let inside : address - launch.base < length code_bytes + 0x2E88 = omega only (from, until) in
+      let small = is_small (address - launch.base) in
+      ap (λ place. toNat (Table.get start.mem.contents place)) (sym at)
+      ∙ ap toNat (
+          loaded.holds_file (address - launch.base) _
+            (reads_file code_bytes 0x2E88 (address - launch.base) inside))
+      ∙ toNat_ofNat 8 _
+      ∙ omega only small
+
+  pub holds_code :
+      Holds
+        (λ address. toNat (Table.get start.mem.contents address))
+        (Machine.code_bytes (code launch.base))
+  holds_code address byte found =
+      let there : (launch.base ≤ address) × (address < launch.base + 0x178) = grind_qf only found in
+      let is_it : get_or code_bytes (address - launch.base) 0 ≡ byte = grind_qf only found in
+      loaded_byte address there.0 (omega only there.1) ∙ is_it
+
+  -- ### The jump
+
+  is_there : (bytes : List ℕ) (offset index : ℕ)
+      → index < length bytes
+      → offset + index < 0x178
+      → get_or code_bytes (offset + index) 0 ≡ get_or bytes index 0
+      → ((code launch.base).bytes (launch.base + offset + index) ≡ some (get_or bytes index 0))
+        × (in_range (code launch.base).code (launch.base + offset + index) ≡ true)
+        × get_or bytes index 0 < 256
+  is_there bytes offset index _ inside same =
+      let at : launch.base + offset + index - launch.base ≡ offset + index = omega in
+      let within : in_range (range launch.base 0x178) (launch.base + offset + index) ≡ true =
+        grind_qf only inside in
+      let small = is_small (offset + index) in
+      (rw (within, at, same) refl, within, omega only (small, same))
+
+  has_jump : (chip : Chip)
+      → HasInst (on_metal chip) (code launch.base) (launch.base + 0x50) jumps (launch.base + 0x55)
+  unfolding lay_head lay_rm lay_disp little
+  has_jump chip = record {
+    bytes = [ 0xE9, 0x0B, 0x01, 0, 0 ];
+    in_image = five;
+    ends = (omega, omega only is_below);
+    encodes = ((encodes jumps omega tt).0, record { fit = omega; real = tt });
+    can_run = runs_baseline (on_metal chip) jumps refl refl;
+    is_simple = refl;
+  }
+    where
+      five : (index : ℕ)
+          → index < 5
+          → ((code launch.base).bytes (launch.base + 0x50 + index)
+              ≡ some (get_or [ 0xE9, 0x0B, 0x01, 0, 0 ] index 0))
+            × (in_range (code launch.base).code (launch.base + 0x50 + index) ≡ true)
+            × get_or [ 0xE9, 0x0B, 0x01, 0, 0 ] index 0 < 256
+      five zero inside = is_there [ 0xE9, 0x0B, 0x01, 0, 0 ] 0x50 0 inside omega refl
+      five (suc zero) inside = is_there [ 0xE9, 0x0B, 0x01, 0, 0 ] 0x50 1 inside omega refl
+      five (suc (suc zero)) inside = is_there [ 0xE9, 0x0B, 0x01, 0, 0 ] 0x50 2 inside omega refl
+      five (suc (suc (suc zero))) inside =
+          is_there [ 0xE9, 0x0B, 0x01, 0, 0 ] 0x50 3 inside omega refl
+      five (suc (suc (suc (suc zero)))) inside =
+          is_there [ 0xE9, 0x0B, 0x01, 0, 0 ] 0x50 4 inside omega refl
+      five (suc (suc (suc (suc (suc _))))) never = absurd (omega only never)
+
+  leads_to : displace (launch.base + 0x55) (pos 0x10B) ≡ launch.base + 0x160
+  leads_to = omega only is_below
+
+  gives_jump : (core : Core)
+      → exec jumps (launch.base + 0x55) core
+        ≡ some (record { core = core; pc = displace (launch.base + 0x55) (pos 0x10B) })
+  unfolding exec
+  gives_jump _ =
+      let low : ltb (displace (launch.base + 0x55) (pos 0x10B)) (2 ^ 47) ≡ true =
+        grind_qf only (leads_to, is_below) in
+      rw low refl
+
+  -- At `_overflow`, with memory as the start code left it.
+  pub AtOverflow : (final : Contents) → Cpu Registers → Type 0
+  AtOverflow final cpu =
+      (toNat cpu.registers.rip ≡ launch.base + 0x160)
+      × ((address : ℕ) → cpu.bytes address ≡ toNat (Table.get final address))
+
+  gets_there : (chip : Chip) {last : Regs} (final : Contents)
+      → toNat last.rip ≡ launch.base + 0x50
+      → StretchOf image launch chip (code launch.base) (AtOverflow final) (seen_by last final)
+  unfolding AtOverflow
+  gets_there chip {last} final is_at =
+      let cpu = seen_by last final in
+      let rights = plain (is_readable_at image launch) (is_writable_at image launch) in
+      let (may_run, leads) =
+        executes ring_0_laws rights (has_jump chip)
+          (subst (λ at. Shows (on_metal chip) view (core_of cpu) at cpu) is_at
+            (shows_its_core (on_metal chip) cpu))
+          tt (gives_jump _) in
+      goes_on may_run
+        λ after step. let shown = leads after step in arrives (shown.rip ∙ leads_to, shown.bytes)
+
+  -- ### What the compiler owes the theorem about compiled programs
+
+  mod _ (chip : Chip) where
+    abbrev processor : Processor
+    processor = x86 (on_metal chip) abi
+
+    abbrev build : Build processor
+    build = record {
+      source = LoopingSource.source;
+      host =
+          metal_host image launch (launch.base + 0x1000) chip abi
+            (placed_at launch.base its_routines) (code launch.base);
+      region_size = λ asked. cond (eqb (bytes_for asked) 0) (2 ^ 47) 4096;
+      least_region_size = 4096;
+      locals_size = 4096;
+      locals_align = 4096;
+      thread_pointer_offset = 0;
+      slots = launch.base + 0x1800;
+    }
+
+    -- All of its region is for thread locals.
+    abbrev main_region : Region
+    main_region = record {
+      stack = range (launch.base + 0x2000) 0;
+      locals = launch.base + 0x2000;
+      first_local = launch.base + 0x2000;
+    }
+
+    overflows : (registers : Registers)
+        → toNat registers.rip ≡ launch.base + 0x160
+        → build.host.kernel.service_at registers ≡ some (ends_process overflowed)
+    unfolding service_at
+    overflows registers is_at = rw (is_at, (are_named launch.base).overflows) refl
+
+    panics : (registers : Registers)
+        → toNat registers.rip ≡ launch.base + 0x148
+        → build.host.kernel.service_at registers ≡ some (ends_process panicked)
+    unfolding service_at
+    panics registers is_at = rw (is_at, (are_named launch.base).panics) refl
+
+    -- It has no other routine that a program calls, and `report` is never called.
+    calls_none :
+        {A : Type 0} {o : Builtin} {routine : Routine} {arguments : List Value} (setting : Setting)
+        (known : Knowledge build) (cpu : Cpu Registers)
+        → IsRoutine o routine arguments
+        → IsCalled build setting known routine arguments cpu
+        → A
+    calls_none _ _ _ maps called = absurd (none-ne-some _ called.0)
+    calls_none _ _ _ unmaps called = absurd (none-ne-some _ called.0)
+    calls_none _ _ _ IsRoutine.remaps called = absurd (none-ne-some _ called.0)
+    calls_none _ _ _ spawns called = absurd (none-ne-some _ called.0)
+    calls_none _ _ _ waits called = absurd (none-ne-some _ called.0)
+    calls_none _ _ _ wakes called = absurd (none-ne-some _ called.0)
+    calls_none _ _ _ calls_system called = absurd called.1
+    calls_none _ _ _ IsRoutine.calls_system_with_six called = absurd called.1
+
+    implements : (region : Region) (f : ℕ) → Implements processor (setting_of build region) f
+    implements _ f site start_state _ entered = record {
+      Invariant = λ now. start_state ≡ now;
+      at_start = refl;
+      is_kept = λ now same.
+          aborts
+            (subst
+              (λ (it : State processor).
+                some (launch.base + 0x160) ≡ some (toNat it.cpu.registers.rip))
+              same entered.is_call.is_at)
+            (inr (inl (
+                ap (λ (it : State processor). runs_out it.thread) (sym same)
+                ∙ ap runs_out entered.has_entered
+                ∙ ap (λ top. runs_out (at_node top site.callers))
+                    (root-node (op (inl (reserve for_frame)) λ _. LoopingSource.body)))));
+    }
+
+    is_linked : IsLinked build
+    is_linked = record {
+      implements = λ region _. implements region;
+      stubs = record {
+        are_not_run = λ rights cpu may.
+            no_service (placed_at launch.base its_routines) (on_metal chip) (code launch.base)
+              rights cpu may;
+        do_overflow = λ registers found. overflows registers (sym (some-injective _ _ found));
+        do_panic = λ registers found. panics registers (sym (some-injective _ _ found));
+        do_routines = λ region known _ _ _ cpu _ is_routine called.
+            calls_none (setting_of build region) known cpu is_routine called;
+      };
+      is_laid_out = record {
+        has_locals = omega;
+        has_align = omega;
+        locals_fit = λ _ _ _ _ never. absurd (none-ne-some _ never);
+        locals_are_apart = λ _ _ _ _ _ _ _ _ never. absurd (none-ne-some _ never);
+        is_in_user_space = λ a h. grind_qf only h;
+        writable_is_loaded = λ a h. grind_qf only h;
+        image_is_loaded = λ a h. grind_qf only (h, not_null, is_below);
+        cache_is_loaded = λ a h. grind_qf only h;
+        slots_are_loaded = λ a h. grind_qf only (h, not_null, is_below);
+      };
+      region_fits = λ _. (grind_qf, grind_qf, λ is_huge. grind_qf only is_huge);
+      is_x86 = refl;
+      has_no_usable = refl;
+      same_calls = λ _. refl;
+      ignores_refusals =
+          λ name row trace it found. rows_ignore_trace name row trace (calls_in trace) it found;
+    }
+
+    -- ### Where the process begins
+
+    mod _ (final : Contents)
+        (same_rest : (place : ℕ)
+          → ((launch.base + 0x3000 ≤ place) × (place < launch.base + 0x3000 + 0x1000) → ⊥)
+          → Table.get final place ≡ Table.get start.mem.contents place)
+        (there : Cpu Registers) (is_there : AtOverflow final there) where
+      unfolding AtOverflow
+
+      holds_it : (address : ℕ)
+          → launch.base ≤ address
+          → address < launch.base + 0x3000
+          → there.bytes address ≡ get_or code_bytes (address - launch.base) 0
+      holds_it address from until =
+          is_there.1 address
+          ∙ ap toNat (same_rest address λ stack. omega only (stack.0, until))
+          ∙ loaded_byte address from until
+
+      has_zero : (address : ℕ)
+          → launch.base + 0x178 ≤ address
+          → address < launch.base + 0x3000
+          → there.bytes address ≡ 0
+      has_zero address from until =
+          holds_it address (omega only from) until
+          ∙ past_it code_bytes (address - launch.base) (omega only from)
+
+      is_ready : IsReadyToRun build (process_at chip abi there)
+      is_ready = record {
+        registers = there.registers;
+        is_new = record {
+          one_task = refl;
+          no_others = λ _. refl;
+          no_other_stores = λ _. refl;
+          no_trace = refl;
+          is_running = refl;
+          asks_nothing = λ _. refl;
+        };
+        is_ready = refl;
+        no_stores = refl;
+        nothing_mapped = λ _. refl;
+        is_set_up = (refl, refl, refl);
+        main_region = main_region;
+        placement = LoopingSource.starts.0;
+        statics = [];
+        is_initial = refl;
+        is_prepared = (_, no_updates,
+            record {
+              has_bytes = λ a. omega only (is_there.1 a, toNat_lt (Table.get final a));
+              has_image = λ a byte found.
+                  let inside : (launch.base ≤ a) × (a < launch.base + 0x178) =
+                    grind_qf only found in
+                  let is_it : get_or code_bytes (a - launch.base) 0 ≡ byte = grind_qf only found in
+                  holds_it a inside.0 (omega only inside.1) ∙ is_it;
+              has_cache = λ a h. grind_qf only h;
+              has_statics = λ _ block _ never. absurd (none-ne-some block never);
+              statics_agree = λ _ block _ never. absurd (none-ne-some block never);
+              statics_are_loaded = λ _ block _ never. absurd (none-ne-some block never);
+              is_region = record {
+                has_stack = (omega only not_null, omega only is_below);
+                has_room = omega;
+                has_locals =
+                    (omega only loaded.is_aligned, omega only not_null, omega only is_below);
+                has_first_local = (omega only loaded.is_aligned, omega, omega);
+                are_apart = inl omega;
+              };
+              main_has_region = λ a h. (grind_qf only (h, not_null, is_below), grind_qf only h);
+              slots_are_empty = λ a h.
+                  let inside : (launch.base + 0x178 ≤ a) × (a < launch.base + 0x3000) =
+                    grind_qf only h in
+                  (has_zero a inside.0 inside.1, grind_qf only h);
+              main_locals_are_zero = λ a h.
+                  let inside : (launch.base + 0x178 ≤ a) × (a < launch.base + 0x3000) =
+                    grind_qf only h in
+                  has_zero a inside.0 inside.1;
+            },
+            λ _ _ _ _ _ _.
+              has_run
+                (λ _ _. refl, (0, ((ap some (sym is_there.0), tt), λ _ _ _ never. absurd never))));
+      }
+
+      pub follows :
+          FollowsSource build.host (plain_source LoopingSource.source) (process_at chip abi there)
+      follows =
+          it_follows_source build (process_at chip abi there) is_linked is_ready
+            (was_safe LoopingSource.source LoopingSource.is_safe)
+
+-- ## At every launch
+
+pub starts_with : StartCode image
+starts_with = on_its_own 0x1000 0x3000 (pos 0x2FCF) places starts_linked
+
+pub is_compiled :
+    {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch) (start : X86Machine n)
+    (code_fits : image.code_end ≤ image.memory_size) (host : IsHost cfg)
+    (loaded : IsLoaded cfg boot image launch start)
+    → 4096 ≤ launch.base
+    → IsCompiled cfg boot image launch start loaded code_fits host starts_with its_routines
+        (plain_source LoopingSource.source)
+unfolding starts_with
+is_compiled cfg boot launch start code_fits host loaded not_null = record {
+  code = code launch.base;
+  abi = λ _. abi;
+  has_code = has_code cfg boot launch start loaded not_null;
+  are_named = are_named launch.base;
+  holds_code = holds_code cfg boot launch start loaded not_null;
+  IsAtMain = λ _ final. AtOverflow cfg boot launch start loaded not_null final;
+  gets_there = λ {last} {final} chip _ _ left.
+      gets_there cfg boot launch start loaded not_null chip {last = last} final
+        (omega only left.is_at);
+  follows = λ {last} {final} chip _ _ left there is_there.
+      follows cfg boot launch start loaded not_null chip final left.same_rest there is_there;
+}
+
+file_size : List.length image.file ≡ 0x3000
+file_size = refl
+
+names_its_size : (index : ℕ)
+    → index < 8
+    → get_elem? image.file (memory_size_offset + index)
+      ≡ some (Bits.lane (Bits.ofNat 64 image.memory_size) 8 index)
+unfolding X86.Proofs.Unfold.all
+names_its_size zero _ = refl
+names_its_size (suc zero) _ = refl
+names_its_size (suc (suc zero)) _ = refl
+names_its_size (suc (suc (suc zero))) _ = refl
+names_its_size (suc (suc (suc (suc zero)))) _ = refl
+names_its_size (suc (suc (suc (suc (suc zero))))) _ = refl
+names_its_size (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+names_its_size (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+names_its_size (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) never = absurd (omega only never)
+
+-- Only that no loader puts an image in the first page is still taken as given here.
+pub is_executable_everywhere :
+    ((n : ℕ) (cfg : Config n) (boot : Fin n) (launch : Launch) (start : X86Machine n)
+      → IsLoaded cfg boot image launch start
+      → 4096 ≤ launch.base)
+    → IsExecutableOf LoopingSource.source image []
+is_executable_everywhere not_null =
+    is_executable LoopingSource.source [] starts_with its_routines
+      (plain_source LoopingSource.source) (omega only file_size) (omega only file_size)
+      (omega, names_its_size) routines_linked (stands_for_itself LoopingSource.source)
+      λ _ cfg boot launch start code_fits host loaded _ _ _.
+        is_compiled cfg boot launch start code_fits host loaded
+          (not_null _ cfg boot launch start loaded)
