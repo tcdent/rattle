@@ -1,0 +1,381 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The compiler's image of a flat image's code. Each byte that it knows is the file's own, before
+-- the code ends, wherever a loader puts the image. So the machine runs just the code that was
+-- compiled, and the runtime's routines are where the image names them.
+--
+-- Open: no linked image is shown to have all this yet. It is to be rattle.codegen's.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment
+from Rattle.assembler.specs.Encoding use
+    based, constant, direct, encode, head, immediate, indirect, load, memory, opcode_bytes,
+    relative_opcode, rex_prefix, sized
+from Rattle.assembler.specs.Loaded use HasText
+from Rattle.link.specs.Image use CanLinkFlat, HasImage, IsInImage
+from Rattle.link.specs.Link use definitions_of, is_code
+from Rattle.link.specs.Memory use rights_of
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use AreNamed, Routines
+from Rattle.metal_image.specs.Lemmas.Services use has_bytes
+from Rattle.metal_image.specs.Loaded use Launch as LoadersLaunch
+from Rattle.metal_runtime.specs.Lemmas.Routines use end_is, image, report_is, routines
+from Rattle.object.specs.Code use little_endian
+from Rattle.object.specs.Contents use pointers_of
+from Rattle.object.specs.Object use Definition, Object
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    Overflow, Panic, contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.runtime.specs.Bare use IsBareRuntime, ending_symbol, own_routine, stop
+from Rattle.runtime.specs.Object use IsSettings, Provides
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch
+from Rattle.runtime_theory.specs.Lemmas.Flat.Ends use end_numbers, ends_in
+from Rattle.runtime_theory.specs.Lemmas.Flat.Found use HasBareRoutines, has_bare_routines
+from Rattle.runtime_theory.specs.Lemmas.Flat.Given use is_small
+from Rattle.runtime_theory.specs.Lemmas.Flat.Loaded use in_file
+from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, placed
+from Rattle.runtime_theory.specs.Lemmas.Flat.Reports use keeps_in, kept_numbers
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, holds_of_one, index_is_in, part_is_in
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Owns, Placed, address_of, code_is_loaded, final_ram, has_no_pointer, image_of, in_an_item,
+    is_fixed, linked_of, same_owner, settings_are_not_code, text_range, which_item
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x86_processor.specs.Instruction use has_byte
+from RattleBehavior.Budget use RuntimeConfig
+from RattleFunction.Processor use Image, Routine
+from RattleInstances.Program use Instances
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use by_test
+from RattleThreads.Buffers use Holds
+from RattleThreads.Machine use code_bytes
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, bind, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) {base : ℕ} (is_base : IsBase base it.memory_size)
+    (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) where
+  abbrev its : Placed
+  its = placed can_link it is_base tables settings has_settings instances
+
+  -- Code has no pointer that the start code fills in, and nobody may write it.
+  code_is_plain : (contents : Contents)
+      → is_code contents ≡ true
+      → (pointers_of contents ≡ []) × ((rights_of contents).may_write ≡ false)
+  code_is_plain (Kinds.Code _) _ = (refl, refl)
+  code_is_plain (Kinds.Constant _) never = absurd (cc only never)
+  code_is_plain (Kinds.Variable _) never = absurd (cc only never)
+  code_is_plain (Kinds.Zeroed _ _) never = absurd (cc only never)
+  code_is_plain (Kinds.Cache _ _) never = absurd (cc only never)
+  code_is_plain (Kinds.ThreadLocal _ _) never = absurd (cc only never)
+
+  -- What lies among the code is code.
+  owner_is_code : {own : Definition} {address : ℕ}
+      → Owns its own address
+      → in_range (text_range its) address ≡ true
+      → is_code own.contents ≡ true
+  owner_is_code {own} owns inside =
+      by_test (is_code own.contents) (λ is. is)
+        λ is_not.
+          let item = owns.is_item in
+          let apart =
+            rw (item.is_at own, is_not) at (it.has_text.separates item.index own item.is_index) in
+          absurd (grind_qf only (inside, owns.is_inside, apart, it.has_text.is_in_range))
+
+  pub is_the_files : (address : ℕ)
+      → in_range (text_range its) address && in_an_item its is_fixed address ≡ true
+      → ((base ≤ address) × (address < base + it.code_end))
+        × (final_ram its address ≡ get_or file (address - base) 0)
+  is_the_files address there =
+      let (own, owns, _) = which_item its is_fixed address (grind_qf only there) in
+      let coded = owner_is_code owns (grind_qf only there) in
+      let plain = code_is_plain own.contents coded in
+      let here =
+        holds_of_one (IsInImage it.offset file it.zeros_start it.memory_size it.code_end)
+          it.has_items owns.is_item in
+      let before = rw plain.1 at here.is_apart in
+      ((omega only owns.is_inside, omega only (owns.is_inside, before)),
+        has_no_pointer its address
+          (λ other also.
+            ap (λ (own : Definition). pointers_of own.contents) (same_owner its also owns)
+            ∙ plain.0)
+          its.raw)
+
+  -- ## What `IsProgramAt` asks of the image
+
+  mod _ (space : Space) (symbol_for : Routine → Option Symbol) where
+    abbrev pub code : Image
+    code = image_of its space symbol_for
+
+    -- The settings are no code, though the image knows their bytes too.
+    known : (address : ℕ) {byte : ℕ}
+        → code_bytes code address ≡ some byte
+        → (in_range (text_range its) address && in_an_item its is_fixed address ≡ true)
+          × (byte ≡ final_ram its address)
+    known address found =
+        let apart = settings_are_not_code its address in
+        (grind_qf only (found, apart), grind_qf only (found, apart))
+
+    is_there : (held : Option ℕ) → is_some held ≡ true → (byte : ℕ) × (held ≡ some byte)
+    is_there (some byte) _ = (byte, refl)
+    is_there none never = absurd (cc only never)
+
+    lies : (address : ℕ)
+        → is_some (code_bytes code address) ≡ true
+        → (base ≤ address) × (address < base + it.code_end)
+    lies address some_byte =
+        let (_, found) = is_there (code_bytes code address) some_byte in
+        (is_the_files address (known address found).0).0
+
+    pub has_code : (loaders_stack block : ℕ) (launch : LoadersLaunch)
+        → launch.base ≡ base
+        → HasItsCode (image can_link it loaders_stack) launch block code
+    has_code _ _ launch same_base = record {
+      is_code = λ address there. omega only (lies address there, same_base);
+      is_past_start = λ address there. omega only (lies address there, is_base.isnt_first);
+      is_low = omega only (same_base, is_base.is_low, it.is_in_order);
+    }
+
+    pub holds_code : (bytes : ℕ → ℕ)
+        → ((address : ℕ)
+            → base ≤ address
+            → address < base + length file
+            → bytes address ≡ get_or file (address - base) 0)
+        → Holds bytes (code_bytes code)
+    holds_code bytes agrees address byte found =
+        let (there, is_it) = known address found in
+        let (inside, is_files) = is_the_files address there in
+        agrees address inside.0 (omega only (inside, it.is_in_order, it.file_ends))
+        ∙ sym is_files
+        ∙ sym is_it
+
+    -- ### The names
+
+    -- A byte that is in the file and among the linked code, the image has.
+    is_number_there : (offset : ℕ) {number linked : ℕ}
+        → (in_file can_link it).text offset ≡ some number
+        → (linked_of its).text (base + offset) ≡ some linked
+        → has_byte code (base + offset) number ≡ true
+    is_number_there offset {number} the_files is_linked =
+        let there : in_range (text_range its) (base + offset)
+              && in_an_item its is_fixed (base + offset)
+            ≡ true =
+          grind_qf only is_linked in
+        let (_, is_files) = is_the_files (base + offset) there in
+        let place : base + offset - base ≡ offset = omega in
+        let number_is : get_or file offset 0 ≡ number = grind_qf only the_files in
+        let final : final_ram its (base + offset) ≡ number =
+          is_files ∙ ap (λ place. get_or file place 0) place ∙ number_is in
+        grind_qf only (there, final)
+
+    has_numbers : (numbers linked : List ℕ) (offset : ℕ)
+        → length numbers ≡ length linked
+        → ((index : ℕ)
+            → index < length numbers
+            → (in_file can_link it).text (offset + index) ≡ some (get_or numbers index 0))
+        → ((index : ℕ)
+            → index < length linked
+            → (linked_of its).text (base + offset + index) ≡ some (get_or linked index 0))
+        → has_bytes code (base + offset) numbers ≡ true
+    has_numbers [] _ _ _ _ _ = refl
+    has_numbers (_ ∷ _) [] _ never _ _ = absurd (omega only never)
+    has_numbers (first ∷ rest) (other ∷ others) offset same_length the_files is_linked =
+        let zero_here : offset + 0 ≡ offset = omega in
+        let zero_there : base + offset + 0 ≡ base + offset = omega in
+        let next : base + (offset + 1) ≡ base + offset + 1 = omega in
+        let here =
+          is_number_there offset (ap (in_file can_link it).text (sym zero_here) ∙ the_files 0 omega)
+            (ap (linked_of its).text (sym zero_there) ∙ is_linked 0 omega) in
+        let further =
+          has_numbers rest others (offset + 1) (omega only same_length)
+            (λ index inside.
+              ap (in_file can_link it).text omega ∙ the_files (suc index) (omega only inside))
+            λ index inside.
+              ap (linked_of its).text omega ∙ is_linked (suc index) (omega only inside) in
+        rw (here, sym next) further
+
+-- ## The runtime's routines by name
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) {base : ℕ} (is_base : IsBase base it.memory_size)
+    (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) (space : Space) (symbol_for : Routine → Option Symbol)
+    (loaders_stack : ℕ) (object : Object) (is_linked : IsIn objects object) {config : BareConfig}
+    {launch : Option Launch} {zeros_start memory_end : ℤ} {main : Symbol} {defaults : RuntimeConfig}
+    {reserve : ℕ}
+    (runtime : IsBareRuntime config launch zeros_start memory_end main defaults reserve
+      object) where
+  abbrev here : Placed
+  here = its can_link it is_base tables settings has_settings instances
+
+  abbrev the_code : Image
+  the_code = code can_link it is_base tables settings has_settings instances space symbol_for
+
+  -- What the runtime's object provides, where this launch has it.
+  provided : {name : Runtime} {fragment : Fragment}
+      → Provides object name fragment
+      → HasFragment (linked_of here) (address_of here (Symbols.Runtime name)) fragment
+  provided (index, own, is_index, is_it, routine) =
+      let is_item =
+        part_is_in (λ (object : Object). object.definitions) objects is_linked
+          (rw is_it at (index_is_in object.definitions index own is_index)) in
+      routine.meets (linked_of here) _
+        (rw routine.has_symbol at (code_is_loaded here routine.code is_item routine.is_code))
+
+  small : (linked_of here).end < (linked_of here).start + 2 ^ 31
+  small = is_small can_link it is_base tables settings has_settings instances
+
+  found_in_file : HasBareRoutines can_link it object is_linked
+  found_in_file = has_bare_routines can_link it object is_linked runtime
+
+  abbrev names : Routines
+  names = routines can_link it loaders_stack object is_linked runtime
+
+  has_all : (numbers linked : List ℕ) (offset : ℕ)
+      → length numbers ≡ length linked
+      → HasText (in_file can_link it).text offset numbers
+      → HasText (linked_of here).text (base + offset) linked
+      → has_bytes the_code (base + offset) numbers ≡ true
+  has_all numbers linked offset same_length the_files linked_has =
+      has_numbers can_link it is_base tables settings has_settings instances space symbol_for
+        numbers linked offset same_length the_files.byte linked_has.byte
+
+  same_ends :
+      (reason a b c d : ℕ) → length (end_numbers reason a b) ≡ length (end_numbers reason c d)
+  unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based
+      little_endian
+  same_ends _ _ _ _ _ = refl
+
+  same_reports : (a b : ℕ)
+      → length (kept_numbers a 0x19 0xFFFF_FFDD) ≡ length (kept_numbers b 0x19 0xFFFF_FFDD)
+  unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based direct
+      immediate load constant little_endian
+  same_reports _ _ = refl
+
+  abbrev panic_numbers : List ℕ
+  panic_numbers = end_numbers 1 found_in_file.panics.to_block found_in_file.panics.to_stop
+
+  abbrev overflow_numbers : List ℕ
+  overflow_numbers = end_numbers 2 found_in_file.overflows.to_block found_in_file.overflows.to_stop
+
+  abbrev report_numbers : List ℕ
+  report_numbers = kept_numbers found_in_file.reports.to_block 0x19 0xFFFF_FFDD
+
+  panic_there : has_bytes the_code (base + names.panic) panic_numbers ≡ true
+  panic_there =
+      let there = ends_in small (provided runtime.panic) in
+      has_all panic_numbers (end_numbers 1 there.to_block there.to_stop) names.panic
+        (same_ends 1 _ _ _ _) found_in_file.panics.has_text there.has_text
+
+  overflow_there : has_bytes the_code (base + names.overflow) overflow_numbers ≡ true
+  overflow_there =
+      let there = ends_in small (provided runtime.overflow) in
+      has_all overflow_numbers (end_numbers 2 there.to_block there.to_stop) names.overflow
+        (same_ends 2 _ _ _ _) found_in_file.overflows.has_text there.has_text
+
+  report_there : has_bytes the_code (base + names.report) report_numbers ≡ true
+  report_there =
+      let there = keeps_in small (provided runtime.report) in
+      has_all report_numbers (kept_numbers there.to_block 0x19 0xFFFF_FFDD) names.report
+        (same_reports _ _) found_in_file.reports.has_text there.has_text
+
+  stop_there : has_bytes the_code (base + names.stop) stop ≡ true
+  stop_there =
+      has_all stop stop names.stop refl found_in_file.stops (provided runtime.stops).meets.has_text
+
+  -- Two places with different bytes are apart.
+  apart : (one other a b : ℕ)
+      → has_byte the_code one a ≡ true
+      → has_byte the_code other b ≡ true
+      → eqb a b ≡ false
+      → eqb one other ≡ false
+  apart one other a b first second differs =
+      by_test (eqb one other)
+        (λ same.
+          let is_it : one ≡ other = grind_qf only same in
+          let also = subst (λ place. has_byte the_code place a ≡ true) is_it first in
+          absurd (grind_qf only (also, second, differs)))
+        λ is_not. is_not
+
+  report_starts :
+      (has_byte the_code (base + names.report) 0xFA ≡ true)
+      × (has_byte the_code (base + names.report + 1) 0x48 ≡ true)
+  unfolding encode relative_opcode head rex_prefix opcode_bytes
+  report_starts = (grind_qf only report_there, grind_qf only report_there)
+
+  panic_starts :
+      (has_byte the_code (base + names.panic) 0xFA ≡ true)
+      × (has_byte the_code (base + names.panic + 1) 0xB8 ≡ true)
+      × (has_byte the_code (base + names.panic + 1 + 1) 1 ≡ true)
+  panic_starts = (grind_qf only panic_there, grind_qf only panic_there, grind_qf only panic_there)
+
+  overflow_starts :
+      (has_byte the_code (base + names.overflow) 0xFA ≡ true)
+      × (has_byte the_code (base + names.overflow + 1) 0xB8 ≡ true)
+      × (has_byte the_code (base + names.overflow + 1 + 1) 2 ≡ true)
+  overflow_starts =
+      (grind_qf only overflow_there, grind_qf only overflow_there, grind_qf only overflow_there)
+
+  are_apart :
+      (eqb (base + names.panic) (base + names.report) ≡ false)
+      × (eqb (base + names.overflow) (base + names.report) ≡ false)
+      × (eqb (base + names.overflow) (base + names.panic) ≡ false)
+  are_apart =
+      let one =
+        apart (base + names.panic + 1) (base + names.report + 1) 0xB8 0x48 panic_starts.1
+          report_starts.1 refl in
+      let two =
+        apart (base + names.overflow + 1) (base + names.report + 1) 0xB8 0x48 overflow_starts.1
+          report_starts.1 refl in
+      let three =
+        apart (base + names.overflow + 1 + 1) (base + names.panic + 1 + 1) 2 1 overflow_starts.2
+          panic_starts.2 refl in
+      (grind_qf only one, grind_qf only two, grind_qf only three)
+
+  mod _ (names_overflow : symbol_for Routine.overflow ≡ some (Symbols.Runtime Overflow))
+      (names_panic : symbol_for Routine.panic ≡ some (Symbols.Runtime Panic))
+      (names_report : symbol_for (Routine.system_call "report") ≡ some (own_routine "report")) where
+    pub are_named : AreNamed the_code base names
+    unfolding bind found_in_file
+    are_named =
+        let same : (address : ℕ) → eqb address address ≡ true = λ _. grind_qf in
+        record {
+          are_these = rw (names_report, names_panic, names_overflow) refl;
+          reports = rw (report_starts.0, same (base + names.report)) refl;
+          panics = rw (panic_starts.0, are_apart.0, same (base + names.panic)) refl;
+          overflows =
+              rw (overflow_starts.0, are_apart.1, are_apart.2, same (base + names.overflow)) refl;
+          holds_report = record {
+            numbers = report_numbers;
+            are_these = report_is found_in_file.reports.to_block found_in_file.reports.is_word;
+            has_them = report_there;
+          };
+          holds_panic = record {
+            numbers = panic_numbers;
+            are_these =
+                end_is 1 found_in_file.panics.to_block found_in_file.panics.to_stop
+                  found_in_file.panics.are_words.0 found_in_file.panics.are_words.1;
+            has_them = panic_there;
+          };
+          holds_overflow = record {
+            numbers = overflow_numbers;
+            are_these =
+                end_is 2 found_in_file.overflows.to_block found_in_file.overflows.to_stop
+                  found_in_file.overflows.are_words.0 found_in_file.overflows.are_words.1;
+            has_them = overflow_there;
+          };
+          holds_stop = record {
+            numbers = [ 0xFA, 0xF4 ];
+            are_these = refl;
+            has_them = grind_qf only stop_there;
+          };
+        }
