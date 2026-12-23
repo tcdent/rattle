@@ -11,7 +11,8 @@ from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, immediate_word, set_register
 from Rattle.assembler.types use Imm, Mov, R11, Rax, Rcx, instruction-Register as Register
 from Rattle.runtime_theory.specs.Built use IsBuilt
-from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, At, Implies, before_run
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable, gets_reading
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, At, Implies
 from Rattle.runtime_theory.specs.Lemmas.Requests use CallsLinux, Goal, IsRequest, resume
 from Rattle.runtime_theory.specs.Lemmas.Runs use Runs
 from Rattle.runtime_theory.specs.Lemmas.Spawn use Exits
@@ -27,9 +28,7 @@ from RattleLanguage.Value use from_bits
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use Service, ends_thread
 use RattleThreads.Stubs
-from RattleThreads.Stubs use
-    HasImage, Leaves, OnResult, Requests, RunsTo, RunsWithin, has_left, has_run, knows_image,
-    leaves_next, runs_one
+from RattleThreads.Stubs use HasImage, Leaves, OnResult, Requests, has_left, leaves_next
 from std.Bool use Bool, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use some
@@ -73,43 +72,23 @@ shows_resumed {chip} {s} after follows shows is_next keeps =
       flags = follows.has_unknown_flags after.registers;
     }
 
+-- A build for Linux is one of them.
+pub runnable :
+    {chip : Chip} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of chip (abi_for chip interface))}
+    → IsBuilt chip interface linked build
+    → IsRunnable chip interface build
+runnable built = record {
+  follows = built.follows;
+  is_for_x86 = built.is_for_x86;
+  has_bytes = built.has_bytes;
+}
+
 mod _ {chip : Chip} {interface : Interface} {linked : Linked}
     {build : Build (processor_of chip (abi_for chip interface))}
     (built : IsBuilt chip interface linked build) where
   abbrev image : Image
   image = build.host.image
-
-  pub gets_reading :
-      (readable scratch also : ℕ → Bool) (Done : Stubs.Condition build) (Then : Goal) (pc : ℕ)
-      (s : Core)
-      → Implies readable
-          (λ address. scratch address || is_some (image.bytes address) || also address)
-      → (HasImage build s.bytes → Runs image readable scratch Then pc s)
-      → ((end : ℕ) (last : Core) → HasImage build s.bytes → Then end last → At chip Done end last)
-      → At chip (RunsWithin build scratch also Done) pc s
-  gets_reading readable scratch also Done _ _ s is_readable runs afterwards registers shows may_read
-        may_write writes_less reads_less =
-      knows_image λ has_image.
-        let Ends = λ (last : Cpu chip.Registers).
-          ((address : ℕ) → scratch address ≡ false → last.bytes address ≡ s.bytes address)
-          × Done last in
-        before_run built.follows image built.has_bytes readable scratch may_read may_write
-          (λ address wanted.
-            reads_less address (grind_qf only (is_readable address wanted, writes_less address)))
-          writes_less (RunsTo build (plain may_read may_write) Ends)
-          (λ _ may_run next. runs_one may_run next) (runs has_image) has_image.0
-          (λ end last done changes final shows_last.
-            has_run (λ address outside. grind_qf only (outside, changes address),
-              afterwards end last has_image done final shows_last))
-          registers shows
-
-  pub gets : {scratch : ℕ → Bool} {Then : Goal} {pc : ℕ} {s : Core} (Done : Stubs.Condition build)
-      → Runs image scratch scratch Then pc s
-      → ((end : ℕ) (last : Core) → Then end last → At chip Done end last)
-      → At chip (RunsWithin build scratch (λ _. false) Done) pc s
-  gets {scratch} {Then} {pc} {s} Done runs afterwards =
-      gets_reading scratch scratch (λ _. false) Done Then pc s (λ _ wanted. rw wanted) (λ _. runs)
-        λ end last _. afterwards end last
 
   pub asks_reading :
       {scratch : ℕ → Bool} {words : List ℕ} {Next : ℕ → Goal} {pc : ℕ} {s : Core}
@@ -122,7 +101,7 @@ mod _ {chip : Chip} {interface : Interface} {linked : Linked}
       → At chip (Requests build scratch service Done) pc s
   asks_reading {scratch} {words} {pc} {s} {service} readable Done is_readable runs means
         afterwards =
-      gets_reading readable scratch (λ _. false)
+      gets_reading (runnable built) readable scratch (λ _. false)
         (λ cpu. (build.host.kernel.service_at cpu.registers ≡ some service) × Done cpu) _ pc s
         is_readable runs
         λ end last _ request registers shows.
