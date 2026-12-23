@@ -8,18 +8,19 @@ from RattleDenotation.Operations use plain
 from RattleFunction.Agreement use has_byte, is_own, is_private, is_real, lies_on
 from RattleFunction.Operations use IsLocal, MayFollow, perform_local
 from RattleFunction.Processor use Processor
-from RattleFunction.Proofs.Blocks use by_test, unknown_block
+from RattleFunction.Proofs.Blocks use
+    by_test, claim_finds, claim_is_possible, release_is_possible, release_writes, unknown_block
 from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
 from RattleLanguage.MemoryOp use
-    MemoryOp, allocate_stack, expose, find_static, free_stack, load, store
+    MemoryOp, allocate_stack, claim, expose, find_static, free_stack, load, release, store
 from RattleLanguage.Options use all, any, repeat
 from RattleLanguage.Target use address_space, x86_64
 from RattleLanguage.Value use BlockId, Pointer, uninit
 from RattleMachine.History use History, record_access
 from RattleMachine.World use perform_plain
 from RattleMemory.Memory use
-    Block, Memory, MemoryChoice, ThreadId, has_address, is_clear_of, is_outside, is_stack,
-    new_block, perform_memory, pointer_into, stack
+    Block, Memory, MemoryChoice, ThreadId, has_address, is_clear_of, is_granted, is_outside,
+    is_stack, is_usable, new_block, perform_memory, pointer_into, release_range, stack
 from RattleMemory.Result use Result, assume, done, impossible, require, undefined, ◌>>=◌
 from RattleThreads.Build use Build, setting_of
 from RattleThreads.Proofs.Sharing.Births use
@@ -36,7 +37,7 @@ from RattleThreads.Proofs.Sharing.Rewrites use
     LocalOutcome, SharedAfter, access_made, followed, local_outcome, no_other_block, noted_range,
     on_expose, on_find_static, on_load, on_store, seen_is_current, spans_in_picture
 from RattleThreads.Proofs.Sharing.Space use
-    both_true, locals_are_off_stack, overlapping_is_own, sane_is_outside
+    both_true, locals_are_off_stack, overlapping_is_own, sane_is_outside, sane_is_plain
 from RattleThreads.Proofs.SharingLaws use IsDefined, Local, Whole
 from native.Bool use all_below_of_forall, eqb, ltb, of_all_below
 from native.List use get_elem?, length, set
@@ -45,6 +46,15 @@ from std.List use [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use none-ne-some, some, some-injective
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+ruled_out : {A Goal : Type 0} (result : Result A)
+    → ¬ (result ≡ undefined)
+    → ¬ (result ≡ impossible)
+    → ¬ ((a : A) × (result ≡ done a))
+    → Goal
+ruled_out (done a) _ _ never = absurd (never (a, refl))
+ruled_out undefined never _ _ = absurd (never refl)
+ruled_out impossible _ never _ = absurd (never refl)
 
 all_blocks : (test : Block → Bool) (memory : Memory)
     → ((id : BlockId) (block : Block) → get_elem? memory id ≡ some block → test block ≡ true)
@@ -416,6 +426,14 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
               λ partial. absurd (not_undefined (frees _ spans false partial))
       ]
 
+  is_plain : (block : BlockId) (it : Block)
+      → get_elem? whole.world.memory block ≡ some it
+      → (is_usable it.kind ≡ false) × (is_granted it.kind ≡ false)
+  is_plain block it found =
+      subst (λ (b : Block). (is_usable b.kind ≡ false) × (is_granted b.kind ≡ false))
+        (block_found_at whole.world.memory block found)
+        (sane_is_plain build _ (block_at whole.world.memory block) (shared.core.space.sane block))
+
   pub on_local : (o : MemoryOp) (choice : MemoryChoice o)
       → IsLocal (setting_of build own.region) own.memory o choice
       → ((skipped : ℕ) → ¬ (perform_local own.memory o choice skipped ≡ impossible))
@@ -431,6 +449,27 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
       on_free pointer size is_local.0 is_local.1 (defined tt)
   on_local (expose pointer) _ is_shared _ _ =
       on_expose build whole id own shared is_own_local pointer is_shared
+  -- No sound program claims or releases here, since no block is usable or claimed.
+  on_local (claim start size) choice _ _ defined =
+      ruled_out (perform_memory x86_64 (claim start size) choice whole.world.memory)
+        (memory_is_defined id (claim start size) choice whole.world (defined choice))
+        (claim_is_possible whole.world.memory (pointer_into 0 0) size start)
+        λ (answer, went).
+          let (block, it, found, is_it) =
+            claim_finds (range start size) whole.world.memory answer went in
+          false≢true (sym (is_plain block it found).0 ∙ is_it)
+  on_local (release pointer size) choice _ _ defined =
+      ruled_out (release_range whole.world.memory pointer size)
+        (λ never.
+          memory_is_defined id (release pointer size) choice whole.world (defined choice)
+            (ap (λ it. it >>= λ changed. done (tt, changed)) never))
+        (λ never.
+          release_is_possible whole.world.memory pointer size
+            (ap (λ it. it >>= λ changed. done (tt, changed)) never))
+        λ (answer, went).
+          let (block, it, points, writes) =
+            release_writes whole.world.memory pointer size answer went in
+          false≢true (sym (is_plain block it points.1).1 ∙ grind_qf only writes.1)
   on_local (find_static item) _ _ _ defined =
       on_find_static build whole id own shared is_own_local item (defined tt)
   on_local _ _ never _ _ = absurd never

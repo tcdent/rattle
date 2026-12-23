@@ -18,7 +18,7 @@ from Rattle.flat.specs.Lemmas.Readers.Lowering.Folding use is_value, points_on, 
 from Rattle.flat.specs.Lemmas.Readers.Lowering.Going use is_further
 from Rattle.flat.specs.Lemmas.Readers.Lowering.Keeping use still_word
 from Rattle.flat.specs.Lemmas.Readers.Lowering.Running use
-    in_run, runs_as, runs_folding, runs_nowhere, runs_pushing, same_lists
+    in_run, runs_as, runs_folding, runs_nowhere, runs_on, runs_pushing, same_lists
 from Rattle.flat.specs.Lemmas.Readers.Lowering.Writing use start_is_shorter
 from Rattle.flat.specs.Lemmas.Readers.Operating.Acting use
     has_no_type, in_taken, is_itself, is_select
@@ -30,9 +30,10 @@ from Rattle.flat_ir.specs.Meaning use State, computed, mark_of, number, word
 from Rattle.flat_ir.specs.Program use Program
 from Rattle.flat_ir.specs.Words use pointing, target_of
 from Rattle.flat_ir.types use Kind
+use Rattle.flat_rules.specs.Lemmas.Acting.Addresses as Acting
 from Rattle.flat_rules.specs.Lemmas.Acting.Addresses use
-    Combines, Does, addr_acts, distance_acts, expose_acts, offset_acts, prefetch_acts,
-    spin_loop_acts, with_addr_acts, with_exposed_acts
+    Combines, Does, addr_acts, claim_acts, distance_acts, expose_acts, offset_acts, prefetch_acts,
+    release_acts, spin_loop_acts, with_addr_acts, with_exposed_acts
 from Rattle.flat_rules.specs.Lemmas.Acting.Choices use Chooses, select_acts
 from Rattle.flat_rules.specs.Lemmas.Acting.Inputs use AreBefore
 from Rattle.flat_rules.specs.Lemmas.Acting.Rules use acts_faulting, acts_learning, acts_less
@@ -161,6 +162,20 @@ chooses l b test first second result computes (refines, side) =
           (λ regs _ _ _ (_, (known, _, _)) _ (_, gets) own is_word.
             gets own (is_chosen regs.state known ∙ is_word))
           moving
+
+barrier_refines : (l : Lowerer) (b : Builder) (c : ℕ)
+    → c < 2 ^ 32
+    → b ≡ record l.b { ops = b.ops }
+    → b.ops ≡ l.b.ops ++ [ marker Kind.Barrier c ]
+    → AreFine l.b
+    → Refines l.b b
+barrier_refines l b c small keeps pushes fine =
+    let pushed : Folding.Pushed l.b b (marker Kind.Barrier c) (count l.b) = record {
+      value = refl;
+      pushes = pushes;
+      keeps = keeps;
+    } in
+    refines_by pushed fine (marker_may_follow l.b c fine Kind.Barrier (refl, refl) small) refl
 
 -- ## Each intrinsic
 
@@ -331,13 +346,7 @@ mod _ (old : Lowerer) (words : List ℕ) (how_many : ℕ) (accessed : Data-Type)
   mod _ (b : Builder) (c : ℕ) (small : c < 2 ^ 32) (keeps : b ≡ record old.b { ops = b.ops })
       (pushes : b.ops ≡ old.b.ops ++ [ marker Kind.Barrier c ]) where
     refines : AreFine old.b → Refines old.b b
-    refines fine =
-        let pushed : Folding.Pushed old.b b (marker Kind.Barrier c) (count old.b) = record {
-          value = refl;
-          pushes = pushes;
-          keeps = keeps;
-        } in
-        refines_by pushed fine (marker_may_follow old.b c fine Kind.Barrier (refl, refl) small) refl
+    refines = barrier_refines old b c small keeps pushes
 
     pub performs_with_exposed :
         WritesAction old
@@ -354,6 +363,23 @@ mod _ (old : Lowerer) (words : List ℕ) (how_many : ℕ) (accessed : Data-Type)
                 rw next (
                   on_one it Syntax.with_exposed_provenance refl how_many words values λ rest same.
                     with_exposed_acts it (made_of old) known now first rest _ values (found, refl)
+                      (rw keeps at objects, (are_early operands _ _ ends same).1) take))
+
+    pub performs_claim :
+        WritesAction old
+          (record old { b = b })
+          words how_many Intrinsic-variants.Claim accessed first
+    performs_claim =
+        performs_plain _ Intrinsic-variants.Claim first (refl, tt) refl refl
+          λ fit operands. (record { fields = refl; arguments = refl; outgoing = refl },
+            side_stays (refines fit.1) (is_operand operands 0 (omega only)),
+            runs_pushing old b (marker Kind.Barrier c) (keeps ∙ rw pushes)
+              (refl, (λ kind. cc only kind, λ kind. cc only kind)) refines
+              λ it known now ends (found, next) values take.
+                let (objects, _) = are_early operands _ _ ends refl in
+                rw next (
+                  on_one it Syntax.claim refl how_many words values λ rest same.
+                    claim_acts it (made_of old) known now first rest _ values (found, refl)
                       (rw keeps at objects, (are_early operands _ _ ends same).1) take))
 
     pub performs_spin_loop :
@@ -404,3 +430,41 @@ mod _ (old : Lowerer) (words : List ℕ) (how_many : ℕ) (accessed : Data-Type)
                     with_addr_acts it (made_of old) (made_of new) known now first second rest values
                       (is_further it runs.writes.extends, moves)
                       (are_early operands new _ ends same) take)
+
+    mod _ (b : Builder) (keeps : b ≡ record new.b { ops = b.ops })
+        (pushes : b.ops ≡ new.b.ops ++ [ marker Kind.Barrier 0 ]) where
+      pub performs_release :
+          WritesAction old
+            (record new { b = b })
+            words how_many Intrinsic-variants.Release accessed 0
+      performs_release =
+          performs_plain _ Intrinsic-variants.Release 0 (refl, tt) refl (rw exposes.keeps)
+            λ fit operands.
+              let runs = exposes.runs (is_operand operands 0 (omega only)) in
+              let refines = barrier_refines new b 0 (omega only) keeps pushes in
+              let fine = (runs.writes.extends.refines fit.1).are_fine in
+              (rw exposes.keeps (record { fields = refl; arguments = refl; outgoing = refl }),
+                side_stays (refines fine) (any_side new.b fine false),
+                runs_on
+                  {Late = λ it known now.
+                    Acting.Exposes it (made_of old) known now first [] (count new.b)
+                    → (values : List Value)
+                    → TakeWords values
+                    → Does it
+                        (made_of old)
+                        known now
+                        (count b)
+                        Syntax.Intrinsic.release values
+                        (take how_many words)
+                        0}
+                  runs
+                  (runs_pushing new b (marker Kind.Barrier 0) (keeps ∙ rw pushes)
+                    (refl, (λ kind. cc only kind, λ kind. cc only kind)) refines
+                    λ it known now ends (found, next) moves values take. rw next (
+                      on_one it Syntax.release refl how_many words values λ rest same.
+                        let (objects, before) =
+                          are_early operands (record new { b = b }) _ ends same in
+                        release_acts it (made_of old) known now first rest (made_of new)
+                          (is_further it runs.writes.extends) moves
+                          (rw keeps at objects, before) _ values (found, refl) take))
+                  λ _ _ _ _ moves released. released moves)
