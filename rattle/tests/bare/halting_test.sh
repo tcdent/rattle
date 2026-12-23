@@ -1,18 +1,18 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# A panic and a stack overflow each stop the program where they happen, and leave why in the image. boot.sh
-# checks that the processor halts there.
+# A panic and a stack overflow each stop the program where they happen, and leave why in the image. A program
+# whose `main` returns leaves its status. boot.sh checks that the processor halts there.
 
 set -euo pipefail
 
 block=$(mktemp)
 trap 'rm -f "$block" "$block.registers"' EXIT
 
-# check PROGRAM OUTPUT REASON MESSAGE [STATUS]: rax has the reason too, and rdx the status of a program that ended well.
+# check [FOLDER/]PROGRAM OUTPUT REASON MESSAGE [STATUS]: rax has the reason too, and rdx the status of a program that ended well.
 check() {
   local output reason length message rax rdx
-  output=$(tests/bare/boot.sh "tests/bare/$1/$1" 3 "$block")
+  output=$(tests/bare/boot.sh "tests/bare/${1%/*}/${1#*/}" 3 "$block")
   length=$(od -An -tu8 -N8 "$block" | tr -d ' ')
   # `tail` reads all that `head` writes, so neither fails.
   message=$(head -c "$((8 + length))" "$block" | tail -c +9)
@@ -31,6 +31,8 @@ check() {
 check panics a 1 "panicked: the loader's word wasn't zero"
 check overflows a 2 ""
 check returns a 0 "" 1
+check total ! 0 "" 3
+check total/total.default ! 0 "" 3
 
 # The program takes no more below its loader's stack pointer than its size of stack, wherever that pointer is. It
 # aligns the stack before it writes there, so the few bytes above the aligned one stay as they were.
