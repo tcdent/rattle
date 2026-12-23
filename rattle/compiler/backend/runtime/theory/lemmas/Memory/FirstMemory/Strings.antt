@@ -6,7 +6,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.base.specs.Item use input_bytes_id, input_pointers_id
 from Rattle.link.specs.Link use
-    AllTargets, CanLink, Defines, IsDefined, IsPlaceable, MayUse, declared_symbols, definitions_of,
+    AllTargets, CanLayOut, CanLink, Defines, IsDefined, IsPlaceable, MayUse, declared_symbols, definitions_of,
     is_from_linux, is_from_runtime, suits
 from Rattle.link.specs.Loading use HasBytes, read_only
 from Rattle.link.specs.Memory use
@@ -149,12 +149,26 @@ mod _ (address : Symbol → ℕ) (base : ℕ) where
 
 -- ## What the linker refuses
 
-mod _ {objects : List Object} (can_link : CanLink objects) where
+-- What a link asks of the names in these objects, of a flat image too.
+pub record HasItsNames (objects : List Object) : Type 0 where
+  pub can_lay_out : CanLayOut (definitions_of objects)
+  pub has_imports : All (λ (object : Object). All (IsDefined objects) object.imports) objects
+  pub has_targets :
+      All (λ (object : Object). All (AllTargets (MayUse objects object)) object.definitions) objects
+
+pub names_of : {objects : List Object} → CanLink objects → HasItsNames objects
+names_of it = record {
+  can_lay_out = it.can_lay_out;
+  has_imports = it.has_imports;
+  has_targets = it.has_targets;
+}
+
+mod _ {objects : List Object} (names : HasItsNames objects) where
   pub item_is_linked :
       {it : Definition} → IsIn (definitions_of objects) it → IsLinked (symbol_of it)
   item_is_linked {it} is_item =
       suited_is_linked (symbol_of it) it.contents
-        (holds_of_one IsPlaceable can_link.can_lay_out.are_placeable is_item).0.0
+        (holds_of_one IsPlaceable names.can_lay_out.are_placeable is_item).0.0
 
   defined_is_linked : (symbol : Symbol) → Defines objects symbol → IsLinked symbol
   defined_is_linked _ (k, it, is_index, is_at, same) =
@@ -166,7 +180,7 @@ mod _ {objects : List Object} (can_link : CanLink objects) where
         (symbol : Symbol) → Contains (declared_symbols object) symbol → IsLinked symbol
     declared_is_linked symbol (k, is_index, is_it) =
         let imports =
-          holds_of_one (λ (it : Object). All (IsDefined objects) it.imports) can_link.has_imports
+          holds_of_one (λ (it : Object). All (IsDefined objects) it.imports) names.has_imports
             has_object in
         subst IsLinked is_it (
           in_both IsLinked (map symbol_of object.definitions)
@@ -206,7 +220,7 @@ mod _ {objects : List Object} (can_link : CanLink objects) where
             holds_of_one (AllTargets (MayUse objects object))
               (holds_of_one
                 (λ (own : Object). All (AllTargets (MayUse objects own)) own.definitions)
-                can_link.has_targets has_object)
+                names.has_targets has_object)
               is_in in
           (λ k d inside.
               used_is_linked object has_object (get_or (relocations_of item.contents) k d).target
