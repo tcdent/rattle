@@ -11,9 +11,10 @@ from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
 from Rattle.metal_example.specs.Lemmas.StartingOnItsOwn use
     IsReady, at_first, code_fits, every_run_starts_up, image, is_loaded, launch, start
 from Rattle.metal_example.specs.Lemmas.StayingPut use
-    IsQuiet, begins_quiet, is_there, only_code, quiet_for_ever, quiet_is_sound
+    IsQuiet, begins_quiet, only_code, quiet_for_ever, quiet_is_sound
 use Rattle.metal_example.specs.Lemmas.Zen
 from Rattle.metal_image.specs.Executable use metal, sends_none
+from Rattle.metal_image.specs.Lemmas.AskedThere use bytes_of, has_its_bytes, is_at_its
 from Rattle.metal_image.specs.Lemmas.Compiled use IsInside
 from Rattle.metal_image.specs.Lemmas.Explained use IsShownBy, looks_the_same
 from Rattle.metal_image.specs.Lemmas.Followed use
@@ -22,7 +23,7 @@ from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
 from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, is_loaded_at, metal_host, on_metal
 from Rattle.metal_image.specs.Lemmas.RingZero use it_follows
 from Rattle.metal_image.specs.Lemmas.Rows use After, trace_joined
-from Rattle.metal_image.specs.Lemmas.Services use Asked, asked_at
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, Asked, asked_at, has_bytes
 from Rattle.metal_image.specs.Lemmas.Started use with_vectors
 from Rattle.metal_image.specs.Lemmas.Starting use
     Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
@@ -81,6 +82,10 @@ code = record {
   instance = λ _. [];
 }
 
+-- It has none of the kernel's routines, and no code at address 0.
+abbrev pub addresses : Addresses
+addresses = record { report = 0; report_end = 0; panic = 0; overflow = 0 }
+
 -- Where a link could put it: past the code, and in the image's memory.
 abbrev block : ℕ
 block = 0x1_2400
@@ -136,9 +141,32 @@ has_loop = record {
   is_simple = refl;
 }
 
-asks_nothing : asked_at code 0x1_2050 ≡ none
+asks_nothing : asked_at addresses code 0x1_2050 ≡ none
 unfolding X86.Proofs.Unfold.all
 asks_nothing = refl
+
+-- No code is at address 0, so there is no routine to show.
+no_routine : {A : Type 0} (pc : ℕ) (it : Asked)
+    → pc ≡ 0
+    → has_bytes code 0 (bytes_of it) ≡ false
+    → asked_at addresses code pc ≡ some it
+    → A
+no_routine _ it is_at has_none asked =
+    let has =
+      subst (λ at. has_bytes code at (bytes_of it) ≡ true) is_at
+        (has_its_bytes addresses code _ asked) in
+    absurd (cc (has_none, has))
+
+needs_none : (abi : Abi)
+    → HasRoutines cfg boot image launch start is_loaded code_fits block code chip abi addresses
+needs_none _ = record {
+  has_report =
+      λ {pc} asked _. no_routine pc Asked.reports (is_at_its addresses code _ asked) refl asked;
+  has_panic =
+      λ {pc} asked _. no_routine pc Asked.panics (is_at_its addresses code _ asked) refl asked;
+  has_overflow =
+      λ {pc} asked _. no_routine pc Asked.overflows (is_at_its addresses code _ asked) refl asked;
+}
 
 -- ## The process at the jump
 
@@ -151,7 +179,7 @@ of_byte none _ never = absurd (cc never)
 mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
     (is_supervisor : IsSupervisorState regs) (is_off : regs.systemFlags.ie ≡ false) where
   abbrev its_host : Executable (x86 (on_metal chip) abi)
-  its_host = metal_host image launch block chip abi 0 code
+  its_host = metal_host image launch block chip abi addresses code
 
   abbrev ram : ℕ → ℕ
   ram address = toNat (Table.get seen address)
@@ -205,13 +233,14 @@ mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
       → MayRun
           (on_metal chip)
           code
-          (only_code chip abi 0 image launch block code ram is_byte holds loaded_there)
+          (only_code chip abi addresses image launch block code ram is_byte holds loaded_there)
           (record { registers = it; bytes = ram })
         × ((new : Cpu Registers)
             → Step
                 (on_metal chip)
                 code
-                (only_code chip abi 0 image launch block code ram is_byte holds loaded_there)
+                (only_code chip abi addresses image launch block code ram is_byte holds
+                  loaded_there)
                 (record { registers = it; bytes = ram })
                 new
             → IsThere new.registers)
@@ -219,7 +248,8 @@ mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
   runs_there it there =
       let own : Cpu Registers = record { registers = it; bytes = ram } in
       let (may_run, leads) =
-        executes (only_code chip abi 0 image launch block code ram is_byte holds loaded_there)
+        executes
+          (only_code chip abi addresses image launch block code ram is_byte holds loaded_there)
           has_loop
           (subst (λ at. Shows (on_metal chip) view (core_of own) at own) there
             (shows_its_core (on_metal chip) own))
@@ -228,13 +258,13 @@ mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
 
   abbrev Quiet : Process (x86 (on_metal chip) abi) → Type 0
   Quiet =
-      IsQuiet chip abi 0 image launch block code ram is_byte holds loaded_there IsThere
+      IsQuiet chip abi addresses image launch block code ram is_byte holds loaded_there IsThere
         λ it there. (runs_there it there).0
 
   starts_quiet : Quiet first
   unfolding IsThere
   starts_quiet =
-      begins_quiet chip abi 0 image launch block code ram is_byte holds loaded_there IsThere
+      begins_quiet chip abi addresses image launch block code ram is_byte holds loaded_there IsThere
         (λ it there. (runs_there it there).0) (registers_of regs.user) ready.0 refl elsewhere
         (λ _. refl) λ _. refl
 
@@ -242,35 +272,13 @@ mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
       → ProcessSteps its_host first labels later
       → Quiet later
   quiet_later =
-      quiet_for_ever chip abi 0 image launch block code ram is_byte holds loaded_there IsThere
-        (λ it there. (runs_there it there).0)
+      quiet_for_ever chip abi addresses image launch block code ram is_byte holds loaded_there
+        IsThere (λ it there. (runs_there it there).0)
         (λ it last bytes there step. (runs_there it there).1 _ step) starts_quiet
 
-  never_asks :
-      {A : Type 0} {labels : List ProcessLabel} {now : Process (x86 (on_metal chip) abi)}
-      {before : Registers} {it : Asked}
-      → ProcessSteps its_host first labels now
-      → now.tasks 0 ≡ Task.ready before
-      → asked_at code (toNat before.rip) ≡ some it
-      → A
-  unfolding IsThere
-  never_asks steps is_ready asked =
-      let there =
-        is_there chip abi 0 image launch block code ram is_byte holds loaded_there IsThere
-          (λ it there. (runs_there it there).0) (quiet_later steps) is_ready in
-      let never = sym (ap (asked_at code) there ∙ asks_nothing) ∙ asked in absurd (cc never)
-
-  needs_none :
-      HasRoutines cfg boot image launch start is_loaded code_fits block code chip abi 0 first
-  needs_none = record {
-    has_report = λ steps is_ready asked _. never_asks steps is_ready asked;
-    has_panic = λ steps is_ready asked _. never_asks steps is_ready asked;
-    has_overflow = λ steps is_ready asked _. never_asks steps is_ready asked;
-  }
-
   starts_there :
-      Place cfg boot image launch start is_loaded code_fits block code chip abi 0 regs.tscAdjust
-        first first regs seen
+      Place cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust first first regs seen
   unfolding Table.get Table.const
   starts_there = record {
     labels = [];
@@ -298,18 +306,18 @@ mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
 
   -- From there on, however long the run is.
   pub follows_for_ever : {between now : X86Machine 1} {labels : List (Label 1)}
-      → StandsWith cfg boot image launch start is_loaded code_fits block code chip abi 0
+      → StandsWith cfg boot image launch start is_loaded code_fits block code chip abi addresses
           regs.tscAdjust first regs seen between
       → Lts.Steps (metal cfg sends_none) between labels now
-      → HasFollowed cfg boot image launch start is_loaded code_fits block code chip abi 0
+      → HasFollowed cfg boot image launch start is_loaded code_fits block code chip abi addresses
           regs.tscAdjust first labels now
   follows_for_ever stands steps =
-      follows_it cfg boot image launch start is_loaded code_fits block code chip abi 0
+      follows_it cfg boot image launch start is_loaded code_fits block code chip abi addresses
         regs.tscAdjust first is_block has_code refl boot refl
         (λ _ _ steps _.
-          quiet_is_sound chip abi 0 image launch block code ram is_byte holds loaded_there IsThere
-            (λ it there. (runs_there it there).0) (quiet_later steps))
-        needs_none starts_there stands steps
+          quiet_is_sound chip abi addresses image launch block code ram is_byte holds loaded_there
+            IsThere (λ it there. (runs_there it there).0) (quiet_later steps))
+        (needs_none abi) starts_there stands steps
 
 -- ## From the first byte of the image
 
@@ -325,13 +333,14 @@ pub record IsFollowed (abi : Abi) (labels : List (Label 1)) (now : X86Machine 1)
   pub is_supervisor : IsSupervisorState regs
   pub is_off : regs.systemFlags.ie ≡ false
   pub follows :
-      HasFollowed cfg boot image launch start is_loaded code_fits block code chip abi 0
+      HasFollowed cfg boot image launch start is_loaded code_fits block code chip abi addresses
         regs.tscAdjust
         (first abi ready is_supervisor is_off)
         after now
   -- What `Observe` shows of the whole run, a state of the process looks like.
   pub is_shown :
-      IsShownBy cfg boot image launch start is_loaded code_fits block code chip abi 0 regs.tscAdjust
+      IsShownBy cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust
         (first abi ready is_supervisor is_off)
         (observe boot labels now)
 
@@ -385,8 +394,8 @@ every_run_is_followed abi steps = elim (every_run_starts_up steps) [
           is_off = is_off;
           follows = follows;
           is_shown =
-              looks_the_same cfg boot image launch start is_loaded code_fits block code chip abi 0
-                last.tscAdjust (first abi ready is_supervisor is_off) {all = labels} refl
+              looks_the_same cfg boot image launch start is_loaded code_fits block code chip abi
+                addresses last.tscAdjust (first abi ready is_supervisor is_off) {all = labels} refl
                 (λ adjust.
                   ap (trace_of adjust) splits
                   ∙ trace_joined adjust before after

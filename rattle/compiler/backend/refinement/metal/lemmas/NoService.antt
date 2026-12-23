@@ -5,7 +5,7 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌
 from Rattle.metal_image.specs.Lemmas.Services use
-    Asked, Leaves, Resumes, asked_at, asks, has_bytes, service_at
+    Addresses, Asked, Leaves, Resumes, asked_at, asks, service_at
 from Rattle.metal_image.specs.Lemmas.Special use cli, in_instr, out_instr, rdtsc
 from Rattle.x86_processor.specs.Instruction use
     Host, IsAtSubset, MayRun, Registers, at_first, decode_code, has_byte
@@ -24,7 +24,6 @@ use X86.Proofs.Unfold
 from X86.Std.Fin use Fin
 from X86.Syntax.Instr use Instr
 from std.Bool use Bool, false, true, ◌&&◌
-from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
 from std.Option use none, some
 from std.Path use ap, refl, subst, ◌≡◌
@@ -126,7 +125,8 @@ never false _ = refl
 both : (one two : Bool) → one && two ≡ true → (one ≡ true) × (two ≡ true)
 both one two holds = (grind_qf only holds, grind_qf only holds)
 
-mod _ {host : Host} (image : Image) (address : ℕ) (in_subset : IsAtSubset host image address) where
+mod _ (addresses : Addresses) {host : Host} (image : Image) (address : ℕ)
+    (in_subset : IsAtSubset host image address) where
   -- What runs there is just one instruction, on whichever processor.
   is_not : (it : Instr) → IsBarred it → ((cpu : CpuModel) → Reads image address cpu it) → ⊥
   is_not it barred reads =
@@ -152,7 +152,7 @@ mod _ {host : Host} (image : Image) (address : ℕ) (in_subset : IsAtSubset host
   no_pair first second it barred reads =
       never _ λ has. let (one, two) = both _ _ has in is_not it barred λ cpu. reads cpu one two
 
-  asks_nothing : asked_at image address ≡ none
+  asks_nothing : asked_at addresses image address ≡ none
   asks_nothing =
       rw (no_first 0xFA cli cli_is_barred (reads_cli image address),
           no_first 0xEC _ (in_is_barred Size32Down.b8) (reads_in8 image address),
@@ -164,38 +164,32 @@ mod _ {host : Host} (image : Image) (address : ℕ) (in_subset : IsAtSubset host
           no_pair 0x0F 0x31 rdtsc rdtsc_is_barred (reads_rdtsc image address))
         refl
 
-pub no_service : (host : Host) (image : Image) (rights : Rights) (cpu : Cpu Registers)
+pub no_service :
+    (addresses : Addresses) (host : Host) (image : Image) (rights : Rights) (cpu : Cpu Registers)
     → MayRun host image rights cpu
-    → service_at image cpu.registers ≡ none
+    → service_at addresses image cpu.registers ≡ none
 unfolding MayRun service_at
-no_service host image _ cpu may_run =
+no_service addresses host image _ cpu may_run =
     ap (λ asked. bind asked λ it. asks it cpu.registers)
-      (asks_nothing {host = host} image (toNat cpu.registers.rip) (may_run.2 cpu at_first))
+      (asks_nothing addresses {host = host} image (toNat cpu.registers.rip)
+        (may_run.2 cpu at_first))
 
 -- ## Only the code's bytes count
 
-mod _ (old new : Image) (same : code_bytes new ≡ code_bytes old) where
-  same_bytes :
-      (address : ℕ) (bytes : List ℕ) → has_bytes new address bytes ≡ has_bytes old address bytes
-  same_bytes _ [] = refl
-  same_bytes address (first ∷ rest) =
-      rw (same_byte old new same address first, same_bytes (address + 1) rest) refl
-
-  same_asked : (address : ℕ) → asked_at new address ≡ asked_at old address
+mod _ (addresses : Addresses) (old new : Image) (same : code_bytes new ≡ code_bytes old) where
+  same_asked : (address : ℕ) → asked_at addresses new address ≡ asked_at addresses old address
   same_asked address =
       let first = same_byte old new same address in
       let second = same_byte old new same (address + 1) in
-      let next = same_bytes (address + 1) in
-      rw (first 0xFA, next [ 0xF4 ], next [ 0xB8, 1, 0, 0, 0 ], next [ 0xB8, 2, 0, 0, 0 ],
-          first 0xEC, first 0xED, first 0xEE, first 0xEF, first 0x66, second 0xED, second 0xEF,
-          first 0x0F, second 0x31)
+      rw (first 0xFA, second 0xF4, first 0xEC, first 0xED, first 0xEE, first 0xEF, first 0x66,
+          second 0xED, second 0xEF, first 0x0F, second 0x31)
         refl
 
-  pub same_services : service_at new ≡ service_at old
+  pub same_services : service_at addresses new ≡ service_at addresses old
   unfolding service_at
   same_services = λ i registers. bind (same_asked (toNat registers.rip) i) λ it. asks it registers
 
-  pub same_resuming : (report_end : ℕ) → Resumes report_end new ≡ Resumes report_end old
-  same_resuming report_end = λ i before result after.
+  pub same_resuming : Resumes addresses new ≡ Resumes addresses old
+  same_resuming = λ i before result after.
       (it : Asked) × (same_asked (toNat before.rip) i ≡ some it)
-      × Leaves report_end it before result after
+      × Leaves addresses it before result after

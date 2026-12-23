@@ -27,7 +27,8 @@ from Rattle.metal_image.specs.Lemmas.Reporting use IsReport
 from Rattle.metal_image.specs.Lemmas.Reports use
     keeps_clock, keeps_read, keeps_write, without_joined
 from Rattle.metal_image.specs.Lemmas.Rows use Between, Row, starts_weaken
-from Rattle.metal_image.specs.Lemmas.Services use Asked, asked_at, asks, has_bytes, service_at
+from Rattle.metal_image.specs.Lemmas.Services use
+    Addresses, Asked, asked_at, asks, has_bytes, service_at
 from Rattle.metal_image.specs.Lemmas.Special use port_in_dx
 from Rattle.metal_image.specs.Lemmas.Starting use
     Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
@@ -42,7 +43,7 @@ from Rattle.x64.specs.Flags use known
 from Rattle.x64.specs.State use Core
 from Rattle.x64_performs.specs.Lemmas.Performs use view
 from Rattle.x86_processor.specs.Instruction use
-    Chip, IsRingZero, Registers, control_state, in_ring_0, registers_of
+    Chip, IsRingZero, control_state, in_ring_0, registers_of
 from Rattle.x86_processor.specs.Lemmas.Attempt use is_usual_in
 from Rattle.x86_processor.specs.Processor use Abi, x86
 from RattleDenotation.Platform use Event
@@ -88,9 +89,9 @@ mod _ {one last : Regs} where
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
     (code_fits : image.code_end ≤ image.memory_size) (block : ℕ) (code : Compiler.Image)
-    (chip : Chip) (abi : Abi) (report_end : ℕ) where
+    (chip : Chip) (abi : Abi) (addresses : Addresses) where
   abbrev its_host : Executable (x86 (on_metal chip) abi)
-  its_host = metal_host image launch block chip abi report_end code
+  its_host = metal_host image launch block chip abi addresses code
 
   abbrev pub Followed : Type 0
   Followed = Process (x86 (on_metal chip) abi)
@@ -102,37 +103,24 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → has_bytes code address bytes ≡ true
       → HasCodeAt cfg boot image launch start loaded code_fits core address (map (ofNat 8) bytes)
 
-  -- Where a process may get to and asks for a panic's message or for one of the two ends that need a
-  -- routine, the code has that routine.
-  pub record HasRoutines (first : Followed) : Type 0 where
-    pub has_report : {labels : List Label} {now : Followed} {before : Registers} {core : Core}
-        → ProcessSteps its_host first labels now
-        → now.tasks 0 ≡ Task.ready before
-        → asked_at code (toNat before.rip) ≡ some Asked.reports
+  -- What the link owes: where it put a routine, the code has that routine.
+  pub record HasRoutines : Type 0 where
+    pub has_report : {pc : ℕ} {core : Core}
+        → asked_at addresses code pc ≡ some Asked.reports
         → HoldsCode core
         → (loop : ℕ) × (out : ℕ) × (ret : ℕ) × IsReport cfg boot image launch start loaded code_fits
-            core
-            (toNat before.rip)
-            loop out ret block
-          × (ret ≡ toNat before.rip + report_end)
-    pub has_panic : {labels : List Label} {now : Followed} {before : Registers} {core : Core}
-        → ProcessSteps its_host first labels now
-        → now.tasks 0 ≡ Task.ready before
-        → asked_at code (toNat before.rip) ≡ some Asked.panics
+            core pc loop out ret block
+          × (ret ≡ pc + addresses.report_end)
+    pub has_panic : {pc : ℕ} {core : Core}
+        → asked_at addresses code pc ≡ some Asked.panics
         → HoldsCode core
         → (points : List Byte) × (leaves : List Byte) × (stop : ℕ) × IsEnd cfg boot image launch
-            start loaded code_fits core
-            (toNat before.rip)
-            1 points leaves block stop
-    pub has_overflow : {labels : List Label} {now : Followed} {before : Registers} {core : Core}
-        → ProcessSteps its_host first labels now
-        → now.tasks 0 ≡ Task.ready before
-        → asked_at code (toNat before.rip) ≡ some Asked.overflows
+            start loaded code_fits core pc 1 points leaves block stop
+    pub has_overflow : {pc : ℕ} {core : Core}
+        → asked_at addresses code pc ≡ some Asked.overflows
         → HoldsCode core
         → (points : List Byte) × (leaves : List Byte) × (stop : ℕ) × IsEnd cfg boot image launch
-            start loaded code_fits core
-            (toNat before.rip)
-            2 points leaves block stop
+            start loaded code_fits core pc 2 points leaves block stop
 
   -- ## What is followed
 
@@ -268,7 +256,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
               ≡ call name arguments (result answer)) where
         abbrev Then : Way → Regs → Contents → Story → Type 0
         Then =
-            Exchanged image launch block code chip abi report_end regs now.trace now
+            Exchanged image launch block code chip abi addresses regs now.trace now
               (λ answer. mark (number answer)) name arguments result
 
         inside :
@@ -328,15 +316,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             → ProcessSteps its_host first labels later
             → later.ended ≡ none
             → IsSound its_host later 0)
-          (routines : HasRoutines first) where
+          (routines : HasRoutines) where
         common :
             IsHeld its_host
               (Code cfg boot image launch start loaded code_fits)
               (Own cfg boot image launch start loaded code_fits)
               (Data cfg boot image launch start loaded code_fits)
-        common = is_held image launch block code has_code is_block code_fits chip abi report_end
+        common = is_held image launch block code has_code is_block code_fits chip abi addresses
 
-        instruction_turn : service_at code (registers_of regs.user) ≡ none → TurnAt now regs seen
+        instruction_turn :
+            service_at addresses code (registers_of regs.user) ≡ none → TurnAt now regs seen
         instruction_turn no_service =
             Turn.shows_one _ Story.done
               (subst
@@ -410,14 +399,14 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
 
         holds_code : HoldsCode its_core
         holds_code =
-            core_has cfg boot image launch start loaded code_fits block code chip abi report_end
+            core_has cfg boot image launch start loaded code_fits block code chip abi addresses
               place.stands here has_code is_block
 
-        report_turn : asked_at code (toNat regs.rip) ≡ some Asked.reports → TurnAt now regs seen
+        report_turn :
+            asked_at addresses code (toNat regs.rip) ≡ some Asked.reports → TurnAt now regs seen
         unfolding service_at
         report_turn asked =
-            let (loop, out, ret, is, far) =
-              routines.has_report place.steps place.stands.is_task asked holds_code in
+            let (loop, out, ret, is, far) = routines.has_report asked holds_code in
             let enters =
               then_steps 0 place.stands.goes_on
                 (by_user place.stands.is_task (
@@ -425,7 +414,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                     (ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked)))
                 stays in
             let (row, begins) =
-              reports cfg boot image launch start loaded code_fits block code chip abi report_end
+              reports cfg boot image launch start loaded code_fits block code chip abi addresses
                 {Aim = Next now} is_block place.stands asked
                 (sound _ _ (steps_joined its_host place.steps enters) place.stands.goes_on) here is
                 far
@@ -441,7 +430,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             Turn.shows_none row begins
 
         ends_as : (way : Way) (last : Regs) (final : Contents)
-            → HaltsWith cfg boot image launch start loaded code_fits block code chip abi report_end
+            → HaltsWith cfg boot image launch start loaded code_fits block code chip abi addresses
                 now.trace now way last final
             → Next now way last final
         ends_as Way.goes_on _ _ never = absurd never
@@ -455,7 +444,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
 
         end_turn :
             StartsAtOnce cfg boot image launch start loaded code_fits
-              (HaltsWith cfg boot image launch start loaded code_fits block code chip abi report_end
+              (HaltsWith cfg boot image launch start loaded code_fits block code chip abi addresses
                 now.trace now)
               regs seen Story.done
             → TurnAt now regs seen
@@ -481,7 +470,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         is_low _ is_code = let inside = has_code.is_inside in omega only (is_code.1, inside.1)
 
         reads_turn : (width : Size32Down)
-            → asked_at code (toNat regs.rip) ≡ some (Asked.reads_port width)
+            → asked_at addresses code (toNat regs.rip) ≡ some (Asked.reads_port width)
             → (is_aligned : Bool) → Ports.Port-aligned (port_in_dx width regs) ≡ is_aligned
             → TurnAt now regs seen
         reads_turn width asked true is =
@@ -491,31 +480,32 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                 ap (λ it. call (in_name width) [ toNat (port_in_dx width regs).number ] (pos it))
                   same)
               (λ _. keeps_read width _ _ [])
-              (reads_port image launch block code chip abi report_end common is_low
+              (reads_port image launch block code chip abi addresses common is_low
                 (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
                 place.is_supervisor place.stands width asked is)
         reads_turn width asked false is = instruction_turn (
-            reads_none image launch block code chip abi report_end common is_low
+            reads_none image launch block code chip abi addresses common is_low
               (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
               {profile = cfg.profile} place.is_supervisor place.stands width asked is)
 
         writes_turn : (width : Size32Down)
-            → asked_at code (toNat regs.rip) ≡ some (Asked.writes_port width)
+            → asked_at addresses code (toNat regs.rip) ≡ some (Asked.writes_port width)
             → (is_aligned : Bool) → Ports.Port-aligned (port_in_dx width regs) ≡ is_aligned
             → TurnAt now regs seen
         writes_turn width asked true is =
             exchange_turn _ _ (λ (_ : Unit {0}). pos 0) (λ _. 0) _
               (tells_sent adjust (port_in_dx width regs) _) (λ _ _ _. refl)
               (λ _. keeps_write width _ _ [])
-              (writes_port image launch block code chip abi report_end common is_low
+              (writes_port image launch block code chip abi addresses common is_low
                 (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
                 place.is_supervisor place.stands width asked is)
         writes_turn width asked false is = instruction_turn (
-            writes_none image launch block code chip abi report_end common is_low
+            writes_none image launch block code chip abi addresses common is_low
               (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
               {profile = cfg.profile} place.is_supervisor place.stands width asked is)
 
-        clock_turn : asked_at code (toNat regs.rip) ≡ some Asked.reads_clock → TurnAt now regs seen
+        clock_turn :
+            asked_at addresses code (toNat regs.rip) ≡ some Asked.reads_clock → TurnAt now regs seen
         clock_turn asked =
             exchange_turn "read_tsc" []
               (λ time. from_bits i64 (toNat (add (ofNat 64 time) regs.tscAdjust))) (λ time. time)
@@ -524,12 +514,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                 call "read_tsc" []
                   (from_bits i64 (toNat (add (ofNat 64 (same i)) (place.has_clock i)))))
               (λ _. keeps_clock _ [])
-              (reads_clock image launch block code chip abi report_end common is_low
+              (reads_clock image launch block code chip abi addresses common is_low
                 (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
                 place.is_supervisor place.stands asked)
 
-        turn_of :
-            (found : Option Asked) → asked_at code (toNat regs.rip) ≡ found → TurnAt now regs seen
+        turn_of : (found : Option Asked)
+            → asked_at addresses code (toNat regs.rip) ≡ found
+            → TurnAt now regs seen
         unfolding service_at
         turn_of none asked =
             instruction_turn (ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked)
@@ -538,19 +529,17 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         turn_of (some Asked.reads_clock) asked = clock_turn asked
         turn_of (some Asked.reports) asked = report_turn asked
         turn_of (some Asked.ends) asked = end_turn (
-            halts cfg boot image launch start loaded code_fits block code chip abi report_end
+            halts cfg boot image launch start loaded code_fits block code chip abi addresses
               place.stands here has_code is_block asked)
         turn_of (some Asked.panics) asked =
-            let (_, _, _, is) =
-              routines.has_panic place.steps place.stands.is_task asked holds_code in
+            let (_, _, _, is) = routines.has_panic asked holds_code in
             end_turn (
-              panics cfg boot image launch start loaded code_fits block code chip abi report_end
+              panics cfg boot image launch start loaded code_fits block code chip abi addresses
                 place.stands here asked is)
         turn_of (some Asked.overflows) asked =
-            let (_, _, _, is) =
-              routines.has_overflow place.steps place.stands.is_task asked holds_code in
+            let (_, _, _, is) = routines.has_overflow asked holds_code in
             end_turn (
-              overflows cfg boot image launch start loaded code_fits block code chip abi report_end
+              overflows cfg boot image launch start loaded code_fits block code chip abi addresses
                 place.stands here asked is)
 
         pub its_turn : TurnAt now regs seen
@@ -599,7 +588,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             → ProcessSteps its_host first labels later
             → later.ended ≡ none
             → IsSound its_host later 0)
-        → HasRoutines first
+        → HasRoutines
         → Place first regs seen
         → StandsWith regs seen begun
         → Lts.Steps (metal cfg sends_none) begun labels now
