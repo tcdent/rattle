@@ -5,12 +5,29 @@
 
 load("//bazel:rules.bzl", "CrateInfo")
 
-_LevelInfo = provider(doc = "How a program is built.", fields = ["is_all_baseline"])
+_LevelInfo = provider(doc = "How a program is built.", fields = {
+    "is_all_baseline": "Whether all of its code is baseline code.",
+    "kept_stack": "How many bytes of its `stack_size` its frames can't have.",
+})
+
+# On x86_64-metal the runtime's reserve comes out of the stack's size, and so does `foreign_stack` if that is
+# more. The start code may leave out 64 bytes besides, for its rounding and `main`'s return address. On Linux
+# all that a program's frames can't have lies outside the size.
+_RESERVE = 4112
+_MOST_ROUNDED = 64
+
+def _kept_stack(attributes):
+    if getattr(attributes, "target", "") != "x86_64-metal":
+        return 0
+    return max(_RESERVE, int(getattr(attributes, "foreign_stack", None) or "0")) + _MOST_ROUNDED
 
 def _level_impl(_target, ctx):
     # An unproved baseline build links the library's code at O3.
     attributes = ctx.rule.attr
-    return [_LevelInfo(is_all_baseline = getattr(attributes, "baseline", False) and getattr(attributes, "proved", False))]
+    return [_LevelInfo(
+        is_all_baseline = getattr(attributes, "baseline", False) and getattr(attributes, "proved", False),
+        kept_stack = _kept_stack(attributes),
+    )]
 
 _level = aspect(implementation = _level_impl)
 
@@ -20,7 +37,8 @@ def _stack_test_impl(ctx):
 
     crate = ctx.attr.program[CrateInfo]
     mir, objects = crate.mir.to_list(), crate.unoptimized_objects.to_list()
-    words = [ctx.executable._tool.short_path, ctx.attr.program.label.name, str(ctx.attr.stack_size)]
+    left = max(ctx.attr.stack_size - ctx.attr.program[_LevelInfo].kept_stack, 0)
+    words = [ctx.executable._tool.short_path, ctx.attr.program.label.name, str(left)]
     words += [file.short_path for file in [ctx.file.recursion] + mir] + ["--"] + [file.short_path for file in objects]
 
     command = " ".join(words)
