@@ -10,9 +10,10 @@ from Prim.Native.String use String
 from Rattle.assembler.specs.Assembler use
     Binds, Contains, Fragment, Is, Label, Nothing, RefersToLabel, RefersToSymbol, WithLabel, ◌▹◌
 from Rattle.assembler.types use
-    Add, Alu, And, Below, Bits32, Bits64, Bits8, Call, Cmov, Cmp, Equal, Imm, Jump, JumpIf, Lea, Load,
-    LoadAddress, Mem, Mov, MovAbs, NotEqual, R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx,
-    Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp, Store, Sub, instruction-Register as Register
+    Add, Alu, And, Below, Bits16, Bits32, Bits64, Bits8, Call, Cmov, Cmp, Equal, Imm, Jump, JumpIf,
+    Lea, Load, LoadAddress, Mem, Mov, MovAbs, NotEqual, R10, R11, R12, R13, R14, R15, R8, R9, Rax,
+    Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp, Store, Sub, ZeroExtend,
+    instruction-Register as Register, instruction-Width as Width
 from Rattle.base.specs.Item use child_id, item_id
 from Rattle.base.specs.Text use Text
 from Rattle.object.specs.Code use Code
@@ -26,7 +27,8 @@ from Rattle.runtime.specs.Launch use RecordsSettings
 from Rattle.runtime.specs.Object use IsRoutineOf, IsSettings, Provides, call_named
 from Rattle.runtime.specs.Routines use
     FillsInPointers, FillsTables, Hole, LoadsMarker, LoadsSettings, offset_from
-from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch, bare-Launch as Launches
+from Rattle.runtime.types use
+    bare-BareConfig as BareConfig, bare-Launch as Launch, bare-Launch as Launches
 from RattleBehavior.Budget use RuntimeConfig
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLemmas.Quantifiers use Any
@@ -72,20 +74,9 @@ abbrev pub interrupts_off : List ℕ
 interrupts_off = [ 0xFA, 0xC3 ]
 
 abbrev pub enable_vectors : List ℕ
-enable_vectors = [
-  0x0F, 0x20, 0xC0,
-  0x25, 0x33, 0x00, 0x05, 0xE0,
-  0x83, 0xC8, 0x02,
-  0x0F, 0x22, 0xC0,
-  0x0F, 0x20, 0xE0,
-  0x48, 0x0D, 0x00, 0x06, 0x04, 0x00,
-  0x0F, 0x22, 0xE0,
-  0x31, 0xC9,
-  0x0F, 0x01, 0xD0,
-  0x83, 0xC8, 0x07,
-  0x0F, 0x01, 0xD1,
-  0xC3,
-]
+enable_vectors = [ 0x0F, 0x20, 0xC0, 0x25, 0x33, 0x00, 0x05, 0xE0, 0x83, 0xC8, 0x02, 0x0F, 0x22,
+    0xC0, 0x0F, 0x20, 0xE0, 0x48, 0x0D, 0x00, 0x06, 0x04, 0x00, 0x0F, 0x22, 0xE0, 0x31, 0xC9, 0x0F,
+    0x01, 0xD0, 0x83, 0xC8, 0x07, 0x0F, 0x01, 0xD1, 0xC3 ]
 
 abbrev pub reset_floats : List ℕ
 reset_floats = [ 0x0F, 0xAE, 0x15, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x80, 0x1F, 0x00, 0x00 ]
@@ -134,6 +125,23 @@ KeepsReport = WithLabel λ next. WithLabel λ done.
     ▹ CopiesBytes (pos 8) Rcx next done
     ▹ Is (Mov Rax (Imm (pos 0)))
     ▹ Is Ret
+
+-- ## The ports
+
+-- `write` is `out dx, al`, or a wider form, and `read` is `in al, dx`. The port is the first operand.
+abbrev pub WritesPort : (write : List ℕ) → Fragment
+WritesPort write =
+    Is (Mov Rdx (Reg Rdi))
+    ▹ Is (Mov Rax (Reg Rsi))
+    ▹ Writes write
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Is Ret
+
+abbrev pub ReadsPort : (read : List ℕ) (width : Width) → Fragment
+ReadsPort read width = Is (Mov Rdx (Reg Rdi)) ▹ Writes read ▹ Is (ZeroExtend Rax width) ▹ Is Ret
+
+abbrev pub WritesPort8 : Fragment
+WritesPort8 = WritesPort [ 0xEE ]
 
 -- ## The start code
 
@@ -258,8 +266,7 @@ IsOwnStack size it =
     (symbol_of it ≡ own_stack_symbol) × (it.contents ≡ Kinds.Zeroed (max size 4096) 4096)
 
 abbrev pub HasOwnStack : BareConfig → (size : ℕ) → List Definition → Type 0
-HasOwnStack config size definitions =
-    config.own_stack ≡ true → Any (IsOwnStack size) definitions
+HasOwnStack config size definitions = config.own_stack ≡ true → Any (IsOwnStack size) definitions
 
 -- Only a value that is copied can have another size than the program expects.
 abbrev pub HasRefusal : Option Launch → List Definition → Type 0
@@ -303,11 +310,26 @@ pub record IsBareRuntime (config : BareConfig) (launch : Option Launch) (zeros_s
   pub stack_fits : defaults.stack_size < 2 ^ 32
   pub reserve_fits : reserve < 2 ^ 31
 
+-- The routines of the calls that a program makes. Only some have a contract: the ports'.
+abbrev pub HasIfAsked : (wanted : ℕ → Bool) → List Definition → (name : String) → Fragment → Type 0
+HasIfAsked wanted definitions name fragment =
+    wanted (item_id [ codes name ]) ≡ true
+    → Any (IsRoutineOf (call_named (codes name)) fragment) definitions
+
+pub record HasPorts (wanted : ℕ → Bool) (definitions : List Definition) : Type 0 where
+  pub writes_byte : HasIfAsked wanted definitions "port_out8" WritesPort8
+  pub writes_half : HasIfAsked wanted definitions "port_out16" (WritesPort [ 0x66, 0xEF ])
+  pub writes_word : HasIfAsked wanted definitions "port_out32" (WritesPort [ 0xEF ])
+  pub reads_byte : HasIfAsked wanted definitions "port_in8" (ReadsPort [ 0xEC ] Bits8)
+  pub reads_half : HasIfAsked wanted definitions "port_in16" (ReadsPort [ 0x66, 0xED ] Bits16)
+  pub reads_word : HasIfAsked wanted definitions "port_in32" (ReadsPort [ 0xED ] Bits32)
+
 abbrev pub IsBareRuntimeWith :
     (ids : List ℕ) (holes : List Hole) (config : BareConfig) (launch : Option Launch)
     (zeros_start memory_end : ℤ) (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ)
     → Object
     → Type 0
 IsBareRuntimeWith ids holes config launch zeros_start memory_end main defaults reserve object =
-    (it : IsBareRuntime config launch zeros_start memory_end main defaults reserve object)
-    × (it.ids ≡ ids) × (it.holes ≡ holes)
+    (it : IsBareRuntime config launch zeros_start memory_end main defaults reserve object) × (it.ids
+      ≡ ids)
+    × (it.holes ≡ holes)
