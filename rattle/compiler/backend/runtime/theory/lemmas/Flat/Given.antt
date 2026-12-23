@@ -1,0 +1,173 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a flat image gives its start code: where the settings and the zeros lie, what may be written,
+-- the numbers in its first page, and the linker's list of pointers.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Machine use load
+from Rattle.link.specs.Image use CanLinkFlat, HasImage, IsInImage, first_words, is_in_file, magic
+from Rattle.link.specs.Link use definitions_of
+from Rattle.link.specs.Memory use rights_of
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    PointersEnd, PointersStart, Start, contents-Contents as Kinds, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, holds_of_one, index_is_in
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Placed, address_of, all_entries, item_is_inside, linked_of, place_of, pointers_range,
+    settings_range
+from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
+    Spans, lists_items, loads_word, spans_rest
+from Rattle.runtime_theory.specs.Lemmas.Runs use symbol_is_low
+from Rattle.runtime_theory.specs.Lemmas.Start use HasEntries, load_address
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Program use Instances
+from RattleLanguage.Bytes use end_of, in_range
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Widths use w32, w64
+from native.List use get_or, length, replicate
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) {base : ℕ} (is_base : IsBase base it.memory_size)
+    (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) where
+  abbrev its : Placed
+  its = placed can_link it is_base tables settings has_settings instances
+
+  -- An item, on its own.
+  here : {own : Definition}
+      → IsIn (definitions_of objects) own
+      → IsInImage it.offset file it.zeros_start it.memory_size it.code_end own
+  here =
+      holds_of_one (IsInImage it.offset file it.zeros_start it.memory_size it.code_end) it.has_items
+
+  -- What starts as zeros lies in the part that the start code clears.
+  pub lies_in_zeros : {own : Definition}
+      → IsIn (definitions_of objects) own
+      → is_in_file own.contents ≡ false
+      → (base + it.zeros_start ≤ (place_of its own).start)
+        × (end_of (place_of its own) ≤ base + it.memory_size)
+  lies_in_zeros is_item is_not =
+      let own = here is_item in
+      omega only (rw is_not at own.has_bytes, own.has_size)
+
+  -- So does an item that is known by its symbol: the launch value's block, or the image's own stack.
+  pub block_lies_in_zeros : {own : Definition} (symbol : Symbol) (size align : ℕ)
+      → IsIn (definitions_of objects) own
+      → (symbol_of own ≡ symbol) × (own.contents ≡ Kinds.Zeroed size align)
+      → (it.zeros_start ≤ it.offset symbol) × (it.offset symbol + size ≤ it.memory_size)
+  block_lies_in_zeros symbol size align is_item (has_symbol, has_contents) =
+      let bounds = lies_in_zeros is_item (ap is_in_file has_contents) in
+      omega only (bounds, ap it.offset has_symbol, ap size_of has_contents)
+
+  -- And what may be written starts where the code ends, or later.
+  pub lies_past_code : {own : Definition}
+      → IsIn (definitions_of objects) own
+      → (rights_of own.contents).may_write ≡ true
+      → (base + it.code_end ≤ (place_of its own).start)
+        × (end_of (place_of its own) ≤ base + it.memory_size)
+  lies_past_code {own} is_item may_write =
+      let its_own = here is_item in
+      let inside : it.offset (symbol_of own) + size_of own.contents ≤ it.memory_size =
+        by_test (is_in_file own.contents)
+          (λ is. omega only (rw is at its_own.has_bytes, its_own.has_size, it.is_in_order))
+          λ is_not. omega only (rw is_not at its_own.has_bytes, its_own.has_size) in
+      omega only (rw may_write at its_own.is_apart, inside)
+
+  pub settings_are_zeros :
+      (base + it.zeros_start ≤ (settings_range its).start)
+      × ((settings_range its).start + 128 + tables ≤ base + it.memory_size)
+  settings_are_zeros =
+      let (has_symbol, has_contents) = has_settings.1 in
+      let bounds = lies_in_zeros has_settings.0 (ap is_in_file has_contents) in
+      omega only (bounds, ap (address_of its) has_symbol, ap size_of has_contents)
+
+  -- Any reference reaches any place in the image, with no stub.
+  pub is_small : (linked_of its).end < (linked_of its).start + 2 ^ 31
+  is_small = omega only it.is_in_order
+
+  -- ## The first page
+
+  pub says_zeros : (bytes : ℕ → ℕ)
+      → ((index : ℕ) → index < 4096 → bytes (base + index) ≡ get_or file index 0)
+      → (load 8 (base + 16) bytes ≡ it.zeros_start) × (load 8 (base + 24) bytes ≡ it.memory_size)
+  unfolding replicate
+  says_zeros bytes same =
+      let words = flat_map (to_le_bytes w64) in
+      let start = it.offset (Symbols.Runtime Start) in
+      let page = first_words start it.zeros_start it.memory_size it.ending_offset in
+      let has_size : length page ≡ 40 = refl in
+      let spans : Spans bytes base page = λ i inside.
+        ap bytes omega
+        ∙ same (0 + i) (omega only (inside, has_size))
+        ∙ it.has_first_page.byte i inside in
+      let front = [ 0xe9 ] ++ to_le_bytes w32 (start - 5) ++ replicate 3 0 ++ to_le_bytes w64 magic in
+      let middle = front ++ to_le_bytes w64 it.zeros_start in
+      let after_first = words [ it.memory_size, it.ending_offset ] in
+      let after_second = words [ it.ending_offset ] in
+      (loads_word bytes (base + 16) it.zeros_start after_first (omega only it.is_in_order)
+          (spans_rest bytes base front (to_le_bytes w64 it.zeros_start ++ after_first) spans),
+        loads_word bytes (base + 24) it.memory_size after_second (omega only it.is_in_order)
+          (spans_rest bytes base middle (to_le_bytes w64 it.memory_size ++ after_second) spans))
+
+  -- ## The linker's list
+
+  mod _ (readable writable : ℕ → Bool)
+      (reads : (address : ℕ) → base ≤ address → address < base + it.memory_size
+        → readable address ≡ true)
+      (writes : (address : ℕ) → base + it.code_end ≤ address → address < base + it.memory_size
+        → writable address ≡ true) where
+    pub item_may_be_written : {own : Definition}
+        → IsIn (definitions_of objects) own
+        → (rights_of own.contents).may_write ≡ true
+        → AllPass writable (place_of its own)
+    item_may_be_written is_item may_write =
+        let bounds = lies_past_code is_item may_write in
+        record {
+          each = λ address above below. writes address (omega only (bounds, above)) (omega only (bounds, below));
+          is_low = omega only (bounds, is_base.is_low);
+        }
+
+    pub has_entries : (bytes : ℕ → ℕ)
+        → ((address : ℕ)
+            → in_range (pointers_range its) address ≡ true
+            → bytes address ≡ get_or file (address - base) 0)
+        → HasEntries (linked_of its) readable writable bytes (all_entries its)
+    has_entries bytes same =
+        let start = address_of its (Symbols.Marker PointersStart) in
+        let end = address_of its (Symbols.Marker PointersEnd) in
+        let (in_file, ends, before_code) = it.has_pointers in
+        let is_start : load_address (linked_of its) ≡ base = omega only it.first in
+        let may_be_filled : (contents : Contents)
+            → 0 < length (pointers_of contents)
+            → (rights_of contents).may_write ≡ true =
+          λ _ some_pointers. grind_qf only some_pointers in
+        rw is_start (
+          lists_items base it.offset readable writable bytes start end
+            (record {
+              each = λ address above below.
+                  reads address (omega only above) (omega only (above, below, ends, before_code, it.is_in_order));
+              is_low = omega only (ends, before_code, it.is_in_order, is_base.is_low);
+            })
+            (symbol_is_low (linked_of its)) (definitions_of objects)
+            (λ k d is_index.
+              let is_item = index_is_in (definitions_of objects) k d is_index in
+              let own = get_or (definitions_of objects) k d in
+              (its.pointers_fit k d is_index, omega only ((item_is_inside its is_item).0),
+                λ some_pointers.
+                  item_may_be_written is_item (may_be_filled own.contents some_pointers)))
+            start (omega only ends)
+            λ i inside.
+              same _ (grind_qf only (inside, ends))
+              ∙ ap (λ place. get_or file place 0) (omega only)
+              ∙ in_file.byte i inside)
