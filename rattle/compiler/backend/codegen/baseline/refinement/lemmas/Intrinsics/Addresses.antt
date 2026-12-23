@@ -15,47 +15,53 @@ from Rattle.x64_refinement.specs.Internal.Intrinsic use
     CFunctionPointer, StaticPointer, ThreadLocalPointer
 from Rattle.x64_refinement.specs.Lemmas.Activation use
     Activation, Aim, At, DescribedIn, Heap, PublicIn, Shared, advances_reflexive, along, assuming,
-    context_with, go, passed, the_context, the_declarations
+    at_address, context_with, go, passed, the_context, the_declarations
 from Rattle.x64_refinement.specs.Lemmas.Changes use Computes, with_others_changes
 from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
-    Operates, Poised, giving, if_found, in_word_bytes, no_action, performing, represents_u64,
-    usize_found, usize_is_u64
+    Operates, Poised, giving, if_found, in_word_bytes, no_action, no_answer, performing,
+    represents_u64, usize_found, usize_is_u64
 from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Locked use bind_done, with_frame
 from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use afresh, at_root, go_finding
-from Rattle.x64_refinement.specs.Lemmas.Invariant use IsFrame, Scope
+from Rattle.x64_refinement.specs.Lemmas.Invariant use IsFrame, Scope, the_start
 from Rattle.x64_refinement.specs.Lemmas.Values use Represents, cond_found
 from RattleDenotation.Context use as_usize, performs, type_layout, usize_value
 from RattleDenotation.Expressions use Locals, nonzero_addresses, pointer_to
 from RattleDenotation.Operations use find_thread_local, on_memory, on_world
 from RattleFunction.Agreement use block_is, is_own, is_real
 from RattleFunction.Cache use no_updates
-from RattleFunction.Operations use finds_exposed, finds_thread_local
-from RattleFunction.Proofs.Blocks use by_test, set_changes
+from RattleFunction.Operations use finds_exposed, finds_thread_local, touched_after
+from RattleFunction.Proofs.Blocks use
+    by_test, claim_is_possible, release_is_possible, set_changes, unknown_block
 from RattleFunction.Proofs.Frame use
-    after_change, block_found, change_agrees, change_grows, own_view
-from RattleFunction.Proofs.Moves use from_done, public_is_shared
+    Grows, InFrame, after_change, block_found, change_agrees, change_grows, own_view
+from RattleFunction.Proofs.Moves use
+    frame_after_claim, frame_after_release, from_done, mapped_done, public_is_shared
 from RattleInstances.Thread use chooses
 from RattleIntegers.Integer use pos
 from RattleLanguage.Layout use Layout
-from RattleLanguage.MemoryOp use expose, find_exposed, find_static
-from RattleLanguage.Options use bind, only_if
+from RattleLanguage.MemoryOp use claim, expose, find_exposed, find_static, release
+from RattleLanguage.Options use bind, only_if, repeat
 from RattleLanguage.Proofs.Value use fits_iff
 from RattleLanguage.Syntax use
     FunctionId, Intrinsic, StaticId, c_function_pointer, expose_provenance, static_pointer,
     thread_local_pointer, u64, with_addr, with_exposed_provenance
 from RattleLanguage.Target use address_space, x86_64
 from RattleLanguage.Types use instantiate
-from RattleLanguage.Value use BlockId, Pointer, Provenance, Value, int, ptr, to_c_function, uninit
+from RattleLanguage.Value use
+    BlockId, Pointer, Provenance, Value, int, ptr, to_c_function, uninit, unit
+use RattleMachine.History
 from RattleMachine.Thread use Computation
+from RattleMachine.World use plain_access
 from RattleMemory.Memory use
-    Block, Memory, block_id, find_block, holds_static, mark_exposed, perform_memory, pointer_into
+    Block, Memory, block_id, find_block, holds_static, mark_exposed, perform_memory, pointer_into,
+    release_range
 use RattleMemory.Result as Results
 from RattleMemory.Result use Result, done, impossible, required
 from RattleTrees.Proofs.Tree use node-bind, pure-bind
 from RattleTrees.Tree use pure, ◌>>=◌
 from native.List use get_elem?, get_or, set
 from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
@@ -154,6 +160,19 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
             (same_view ∙ ap (own_view setting) (sym has_old) ∙ frame.in_frame.blocks id)
             (frame.in_frame.are_new id))
           no_updates λ _ _. refl)
+
+  -- A claim or a release is of memory that no slot of this function is in.
+  after_moving : (memory : Memory)
+      → InFrame (the_start this) (DescribedIn this shared.tables) scope.blocks memory bytes
+      → Grows this.host.setting shared.memory memory
+      → IsFrame scope locals (record shared { memory = memory }) bytes
+  after_moving memory in_frame grows =
+      with_others_changes frame (record shared { memory = memory }) bytes
+        (record {
+          memory = grows;
+          tables = (advances_reflexive {this = this} {shared = shared}).tables;
+        })
+        in_frame no_updates λ _ _. refl
 
 mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
     {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
@@ -259,6 +278,68 @@ mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} 
               along (pure-bind answer next)
                 (answering at from still Rdi answer code (is_word.0, is_word.1, is_public)))
   with_exposed_operates _ _ _ = no_action next
+
+  -- How the function goes on once memory is claimed or released.
+  still_poised : (memory : Memory) (touched : List History.Access)
+      → InFrame (the_start this) (DescribedIn this h.shared.tables) poised.scope.blocks memory
+          s.bytes
+      → Grows this.host.setting h.shared.memory memory
+      → Poised aim (record (passed h) { shared.memory = memory; touched = touched }) s to next
+  still_poised memory _ in_frame grows = record {
+    scope = poised.scope;
+    locals = poised.locals;
+    ready = with_frame poised.ready (after_moving poised.ready.frame memory in_frame grows);
+    takes_answer = poised.takes_answer;
+  }
+
+  pub claim_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.claim values
+  claim_operates [ start, count ] code given =
+      if_found next (as_usize (the_context this) start) _ λ address found.
+        if_found next (as_usize (the_context this) count) _ λ size _. assuming λ well_formed _.
+          let is_word =
+            usize_as_word this (PublicIn this h.shared) _ start address found
+              given.0.represents in
+          performing next (on_memory (claim address size)) (λ pointer. some (ptr pointer))
+            (use_memory (claim address size) _ this.site.callers refl tt tt
+              (λ skipped.
+                claim_is_possible (h.shared.memory ++ repeat skipped unknown_block)
+                  (pointer_into 0 0) size address)
+              λ skipped pointer memory gives.
+                let (is_at, is_public, in_frame, grows) =
+                  frame_after_claim poised.ready.frame.in_frame well_formed address size skipped
+                    pointer memory gives in
+                let touched =
+                  touched_after (plain_access (claim address size) pointer) h.touched in
+                let still = still_poised memory touched in_frame grows in
+                (along (pure-bind (ptr pointer) next) (
+                  answering at from still Rdi (ptr pointer) code
+                    (is_word.0, is_word.1 ∙ sym is_at, is_public))).from)
+  claim_operates _ _ _ = no_action next
+
+  pub release_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.release values
+  release_operates [ ptr pointer, count ] code given =
+      if_found next (as_usize (the_context this) count) _ λ size _.
+        performing next (on_memory (release pointer size)) (λ _. some unit)
+          (use_memory (release pointer size) _ this.site.callers refl tt
+            (public_is_shared (DescribedIn this h.shared.tables) h.shared.memory pointer
+              given.0.represents.2)
+            (λ _. release_is_possible h.shared.memory pointer size)
+            λ _ answer memory gives.
+              let (_, releases, is_result) =
+                mapped_done (release_range h.shared.memory pointer size) _ _ gives in
+              let (in_frame, grows) =
+                frame_after_release poised.ready.frame.in_frame pointer size memory
+                  (releases ∙ ap (λ (it : Unit {0} × Memory). done it.1) is_result) in
+              let touched = touched_after (plain_access (release pointer size) answer) h.touched in
+              let after = record (passed h) { shared.memory = memory; touched = touched } in
+              let still = still_poised memory touched in_frame grows in
+              (along (pure-bind unit next) (
+                at_address code (
+                  still.takes_answer unit after s still.ready
+                    (no_answer this after.shared _)))).from)
+  release_operates _ _ _ = no_action next
 
 mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
     (from to : ℕ) where

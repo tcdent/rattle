@@ -30,7 +30,7 @@ The image is position independent, and fills in its own pointers.
 1. Copy the file to any address that is a multiple of 4,096, but not to address 0, where a null pointer leads.
 2. Leave the memory after it free, up to the size that the first page gives. The start code clears that, so it may hold anything.
 3. Be in long mode and ring 0, with those pages mapped at the same addresses, writable and executable. What the control registers hold has to be something that the processor can hold, which hardware sees to by itself. On AMD's processors, FRED has to be off. That is a limit of [the processor's model](../compiler/backend/refinement/metal/README.md), and rules out no processor for having it.
-4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. They have to begin above the first page of memory, and end below the last page under 2^47. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory. Either way the link refuses a size of 4 GiB or more, and one that isn't above the 4,112 bytes that the runtime keeps of it, or above `--foreign-stack` if that is more.
+4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. They have to begin above the first page of memory, and end below the last page under 2^47. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory. Either way the link refuses a size of 4 GiB or more, and one below 4,176 bytes: the runtime keeps 4,112 of them, or `--foreign-stack` if that is more, and the start code may leave out 64.
 5. Jump or call to the first byte.
 
 | Offset | In the first page |
@@ -52,6 +52,11 @@ No program can claim memory by its address yet. For one that will, the loader sa
 - All of it is ordinary memory, mapped at the same addresses, readable and writable, and holds no page table that a processor uses.
 
 **Nothing checks this, and nothing fails if it is wrong.** The verdict is then not false of that start, but says nothing about it.
+
+The GDT and the IDT that the processor has loaded may lie in it. The start code loads neither, and a proved program never has the processor read them, since interrupts are off and it has no fault. But if the program claims that memory and writes to it, then:
+
+- A machine check or an NMI, which the verdict assumes away, finds no handler. A loader that wants its own handler to say something leaves both tables out.
+- A program that launches another image leaves it a GDT that may be gone, so that image has to load its own before it loads a segment register or returns from an interrupt.
 
 ## What the start code does
 
@@ -75,7 +80,7 @@ The block lies in the memory after the file, which the start code clears. So an 
 
 ## The stack
 
-A frame that doesn't fit below the stack's limit ends the program, so the size matters, and a dev build's frames differ from a baseline build's. [`tools/stack-depth`](../tools/stack-depth/README.md) bounds the deepest chain of calls of a proved program with `baseline = True`, and works on these. A loader's stack is seldom large enough for that bound, so give the image its own, with `own_stack = True` and a `stack_size` that the tool accepts. The block is part of the image's memory, after the file.
+A frame that doesn't fit below the stack's limit ends the program, so the size matters, and a dev build's frames differ from a baseline build's. [`tools/stack-depth`](../tools/stack-depth/README.md) bounds the deepest chain of calls of a proved program with `baseline = True`, and works on these. A loader's stack is seldom large enough for that bound, so give the image its own, with `own_stack = True` and a `stack_size` that the tool accepts. It takes off what the runtime and the start code keep of that size. The block is part of the image's memory, after the file.
 
 ## Interrupts
 

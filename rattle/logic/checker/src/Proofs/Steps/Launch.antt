@@ -16,11 +16,12 @@ from RattleChecker.Tables {𝓁} use to_static
 from RattleContracts.Threads.Start {𝓁} use HasStatic, the_static
 from RattleDescriptions.Callable {𝓁} use Callable
 from RattleDescriptions.Calls use as_a_value
-from RattleDescriptions.Io.Launch {𝓁} use LaunchInput, LaunchValue, typed_launch_type
-from RattleDescriptions.Io.Launched use started_in
+from RattleDescriptions.Io.Launch {𝓁} use LaunchInput, LaunchValue, launch_model, typed_launch_type
+from RattleDescriptions.Io.Launched use given_in, memory_in, started_in
 from RattleDescriptions.Linking.Constant {𝓁} use type_of_static, witnesses_of
 from RattleDescriptions.Mode {𝓁} use no_effects
 from RattleDescriptions.Use {𝓁} use a_static, ownership
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Syntax use Constant, Ty
 from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use Pointer, Value, ptr
@@ -50,6 +51,7 @@ from RattleSpecs.Proofs.SepQuantifiers use choosing
 from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
 from RattleSpecs.Steps {𝓁, 𝓁} use on_thread
 from RattleStatements.Io.Launch {𝓁} use launch_value_read
+from RattleStatements.Io.Started use is_read_back
 from RattleStatements.ReadOnly {𝓁} use IsFirstValue
 from RattleTypes.Builtin.Frozen {𝓁} use alive_forever, forever
 from RattleTypes.Builtin.Shared {𝓁} use read_open, ref_in
@@ -57,10 +59,16 @@ from RattleTypes.Observing use observed_both, observed_mono
 from RattleTyping.Context {𝓁} use going_on
 from RattleTyping.Givens {𝓁} use AnySize, Givens, Uses, by_use
 from RattleTyping.Values {𝓁} use valued_at
-from std.List use [], ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Logic use Lift
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What `main` knows of the value that it borrows.
+pub record IsLaunched (usable : Model → List Range) (started made : Model) : Type 0 where
+  pub is_it : made ≡ given_in started
+  -- The memory that its program may claim is what the value says.
+  pub names_memory : memory_in started ≡ usable made
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ (launch : Ty) (T : Name) where
   -- Memory that holds a value that the loader gives can be shared at the type.
@@ -81,21 +89,22 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ (launch : Ty) 
       (value : Constant)
       → type_of_static S.declarations (launch_static launch value) ≡ some (concrete_of T)
 
-  mod _ (Keeps : Constant → Type 0) (read : Constant → Model) where
+  mod _ (Keeps : Constant → Type 0) (read : Constant → Model) (usable : Model → List Range) where
     pub launch_lends :
-        Defines launch_value_id (typed_launch_type launch Keeps read S.declarations)
+        Defines launch_value_id (typed_launch_type launch Keeps read usable S.declarations)
         → HasLaunchType
         → SharesKept Keeps read
         → (t : Thread) (p : Pointer)
         → on_thread t ∗ shared LaunchValue [] nil p
           ⇛ on_thread t
             ∗ exists λ (it : LaunchInput launch Keeps read).
-              observed (λ π. started_in π ≡ read it.0) ∗ shared T [] (read it.0) p
+              observed (λ π. started_in π ≡ launch_model launch Keeps read usable it)
+              ∗ shared T [] (read it.0) p
     launch_lends is_defined is_typed shares t p = by do
       begin [ "thread", "static" ]
       update [ "static" ] [ "static" ] (
-          launch_value_read launch (λ (it : LaunchInput launch Keeps read). it.0) (λ it. read it.0)
-            is_defined p)
+          launch_value_read launch (λ (it : LaunchInput launch Keeps read). it.0)
+            (launch_model launch Keeps read usable) is_defined p)
       it ← obtain "static" itself
       have [ "static" ] [ "seen", "lent" ] itself
       z ← obtain "lent" itself
@@ -112,8 +121,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ (launch : Ty) 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
   mod _ (G : Givens) where
     -- `borrowing`, of a value that is known to be only what this run started with.
-    abbrev pub borrowing_launch : Name → Callable
-    borrowing_launch T = record {
+    abbrev pub borrowing_launch : (usable : Model → List Range) → Name → Callable
+    borrowing_launch usable T = record {
       receiver = as_a_value;
       parameters = [];
       result = non_null_type;
@@ -124,7 +133,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
         lifetimes = [];
         outlives = [];
         Requires = λ _ _. Unit {𝓁};
-        Ensures = λ call _ made. Lift {0, 𝓁} (made ≡ started_in call.ends);
+        Ensures = λ call _ made. Lift {0, 𝓁} (IsLaunched usable (started_in call.ends) made);
         IsTotal = λ _ _. Unit {𝓁};
         Allows = λ _ _. no_effects;
       };
@@ -132,11 +141,12 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
     }
 
     mod _ (launch : Ty) (T : Name) (Keeps : Constant → Type 0) (read : Constant → Model)
-        (is_typed : HasLaunchType launch T) (shares : SharesKept launch T Keeps read) where
+        (usable : Model → List Range) (is_typed : HasLaunchType launch T)
+        (shares : SharesKept launch T Keeps read) where
       pub borrows_launch :
-          Defines launch_value_id (typed_launch_type launch Keeps read S.declarations)
+          Defines launch_value_id (typed_launch_type launch Keeps read usable S.declarations)
           → HasStatic ⦃G = G.basics.runtime.globals⦄ launch_value_id LaunchValue nil
-          → PointerRule G (to_static launch_value_id) unnamed (borrowing_launch T) tt AnySize
+          → PointerRule G (to_static launch_value_id) unnamed (borrowing_launch usable T) tt AnySize
       borrows_launch _ _ _ _ (_ ∷ _) _ _ _ _ _ _ _ is_typed =
           absurd (subst HasArguments is_typed tt)
       borrows_launch is_defined is_listed X Δ [] _ A _ _ x _ is_under _ =
@@ -156,7 +166,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
               receiving is_local (ap (λ q. some (ptr q)) (sym found)) z.1
               update [ "found", "thread", "static" ] [ "thread", "value" ] (
                   entailed drop_emp
-                  ▸ launch_lends launch T Keeps read is_defined is_typed shares X.thread z.0)
+                  ▸ launch_lends launch T Keeps read usable is_defined is_typed shares X.thread z.0)
               given ← obtain "value" itself
               have [ "value" ] [ "seen", "value" ] itself
               let m = read given.0
@@ -166,18 +176,25 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
               have [ "thread" ] [ "thread" ] (along (λ (P : Assertion). P) is_carried)
               have [ "facts", "seen" ] [ "facts" ] (
                   observed_both _ _
-                  ⨾ observed_mono {Q = λ π. Δ.Facts π × Lift {0, 𝓁} (m ≡ started_in π)}
-                      λ _ both. (both.0, record { lower = sym both.1 }))
+                  ⨾ observed_mono
+                      {Q = λ π. Δ.Facts π × Lift {0, 𝓁} (IsLaunched usable (started_in π) m)}
+                      λ _ both. (both.0,
+                        record {
+                          lower = record {
+                            is_it = sym (ap given_in both.1);
+                            names_memory = ap memory_in both.1 ∙ is_read_back (usable m);
+                          };
+                        }))
               going_on (next (Value.unit, Value.unit) (ptr z.0, m)) ended itself;
           }
 
       -- Both equations are `refl`.
       abbrev pub launch_callee :
-          Uses G (ownership launch_value_id (typed_launch_type launch Keeps read))
+          Uses G (ownership launch_value_id (typed_launch_type launch Keeps read usable))
           → Uses G (a_static launch_value_id (λ _. LaunchValue) nil)
           → CalleeMeaning G
       launch_callee has_type is_used =
-          as_callee G (to_static launch_value_id) (borrowing_launch T) tt (
+          as_callee G (to_static launch_value_id) (borrowing_launch usable T) tt (
             borrows_launch (by_use G (ownership launch_value_id _) has_type) (record {
               listed = (by_use G (a_static launch_value_id (λ _. LaunchValue) nil) is_used).found;
             }))
@@ -186,13 +203,14 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
     -- each equation is `refl`.
     abbrev pub taken_callee :
         (launch : Ty) (T : Name) (id : ℕ) (name : Declarations → Name) (it : Taken)
+        (usable : Model → List Range)
         → name S.declarations ≡ T
         → HasLaunchType launch T
         → Uses G (kept_use id name it)
-        → Uses G (ownership launch_value_id (typed_launch_type launch (KeepsOf it) it.read))
+        → Uses G (ownership launch_value_id (typed_launch_type launch (KeepsOf it) it.read usable))
         → Uses G (a_static launch_value_id (λ _. LaunchValue) nil)
         → CalleeMeaning G
-    taken_callee launch T id name it same is_typed has_law has_type is_used =
+    taken_callee launch T id name it usable same is_typed has_law has_type is_used =
         let kept = subst (λ U. KeptAs U it) same (by_use G (kept_use id name it) has_law B) in
-        launch_callee launch T (KeepsOf it) it.read is_typed (shares_kept launch T it kept) has_type
-          is_used
+        launch_callee launch T (KeepsOf it) it.read usable is_typed (shares_kept launch T it kept)
+          has_type is_used

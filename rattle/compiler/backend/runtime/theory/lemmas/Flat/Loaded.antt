@@ -3,72 +3,38 @@
 -- The code in a flat image, as the assembler's contracts speak of it. Places are offsets in the file,
 -- so this says where each instruction is before any loader has chosen an address.
 
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Lemmas.Detours use all_direct
 from Rattle.assembler.specs.Loaded use HasText, IsLoaded, Linked
 from Rattle.link.specs.Image use CanLinkFlat, HasImage, IsInImage
-from Rattle.link.specs.Link use definitions_of, is_from_linux
-from Rattle.object.specs.Code use Code, fill, relocate
+from Rattle.link.specs.Link use definitions_of
+from Rattle.object.specs.Code use Code, relocate
 from Rattle.object.specs.Object use Definition, Object, symbol_of
 from Rattle.object.types use
     contents-Contents as Kinds, relocation-Relocation as Relocation, symbol-Symbol as Symbol
-from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.Strings use
-    HasItsNames, near_field_is_inside, targets_are_linked
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.Strings use near_field_is_inside
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, holds_of_one
-from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Options use only_if
-from RattleLemmas.Quantifiers use All
 from native.Bool use ltb
 from native.List use get_or
-from std.Bool use cond, false, true
-from std.List use List, [], ◌∷◌
+from std.Bool use true
+from std.List use List
 from std.Option use none, some
-from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
-
--- None of these is one of the two that only Linux places.
-abbrev pub AreLinked : List (Relocation Symbol) → Type 0
-AreLinked relocations = All (λ it. is_from_linux it.target ≡ false) relocations
-
-same_places : (old new : Symbol → ℕ) (at : ℕ) (relocations : List (Relocation Symbol))
-    (bytes : List ℕ)
-    → ((symbol : Symbol) → is_from_linux symbol ≡ false → new symbol ≡ old symbol)
-    → AreLinked relocations
-    → relocate new at relocations bytes ≡ relocate old at relocations bytes
-same_places _ _ _ [] _ _ _ = refl
-same_places old new at (r ∷ rest) bytes same linked =
-    ap (λ target. relocate new at rest (fill r.field r.offset (at + r.offset) target bytes))
-      (same r.target (linked 0 r (omega only)))
-    ∙ same_places old new at rest _ same λ k d inside. linked (suc k) d (omega only inside)
-
--- A flat image's objects name their items as an ELF file's do.
-names_of_flat : {objects : List Object} → CanLinkFlat objects → HasItsNames objects
-names_of_flat it = record {
-  can_lay_out = it.can_lay_out;
-  has_imports = it.has_imports;
-  has_targets = it.has_targets;
-}
+from std.Path use ap, subst⁻¹, ◌≡◌
 
 mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
     (it : HasImage objects ending file) where
-  abbrev pub places : Symbol → ℕ
-  places symbol = cond (is_from_linux symbol) 0 (it.offset symbol)
-
-  pub is_placed : (symbol : Symbol) → places symbol ≤ it.memory_size
-  is_placed symbol =
-      by_test (is_from_linux symbol) (λ is. rw is (omega only))
-        λ is_not. rw is_not (omega only (it.last symbol is_not, it.ends))
-
   abbrev pub in_file : Linked
   in_file = record {
     text = λ place. only_if (ltb place it.code_end) (get_or file place 0);
-    address = places;
+    address = it.offset;
     start = 0;
     end = it.memory_size;
-    has_symbol = λ symbol. (omega only, is_placed symbol);
+    has_symbol = λ symbol. (omega only, omega only (it.last symbol, it.ends));
     in_user_space = omega only it.is_in_order;
   }
 
-  pub is_small : in_file.end < 2 ^ 31
+  pub is_small : in_file.end < in_file.start + 2 ^ 31
   is_small = omega only it.is_in_order
 
   pub code_is_in_file : {own : Definition} (code : Code)
@@ -76,8 +42,6 @@ mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : Ca
       → own.contents ≡ Kinds.Code code
       → IsLoaded in_file (it.offset (symbol_of own)) code
   code_is_in_file {own} code is_item is_code =
-      let linked : AreLinked code.relocations =
-        (rw is_code at (targets_are_linked (names_of_flat can_link) is_item).0) in
       let start = it.offset (symbol_of own) in
       let here = 
         holds_of_one (IsInImage it.offset file it.zeros_start it.memory_size it.code_end)
@@ -85,27 +49,25 @@ mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : Ca
       let bytes = rw is_code at here.has_bytes in
       let size = rw is_code at here.has_size in
       let in_code = rw is_code at here.is_apart in
-      let same = same_places it.offset places start code.relocations code.bytes
-        (λ symbol is_not. rw is_not refl) linked in
       record {
         detours = λ _. none;
         is_inside = (omega only, omega only (in_code, it.is_in_order));
         has_text =
             subst⁻¹
               (λ (all : List (Relocation Symbol)).
-                HasText in_file.text start (relocate places start all code.bytes))
+                HasText in_file.text start (relocate it.offset start all code.bytes))
               (all_direct start code.relocations)
-              (subst⁻¹ (HasText in_file.text start) same (record {
+              (record {
                 in_user_space = omega only (in_code, size, it.is_in_order);
                 byte = λ i below.
                     let in_part : ltb (start + i) it.code_end ≡ true =
                       grind_qf only (below, in_code, size) in
                     rw in_part (ap some (bytes.0.byte i below));
-              }));
+              });
         reaches = λ k default is_index near before_end.
-            let target = is_placed (get_or code.relocations k default).target in
+            let target = it.last (get_or code.relocations k default).target in
             let field =
               near_field_is_inside it.offset start code.relocations code.bytes (omega only size) k
                 default is_index near in
-            omega only (target, field, in_code, it.is_in_order);
+            omega only (target, it.ends, field, in_code, it.is_in_order);
       }

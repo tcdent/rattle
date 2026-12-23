@@ -5,9 +5,8 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌≤◌
 from Rattle.object.types use contents-Contents as Kinds
-from Rattle.runtime_theory.specs.Lemmas.Memory.Items use Mapped, items, linked_of
-from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use image_is_present, present_is_low
-from Rattle.runtime_theory.specs.Lemmas.Memory.Space use IsSpace
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    FitsSpace, Placed, image_is_low, items, linked_of
 from Rattle.runtime_theory.specs.Lemmas.Start use Space
 from Rattle.table_linking.specs.Lemmas.Theorem use links_tables
 from Rattle.table_linking.specs.Loaded use built_in_symbol, executable_of
@@ -22,9 +21,8 @@ from Rattle.x64_linking.specs.Lemmas.Statics use has_constant_bytes
 from Rattle.x64_linking.specs.Lemmas.Tables use
     IsConstantIn, has_settings, image_in, linking_for, loaded_for, setting_at
 from Rattle.x64_linking.specs.Objects use Choices, Defines, FitsBackend, HoldsCode
-from Rattle.x64_refinement.specs.Linking use Growth, IsLinked
+from Rattle.x64_refinement.specs.Linking use Growth
 use RattleBehavior.Behavior
-from RattleLanguage.Bytes use Range
 from RattleLanguage.Options use is_some
 from RattleTableCache.Instance use starts_zeroed
 from RattleTableCache.Proofs use reachable_is_a_cache, word_of_fits
@@ -50,23 +48,23 @@ has_scalars : 8 * first_power ≤ length built_in_bytes
 unfolding built_in_bytes
 has_scalars = omega only
 
-mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : Space)
-    (is_space : IsSpace mapped space) (fits : FitsBackend source)
-    (holds : HoldsCode source.program choices (items mapped))
-    (has_copies : choices.tables.copies ≡ mapped.instances) where
+mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) (space : Space)
+    (is_space : FitsSpace placed space) (fits : FitsBackend source)
+    (holds : HoldsCode source.program choices (items placed))
+    (has_copies : choices.tables.copies ≡ placed.instances) where
   abbrev chosen : Executable
-  chosen = executable_of (loaded_for source choices mapped space) choices.tables (items mapped)
+  chosen = executable_of (loaded_for source choices placed space) choices.tables (items placed)
 
   pub tables_are_linked :
       Encoding.IsLinked
         (record (executable_of
-          (loaded_for source choices mapped space)
+          (loaded_for source choices placed space)
           choices.tables
-          (items mapped)) { copies = mapped.instances })
+          (items placed)) { copies = placed.instances })
   tables_are_linked =
       let (_, defines, is_listed) = holds.table_runtime in
       let (own, is_own, (has_symbol, has_contents)) = defines.built_in in
-      let is_defined : Defines (items mapped) built_in_symbol
+      let is_defined : Defines (items placed) built_in_symbol
           (Kinds.Constant (record { bytes = built_in_bytes; pointers = []; align = 8 })) =
         record {
           it = own;
@@ -75,13 +73,13 @@ mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : 
           has_contents = has_contents;
         } in
       let words = has_built_in chosen fits.is_for_x86 λ index n found.
-        has_constant_bytes source choices mapped space built_in_bytes 8 is_defined index
+        has_constant_bytes source choices placed space built_in_bytes 8 is_defined index
           (is_inside built_in_bytes index found)
         ∙ ap some (is_found built_in_bytes index n found) in
       subst (λ copies. Encoding.IsLinked (record chosen { copies = copies })) has_copies
-        (links_tables (loaded_for source choices mapped space) choices.tables (items mapped)
+        (links_tables (loaded_for source choices placed space) choices.tables (items placed)
           holds.tables
-          (loads_tables source choices mapped space is_space fits holds (_, is_defined, has_scalars)
+          (loads_tables source choices placed space is_space fits holds (_, is_defined, has_scalars)
             (record {
               has_scalar = words.has_scalar;
               has_zero = words.has_zero;
@@ -94,17 +92,17 @@ mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : 
 
   has_runtime : (region : Region)
       → HasRuntime
-          (record chosen { copies = mapped.instances })
-          (linked_of mapped)
-          (setting_at source choices mapped space region)
+          (record chosen { copies = placed.instances })
+          (linked_of placed)
+          (setting_at source choices placed space region)
   unfolding bind
   has_runtime _ =
       let own = holds.table_runtime in
       let loads : (index : ℕ) (lines : _)
           → HasRoutine source.program.declarations.limits own.0 index lines
-          → HasListing chosen (linked_of mapped) index lines =
-        λ _ _ (it, is_own, routine). routine.meets (linked_of mapped) _ (
-          is_loaded mapped (record {
+          → HasListing chosen (linked_of placed) index lines =
+        λ _ _ (it, is_own, routine). routine.meets (linked_of placed) _ (
+          is_loaded placed (record {
             it = it;
             is_listed = own.2 it is_own;
             has_symbol = routine.symbol;
@@ -116,43 +114,41 @@ mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : 
         program = refl;
         cache = refl;
         shortcut_words = refl;
-        has_settings = has_settings source choices mapped space is_space;
+        has_settings = has_settings source choices placed space is_space;
         has_overflow = refl;
         has_listing = λ index code found. loads index _ (own.1.procedures.each index code found);
         has_read_variant = loads 254 _ own.1.read_variant;
         has_write_tag = loads 255 _ own.1.write_tag;
         built_in = refl;
         overflow_code = refl;
-        byte = λ address _ found. (found,
-            omega only (
-              present_is_low mapped address
-                (image_is_present mapped space (λ _. none) address (ap is_some found))));
+        byte = λ address _ found.
+            (found, omega only (image_is_low placed space (λ _. none) address (ap is_some found)));
       }
 
-  pub serves_tables : ServesTables source choices mapped space growth_for
+  pub serves_tables : ServesTables source choices placed space growth_for
   serves_tables = record {
     are_tables = λ _ is_reachable. cache_has_tables tables_are_linked (
-        reachable_is_a_cache tables_are_linked (IsConstantIn choices (linked_of mapped))
+        reachable_is_a_cache tables_are_linked (IsConstantIn choices (linked_of placed))
           is_reachable);
     are_unique = λ _ is_reachable.
-        (reachable_is_a_cache tables_are_linked (IsConstantIn choices (linked_of mapped))
+        (reachable_is_a_cache tables_are_linked (IsConstantIn choices (linked_of placed))
           is_reachable).is_unique;
     awaited_word = λ tables address is_reachable is_awaited.
         let cache =
-          reachable_is_a_cache tables_are_linked (IsConstantIn choices (linked_of mapped))
+          reachable_is_a_cache tables_are_linked (IsConstantIn choices (linked_of placed))
             is_reachable in
         let (is_shared, has_word) = awaited_word tables_are_linked cache address is_awaited in
         (is_shared,
-          holds_word (record chosen { copies = mapped.instances }) tables address is_shared.0
+          holds_word (record chosen { copies = placed.instances }) tables address is_shared.0
               (word_of_fits tables_are_linked cache address)
             ∙ has_word);
     are_bytes = λ _ _. omega only;
     starts_zeroed =
         λ address inside. starts_zeroed tables_are_linked address (grind_qf only inside);
-    has_words = has_shared_words tables_are_linked (image_in choices mapped space) (refl, refl);
+    has_words = has_shared_words tables_are_linked (image_in choices placed space) (refl, refl);
     has_runtime = λ chip follows region has_code.
-        has_table_runtime (linked_of mapped) chip follows
-          (linking_for source choices mapped space growth_for)
-          (setting_at source choices mapped space region) has_code
+        has_table_runtime (linked_of placed) chip follows
+          (linking_for source choices placed space growth_for)
+          (setting_at source choices placed space region) has_code
           (record (has_runtime region) { is_linked = tables_are_linked }) refl;
   }

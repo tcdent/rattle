@@ -1,0 +1,76 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the start code may touch at a launch: it reads all of the image and its stack, and writes
+-- what isn't code. The rules for compiled code leave out a page at each end of the lower half. A
+-- loader keeps the image out of both.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.metal_image.specs.Lemmas.Stretching use is_readable_at, is_writable_at
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from RattleLanguage.Bytes use range
+from X86.Base.Bits use toNat
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from std.Bool use true
+from std.Logic use inl
+from std.Path use ◌≡◌
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (are_pages : image.memory_size % 4096 ≡ 0) (has_memory : 0 < image.memory_size)
+    (code_fits : image.code_end ≤ image.memory_size) where
+  pub is_past_start : 4096 ≤ launch.base
+  is_past_start = omega only (loaded.isnt_at_null, loaded.is_aligned)
+
+  pub ends_low : launch.base + image.memory_size ≤ 2 ^ 47 - 4096
+  ends_low =
+      let last =
+        loaded.is_low (launch.base + image.memory_size - 1)
+          (inl (omega only has_memory, omega only has_memory)) in
+      omega only (last, has_memory, are_pages, loaded.is_aligned)
+
+  pub reads_image : (address : ℕ)
+      → launch.base ≤ address
+      → address < launch.base + image.memory_size
+      → is_readable_at image launch address ≡ true
+  reads_image address from until = grind_qf only (from, until, is_past_start, ends_low, code_fits)
+
+  pub writes_data : (address : ℕ)
+      → launch.base + image.code_end ≤ address
+      → address < launch.base + image.memory_size
+      → is_writable_at image launch address ≡ true
+  writes_data address from until = grind_qf only (from, until, is_past_start, ends_low, code_fits)
+
+  -- The loader's stack, for an image without its own.
+  pub writes_stack :
+      0 < image.stack_size
+      → (address : ℕ) → toNat launch.stack_top - image.stack_size ≤ address
+      → address < toNat launch.stack_top
+      → is_writable_at image launch address ≡ true
+  writes_stack has_stack address from until =
+      let inside = loaded.stack_is_inside has_stack in
+      let apart = loaded.stack_is_apart address (from, until) in
+      grind_qf only (from, until, inside, apart, code_fits)
+
+  -- Whole ranges of them.
+  pub range_reads : (at size : ℕ)
+      → launch.base ≤ at
+      → at + size ≤ launch.base + image.memory_size
+      → AllPass (is_readable_at image launch) (range at size)
+  range_reads at size from until = record {
+    each = λ address above below.
+        reads_image address (omega only (from, above)) (omega only (until, below));
+    is_low = omega only (until, ends_low);
+  }
+
+  pub range_writes : (at size : ℕ)
+      → launch.base + image.code_end ≤ at
+      → at + size ≤ launch.base + image.memory_size
+      → AllPass (is_writable_at image launch) (range at size)
+  range_writes at size from until = record {
+    each = λ address above below.
+        writes_data address (omega only (from, above)) (omega only (until, below));
+    is_low = omega only (until, ends_low);
+  }

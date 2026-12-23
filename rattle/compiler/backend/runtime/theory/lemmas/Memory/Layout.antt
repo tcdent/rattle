@@ -1,0 +1,280 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a linked program is laid out in memory, whatever put it there: what may be written, where each
+-- thread's own variables lie, and the build that the theorem about threads speaks of.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use test
+from Rattle.link.specs.Link use is_cache
+from Rattle.link.specs.Memory use rights_of
+from Rattle.link.specs.Placement use start_of_item
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    FirstLocal, LocalsAlign, contents-Contents as Kinds, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Built use first_local, locals_align, locals_size, region_size_for
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, which_passes
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    FitsSpace, Placed, address_of, cache_range, has_item, image_end, image_is_not_cache, image_of,
+    in_an_item, is_fixed, is_in_item, is_local, is_outside_cache, is_outside_locals, is_per_thread,
+    items, linked_of, locals_range, not_in_other_item, owns_settings, owns_slots, place_of,
+    same_or_apart, settings_range, slots_range, tables_are_owned, which_item
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use MayHold
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+use RattleBehavior.Behavior
+from RattleFunction.Processor use Image, Processor, Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, overlap, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use StaticId
+from RattleThreads.Build use Build
+from RattleThreads.Loaded use IsLaidOut, local_place
+from RattleThreads.Machine use Host
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+which_local : (id : StaticId) (size align : ℕ) (symbol : Symbol) (contents : Contents)
+    → is_local id size align symbol contents ≡ true
+    → (symbol ≡ Symbols.ThreadLocal id) × (contents ≡ Kinds.ThreadLocal size align)
+which_local _ _ _ (Symbols.ThreadLocal _) (Kinds.ThreadLocal _ _) matches = grind_qf only matches
+which_local _ _ _ _ _ matches = cc only matches
+
+-- A static, or the settings.
+pub record IsPlain (is_writable : Bool) (it : Definition) : Type 0 where
+  pub is_not_cache : is_cache it.contents ≡ false
+  pub is_shared : is_per_thread it.contents ≡ false
+  pub has_rights :
+      is_writable ≡ true
+      → ((rights_of it.contents).may_write ≡ true) × (is_fixed it.contents ≡ false)
+
+pub is_plain : {it : Definition} (is_writable : Bool)
+    → MayHold is_writable it.contents
+    → IsPlain is_writable it
+is_plain {it = record { contents = Kinds.Variable _; .. }} _ _ = record {
+  is_not_cache = refl;
+  is_shared = refl;
+  has_rights = λ _. (refl, refl);
+}
+is_plain {it = record { contents = Kinds.Zeroed _ _; .. }} _ _ = record {
+  is_not_cache = refl;
+  is_shared = refl;
+  has_rights = λ _. (refl, refl);
+}
+is_plain {it = record { contents = Kinds.Constant _; .. }} _ is_constant = record {
+  is_not_cache = refl;
+  is_shared = refl;
+  has_rights = λ is_not. cc only (is_constant, is_not);
+}
+is_plain _ never = absurd never
+
+mod _ (placed : Placed) where
+  pub locals_bounds :
+      let linked = linked_of placed in
+      (0 < locals_size linked)
+      × (locals_size linked % 4096 ≡ 0)
+      × (image_end placed + 4096 ≤ 2 ^ 47)
+  locals_bounds =
+      let bounds = placed.program.has_bounds in
+      omega only (bounds.is_aligned, bounds.has_locals, bounds.in_user_space)
+
+  pub has_align :
+      locals_align (linked_of placed) ≡ placed.program.offset (Symbols.Marker LocalsAlign)
+  has_align = omega only placed.program.has_bounds.first
+
+  pub cache_is_not_settings : (address : ℕ)
+      → in_range (cache_range placed) address ≡ true
+      → in_range (settings_range placed) address ≡ false
+  cache_is_not_settings address inside =
+      let never : ¬ (in_range (settings_range placed) address ≡ true) = λ also. cc only (inside,
+        is_outside_cache placed (owns_settings placed address also)
+          (ap is_cache placed.has_settings.1.1)) in
+      grind_qf only never
+
+  pub slots_are_given : (address : ℕ)
+      → in_range (slots_range placed) address ≡ true
+      → (in_an_item placed (λ it. (rights_of it).may_write) address ≡ true)
+        × (in_an_item placed is_fixed address ≡ false)
+        × (in_range (cache_range placed) address ≡ false)
+        × (in_range (locals_range placed) address ≡ false)
+  slots_are_given address inside =
+      let owns = owns_slots placed address inside in
+      let plain : IsPlain true placed.settings = is_plain true (rw placed.has_settings.1.1 tt) in
+      let rights = plain.has_rights refl in
+      (is_in_item placed (λ it. (rights_of it).may_write) owns rights.0,
+        not_in_other_item placed is_fixed owns rights.1,
+        is_outside_cache placed owns plain.is_not_cache,
+        is_outside_locals placed owns plain.is_shared)
+
+  mod _ (space : Space) where
+    pub tables_are_given :
+        FitsSpace placed space
+        → (address : ℕ) → in_range (range space.start space.table_size) address ≡ true
+        → (in_an_item placed (λ it. (rights_of it).may_write) address ≡ true)
+          × (in_an_item placed is_fixed address ≡ false)
+          × (in_range (settings_range placed) address ≡ false)
+          × (in_range (locals_range placed) address ≡ false)
+    tables_are_given fits address inside =
+        let (owns, outside) = tables_are_owned placed space fits address inside in
+        let plain : IsPlain true placed.settings = is_plain true (rw placed.has_settings.1.1 tt) in
+        let rights = plain.has_rights refl in
+        (is_in_item placed (λ it. (rights_of it).may_write) owns rights.0,
+          not_in_other_item placed is_fixed owns rights.1, outside,
+          is_outside_locals placed owns plain.is_shared)
+
+    mod _ (symbol_for : Routine → Option Symbol) where
+      abbrev image : Image
+      image = image_of placed space symbol_for
+
+      pub locals_are_not_constant : (address : ℕ)
+          → is_some (image.bytes address) ≡ true
+          → in_range (locals_range placed) address ≡ false
+      locals_are_not_constant address found =
+          let fixed_is_shared : (contents : Contents)
+              → is_fixed contents ≡ true
+              → is_per_thread contents ≡ false =
+            λ _ fixed. grind_qf only fixed in
+          by_test (in_an_item placed is_fixed address)
+            (λ in_item.
+              let (it, owns, fixed) = which_item placed is_fixed address in_item in
+              is_outside_locals placed owns (fixed_is_shared it.contents fixed))
+            λ elsewhere.
+              is_outside_locals placed
+                (owns_settings placed address (grind_qf only (found, elsewhere)))
+                (ap is_per_thread placed.has_settings.1.1)
+
+      -- The host's image is the linked one. The other sizes are what the link laid out.
+      abbrev pub build_on :
+          {processor : Processor} → Host processor → Behavior.Source → Build processor
+      build_on host source = record {
+        source = source;
+        host = record host { image = image_of placed space symbol_for };
+        region_size = λ asked.
+            region_size_for space.stack_size
+              (locals_size (linked_of placed) + reserved_stack source.program + 16) asked;
+        least_region_size = locals_size (linked_of placed) + reserved_stack source.program + 16;
+        locals_size = locals_size (linked_of placed);
+        locals_align = locals_align (linked_of placed);
+        thread_pointer_offset = 2 ^ 64 - first_local (linked_of placed);
+        slots = (slots_range placed).start;
+      }
+
+      -- What the host lets the program touch.
+      pub record Allows {processor : Processor} (host : Host processor) : Type 0 where
+        pub is_low : (address : ℕ)
+            → host.is_loaded address ≡ true
+            → (4096 ≤ address) × (address + 4096 < 2 ^ 47)
+        pub writable_is_loaded :
+            (address : ℕ) → host.is_loaded_writable address ≡ true → host.is_loaded address ≡ true
+        pub items_are_loaded : (address : ℕ)
+            → in_an_item placed (λ _. true) address ≡ true
+            → host.is_loaded address ≡ true
+        pub items_are_writable : (address : ℕ)
+            → in_an_item placed (λ it. (rights_of it).may_write) address ≡ true
+            → host.is_loaded_writable address ≡ true
+        pub cache_is_writable : (address : ℕ)
+            → in_range (cache_range placed) address ≡ true
+            → host.is_loaded_writable address ≡ true
+
+      image_is_loaded : {processor : Processor} {host : Host processor}
+          → Allows host
+          → (address : ℕ) → is_some (image.bytes address) ≡ true
+          → host.is_loaded address ≡ true
+      image_is_loaded allows address found =
+          by_test (in_an_item placed is_fixed address)
+            (λ in_item.
+              allows.items_are_loaded address
+                (is_in_item placed (λ _. true) (which_item placed is_fixed address in_item).1 refl))
+            λ elsewhere. allows.items_are_loaded address (
+              is_in_item placed (λ _. true)
+                (owns_settings placed address (grind_qf only (found, elsewhere))) refl)
+
+      record IsLocal (id : StaticId) (size align address : ℕ) : Type 0 where
+        it : Definition
+        is_item : IsIn (items placed) it
+        has_symbol : symbol_of it ≡ Symbols.ThreadLocal id
+        is_local : it.contents ≡ Kinds.ThreadLocal size align
+        is_at : address ≡ (place_of placed it).start
+
+      finds_local : (id : StaticId) (size align address : ℕ)
+          → image.thread_local_offset id size align ≡ some address
+          → IsLocal id size align address
+      finds_local id size align address found =
+          let test = λ (it : Definition). is_local id size align (symbol_of it) it.contents in
+          let facts : (any test (items placed) ≡ true)
+              × (address ≡ address_of placed (Symbols.ThreadLocal id)) =
+            grind_qf only found in
+          let (it, is_item, matches) = which_passes test (items placed) facts.0 in
+          let (has_symbol, has_contents) =
+            which_local id size align (symbol_of it) it.contents matches in
+          record {
+            it = it;
+            is_item = is_item;
+            has_symbol = has_symbol;
+            is_local = has_contents;
+            is_at = rw has_symbol facts.1;
+          }
+
+      local_distance : {id : StaticId} {size align address : ℕ}
+          → IsLocal id size align address
+          → {processor : Processor} (host : Host processor) (source : Behavior.Source)
+          → first_local (linked_of placed) + (local_place (build_on host source) address size).start
+            ≡ address
+      local_distance local _ _ = omega only (local.is_at,
+          rw local.is_local at (has_item placed local.is_item).is_in_range, locals_bounds,
+          (rw local.is_local at (has_item placed local.is_item).fits_each_copy).0)
+
+      pub is_laid_out : {processor : Processor} (host : Host processor) (source : Behavior.Source)
+          → FitsSpace placed space
+          → Allows host
+          → IsLaidOut (build_on host source)
+      is_laid_out host source fits_it allows = record {
+        has_locals = omega only locals_bounds;
+        has_align =
+            let has = placed.program.has_bounds.has_first_local in rw has_align (has.0, has.1);
+        locals_fit = λ id size align address found.
+            let local = finds_local id size align address found in
+            let fits = rw local.is_local at (has_item placed local.is_item).fits_each_copy in
+            let is_distance : (local_place (build_on host source) address size).start
+                ≡ start_of_item placed.program.offset local.it
+                  - placed.program.offset (Symbols.Marker FirstLocal) =
+              omega only (local.is_at, local_distance local host source) in
+            rw (is_distance, has_align) (omega only fits.3, fits.2, fits.1);
+        locals_are_apart =
+            λ id other size align address other_size other_align other_address found other_found.
+              let first = finds_local id size align address found in
+              let second = finds_local other other_size other_align other_address other_found in
+              let when_same : id ≡ other → address ≡ other_address =
+                λ same. rw (first.is_at, second.is_at, first.has_symbol, second.has_symbol, same) in
+              let cases : (id ≡ other)
+                  ⊎ (address + size ≤ other_address)
+                  ⊎ (other_address + other_size ≤ address) =
+                elim (same_or_apart placed first.is_item second.is_item) [
+                  | inl same ↦
+                      inl (cc only (sym first.has_symbol ∙ ap symbol_of same ∙ second.has_symbol))
+                  | inr apart ↦ inr (
+                      rw (first.is_at, second.is_at)
+                        (rw (first.is_local, second.is_local) at apart))
+                ] in
+              let decides : (a b : ℕ)
+                  → first_local (linked_of placed) + a ≡ address
+                  → first_local (linked_of placed) + b ≡ other_address
+                  → cond (eqb id other) (eqb address other_address)
+                      (not (overlap (range a size) (range b other_size)))
+                    ≡ true =
+                λ _ _ is_a is_b. grind_qf only (when_same, cases, is_a, is_b) in
+              decides _ _ (local_distance first host source) (local_distance second host source);
+        is_in_user_space = allows.is_low;
+        writable_is_loaded = allows.writable_is_loaded;
+        image_is_loaded = image_is_loaded allows;
+        cache_is_loaded = λ address inside. grind_qf only (inside,
+            image_is_not_cache placed space symbol_for address, tables_are_given fits_it address,
+            allows.items_are_writable address, allows.cache_is_writable address);
+        slots_are_loaded = λ address inside. grind_qf only (inside, slots_are_given address inside,
+            allows.items_are_writable address, fits_it.has_tables);
+      }

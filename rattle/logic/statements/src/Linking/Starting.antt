@@ -5,21 +5,25 @@
 
 mod Starting {𝓁} where
 from Prim.Native.Nat use ℕ, ◌≤◌
-from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
 from RattleContracts.Crate {𝓁} use Sees, WithWeakenings
 from RattleContracts.Markers {𝓁} use EachItem
 from RattleContracts.Program {𝓁} use IsAmong, case_of
 from RattleContracts.Proofs.Loading {𝓁} use static_points
-from RattleContracts.Proofs.Program {𝓁} use AreListed
+from RattleContracts.Proofs.Program {𝓁} use AreListed, both_true
 from RattleDenotation.Program use Program
 from RattleDescriptions.Crate {𝓁} use AllHold, AnyStatic, CanStart, Every, StartsWith
+from RattleDescriptions.Io.Handed {𝓁} use Handed, handed, memory
+from RattleDescriptions.Io.Launched use memory_in
 from RattleDescriptions.Linking.Starts {𝓁} use first_values, value_if_described
 from RattleDescriptions.Use {𝓁} use Host, Use, the_host, type_depth
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Options use bind
 from RattleLanguage.Target use Target
 from RattleLanguage.Value use Value
 from RattleMachine.Statics use Placement
 from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use Model
 from RattleOwnership.Name {𝓁} use concrete_of
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
@@ -31,27 +35,40 @@ from RattleSpecs.Contract {𝓁} use the_logic
 from RattleSpecs.Crate {𝓁} use Items
 from RattleSpecs.Loading {𝓁} use first_value
 from RattleSpecs.Markers {𝓁} use Markers
-from RattleSpecs.Proofs.SepAssertion {𝓁} use along, itself, mono
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, alone, along, itself, mono, second, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
-from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, entailed, finish, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
 from RattleSpecs.Runtime {𝓁} use HasRuntime
 from RattleSpecs.Weakening {𝓁} use IsSound, MayWeaken, Weakening
 from RattleStatements.Linking.Holdings {𝓁} use just_starts
 from RattleStatements.Linking.Launching {𝓁} use
     KnownLoader, laws_asked, sharing_crate, static_code, static_entries
 from RattleStatements.Linking.Programs {𝓁} use HostFact, depths_within, with_facts
-from RattleStatements.Linking.Statics {𝓁} use starts_as_denoted
+from RattleStatements.Linking.Statics {𝓁} use is_taken, starts_as_denoted, taken
+from RattleTriples.Memory {𝓁} use memory_given
+from RattleTypes.Observing use observed_mono, observed_twice
 from RattleTypes.Tracking {𝓁} use ended_with
 from native.Bool use leb
-from std.Bool use cond, false, true
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
-from std.Path use refl, subst, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub without_ids : Items Weakening → List Weakening
 without_ids [] = []
 without_ids (one ∷ rest) = one.1 ∷ without_ids rest
+
+-- Whether there is what this static takes, and whether there is memory left for the others.
+abbrev pub handed_one : (left : Bool) → Option Handed → Bool × Bool
+handed_one left none = (true, left)
+handed_one left (some memory) = (left, false)
+
+-- Whether each thing that the start hands over goes to one of these at most.
+abbrev pub handed_once : (left : Bool) → List AnyStatic → Bool
+handed_once _ [] = true
+handed_once left (s ∷ rest) = let one = handed_one left s.takes in one.0 && handed_once one.1 rest
 
 abbrev pub HasFirstValues : List AnyStatic → Program → Type 0
 HasFirstValues all program =
@@ -100,19 +117,43 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
       → bind value (λ _. first_value program placement s.mir)
         ≡ first_values program.declarations.target (record s { value = value })
       → StartsWith s value
-      → static_bytes program placement s.mir
+      → taken s.takes ∗ static_bytes program placement s.mir
         ⇛ mean (fstatic s.mir.id (s.type S.declarations.target) s.model)
   one_starts program placement same_types s none _ starts =
       starts_as_denoted program placement same_types s starts
   one_starts program placement same_types s (some value) is_value starts = by do
-    begin [ "this" ]
+    begin [ "taken", "this" ]
     p ← obtain "this" (
         static_points {c = concrete_of (s.type S.declarations.target)}
           {v = value S.declarations.target} program placement s.mir same_types
           (is_value ∙ λ i.
             some (concrete_of (s.type (same_types i).target), value (same_types i).target)))
-    update [ "this" ] [ "this" ] (starts p)
+    update [ "taken", "this" ] [ "this" ] (entailed (is_taken s.takes _) ▸ starts p)
     finish [ "this" ] itself
+
+  abbrev pub if_left : Bool → Assertion
+  if_left left = cond left (handed memory) emp
+
+  -- What the start has to hand over, if what the run starts with says which memory that is.
+  pub has_memory : (named : Bool) (ranges : List Range) (started : Model) (P Q : Assertion)
+      → (named ≡ true → ranges ≡ memory_in started)
+      → ended_with 1 started ∗ P ∗ Q ∗ memory_given ranges
+        ⇛ if_left named ∗ ended_with 1 started ∗ P
+  has_memory false _ _ _ _ _ =
+      by do begin [ "started", "rest", "_" ]; finish [ "started", "rest" ] add_emp
+  has_memory true ranges started _ _ is_named = by do
+    begin [ "started", "rest", "_", "memory" ]
+    have [ "started" ] [ "seen", "started" ] (observed_twice _)
+    have [ "seen" ] [ "seen" ] (observed_mono λ _ e. is_named refl ∙ sym (ap memory_in e))
+    have [ "seen", "memory" ] [ "left" ] (choosing _ ranges itself)
+    finish [ "left", "started", "rest" ] itself
+
+  hands_one : (left : Bool) (takes : Option Handed)
+      → (handed_one left takes).0 ≡ true
+      → if_left left ⊢ taken takes ∗ if_left (handed_one left takes).1
+  hands_one _ none _ = add_emp
+  hands_one true (some memory) _ = alone
+  hands_one false (some memory) has = absurd (cc only has)
 
   pub depths_hold : (basics : HasRuntime) (markers : Markers) (callees : ℕ) (host : Host)
       → host ≡ the_host
@@ -152,26 +193,32 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             value_if_described program placement s ≡ first_values program.declarations.target s)
           all
       → Every CanStart all
-      → ended_with 1 (loading.launcher.model inputs)
+      → (left : Bool) → handed_once left all ≡ true
+      → if_left left
+          ∗ ended_with 1 (loading.launcher.model inputs)
           ∗ statics_bytes program placement
               (static_code all ++ (loading.launcher.loader.statics inputs ++ []))
         ⇛ mean (fstatics (static_entries S.declarations.target all ++ loading.sharing.entries))
   all_start basics markers callees program placement same_types loading asked is_defined inputs are
-        [] _ _ =
+        [] _ _ _ _ =
       entailed (
-        mono itself (
-          along (statics_bytes program placement)
-            (append-nil (loading.launcher.loader.statics inputs))))
+        second _
+        ⨾ mono itself (
+            along (statics_bytes program placement)
+              (append-nil (loading.launcher.loader.statics inputs))))
       ▸ loading.starts basics markers callees asked program placement inputs are same_types
           is_defined
   all_start basics markers callees program placement same_types loading asked is_defined inputs are
-        (s ∷ rest) values starts =
+        (s ∷ rest) values starts left once =
+      let one = handed_one left s.takes in
+      let (has, once_later) = both_true one.0 (handed_once one.1 rest) once in
       by do
-        begin [ "started", "this", "rest" ]
-        update [ "this" ] [ "this" ] (
+        begin [ "left", "started", "this", "rest" ]
+        have [ "left" ] [ "taken", "left" ] (hands_one left s.takes has)
+        update [ "taken", "this" ] [ "this" ] (
             one_starts program placement same_types s s.value values.0
               (just_starts s s.constant starts.0))
-        update [ "started", "rest" ] [ "rest" ] (
+        update [ "left", "started", "rest" ] [ "rest" ] (
             all_start basics markers callees program placement same_types loading asked is_defined
-              inputs are rest values.1 starts.1)
+              inputs are rest values.1 starts.1 one.1 once_later)
         finish [ "this", "rest" ] itself

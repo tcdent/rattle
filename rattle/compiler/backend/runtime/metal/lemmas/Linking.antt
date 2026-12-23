@@ -1,0 +1,228 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the link of a flat image says at one launch, `IsLinkedAt`, wherever a loader puts it.
+--
+-- Open: no linked image is shown to meet all of this yet. The compiler has to give its image of the
+-- code with `has_code` and `has_bytes`. The example is to be rattle.codegen's linked image.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use HasFragment
+from Rattle.assembler.specs.Follows use HasCode
+from Rattle.assembler.specs.Lemmas.Symbols use is_direct
+from Rattle.assembler.types use Jump
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.link.specs.Link use definitions_of
+from Rattle.metal_image.specs.Lemmas.EachLaunch use StartCode
+from Rattle.metal_image.specs.Loaded use IsLoaded, Launch
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use IsPlacedAt
+from Rattle.metal_runtime.specs.Lemmas.Joining use
+    IsLinkedAt, StartsPast, is_own, places_of, stack_size_of, top_of
+from Rattle.metal_runtime.specs.Lemmas.Permitted use
+    ends_low, is_past_start, reads_image, writes_data
+from Rattle.metal_runtime.specs.Lemmas.Routines use has_number, image
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.types use
+    Start, contents-Contents as Kinds, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+use Rattle.runtime.specs.Bare
+from Rattle.runtime.specs.Bare use IsBareRuntimeWith, ending_symbol, launch_symbol
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime.specs.Routines use FillsTables
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launches
+from Rattle.runtime_theory.specs.Lemmas.Flat.Given use
+    block_lies_in_zeros, has_entries, is_small, says_zeros, settings_are_zeros
+from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, index_is_in, part_is_in
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Placed, address_of, all_entries, code_is_loaded, linked_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use Site
+from RattleBehavior.Budget use RuntimeConfig
+use RattleFunction.Processor as Compiled
+from RattleInstances.Program use Instances
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from native.List use get_or, length
+from std.Bool use Bool, cond, true
+from std.List use List, []
+from std.Option use none, some
+from std.Path use ap, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Two words that a loader passes have a place among the zeros.
+abbrev pub HasWords : (has_words : Bool) → List Object → Type 0
+HasWords has_words objects =
+    has_words ≡ true
+    → (own : Definition) × IsIn (definitions_of objects) own
+      × ((symbol_of own ≡ launch_symbol) × (own.contents ≡ Kinds.Zeroed 16 8))
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) (loaders_stack : ℕ) {object : Object}
+    (is_linked : IsIn objects object) {config : BareConfig} {has_words : Bool} {main : Symbol}
+    {defaults : RuntimeConfig} {reserve : ℕ}
+    (runtime : IsBareRuntimeWith [] [] config
+      (cond has_words (some Launches.Words) none)
+      (pos 16)
+      (pos 24)
+      main defaults reserve object)
+    (has_room : reserve + 64 ≤ defaults.stack_size × defaults.stack_size < 2 ^ 32)
+    (words : HasWords has_words objects) (instances : Instances) {n : ℕ} (cfg : Config n)
+    (boot : Fin n) (launch : Launch) (start : X86Machine n)
+    (loaded : IsLoaded cfg boot (image can_link it loaders_stack) launch start) where
+  has_memory : 0 < it.memory_size
+  has_memory = omega only it.is_in_order
+
+  code_fits : it.code_end ≤ it.memory_size
+  code_fits = omega only it.is_in_order
+
+  pub is_base : IsBase launch.base it.memory_size
+  is_base = record {
+    is_page = loaded.is_aligned;
+    isnt_first =
+        is_past_start cfg boot (image can_link it loaders_stack) launch start loaded it.are_pages.2
+          has_memory code_fits;
+    is_low = omega only (
+        ends_low cfg boot (image can_link it loaders_stack) launch start loaded it.are_pages.2
+          has_memory code_fits);
+  }
+
+  pub its_settings :
+      IsIn (definitions_of objects) runtime.0.settings.1
+      × IsSettings runtime.0.tables runtime.0.settings.1
+  its_settings =
+      let (index, item, is_index, is_it, are) = runtime.0.settings in
+      (part_is_in (λ (object : Object). object.definitions) objects is_linked
+          (rw is_it at (index_is_in object.definitions index item is_index)),
+        are)
+
+  abbrev pub its : Placed
+  its = placed can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings instances
+
+  lies :
+      IsPlacedAt
+        (linked_of its)
+        launch.base it.code_end
+        (length file)
+        it.memory_size runtime.0.tables has_words
+  lies = record {
+    is_base = omega only it.first;
+    is_in_order = omega only (it.is_in_order, it.file_ends);
+    are_pages = (omega only (it.are_pages, it.file_ends), it.are_pages.2);
+    has_settings =
+        let there =
+          settings_are_zeros can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings
+            instances in
+        omega only (there, it.file_ends);
+    has_launch = λ has.
+        let (own, is_item, are) = words has in
+        let there =
+          block_lies_in_zeros can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings
+            instances launch_symbol 16 8 is_item are in
+        omega only (there, it.file_ends);
+  }
+
+  pub has_start : HasFragment (linked_of its) (address_of its (Symbols.Runtime Start)) (
+      Bare.StartCode config.own_stack
+        (cond has_words (some Launches.Words) none)
+        (pos 16)
+        (pos 24)
+        main defaults.stack_size runtime.0.tables
+        (pos reserve)
+        (FillsTables [] []))
+  has_start =
+      let (index, item, is_index, is_it, routine) = runtime.0.start in
+      let is_item =
+        part_is_in (λ (object : Object). object.definitions) objects is_linked
+          (rw is_it at (index_is_in object.definitions index item is_index)) in
+      let given =
+        routine.meets (linked_of its) _
+          (rw routine.has_symbol at (code_is_loaded its routine.code is_item routine.is_code)) in
+      rw (runtime.1, runtime.2) at given
+
+  mod _ (code : Compiled.Image) (has_code : HasCode code (linked_of its))
+      (has_bytes : (address n : ℕ) → code.bytes address ≡ some n → n < 256)
+      (starts : StartCode (image can_link it loaders_stack))
+      (same_kind : is_own starts ≡ config.own_stack)
+      (same_size : stack_size_of starts ≡ defaults.stack_size)
+      (same_place : (places_of starts).at ≡ it.offset (Symbols.Runtime Start))
+      (starts_past : StartsPast starts it.zeros_start) where
+    abbrev pub site : Site
+    site = record {
+      image = code;
+      at = record {
+        image = linked_of its;
+        base = address_of its (Symbols.Runtime Start);
+        offset = has_start.offset;
+        has_label = has_start.has_label;
+      };
+      has_code = has_code;
+    }
+
+    -- The slot where the call of `main` pushes, below the top of the stack.
+    abbrev its_top : ℕ
+    its_top = top_of starts launch / 16 * 16 - 16
+
+    pub is_linked_at : IsLinkedAt (image can_link it loaders_stack) launch starts
+    is_linked_at = record {
+      file = file;
+      has_file = λ index inside. (has_number file index inside, it.are_bytes index 0 inside);
+      site = site;
+      main = main;
+      tables = runtime.0.tables;
+      has_words = has_words;
+      reserve = reserve;
+      entries = all_entries its;
+      own = range launch.base it.memory_size;
+      used = range (its_top - 8) 8;
+      placed = lies;
+      is_small =
+          is_small can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings instances;
+      direct = λ _ _ jump.
+          is_direct Jump
+            (is_small can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings
+              instances)
+            jump;
+      has_bytes = has_bytes;
+      says = λ bytes same.
+          let (first, second) =
+            says_zeros can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings
+              instances bytes
+              λ index small.
+                same (launch.base + index) omega (omega only (small, it.is_in_order, it.file_ends))
+                ∙ ap (λ place. get_or file place 0) omega in
+          (first ∙ sym it.file_ends, second);
+      lists = λ bytes same.
+          has_entries can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings
+            instances _ _
+            (reads_image cfg boot (image can_link it loaders_stack) launch start loaded
+              it.are_pages.2 has_memory code_fits)
+            (writes_data cfg boot (image can_link it loaders_stack) launch start loaded
+              it.are_pages.2 has_memory code_fits)
+            bytes
+            λ address inside. same address (grind_qf only (inside, it.has_pointers.1, it.first)) (
+              grind_qf only
+                (inside, it.has_pointers.2, it.has_pointers.1, it.is_in_order, it.file_ends));
+      ends_at = has_start.to;
+      has_start =
+          subst⁻¹
+            (λ place.
+              Bare.StartCode (is_own starts) (cond has_words (some Launches.Words) none) (pos 16)
+                (pos 24) main (stack_size_of starts) runtime.0.tables (pos reserve)
+                (FillsTables [] []) site.at (launch.base + place) has_start.to)
+            same_place
+            (subst⁻¹
+              (λ size.
+                Bare.StartCode (is_own starts) (cond has_words (some Launches.Words) none) (pos 16)
+                  (pos 24) main size runtime.0.tables (pos reserve) (FillsTables [] []) site.at
+                  (address_of its (Symbols.Runtime Start)) has_start.to)
+              same_size
+              (subst⁻¹
+                (λ kind.
+                  Bare.StartCode kind (cond has_words (some Launches.Words) none) (pos 16) (pos 24)
+                    main defaults.stack_size runtime.0.tables (pos reserve) (FillsTables [] [])
+                    site.at (address_of its (Symbols.Runtime Start)) has_start.to)
+                same_kind has_start.meets));
+      has_room = omega only (same_size, has_room);
+      starts_past = subst⁻¹ (StartsPast starts) it.file_ends starts_past;
+      holds_push = λ _ inside. inside;
+    }

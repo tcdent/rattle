@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Metal's start code leaves at `main`'s first instruction. `GetsThere` proves that it gets
+-- there.
+--
+-- It is in the words of Linux's proof, so that its lemmas on the first memory apply. The settings,
+-- the pointers and the first call are the same. What Linux tells in the settings, the loader's
+-- registers are here. The image's zeros take the place of an ELF file's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load, stored
+from Rattle.assembler.types use Rax, Rbp
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.specs.Bare use launch_symbol, own_routine
+from Rattle.runtime_theory.specs.Built use first_local, settings_address
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes
+from Rattle.runtime_theory.specs.Lemmas.Regions use IsFirstCall, Stack
+from Rattle.runtime_theory.specs.Lemmas.Runs use Runs
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, filled_in
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range, in_range, range
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ## The registers and the stack
+
+-- When `main` returns, the code goes on to `returned` with what is in `rax`. The bytes there are
+-- not the assembler's, so what they do is the machine's part.
+abbrev pub Returns : Image → Linked → (pc : ℕ) → Core → Type 0
+Returns image linked pc s =
+    (readable writable : ℕ → Bool)
+    → Runs image readable writable
+        (λ end last.
+          (end ≡ linked.address (own_routine "returned")) × (last.register Rax ≡ s.register Rax))
+        pc s
+
+-- `top` is where the program's bytes of stack end, which may be no multiple of 16, and `start` is
+-- the aligned one that `rsp` has. Both are the same for an image with its own stack.
+abbrev pub stack_for : Linked → (top start size reserve : ℕ) → Stack
+stack_for linked top start size reserve = record {
+  base = (top - size + 15) / 16 * 16;
+  reserve = reserve;
+  top = start;
+  locals = first_local linked;
+}
+
+-- ## The memory
+
+-- What the loader had in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` and `rsp`.
+abbrev pub byte_of_words : (words : List ℕ) (offset : ℕ) → ℕ
+byte_of_words words offset = get_or words (offset / 8) 0 / 2 ^ (8 * (offset % 8)) % 256
+
+-- Only the seven words from the settings' byte 32 on aren't zeros. The first three words come
+-- after.
+abbrev pub with_entry : (settings : ℕ) (words : List ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+with_entry settings words bytes address =
+    cond (in_range (range (settings + 32) 56) address)
+      (byte_of_words words (address - (settings + 32))) (bytes address)
+
+abbrev pub with_zeros : Range → (bytes : ℕ → ℕ) → ℕ → ℕ
+with_zeros zeros bytes address = cond (in_range zeros address) 0 (bytes address)
+
+-- For a program that is entered with two words, `rcx` and `rdx`.
+abbrev pub with_words : Linked → Option (ℕ × ℕ) → (bytes : ℕ → ℕ) → ℕ → ℕ
+with_words _ none bytes = bytes
+with_words linked (some (first, second)) bytes =
+    let at = linked.address launch_symbol in stored 8 (at + 8) second (stored 8 at first bytes)
+
+abbrev pub with_sizes : (settings tables stack : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+with_sizes settings tables stack bytes =
+    stored 8 (settings + 16) stack
+      (stored 8 (settings + 8) tables (stored 8 settings (settings + 128) bytes))
+
+pub record Began : Type 0 where
+  pub loaded : ℕ → ℕ  -- all memory, as this processor saw it before the first instruction
+  pub zeros : Range  -- from the end of the file to the end of the image
+  pub entry : List ℕ
+  pub words : Option (ℕ × ℕ)
+  pub tables : ℕ
+  pub stack_size : ℕ
+  pub base : ℕ
+  pub entries : List Entry  -- the pointers that the link listed
+
+abbrev pub memory_at_main : Linked → Began → ℕ → ℕ
+memory_at_main linked it =
+    let settings = settings_address linked in
+    filled_in it.base it.entries (
+      with_sizes settings it.tables it.stack_size
+        (with_words linked it.words (with_entry settings it.entry (with_zeros it.zeros it.loaded))))
+
+-- ## Both
+
+-- `own` is all of the image's memory.
+--
+-- For a program with no tables in its statics, so that the start code calls nothing of the tables'
+-- runtime. With them the cache and those statics differ too, as `IsFinished` says for Linux.
+pub record IsAtMain (image : Image) (linked : Linked) (main : Symbol) (stack : Stack)
+    (own used : Range) (began : Began) (pc : ℕ) (s : Core) : Type 0 where
+  pub calls : IsFirstCall linked stack (linked.address main) (Returns image linked) pc s
+  -- Ends a backtrace.
+  pub no_frame : s.register Rbp ≡ 0
+  pub are_bytes : AreBytes s.bytes
+  -- `used` is the program's stack. Nothing is said of what lies there but the return address, nor
+  -- of any place outside the image.
+  pub has_memory : (address : ℕ)
+      → in_range own address ≡ true
+      → in_range used address ≡ false
+      → s.bytes address ≡ memory_at_main linked began address
+
+-- A word comes back out of the bytes where `entry_register` reads it, and `rsp` is the seventh.
+abbrev some_words : List ℕ
+some_words = [ 1, 0x1122_3344_5566_7788, 3, 4, 5, 6, 0xFEDC_BA98_7654_3210 ]
+
+reads_back :
+    (load 8 (1000 + 40) (with_entry 1000 some_words λ _. 9) ≡ 0x1122_3344_5566_7788)
+    × (load 8 (1000 + 80) (with_entry 1000 some_words λ _. 9) ≡ 0xFEDC_BA98_7654_3210)
+    × (with_entry 1000 some_words (λ _. 9) 1031 ≡ 9)
+    × (with_entry 1000 some_words (λ _. 9) 1088 ≡ 9)
+unfolding load
+reads_back = (refl, refl, refl, refl)

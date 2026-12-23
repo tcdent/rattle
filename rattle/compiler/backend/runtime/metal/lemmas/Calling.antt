@@ -1,0 +1,226 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The end of the start code: it records the settings, fills in the pointers that the link listed,
+-- puts the registers as compiled code wants them, and calls `main`.
+--
+-- No linked image meets these premises yet. `GetsThere` lists what is open.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Fragment, Placement, RefersTo, RefersToSymbol, from_far, from_near, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Running use pushes_first, starts_low
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register, stored
+from Rattle.assembler.types use Call, Jump, R12, Rax, Rbp, Rsp
+from Rattle.metal_runtime.specs.Lemmas.AtMain use Returns
+from Rattle.metal_runtime.specs.Lemmas.Straight use part_passes
+from Rattle.object.types use FirstLocal, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Bare use RunsMain, own_routine
+from Rattle.runtime.specs.Launch use RecordsSettings
+from Rattle.runtime.specs.Routines use FillsTables
+from Rattle.runtime_theory.specs.Built use first_local, settings_address
+from Rattle.runtime_theory.specs.Lemmas.Regions use
+    IsFirstCall, IsOnStack, IsStack, Stack, is_first_call
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Runs, Site, Task, does_nothing, finds, goes_on, jumps_to, loads_far, plainly,
+    regroups, stops, stores, symbol_is_low, takes_address, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Start use
+    Entry, HasEntries, filled_in, fills_in, kept_in, load_address
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from native.List use get_or
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- ## The settings
+
+pub records_settings : {task : Task} {Rest : Fragment} {s : Core} (tables : ℕ)
+    → let at = settings_address task.site.at.image in
+      AllPass task.writable (range at 112)
+      → ((after : Core)
+          → after.bytes ≡ stored 8
+              (at + 16)
+              (s.register R12)
+              (stored 8 (at + 8) tables (stored 8 at (at + 128) s.bytes))
+          → kept_in after ≡ kept_in s
+          → Performs task Rest after)
+      → Performs task (RecordsSettings tables ▹ Rest) s
+records_settings {task} tables may_write next =
+    let at = settings_address task.site.at.image in
+    let low = may_write.is_low in
+    let first : AllPass task.writable (range at 8) = record {
+      each = λ address above below. may_write.each address above (omega only below);
+      is_low = omega only low;
+    } in
+    regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ finds (at + 128) (omega only low)
+    ◁ regroups
+    ◁ plainly
+    ◁ regroups
+    ◁ stores at (omega only low) first
+    ◁ regroups
+    ◁ stores (at + 8) (omega only low) (part_passes 8 may_write omega)
+    ◁ stores (at + 16) (omega only low) (part_passes 16 may_write omega)
+    ◁ next _ refl refl
+
+-- ## The call
+
+-- About to run `main`'s first instruction. The call has pushed where to return to, and memory is
+-- otherwise `wanted`.
+pub record IsCalled (image : Image) (linked : Linked) (main : Symbol) (stack : Stack)
+    (wanted : ℕ → ℕ) (pc : ℕ) (s : Core) : Type 0 where
+  pub calls : IsFirstCall linked stack (linked.address main) (Returns image linked) pc s
+  pub no_frame : s.register Rbp ≡ 0
+  pub next : ℕ
+  pub has_bytes : s.bytes ≡ stored 8 (stack.top - 8) next wanted
+
+abbrev CallsIt : (main : Symbol) → Fragment
+CallsIt main = RefersToSymbol Call main ▹ RefersToSymbol Jump (own_routine "returned")
+
+-- The jump after the call goes to its target by itself. By way of a stub it would lose `rax`, where
+-- `main`'s result is.
+abbrev pub ReturnsDirectly : Placement → Type 0
+ReturnsDirectly at =
+    (from to : ℕ)
+    → RefersToSymbol Jump (own_routine "returned") at from to
+    → RefersTo Jump (at.image.address (own_routine "returned")) at from to
+
+returns : (site : Site) {from to : ℕ}
+    → RefersTo Jump (site.at.image.address (own_routine "returned")) site.at from to
+    → (s : Core) → Returns site.image site.at.image from s
+returns site code s readable writable =
+    let task : Task = record {
+      site = site;
+      readable = readable;
+      writable = writable;
+      Then = λ end last.
+          (end ≡ site.at.image.address (own_routine "returned"))
+          × (last.register Rax ≡ s.register Rax);
+    } in
+    jumps_to task code (symbol_is_low site.at.image _) (stops (refl, refl))
+
+calls_it : (site : Site) (main : Symbol) {from to : ℕ}
+    → ReturnsDirectly site.at
+    → CallsIt main site.at from to
+    → (readable writable : ℕ → Bool) (s : Core) (stack : Stack) → IsOnStack site.at.image stack s
+    → s.register Rbp ≡ 0
+    → AllPass writable (range (stack.top - 8) 8)
+    → Runs site.image readable writable
+        (IsCalled site.image site.at.image main stack s.bytes)
+        from s
+calls_it site main direct code readable writable s stack inside no_frame may_write =
+    let linked = site.at.image in
+    let entry = linked.address main in
+    let is_low = symbol_is_low linked main in
+    let has_room : 8 ≤ s.register Rsp = omega only (inside.1, inside.4) in
+    let pushed : stored 8 (s.register Rsp - 8) code.middle s.bytes
+        ≡ stored 8 (stack.top - 8) code.middle s.bytes =
+      ap (λ at. stored 8 (at - 8) code.middle s.bytes) inside.1 in
+    elim code.first [
+      | from_near (_, is, target) ↦
+          goes_on site.has_code is (rw target is_low, has_room) (rw inside.1 may_write)
+            λ _. rw target (
+              stops (record {
+                calls =
+                    is_first_call s is inside λ last _. returns site (direct _ _ code.rest) last;
+                no_frame = no_frame;
+                next = code.middle;
+                has_bytes = pushed;
+              }))
+      | from_far far ↦
+          let (_, is, stub) = far.leaves in
+          goes_on site.has_code is (rw stub (starts_low far.goes_on.first), has_room)
+            (rw inside.1 may_write)
+            λ _. rw stub (
+              loads_far (record { site = site; readable = readable; writable = writable; Then = _ })
+                far.goes_on.first
+                (goes_on site.has_code far.goes_on.rest is_low tt λ _. stops (record {
+                  calls =
+                      subst (IsFirstCall linked stack entry (Returns site.image linked) entry)
+                        (pushes_first code.middle entry s)
+                        (is_first_call (set_register Rax entry s) is inside
+                          λ last _. returns site (direct _ _ code.rest) last);
+                  no_frame = no_frame;
+                  next = code.middle;
+                  has_bytes = pushed;
+                })))
+    ]
+
+performs_call :
+    {site : Site} {main : Symbol} {readable writable : ℕ → Bool} {s : Core} {stack : Stack}
+    {wanted : ℕ → ℕ}
+    → ReturnsDirectly site.at
+    → s.bytes ≡ wanted
+    → AllPass writable (range (stack.top - 8) 8)
+    → IsOnStack site.at.image stack s
+    → s.register Rbp ≡ 0
+    → Performs
+        (record {
+          site = site;
+          readable = readable;
+          writable = writable;
+          Then = IsCalled site.image site.at.image main stack wanted;
+        })
+        (CallsIt main)
+        s
+performs_call {site} {main} {readable} {writable} {s} {stack} direct same may_push inside no_frame =
+    record {
+      from = λ {from} code.
+          subst
+            (λ bytes.
+              Runs site.image readable writable (IsCalled site.image site.at.image main stack bytes)
+                from s)
+            same
+            (calls_it site main direct code readable writable s stack inside no_frame may_push);
+    }
+
+-- ## From the pointers on
+
+-- For a program with no tables to fill.
+pub runs_main :
+    (site : Site) (main : Symbol) (readable writable : ℕ → Bool) (s : Core) (entries : List Entry)
+    (stack : Stack) (before : ℕ → ℕ)
+    → let linked = site.at.image in
+      s.bytes ≡ before
+      → HasEntries linked readable writable before entries
+      → kept_in s ≡ [ stack.base, stack.top ]
+      → stack.locals ≡ first_local linked
+      → IsStack stack
+      → AllPass writable (range (stack.top - 8) 8)
+      → ReturnsDirectly site.at
+      → Performs
+          (record {
+            site = site;
+            readable = readable;
+            writable = writable;
+            Then =
+                IsCalled site.image linked main stack
+                  (filled_in (load_address linked) entries before);
+          })
+          (RunsMain main (pos stack.reserve) (FillsTables [] []))
+          s
+runs_main site main readable writable _ entries stack _ same listed has is_own is_stack may_push
+      direct =
+    fills_in entries
+      (subst⁻¹ (λ bytes. HasEntries site.at.image readable writable bytes entries) same listed)
+      λ after is_filled kept.
+        let base = ap (λ words. get_or words 0 0) (kept ∙ has) in
+        let top = ap (λ words. get_or words 1 0) (kept ∙ has) in
+        plainly
+        ◁ finds (stack.base + stack.reserve) (omega only (base, is_stack))
+        ◁ plainly
+        ◁ plainly
+        ◁ regroups
+        ◁ does_nothing
+        ◁ does_nothing
+        ◁ performs_call direct
+            (is_filled ∙ ap (filled_in (load_address site.at.image) entries) same) may_push (base,
+              top, refl,
+              omega only (is_own, symbol_is_low site.at.image (Symbols.Marker FirstLocal)),
+              is_stack)
+            refl
