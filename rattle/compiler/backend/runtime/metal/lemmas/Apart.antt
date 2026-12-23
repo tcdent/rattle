@@ -12,7 +12,9 @@ from Rattle.link.specs.Link use definitions_of, is_cache
 from Rattle.link.specs.Memory use rights_of
 from Rattle.metal_image.specs.Lemmas.EachLaunch use StartCode, on_its_own, on_loaders
 from Rattle.metal_image.specs.Lemmas.Hosted use in_block, is_writable_at
-from Rattle.metal_image.specs.Loaded use IsLoaded, Launch
+from Rattle.metal_image.specs.Lemmas.Layout use
+    is_code_at, is_inside, is_own_at, is_usable_at, usable_there
+from Rattle.metal_image.specs.Loaded use IsCode, IsLoaded, IsOwn, IsUsable, Launch
 from Rattle.metal_runtime.specs.Lemmas.Allowed use is_apart, is_writable_there, item_is_writable
 from Rattle.metal_runtime.specs.Lemmas.Joining use HasBottom, is_own, stack_size_of, top_of
 from Rattle.metal_runtime.specs.Lemmas.Permitted use writes_stack
@@ -112,6 +114,10 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
     pub record Stands (top size : ℕ) : Type 0 where
       pub fits : size ≤ top
       pub is_low : (4096 ≤ top - size) × (top + 4096 ≤ 2 ^ 47)
+      pub is_the_programs : (address : ℕ)
+          → limit_of top size ≤ address
+          → address < top
+          → IsOwn (image can_link it stack_size) launch address
       pub is_apart_from_locals :
           (top ≤ (locals_range its).start) ⊎ (end_of (locals_range its) ≤ top - size)
       -- From the first multiple of 16 on, which is all that the region has.
@@ -154,6 +160,7 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
         record {
           fits = loaded.stack_has_room;
           is_low = omega only inside;
+          is_the_programs = λ address from until. inr (omega only from, until);
           is_apart_from_locals =
               by_test (ltb variables.start (toNat launch.stack_top))
                 (λ reaches.
@@ -196,6 +203,9 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
         record {
           fits = omega only (place, enough);
           is_low = omega only (place, enough, is_base.is_low, it.has_locals, it.ends);
+          is_the_programs = λ address from until.
+              let within = item_is_inside its is_item in
+              inl (omega only (within, (owned address from until).is_inside, it.ends));
           is_apart_from_locals = inl (omega only place);
           is_free = λ address from until. inr (own, owned address from until, is_its.0,
               ap is_cache is_its.1, ap is_per_thread is_its.1, ap is_fixed is_its.1);
@@ -207,6 +217,78 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
                 (is_apart can_link it is_base tables settings has_settings instances has_ending owns
                   (inl λ same. omega only (ap align_of (sym is_its.1 ∙ same ∙ has_ending.1.1))));
         }
+
+    -- ## What the loader calls usable
+
+    -- It is none of the image's memory, so in no item.
+    beyond : (address : ℕ)
+        → IsUsable launch address
+        → ¬ ((launch.base ≤ address) × (address < launch.base + it.memory_size))
+    beyond address is_free inside = (loaded.usable_is_memory address is_free).2 (inl inside)
+
+    pub in_no_item :
+        {own : Definition} {address : ℕ} → Owns its own address → ¬ (IsUsable launch address)
+    in_no_item {address = address} owns is_free =
+        let within = item_is_inside its owns.is_item in
+        beyond address is_free (omega only (within, owns.is_inside, it.ends))
+
+    pub usable_is_writable : (address : ℕ)
+        → is_usable_at (image can_link it stack_size) launch address ≡ true
+        → is_writable_at (image can_link it stack_size) launch block address ≡ true
+    usable_is_writable address is_listed =
+        let is_free = usable_there (image can_link it stack_size) launch address is_listed in
+        let bounds = (loaded.usable_is_memory address is_free).1 in
+        let outside = beyond address is_free in
+        let inside : is_inside (image can_link it stack_size) launch address ≡ true =
+          grind_qf only bounds in
+        let not_code : is_code_at (image can_link it stack_size) launch address ≡ false =
+          by_test (is_code_at (image can_link it stack_size) launch address)
+            (λ is_code.
+              let (from, until) : IsCode (image can_link it stack_size) launch address =
+                grind_qf only is_code in
+              absurd (outside (from, omega only (until, code_fits))))
+            λ is_not. is_not in
+        let not_block : in_block (image can_link it stack_size) launch block address ≡ false =
+          by_test (in_block (image can_link it stack_size) launch block address)
+            (λ also. absurd (outside (grind_qf only (also, block_is_inside)))) λ is_not. is_not in
+        let may : is_own_at (image can_link it stack_size) launch address
+              || is_usable_at (image can_link it stack_size) launch address
+            ≡ true =
+          grind_qf only is_listed in
+        rw (inside, not_code, may, not_block) refl
+
+    pub usable_is_free : (space : Space) (symbol_for : Routine → Option Symbol)
+        → FitsSpace its space
+        → (address : ℕ) → IsUsable launch address
+        → is_some ((image_of its space symbol_for).bytes address)
+            || in_cache (image_of its space symbol_for) address
+          ≡ false
+    usable_is_free space _ fits address is_free =
+        let no_constants : in_an_item its is_fixed address ≡ false =
+          by_test (in_an_item its is_fixed address)
+            (λ found. absurd (in_no_item (which_item its is_fixed address found).1 is_free))
+            λ is_not. is_not in
+        let no_settings : in_range (settings_range its) address ≡ false =
+          by_test (in_range (settings_range its) address)
+            (λ also. absurd (in_no_item (owns_settings its address also) is_free))
+            λ is_not. is_not in
+        let no_tables : in_range (range space.start space.table_size) address ≡ false =
+          by_test (in_range (range space.start space.table_size) address)
+            (λ also. absurd (in_no_item (tables_are_owned its space fits address also).0 is_free))
+            λ is_not. is_not in
+        let no_cache : in_range (cache_range its) address ≡ false =
+          by_test (in_range (cache_range its) address)
+            (λ also. absurd (
+              beyond address is_free
+                (grind_qf only (also, it.has_cache.is_in_range, it.has_locals, it.ends))))
+            λ is_not. is_not in
+        rw (no_constants, no_settings, no_tables, no_cache) refl
+
+    pub usable_misses_slots :
+        (address : ℕ) → IsUsable launch address → in_range (slots_range its) address ≡ false
+    usable_misses_slots address is_free =
+        by_test (in_range (slots_range its) address)
+          (λ also. absurd (in_no_item (owns_slots its address also) is_free)) λ is_not. is_not
 
     -- ## The region
 
@@ -267,6 +349,23 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
               (grind_qf only (among, it.ranges_are_zeros, it.is_in_order))
               (grind_qf only (among, it.has_locals, it.ends)) (grind_qf only never)
       ]
+
+      -- All of it is the program's own, so none of it is usable memory.
+      pub region_isnt_usable : (address : ℕ)
+          → in_region build region address ≡ true
+          → is_usable_at (image can_link it stack_size) launch address ≡ false
+      region_isnt_usable address inside =
+          let is_the_programs : IsOwn (image can_link it stack_size) launch address =
+            elim (which_part address inside) [
+              | inl (from, until) ↦ it_stands.is_the_programs address from until
+              | inr among ↦ inl (grind_qf only (among, it.has_locals, it.ends))
+            ] in
+          by_test (is_usable_at (image can_link it stack_size) launch address)
+            (λ is_listed. absurd (
+              (loaded.usable_is_memory address
+                  (usable_there (image can_link it stack_size) launch address is_listed)).2
+                is_the_programs))
+            λ is_not. is_not
 
       -- So no settings, and no space for tables.
       misses_settings :
