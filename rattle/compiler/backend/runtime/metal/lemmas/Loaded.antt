@@ -1,0 +1,485 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory at `main` is as the theorem about threads wants it, `IsLoaded`: it holds the image, the
+-- tables' cache is empty, each static agrees with the program's first memory, and the main thread's
+-- region lies apart from all of these.
+--
+-- Open: no linked image is shown to meet the premises yet. `Supplied` collects what is left.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use R12
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.link.specs.Link use definitions_of
+from Rattle.metal_image.specs.Lemmas.Hosted use is_loaded_at, is_writable_at, metal_host
+from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Loaded use IsLoaded, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Allowed use is_apart, item_is_loaded, item_is_writable
+from Rattle.metal_runtime.specs.Lemmas.Apart use
+    Stands, is_its_region, owner_is_its, region_is_free, region_is_writable, region_misses_slots,
+    used_is_in_region
+from Rattle.metal_runtime.specs.Lemmas.Arriving use began_as
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use words_to_clear
+from Rattle.metal_runtime.specs.Lemmas.AtMain use Began, memory_at_main, with_zeros
+from Rattle.metal_runtime.specs.Lemmas.Filled use holds_image, space_at
+from Rattle.metal_runtime.specs.Lemmas.Holding use IsNoLaunchValue
+from Rattle.metal_runtime.specs.Lemmas.Linking use HasWords
+from Rattle.metal_runtime.specs.Lemmas.Region use region_from, stack_is_inside
+from Rattle.metal_runtime.specs.Lemmas.Routines use image
+from Rattle.metal_runtime.specs.Lemmas.Statics use statics_agree
+from Rattle.metal_runtime.specs.Lemmas.Zeros use cache_is_zero, locals_are_zero, slots_are_zero
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Bare use IsEnding, ending_symbol, launch_symbol, own_stack_symbol
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, past_end, placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Layout use build_on, is_plain
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Own use IsOwn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    FitsSpace, Owns, Placed, address_of, all_entries, image_of, in_an_item, is_fixed,
+    is_not_settings, is_outside_cache, item_is_inside, linked_of, locals_range, not_in_other_item,
+    owns_settings, owns_slots, place_is_real, same_owner, settings_range, slots_range,
+    tables_are_owned, which_item
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, each_at, each_fails
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+from Rattle.x86_processor.specs.Instruction use Chip
+from Rattle.x86_processor.specs.Processor use Abi, x86
+use RattleBehavior.Behavior
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Agree, has_byte
+use RattleFunction.Processor as Compiled
+from RattleFunction.Processor use Routine, in_cache
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Program use Instances
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Value use Provenance
+from RattleMachine.Statics use Placement
+from RattleMemory.Memory use Block, Memory
+from RattleThreads.Build use Build, Region, in_region
+from RattleThreads.Loaded use IsLoaded as IsLoadedThere
+from RattleThreads.Machine use Host
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the loader and the clearing gave
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) {base : ℕ} (is_base : IsBase base it.memory_size)
+    (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) where
+  abbrev its : Placed
+  its = placed can_link it is_base tables settings has_settings instances
+
+  -- Before the start code wrote anything, but for the zeros, the image held what the link says.
+  pub same_raw : (zeros : Range) (loaded : ℕ → ℕ)
+      → (zeros.start ≡ base + it.zeros_start) × (end_of zeros ≡ base + it.memory_size)
+      → ((address : ℕ)
+          → base ≤ address
+          → address < base + length file
+          → loaded address ≡ get_or file (address - base) 0)
+      → (address : ℕ) → (base ≤ address) × (address < base + it.memory_size)
+      → with_zeros zeros loaded address ≡ its.raw address
+  same_raw zeros loaded (from, until) agrees address inside =
+      by_test (in_range zeros address)
+        (λ cleared.
+          let is_past : length file ≤ address - base =
+            grind_qf only (cleared, from, it.file_ends) in
+          rw cleared (sym (past_end can_link it is_base file _ is_past)))
+        λ is_not.
+          let in_file : address < base + length file =
+            grind_qf only (is_not, from, until, inside, it.file_ends) in
+          rw is_not (agrees address inside.0 in_file)
+
+-- ## The record
+
+-- What is asked of a static's symbol: it is none that the runtime keeps for itself.
+abbrev pub IsTheProgramsOwn : Symbol → Type 0
+IsTheProgramsOwn symbol =
+    (¬ (symbol ≡ ending_symbol)) × (¬ (symbol ≡ own_stack_symbol)) × (¬ (symbol ≡ launch_symbol))
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) (stack_size : ℕ) (launch : Launch)
+    (is_base : IsBase launch.base it.memory_size) (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) {n : ℕ} (cfg : Config n) (boot : Fin n) (start : X86Machine n)
+    (loaded : IsLoaded cfg boot (image can_link it stack_size) launch start) {ending : Definition}
+    (has_ending : IsIn (definitions_of objects) ending × IsEnding ending) where
+  abbrev block_at : ℕ
+  block_at =
+      address_of (its can_link it is_base tables settings has_settings instances) ending_symbol
+
+  abbrev here : Placed
+  here = its can_link it is_base tables settings has_settings instances
+
+  mod _ (program : Program) (placement : Placement program.declarations.target)
+      (Describes : Provenance → Type 0) (HasTables : Type 0)
+      (is_placed : (id : StaticId)
+        → placement.of_static id ≡ address_of here (Symbols.Static id)) where
+    -- What a check of the program's ids shows.
+    abbrev pub Suits : Static → Type 0
+    Suits item = IsTheProgramsOwn (Symbols.Static item.id)
+
+    abbrev pub IsHere : Block → Type 0
+    IsHere = IsOwn here program placement Describes [] HasTables Suits λ bytes. bytes
+
+    has_its_name :
+        (block : Block) (own : IsHere block) → IsTheProgramsOwn (symbol_of own.emitted.it)
+    has_its_name _ own = rw own.emitted.has_symbol own.suits
+
+    -- Where the block is, and whose.
+    owns_its_bytes : (block : Block) (own : IsHere block) (address : ℕ)
+        → has_byte address block ≡ true
+        → Owns here own.emitted.it address
+    owns_its_bytes block own address has = record {
+      is_item = own.emitted.is_item;
+      is_inside = let has_own = rw own.is_block at has in grind_qf only has_own;
+    }
+
+    static_is_loaded :
+        (space : Space) (symbol_for : Routine → Option Symbol) (block : Block) (own : IsHere block)
+        (address : ℕ)
+        → FitsSpace here space
+        → IsTheProgramsOwn (symbol_of own.emitted.it)
+        → has_byte address block ≡ true
+        → (in_cache (image_of here space symbol_for) address ≡ false)
+          × (cond block.writable
+                (is_writable_at (image can_link it stack_size) launch block_at address
+                  && not (is_some ((image_of here space symbol_for).bytes address)))
+                (is_loaded_at (image can_link it stack_size) launch block_at address)
+              ≡ true)
+    static_is_loaded space symbol_for block own address fits (no_ending, _, _) has =
+        let owns = owns_its_bytes block own address has in
+        let plain = is_plain {it = own.emitted.it} own.item.writable own.emitted.has_shape.2 in
+        let no_settings =
+          is_not_settings here owns
+            λ same. cc only (own.emitted.has_symbol, ap symbol_of same, has_settings.1.0) in
+        let no_tables : in_range (range space.start space.table_size) address ≡ false =
+          by_test (in_range (range space.start space.table_size) address)
+            (λ also. absurd (
+              cc only (own.emitted.has_symbol, has_settings.1.0,
+                ap symbol_of
+                  (same_owner here owns (tables_are_owned here space fits address also).0))))
+            λ is_not. is_not in
+        let outside =
+          is_apart can_link it is_base tables settings has_settings instances has_ending owns
+            (inr no_ending) in
+        let is_there =
+          item_is_loaded can_link it is_base tables settings has_settings instances has_ending cfg
+            boot stack_size launch start loaded refl owns outside in
+        let is_writable : own.item.writable ≡ true
+            → (is_writable_at (image can_link it stack_size) launch block_at address ≡ true)
+              × (in_an_item here is_fixed address ≡ false) =
+          λ writable.
+            let (rights, not_fixed) = plain.has_rights writable in
+            (item_is_writable can_link it is_base tables settings has_settings instances has_ending
+                cfg boot stack_size launch start loaded refl owns rights outside,
+              not_in_other_item here is_fixed owns not_fixed) in
+        let same_writable : block.writable ≡ own.item.writable =
+          ap (λ (one : Block). one.writable) own.is_block in
+        (rw (is_outside_cache here owns plain.is_not_cache, no_tables) refl,
+          by_test own.item.writable
+            (λ writable.
+              let (may, not_fixed) = is_writable writable in
+              rw (same_writable, writable, may, not_fixed, no_settings) refl)
+            λ read_only. rw (same_writable, read_only, is_there) refl)
+
+    -- Memory at `main`, as the start code leaves it. Only the return address isn't what it stored.
+    mod _ {has_words : Bool} (words : HasWords has_words objects) (first : Core) (ram : ℕ → ℕ)
+        (are_bytes : (address : ℕ) → ram address < 256) {top size reserve : ℕ}
+        (enough : reserve + 64 ≤ size)
+        (it_stands : Stands can_link it stack_size launch is_base tables settings has_settings
+          instances cfg boot start loaded has_ending top size) where
+      abbrev pub began : Began
+      began =
+          began_as (linked_of here) has_words tables (words_to_clear (length file) it.memory_size)
+            (length file) (all_entries here) first
+
+      abbrev pub used : Range
+      used = range (top / 16 * 16 - 16 - 8) 8
+
+      abbrev pub its_space : Space
+      its_space = space_at (settings_range here).start tables (first.register R12) ram
+
+      mod _
+          (has_memory : (address : ℕ)
+            → in_range (range launch.base it.memory_size) address ≡ true
+            → in_range used address ≡ false
+            → ram address ≡ memory_at_main (linked_of here) began address)
+          (agrees : (address : ℕ)
+            → launch.base ≤ address
+            → address < launch.base + length file
+            → first.bytes address ≡ get_or file (address - launch.base) 0) where
+        raw_there : (address : ℕ)
+            → (launch.base ≤ address) × (address < launch.base + it.memory_size)
+            → with_zeros began.zeros began.loaded address ≡ here.raw address
+        raw_there =
+            same_raw can_link it is_base tables settings has_settings instances began.zeros
+              first.bytes (omega only (it.first, it.file_ends),
+                omega only (it.first, it.are_pages, it.is_in_order, it.file_ends))
+              agrees
+
+        pub fits_space : 4096 ≤ tables → first.register R12 ≤ 2 ^ 46 → FitsSpace here its_space
+        fits_space has_page is_small = record {
+          has_tables = (omega, refl, has_page);
+          has_size = is_small;
+        }
+
+        mod _ (fits : FitsSpace here its_space) (symbol_for : Routine → Option Symbol) (chip : Chip)
+            (abi : Abi) (addresses : Addresses) (code : Compiled.Image) (source : Behavior.Source)
+            (reserves : reserved_stack source.program ≤ reserve) where
+          abbrev pub host : Host (x86 (on_metal chip) abi)
+          host = metal_host (image can_link it stack_size) launch block_at chip abi addresses code
+
+          abbrev pub build : Build (x86 (on_metal chip) abi)
+          build = build_on here its_space symbol_for host source
+
+          abbrev pub region : Region
+          region = region_from here top size reserve
+
+          -- Memory outside the return address is what the start code left.
+          unused :
+              (address : ℕ) → in_region build region address ≡ false → in_range used address ≡ false
+          unused address outside =
+              by_test (in_range used address)
+                (λ also. cc only (outside,
+                  used_is_in_region can_link it stack_size launch is_base tables settings
+                    has_settings instances cfg boot start loaded has_ending its_space symbol_for
+                    host source enough it_stands address also))
+                λ is_not. is_not
+
+          free_image : (address : ℕ)
+              → is_some ((image_of here its_space symbol_for).bytes address)
+                  || in_cache (image_of here its_space symbol_for) address
+                ≡ true
+              → in_range used address ≡ false
+          free_image address found = unused address (
+              by_test (in_region build region address)
+                (λ also. cc only (found,
+                  region_is_free can_link it stack_size launch is_base tables settings has_settings
+                    instances cfg boot start loaded has_ending its_space symbol_for host source
+                    enough it_stands fits address also))
+                λ is_not. is_not)
+
+          in_the_image : {own : Definition} {address : ℕ}
+              → Owns here own address
+              → (launch.base ≤ address) × (address < launch.base + it.memory_size)
+          in_the_image owns =
+              let within = item_is_inside here owns.is_item in
+              omega only (within, owns.is_inside, it.ends)
+
+          held : (address : ℕ)
+              → (launch.base ≤ address) × (address < launch.base + it.memory_size)
+              → in_range used address ≡ false
+              → ram address ≡ memory_at_main (linked_of here) began address
+          held address inside = has_memory address (grind_qf only inside)
+
+          abbrev empties : (x86 (on_metal chip) abi).Tables → Type 0
+          empties none_yet =
+              (address : ℕ)
+              → in_cache build.host.image address ≡ true
+              → ((x86 (on_metal chip) abi).cache source.program build.host.image).bytes none_yet
+                  address
+                ≡ 0
+
+          mod _ (none_yet : (x86 (on_metal chip) abi).Tables) (is_empty : empties none_yet)
+              (memory : Memory) (each : Each IsHere memory)
+              (has_count : length memory ≡ length program.statics) (has_tables : HasTables)
+              (same_describes : Describes ≡ ((x86 (on_metal chip) abi).cache source.program
+                    build.host.image).Describes
+                  none_yet) where
+            -- The launch value's block is an item too, if there is one, and no other has its bytes.
+            is_elsewhere : {own : Definition} {address : ℕ}
+                → Owns here own address
+                → (¬ (symbol_of own ≡ launch_symbol)) ⊎ (is_fixed own.contents ≡ true)
+                → IsNoLaunchValue (linked_of here) began.words address
+            is_elsewhere {address = address} owns differs has =
+                let (value, is_item, (has_symbol, has_contents)) = words (grind_qf only has) in
+                by_test (in_range (range ((linked_of here).address launch_symbol) 16) address)
+                  (λ inside.
+                    let also : Owns here value address = record {
+                      is_item = is_item;
+                      is_inside =
+                          grind_qf only
+                            (inside, ap (address_of here) has_symbol, ap size_of has_contents);
+                    } in
+                    let same = same_owner here owns also in
+                    absurd (elim differs [
+                      | inl other ↦ other (ap symbol_of same ∙ has_symbol)
+                      | inr fixed ↦ cc only (fixed,
+                          ap (λ (one : Definition). is_fixed one.contents) same,
+                          ap is_fixed has_contents)
+                    ]))
+                  λ is_not. is_not
+
+            holds_the_image :
+                (address n : ℕ) → build.host.image.bytes address ≡ some n → ram address ≡ n
+            holds_the_image address n found =
+                let there = image_is_inside address (ap is_some found) in
+                holds_image here began ram are_bytes (omega only it.first) refl symbol_for
+                  (λ place fixed.
+                    let (_, owns, is) = which_item here is_fixed place fixed in
+                    is_elsewhere owns (inr is))
+                  address n found
+                  (held address there (free_image address (rw (ap is_some found) refl)))
+                  (raw_there address there)
+              where
+                image_is_inside : (address : ℕ)
+                    → is_some (build.host.image.bytes address) ≡ true
+                    → (launch.base ≤ address) × (address < launch.base + it.memory_size)
+                image_is_inside address found =
+                    by_test (in_an_item here is_fixed address)
+                      (λ fixed. in_the_image (which_item here is_fixed address fixed).1)
+                      λ not_fixed.
+                        in_the_image (owns_settings here address (grind_qf only (found, not_fixed)))
+
+            static_misses_region : (block : Block) (own : IsHere block) (address : ℕ)
+                → has_byte address block ≡ true
+                → in_region build region address ≡ false
+            static_misses_region block own address has =
+                let owns = owns_its_bytes block own address has in
+                by_test (in_region build region address)
+                  (λ inside.
+                    absurd
+                      (elim (owner_is_its can_link it stack_size launch is_base tables settings
+                        has_settings instances cfg boot start loaded has_ending its_space symbol_for
+                        host source enough it_stands inside owns) [
+                          | inl is_stack ↦ (has_its_name block own).1 is_stack
+                          | inr per_thread ↦
+                              let plain =
+                                is_plain {it = own.emitted.it} own.item.writable
+                                  own.emitted.has_shape.2 in
+                              cc only (per_thread, plain.is_shared)
+                        ]))
+                  λ is_not. is_not
+
+            none_in_region : (address : ℕ)
+                → in_region build region address ≡ true
+                → any (has_byte address) memory ≡ false
+            none_in_region address inside =
+                each_fails IsHere (has_byte address)
+                  (λ block own.
+                    by_test (has_byte address block)
+                      (λ has. cc only (inside, static_misses_region block own address has))
+                      λ is_not. is_not)
+                  memory each
+
+            no_slot : (address : ℕ)
+                → in_range (slots_range here) address ≡ true
+                → any (has_byte address) memory ≡ false
+            no_slot address inside =
+                each_fails IsHere (has_byte address)
+                  (λ block own.
+                    by_test (has_byte address block)
+                      (λ has. absurd (
+                        cc only (own.emitted.has_symbol, has_settings.1.0,
+                          ap symbol_of (
+                            same_owner here (owns_its_bytes block own address has)
+                              (owns_slots here address inside)))))
+                      λ is_not. is_not)
+                  memory each
+
+            slot_misses_region : (address : ℕ)
+                → in_range (slots_range here) address ≡ true
+                → in_region build region address ≡ false
+            slot_misses_region address inside =
+                by_test (in_region build region address)
+                  (λ also. cc only (inside,
+                    region_misses_slots can_link it stack_size launch is_base tables settings
+                      has_settings instances cfg boot start loaded has_ending its_space symbol_for
+                      host source enough it_stands address also))
+                  λ is_not. is_not
+
+            local_isnt_used : (address : ℕ)
+                → in_range (locals_range here) address ≡ true
+                → in_range used address ≡ false
+            local_isnt_used address inside =
+                let bounds = stack_is_inside here top size reserve enough it_stands.fits in
+                let among = numbers (locals_range here) address inside in
+                by_test (in_range used address)
+                  (λ also. absurd (elim it_stands.is_apart_from_locals [
+                    | inl below ↦ omega only (below, bounds, among, numbers used address also)
+                    | inr above ↦ omega only (above, bounds, among, numbers used address also)
+                  ]))
+                  λ is_not. is_not
+              where
+                numbers : (own : Range) (address : ℕ)
+                    → in_range own address ≡ true
+                    → (own.start ≤ address) × (address < end_of own)
+                numbers _ _ inside = grind_qf only inside
+
+            pub is_loaded : IsLoadedThere build region memory none_yet ram
+            is_loaded = record {
+              has_bytes = are_bytes;
+              has_image = holds_the_image;
+              has_cache = λ address inside.
+                  cache_is_zero can_link it is_base tables settings has_settings instances words
+                    first used ram has_memory its_space symbol_for address fits inside
+                    (free_image address (grind_qf only inside))
+                  ∙ sym (is_empty address inside);
+              has_statics = λ id block item found holds.
+                  let own = each_at IsHere memory each id block found in
+                  let same : own.item.id ≡ item =
+                    grind_qf only (holds, ap (λ (one : Block). one.kind) own.is_block) in
+                  let place = place_is_real here own.emitted.is_item in
+                  (rw own.is_block (grind_qf only place),
+                    ap (λ (one : Block). one.addresses.start) own.is_block
+                      ∙ rw (own.emitted.has_symbol, same) refl);
+              statics_agree =
+                  subst (λ (own : Provenance → Type 0). Agree own memory ram) same_describes
+                    (statics_agree here began ram are_bytes (omega only it.first) refl program
+                      placement Describes HasTables Suits memory each has_count has_tables
+                      λ block own address owns.
+                        let there = in_the_image owns in
+                        (is_elsewhere owns (inl (has_its_name block own).2),
+                          held address there (unused address (item_misses block own address owns)),
+                          raw_there address there));
+              statics_are_loaded = λ id block address found has.
+                  let own = each_at IsHere memory each id block found in
+                  static_is_loaded its_space symbol_for block own address fits
+                    (has_its_name block own) has;
+              is_region =
+                  is_its_region can_link it stack_size launch is_base tables settings has_settings
+                    instances cfg boot start loaded has_ending its_space symbol_for host source
+                    enough it_stands reserves;
+              main_has_region = λ address inside.
+                  (region_is_writable can_link it stack_size launch is_base tables settings
+                      has_settings instances cfg boot start loaded has_ending its_space symbol_for
+                      host source enough it_stands address inside,
+                    rw
+                      (region_is_free can_link it stack_size launch is_base tables settings
+                          has_settings instances cfg boot start loaded has_ending its_space
+                          symbol_for host source enough it_stands fits address inside,
+                        none_in_region address inside)
+                      refl);
+              slots_are_empty = λ address inside.
+                  let outside = slot_misses_region address inside in
+                  (slots_are_zero can_link it is_base tables settings has_settings instances words
+                      first used ram has_memory address inside (unused address outside),
+                    rw (outside, no_slot address inside) refl);
+              main_locals_are_zero = λ address inside.
+                  locals_are_zero can_link it is_base tables settings has_settings instances words
+                    first used ram has_memory address inside (local_isnt_used address inside);
+            }
+              where
+                -- The same as for the bytes of its block, whose place is the item's.
+                item_misses : (block : Block) (own : IsHere block) (address : ℕ)
+                    → Owns here own.emitted.it address
+                    → in_region build region address ≡ false
+                item_misses block own address owns =
+                    static_misses_region block own address
+                      let place = place_is_real here own.emitted.is_item in
+                        rw own.is_block (grind_qf only (place, owns.is_inside))
