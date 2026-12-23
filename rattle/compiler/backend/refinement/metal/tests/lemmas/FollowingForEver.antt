@@ -11,7 +11,8 @@ from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
 from Rattle.metal_example.specs.Lemmas.StartingOnItsOwn use
     IsReady, at_first, code_fits, every_run_starts_up, image, is_loaded, launch, row, start
 from Rattle.metal_example.specs.Lemmas.StayingPut use
-    IsQuiet, begins_quiet, only_code, quiet_for_ever, quiet_is_sound
+    IsQuiet, all_are_sound, asks_only, begins_quiet, first_is_not_stuck, only_code, quiet_for_ever,
+    quiet_is_sound, unchanged_for_ever
 use Rattle.metal_example.specs.Lemmas.Zen
 from Rattle.metal_image.specs.Executable use KeepsCode, metal, sends_none
 from Rattle.metal_image.specs.Lemmas.AskedThere use bytes_of, has_its_bytes, is_at_its
@@ -49,9 +50,10 @@ from RattleFunction.Processor use Cpu, Image
 from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use is_some
 from RattleThreads.Buffers use Holds
+from RattleThreads.Kernel use Service
 from RattleThreads.Machine use
     Host as Executable, Label as ProcessLabel, Process, Task, absent, code_bytes
-from RattleThreads.Runs use ProcessSteps, stays
+from RattleThreads.Runs use AsksOnly, IsSound, ProcessSteps, is_stuck, stays
 from X86.Base.Address use Contents
 from X86.Base.Bits use Bits, toNat
 use X86.Base.Lts
@@ -80,7 +82,7 @@ abbrev pub byte_of : Option (Bits 8) → Option ℕ
 byte_of (some byte) = some (toNat byte)
 byte_of none = none
 
-abbrev code : Image
+abbrev pub code : Image
 code = record {
   bytes = λ address. byte_of (get_elem? image.file (address - 0x1_2000));
   code = range 0x1_2000 0xB0;
@@ -97,7 +99,7 @@ abbrev pub addresses : Addresses
 addresses = record { report = 0; report_end = 0; panic = 0; overflow = 0 }
 
 -- Where a link could put it: past the code, and in the image's memory.
-abbrev block : ℕ
+abbrev pub block : ℕ
 block = 0x1_2400
 
 abbrev settings : UserConfig
@@ -107,7 +109,7 @@ pub is_baseline : Supports settings [ Feature.cmov, Feature.sse, Feature.sse2, F
 unfolding Zen.all
 is_baseline _ = refl
 
-abbrev chip : Chip
+abbrev pub chip : Chip
 chip = record {
   config = settings;
   has_baseline = is_baseline;
@@ -122,10 +124,10 @@ loaded_there address may =
     let there : (0x1_2000 ≤ address) × (address < 0x1_20B0) = grind_qf only may in
     grind_qf only (there.0, there.1)
 
-is_block : IsBlock image launch block
+pub is_block : IsBlock image launch block
 is_block = record { is_past_code = omega; is_in_image = omega; is_inside = (omega, omega) }
 
-has_code : HasItsCode image launch block code
+pub has_code : HasItsCode image launch block code
 has_code = record {
   is_code = λ address there. grind_qf only there;
   is_past_start = λ address there. grind_qf only there;
@@ -171,7 +173,7 @@ no_routine _ it is_at has_none asked =
         (has_its_bytes addresses code _ asked) in
     absurd (cc (has_none, has))
 
-needs_none : (abi : Abi)
+pub needs_none : (abi : Abi)
     → HasRoutines cfg boot image launch start is_loaded code_fits block code chip abi addresses
 needs_none _ = record {
   has_report =
@@ -192,7 +194,7 @@ of_byte none _ never = absurd (cc never)
 
 mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
     (is_supervisor : IsSupervisorState regs) (is_off : regs.systemFlags.ie ≡ false) where
-  abbrev its_host : Executable (x86 (on_metal chip) abi)
+  abbrev pub its_host : Executable (x86 (on_metal chip) abi)
   its_host = metal_host image launch block chip abi addresses code
 
   abbrev ram : ℕ → ℕ
@@ -290,7 +292,39 @@ mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
         IsThere (λ it there. (runs_there it there).0)
         (λ it last bytes there step. (runs_there it there).1 _ step) starts_quiet
 
-  starts_there :
+  -- Whatever steps it makes, it goes on and shows nothing, and each of its threads is sound.
+  pub all_sound : {labels : List ProcessLabel} {later : Process (x86 (on_metal chip) abi)}
+      → ProcessSteps its_host first labels later
+      → (id : ℕ) → IsSound its_host later id
+  all_sound steps id =
+      all_are_sound chip abi addresses image launch block code ram is_byte holds loaded_there
+        IsThere (λ it there. (runs_there it there).0) id (quiet_later steps)
+
+  pub shows_none : {labels : List ProcessLabel} {later : Process (x86 (on_metal chip) abi)}
+      → ProcessSteps its_host first labels later
+      → (later.ended ≡ none) × (later.trace ≡ []) × (later.ledger ≡ first.ledger)
+  shows_none steps =
+      let it =
+        unchanged_for_ever chip abi addresses image launch block code ram is_byte holds loaded_there
+          IsThere (λ it there. (runs_there it there).0)
+          (λ it last bytes there step. (runs_there it there).1 _ step) starts_quiet steps in
+      (it.same_end, it.same_trace, it.same_ledger)
+
+  pub asks_none : {labels : List ProcessLabel} {later : Process (x86 (on_metal chip) abi)}
+      → ProcessSteps its_host first labels later
+      → (id : ℕ) (Asked : Service → Type 0) → AsksOnly Asked (later.tasks id)
+  asks_none steps id Asked =
+      asks_only chip abi addresses image launch block code ram is_byte holds loaded_there IsThere
+        (λ it there. (runs_there it there).0) id Asked (quiet_later steps)
+
+  pub not_stuck : {labels : List ProcessLabel} {later : Process (x86 (on_metal chip) abi)}
+      → ProcessSteps its_host first labels later
+      → is_stuck (later.tasks 0) ≡ false
+  not_stuck steps =
+      first_is_not_stuck chip abi addresses image launch block code ram is_byte holds loaded_there
+        IsThere (λ it there. (runs_there it there).0) (quiet_later steps)
+
+  pub starts_there :
       Place cfg boot image launch start is_loaded code_fits block code chip abi addresses
         regs.tscAdjust first first regs seen
   unfolding Table.get Table.const

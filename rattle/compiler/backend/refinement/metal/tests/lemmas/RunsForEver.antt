@@ -1,0 +1,173 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A whole image that runs as its source, from the first byte that the loader left, with no premise
+-- open: `RunsAs` word for word. The image is that of `FollowingForEver`: the start code of a built
+-- image, and then a jump to itself. The source is `LoopingSource`, a program that calls itself for
+-- ever. No compiler made the one from the other, but they show the same, which is nothing at all.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.metal_example.specs.Lemmas.FollowingForEver use
+    addresses, all_sound, asks_none, block, chip, code, first, has_code, is_block, its_host,
+    needs_none, not_stuck, shows_none, starts_there
+use Rattle.metal_example.specs.Lemmas.LoopingSource
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.StartingOnItsOwn use
+    IsReady, code_fits, image, is_loaded, launch, row, start
+from Rattle.metal_image.specs.Executable use RunsAs, sends_none
+from Rattle.metal_image.specs.Lemmas.Carried use stands_for_itself
+from Rattle.metal_image.specs.Lemmas.Rows use row_keeps, row_weaken
+from Rattle.metal_image.specs.Lemmas.RunningAs use HandsOver, runs_as
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Way
+from Rattle.metal_image.specs.Lemmas.Walked use steps_joined
+from Rattle.metal_image.specs.Loaded use IsCode, IsSupervisorState
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Processor use Abi, x86
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Behavior use HangingCalls, Snapshot, Status, deadlocked, running
+from RattleInstances.Declaring use plain_source
+use RattleInstances.Proofs.FromMir
+from RattleMachine.Fairness use in_calls
+from RattleThreads.Machine use Host as Executable, Label, Process
+from RattleThreads.Runs use
+    FairRun, FollowsSource, HasStatus, LooksLike, ProcessSteps, is_stuck, stays
+from X86.Base.Address use Contents
+use X86.Base.Table
+from X86.State.Regs use Regs
+from std.Bool use false
+from std.List use List, []
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
+    (is_supervisor : IsSupervisorState regs) (is_off : regs.systemFlags.ie ≡ false) where
+  abbrev process : Process (x86 (on_metal chip) abi)
+  process = first abi ready is_supervisor is_off
+
+  abbrev host : Executable (x86 (on_metal chip) abi)
+  host = its_host abi ready is_supervisor is_off
+
+  -- One that goes on and isn't stuck has no status but this.
+  only_runs : {now : Process (x86 (on_metal chip) abi)} (status : Status)
+      → now.ended ≡ none
+      → is_stuck (now.tasks 0) ≡ false
+      → HasStatus now status
+      → status ≡ running
+  only_runs running _ _ _ = refl
+  only_runs deadlocked _ not_stuck (_, stuck) = absurd (cc (not_stuck, stuck 0))
+  only_runs _ goes_on _ ended = absurd (cc (goes_on, ended))
+
+  -- Whatever it looks like, the program's run looks like that at any time.
+  looks_so :
+      {labels : List Label} {now : Process (x86 (on_metal chip) abi)} (time : ℕ) (seen : Snapshot)
+      → ProcessSteps host process labels now
+      → LooksLike now seen
+      → Given.Explains LoopingSource.source LoopingSource.run time seen
+  looks_so {now = now} time seen steps looks =
+      let (goes_on, none_shown, none_asked) = shows_none abi ready is_supervisor is_off steps in
+      LoopingSource.shows_nothing time seen
+        (only_runs {now = now} seen.status goes_on (not_stuck abi ready is_supervisor is_off steps)
+          looks.status)
+        (sym looks.trace ∙ none_shown)
+        λ resource.
+          let few = looks.asked resource in
+          let none = ap (λ it. it.asked resource) none_asked in omega only (few, none)
+
+  follows : FollowsSource host (plain_source LoopingSource.source) process
+  follows = record {
+    is_sound = λ _ _ steps _ id. all_sound abi ready is_supervisor is_off steps id;
+    is_needed = λ _ _ steps _ id. asks_none abi ready is_supervisor is_off steps id _;
+    is_explained = λ _ _ steps seen looks.
+        (FromMir.run {program = LoopingSource.program} LoopingSource.run, 0, LoopingSource.starts,
+          FromMir.explains LoopingSource.source LoopingSource.run 0 seen
+            (looks_so 0 seen steps looks));
+    is_allowed = λ may_hang run behavior begins looks.
+        FromMir.allows LoopingSource.source ∣ record {
+          run = LoopingSource.run;
+          starts = LoopingSource.starts;
+          is_fair = LoopingSource.is_fair (in_calls may_hang);
+          clock = λ time. time;
+          never_goes_back = λ _. omega;
+          never_stops = λ target. (target, omega);
+          explains =
+              λ time. looks_so time (behavior time) (gets_there run begins time).1 (looks time);
+        } ∣₁;
+  }
+    where
+      gets_there : {may_hang : HangingCalls} (run : FairRun host may_hang)
+          → run.state 0 ≡ process
+          → (time : ℕ) → (labels : List Label) × ProcessSteps host process labels (run.state time)
+      gets_there run begins zero =
+          ([], subst (λ it. ProcessSteps host process [] it) (sym begins) stays)
+      gets_there run begins (suc time) =
+          let (_, before) = gets_there run begins time in
+          (_, steps_joined host before (run.steps time))
+
+  -- So where the start code ends, this process begins.
+  hands_over :
+      HandsOver cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        (plain_source LoopingSource.source)
+        regs seen
+  hands_over = record {
+    process = process;
+    place = starts_there abi ready is_supervisor is_off;
+    shows_nothing = refl;
+    follows = follows;
+  }
+
+-- ## The whole image
+
+-- How a process passes arguments has no part in the statement, and this one calls nothing.
+abbrev no_calls : Abi
+no_calls = record {
+  Tables = Unit {0};
+  Passes = λ _ _ _ _ _ _ _. ⊥;
+  Returns = λ _ _ _ _ _ _ _. ⊥;
+  frame_top = λ _ _ _ _. 0;
+  is_lent = λ _ _ _ _ _. false;
+  cache = λ _ _. record {
+    empty = tt;
+    bytes = λ _ _. 0;
+    Update = λ _ _ _. ⊥;
+    is_fixed = λ _ _. false;
+    Describes = λ _ _. Unit;
+    stays_fixed = λ _ _ _ _ never. absurd never;
+    stays_described = λ _ _ _ _ never. absurd never;
+  };
+}
+
+-- Whatever system calls may hang.
+pub runs_for_ever : (may_hang : HangingCalls)
+    → RunsAs LoopingSource.source cfg boot (IsCode image launch) sends_none may_hang start
+unfolding Table.get Table.const
+runs_for_ever =
+    runs_as cfg boot image launch start is_loaded code_fits block code chip no_calls addresses
+      (plain_source LoopingSource.source)
+      (row_weaken cfg boot start.mem.contents (Code cfg boot image launch start is_loaded code_fits)
+        (Own cfg boot image launch start is_loaded code_fits)
+        (Data cfg boot image launch start is_loaded code_fits)
+        (IsEntry cfg boot image launch start is_loaded code_fits)
+        (code_is_own cfg boot image launch start is_loaded code_fits)
+        (data_is_own cfg boot image launch start is_loaded code_fits)
+        (not_data cfg boot image launch start is_loaded code_fits)
+        (apart cfg boot image launch start is_loaded code_fits)
+        (aligned cfg boot image launch start is_loaded code_fits)
+        (elim [
+          | Way.goes_on ↦ λ _ _ (ready, kept).
+              hands_over no_calls ready kept.is_supervisor
+                (kept.same_flag ∙ is_loaded.is_quiet.interrupts_are_off)
+          | Way.halts ↦ λ _ _ never. absurd never
+        ])
+        (row_keeps cfg boot start.mem.contents
+          (Code cfg boot image launch start is_loaded code_fits)
+          (Own cfg boot image launch start is_loaded code_fits)
+          (Data cfg boot image launch start is_loaded code_fits)
+          (IsEntry cfg boot image launch start is_loaded code_fits)
+          (code_is_own cfg boot image launch start is_loaded code_fits)
+          (data_is_own cfg boot image launch start is_loaded code_fits)
+          (not_data cfg boot image launch start is_loaded code_fits)
+          (apart cfg boot image launch start is_loaded code_fits)
+          (aligned cfg boot image launch start is_loaded code_fits) is_loaded.is_supervisor row))
+      is_block has_code refl refl boot refl (needs_none no_calls)
+      (stands_for_itself LoopingSource.source LoopingSource.is_safe)

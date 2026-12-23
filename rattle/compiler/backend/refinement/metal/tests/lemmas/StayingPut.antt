@@ -25,14 +25,14 @@ from RattleThreads.Machine use
     Host as Executable, Label, MayBeAlone, Phase, Process, ProcessStep, Task, UserStep, absent,
     code_bytes, in_kernel, is_new, with_action, with_task
 from RattleThreads.Runs use
-    IsSound, ProcessSteps, is_advance_of, is_being_filled, is_pinned, is_unmapping, is_waiting_on,
-    service_of, stays, then_steps
+    AsksOnly, IsSound, ProcessSteps, is_advance_of, is_being_filled, is_pinned, is_stuck,
+    is_unmapping, is_waiting_on, service_of, stays, then_steps
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ (chip : Chip) (abi : Abi) (addresses : Addresses) (image : Metal.Image) (launch : Launch)
     (block : ℕ) (code : Image) (ram : ℕ → ℕ) (is_byte : (address : ℕ) → ram address < 256)
@@ -501,6 +501,134 @@ mod _ (chip : Chip) (abi : Abi) (addresses : Addresses) (image : Metal.Image) (l
           uses_delivered =
               λ address used. absurd (grind_qf only (used, (of 0 address).0, (of 0 address).2));
           claims_alone = λ _ _ asks. absurd (cc (here.0, asks));
+        }
+
+    -- A thread that isn't there is sound, as it does nothing.
+    pub others_are_sound :
+        {now : Processes} (id : ℕ) → IsQuiet now → eqb id 0 ≡ false → IsSound its_host now id
+    others_are_sound {now} id quiet elsewhere =
+        let gone = quiet.no_others id elsewhere in
+        let here = asks_nothing (outside quiet id) in
+        let of = λ (other address : ℕ). (asks_nothing (outside quiet other)).1 address in
+        record {
+          instruction = λ _ _ is_task. absurd (cc (gone, is_task));
+          update = λ _ _ _ _ _ _ _ _ other address both.
+              absurd (grind_qf only (both, (of other address).0));
+          is_set_up = λ _ asks. absurd (cc (here.0, asks));
+          has_stack = λ changes. absurd (cc (rw here.0 at changes));
+          claims_once = λ _ _ serves. absurd (cc (gone, serves));
+          main_stays = λ same. absurd (cc (elsewhere, ap (λ it. eqb it 0) same));
+          buffer = λ address buffered. absurd (cc (rw (quiet.no_buffers id elsewhere) at buffered));
+          pins = λ address pinned. absurd (cc ((of id address).0, pinned));
+          fills = λ address filled. absurd (cc ((of id address).1, filled));
+          is_found = λ _ _ _ serves. absurd (cc (gone, serves));
+          lends = λ _ _ serves. absurd (cc (gone, serves));
+          gathered = λ _ _ _ serves. absurd (cc (gone, serves));
+          futex = λ address waiting. absurd (cc ((of id address).2, waiting));
+          unmapping = λ address unmaps. absurd (cc ((of id address).4, unmaps));
+          discarding = λ _ _ _ serves. absurd (cc (gone, serves));
+          still_leaving = λ _ _ _ serves. absurd (cc (gone, serves));
+          remapping = λ _ _ _ serves. absurd (cc (gone, serves));
+          uses_delivered =
+              λ address used. absurd (grind_qf only (used, (of id address).0, (of id address).2));
+          claims_alone = λ _ _ asks. absurd (cc (here.0, asks));
+        }
+
+    pub all_are_sound : {now : Processes} (id : ℕ) → IsQuiet now → IsSound its_host now id
+    all_are_sound {now} id quiet =
+        by_equality id 0 (λ same. subst (IsSound its_host now) (sym same) (quiet_is_sound quiet))
+          λ differs. others_are_sound id quiet (not-eqb_of_ne id 0 differs)
+
+    -- No thread is in the kernel.
+    pub asks_only : {now : Processes} (id : ℕ) (Asked : Service → Type 0)
+        → IsQuiet now
+        → AsksOnly Asked (now.tasks id)
+    asks_only id Asked quiet = elim (outside quiet id) [
+      | none_there same ↦ subst (AsksOnly Asked) (sym same) tt
+      | at_one same ↦ subst (AsksOnly Asked) (sym same) tt
+      | in_one same ↦ subst (AsksOnly Asked) (sym same) tt
+    ]
+
+    -- And the first one isn't stuck, but runs or is about to.
+    pub first_is_not_stuck : {now : Processes} → IsQuiet now → is_stuck (now.tasks 0) ≡ false
+    first_is_not_stuck quiet = elim quiet.doing [
+      | waits _ _ ready ↦ rw ready refl
+      | runs _ _ _ _ executing ↦ rw executing refl
+    ]
+
+    -- It asks the kernel for nothing. So it goes on, shows nothing and is refused nothing.
+    pub record IsUnchanged (now after : Processes) : Type 0 where
+      pub same_end : after.ended ≡ now.ended
+      pub same_trace : after.trace ≡ now.trace
+      pub same_ledger : after.ledger ≡ now.ledger
+
+    user_changes_none :
+        {now : Processes} {id : ℕ} {task : Tasks} {label : Label} {after : Processes}
+        → UserStep its_host now id task label after
+        → IsUnchanged now after
+    user_changes_none (UserStep.begins _) = record {
+      same_end = refl;
+      same_trace = refl;
+      same_ledger = refl;
+    }
+    user_changes_none (UserStep.acts _ _ _) = record {
+      same_end = refl;
+      same_trace = refl;
+      same_ledger = refl;
+    }
+    user_changes_none (UserStep.retires _ _ _ _) = record {
+      same_end = refl;
+      same_trace = refl;
+      same_ledger = refl;
+    }
+    user_changes_none (UserStep.enters _) = record {
+      same_end = refl;
+      same_trace = refl;
+      same_ledger = refl;
+    }
+    user_changes_none (UserStep.resumes _) = record {
+      same_end = refl;
+      same_trace = refl;
+      same_ledger = refl;
+    }
+    user_changes_none UserStep.leaves = record {
+      same_end = refl;
+      same_trace = refl;
+      same_ledger = refl;
+    }
+
+    step_changes_none : {now : Processes} {label : Label} {after : Processes}
+        → IsQuiet now
+        → ProcessStep its_host now 0 label after
+        → IsUnchanged now after
+    step_changes_none _ (ProcessStep.by_user _ step) = user_changes_none step
+    step_changes_none quiet (ProcessStep.by_kernel serves _) = absurd (never_serves quiet serves)
+    step_changes_none _ (ProcessStep.flushes _ _ _) = record {
+      same_end = refl;
+      same_trace = refl;
+      same_ledger = refl;
+    }
+    step_changes_none _ (ProcessStep.flushes_early _ _ _ _ _ _) = record {
+      same_end = refl;
+      same_trace = refl;
+      same_ledger = refl;
+    }
+
+    pub unchanged_for_ever : {now : Processes} {labels : List Label} {after : Processes}
+        → Returns
+        → IsQuiet now
+        → ProcessSteps its_host now labels after
+        → IsUnchanged now after
+    unchanged_for_ever _ _ stays = record { same_end = refl; same_trace = refl; same_ledger = refl }
+    unchanged_for_ever returns quiet (then_steps {label} id _ step rest) =
+        let at_first =
+          subst (λ it. ProcessStep its_host _ it label _) (steps_at_first id quiet step) step in
+        let one = step_changes_none quiet at_first in
+        let more = unchanged_for_ever returns (stays_quiet_at quiet (inl returns) at_first) rest in
+        record {
+          same_end = more.same_end ∙ one.same_end;
+          same_trace = more.same_trace ∙ one.same_trace;
+          same_ledger = more.same_ledger ∙ one.same_ledger;
         }
 
     pub stays_sound : {now : Processes} → IsQuiet now → StaysSound its_host now
