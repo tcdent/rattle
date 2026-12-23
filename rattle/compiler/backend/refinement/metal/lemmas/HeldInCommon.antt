@@ -1,0 +1,76 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `Walked` asks of a host, of Metal's own: a process has no more than its image and its stack.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, is_loaded_at, is_writable_at, metal_host
+from Rattle.metal_image.specs.Lemmas.Layout use only_data, only_own, permission_at
+from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Lemmas.Walked use IsHeld, own_pages
+from Rattle.metal_image.specs.Loaded use Image, IsCode, IsOwn, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use Chip
+from Rattle.x86_processor.specs.Lemmas.User.Matches use AreValid
+from Rattle.x86_processor.specs.Processor use Abi, x86
+use RattleFunction.Processor as Compiled
+from RattleLanguage.Options use is_some
+from RattleLemmas.Memory use can_read, can_write
+from RattleThreads.Machine use Host as Executable, code_bytes
+from std.Bool use false, true
+from std.Path use refl, ◌≡◌
+
+mod _ (image : Image) (launch : Launch) (block : ℕ) (code : Compiled.Image) where
+  -- The code that the compiler knows is the image's, in the part of the file that may be run.
+  pub record HasItsCode : Type 0 where
+    pub is_code :
+        (address : ℕ) → is_some (code_bytes code address) ≡ true → IsCode image launch address
+    -- The theorem about processes leaves out a page at either end of the lower half.
+    pub is_past_start : (address : ℕ) → is_some (code_bytes code address) ≡ true → 4096 ≤ address
+    pub is_low : launch.base + image.code_end ≤ 2 ^ 47 - 4096
+
+  mod _ (has_code : HasItsCode) (is_block : IsBlock image launch block)
+      (code_fits : image.code_end ≤ image.memory_size) (chip : Chip) (abi : Abi)
+      (addresses : Addresses) where
+    abbrev its_host : Executable (x86 (on_metal chip) abi)
+    its_host = metal_host image launch block chip abi addresses code
+
+    may_run_only : (address : ℕ)
+        → IsCode image launch address
+        → 4096 ≤ address
+        → (is_loaded_at image launch block address ≡ true)
+          × (is_writable_at image launch block address ≡ false)
+    may_run_only address is_code past =
+        let low = has_code.is_low in
+        (grind_qf only (is_code.0, is_code.1, past, low, is_block.is_past_code),
+          grind_qf only (is_code.0, is_code.1, past, low))
+
+    are_valid : AreValid (own_pages its_host)
+    are_valid = record {
+      has_no_aliases = λ a b _ _ same. omega only same;
+      in_user_space = λ address there.
+          let within : (4096 ≤ address) × (address < 2 ^ 47 - 4096) = grind_qf only there in
+          (omega only within.0, omega only within.1);
+      writable_is_present = λ address may. grind_qf only may;
+      none_is_spare = λ _ _. refl;
+      image_is_constant = λ address there.
+          let (loaded, not_written) =
+            may_run_only address (has_code.is_code address there)
+              (has_code.is_past_start address there) in
+          (rw loaded refl, rw not_written refl);
+    }
+
+    pub is_held :
+        IsHeld its_host
+          (IsCode image launch)
+          (IsOwn image launch)
+          λ address. IsOwn image launch address × (IsCode image launch address → ⊥)
+    is_held = record {
+      valid = are_valid;
+      may_fetch = λ address may. has_code.is_code address (grind_qf only may);
+      may_load = λ address there.
+          let may : can_read (permission_at image launch address) ≡ true = grind_qf only there in
+          only_own image launch code_fits address may;
+      may_store = λ address there.
+          let may : can_write (permission_at image launch address) ≡ true = grind_qf only there in
+          only_data image launch code_fits address may;
+    }

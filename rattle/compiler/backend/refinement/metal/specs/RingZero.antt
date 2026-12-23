@@ -1,0 +1,46 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that runs in ring 0, with nothing under it. Nothing is ever paged out, and nothing takes
+-- over at `int3`, so no instruction may get there.
+
+from Rattle.x86_processor.specs.Instruction use Chip, Execution, Host
+from X86.Base.Bits use ofNat
+use X86.Base.Table
+from X86.State.Mode use Mode, Regs-mode, Regs-shadowActive, Regs-tracking, Regs-trapPending
+use X86.State.Mxcsr
+from X86.State.Regs use InterruptShadow, Regs
+from X86.State.Translation use Privilege
+from X86User.Machine.UserConfig use UserConfig
+from std.Bool use false, true
+from std.Path use ◌≡◌
+
+-- The registers as the loader leaves them, and with what the program turns on as it starts.
+pub record IsRingZero (config : UserConfig) (r : Regs) : Type 0 where
+  pub is_long_mode : Regs-mode r ≡ Mode.long64
+  pub is_in_ring_0 : r.cpl ≡ ofNat 2 0
+  pub copies_forward : r.flags.df ≡ false
+  pub has_no_traps :
+      (r.systemFlags.tf ≡ false)
+      × (r.debug.dr7.enables ≡ ofNat 8 0)
+      × (Regs-trapPending r ≡ false)
+      × (r.interruptShadow ≡ InterruptShadow.none)
+  pub has_default_floats : record r.mxcsr { raised = Table.const false } ≡ Mxcsr.initial
+  pub sse : (r.cr4.osfxsr ≡ true) × (r.cr0.em ≡ false) × (r.cr0.ts ≡ false)
+  pub osxsave : r.cr4.osxsave ≡ config.osxsave
+  pub xcr0 : r.xcr0 ≡ config.xcr0
+  -- These extensions are off.
+  pub no_extensions :
+      (r.efer.uaie ≡ false)
+      × (r.cr4.lass ≡ false)
+      × (Regs-shadowActive r ≡ false)
+      × (Regs-tracking r ≡ false)
+
+abbrev pub in_ring_0 : Execution
+in_ring_0 = record {
+  Suits = λ config r may_page. IsRingZero config r × (may_page ≡ false);
+  IsOwnAccess = λ r access. access.privilege ≡ Privilege.supervisor r.systemFlags.ac;
+  TakesOver = λ _ _. ⊥;
+}
+
+abbrev pub on_metal : Chip → Host
+on_metal chip = record { toChip = chip; execution = in_ring_0 }

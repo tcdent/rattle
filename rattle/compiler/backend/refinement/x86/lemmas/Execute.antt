@@ -23,8 +23,8 @@ from Rattle.x86_processor.specs.Instruction use
 pub from Rattle.x86_processor.specs.Internal use core_of
 pub from Rattle.x86_processor.specs.Internal.Atomics use
     Accesses, IsAligned, by_extension, by_move, by_store, by_update, word_at
-from Rattle.x86_processor.specs.Lemmas.Attempt use
-    can_is_granted, environment, is_usual, permissions
+from Rattle.x86_processor.specs.Internal.Laws use Laws
+from Rattle.x86_processor.specs.Lemmas.Attempt use can_is_granted, environment, permissions
 from Rattle.x86_processor.specs.Lemmas.Rows use
     Enables, KeepsAtomicity, Makes, Shows, at_start, once_is_atomic, row_may_run, row_steps
 from Rattle.x86_processor.specs.Lemmas.Text use HasInstruction, enters_kernel
@@ -50,7 +50,7 @@ use X86.Base.Table
 from X86.Init use Fin, if◌then◌else◌
 from X86.Insn.ExecUnit use ExecUnit, Instr-unit
 from X86.State.Regs use Gpr-ofNumber
-from X86.State.Translation use AccessKind, Privilege
+from X86.State.Translation use AccessKind
 from X86.Std.BitVec use toNat_lt
 use X86.Std.List as L
 from X86.Syntax.Operand use Encoding
@@ -155,24 +155,23 @@ mod _ (gpr : ℕ → ℕ) where
   Suits _ (plain _ _) = Unit
   Suits i (atomic access) = Accesses gpr i access
 
-mod _ {host : Host} {image : Image} {pc : ℕ} (next : ℕ) (gpr : ℕ → ℕ) {cpu : Cpu Registers}
-    (is_at : toNat cpu.registers.rip ≡ pc)
+mod _ {host : Host} (laws : Laws host.execution) {image : Image} {pc : ℕ} (next : ℕ) (gpr : ℕ → ℕ)
+    {cpu : Cpu Registers} (is_at : toNat cpu.registers.rip ≡ pc)
     (has_gpr : (n : ℕ)
       → n < 16
       → toNat (Table.get cpu.registers.gpr (Gpr-ofNumber n)) ≡ gpr n) where
   mod _ {rights : Rights} (attempt : Attempt host image rights cpu) where
     abbrev own : Environment
-    own = environment attempt (λ _. Unit {0}) λ _. ⊥
+    own = environment attempt laws (λ _. Unit {0}) λ _. ⊥
 
-    usual_after : (v : Bits 64) → IsProgramState Privilege.user (after_fetch attempt.start v)
-    usual_after =
-        IsProgramState-after_fetch
-          (is_usual attempt.start attempt.is_ordinary.1 attempt.is_ordinary.0 attempt.is_ordinary.2)
+    usual_after :
+        (v : Bits 64) → IsProgramState (laws.privilege attempt.start) (after_fetch attempt.start v)
+    usual_after = IsProgramState-after_fetch (laws.is_usual attempt.start attempt.is_ordinary)
 
     here : {i : Inst}
         → HasInst host image pc i next
         → IsAt own attempt.start attempt.contents (instr i) next
-    here code = at_start attempt _ _ is_at (has_instruction code)
+    here code = at_start attempt laws _ _ is_at (has_instruction code)
 
     names : (m : Mem)
         → RealMem m
@@ -208,15 +207,15 @@ mod _ {host : Host} {image : Image} {pc : ℕ} (next : ℕ) (gpr : ℕ → ℕ) 
         → HasInst host image pc i next
         → ((v : Bits 64)
             → OnlyAsks own
-                (Makes attempt access)
+                (Makes attempt laws access)
                 true attempt.contents
                 (instr i)
                 (after_fetch attempt.start v))
         → (now : Progress) → GetsTo attempt now
         → IsAtomic attempt access now.has_accessed now.rest
     only_access access is_general code only_asks =
-        once_is_atomic attempt access (Makes attempt access) (λ _ it. it)
-          (at_most_once-instructionCycle (Makes attempt access) true is_general (here code)
+        once_is_atomic attempt laws access (Makes attempt laws access) (λ _ it. it)
+          (at_most_once-instructionCycle (Makes attempt laws access) true is_general (here code)
             λ v _. only_asks v)
 
   is_atomic : {i : Inst} {access : Access}
@@ -262,23 +261,24 @@ mod _ {host : Host} {image : Image} {pc : ℕ} (next : ℕ) (gpr : ℕ → ℕ) 
   is_atomic (by_update {o = SyncOp.Load} is_update _) _ _ _ = absurd (is_update refl)
 
 keeps_atomicity :
-    {host : Host} {image : Image} {pc next : ℕ} {i : Inst} (gpr : ℕ → ℕ) (rights : Rights)
+    {host : Host} (laws : Laws host.execution) {image : Image} {pc next : ℕ} {i : Inst}
+    (gpr : ℕ → ℕ) (rights : Rights)
     → Suits gpr i rights
     → Valid i
     → HasInst host image pc i next
     → KeepsAtomicity host image rights pc gpr
-keeps_atomicity _ (plain _ _) _ _ _ _ same = absurd cc
-keeps_atomicity _ (atomic own_access) suits is_valid code access same =
+keeps_atomicity _ _ (plain _ _) _ _ _ _ same = absurd cc
+keeps_atomicity laws _ (atomic own_access) suits is_valid code access same =
     λ cpu is_at has_gpr attempt now gets.
       let is_own : own_access ≡ access = cc in
       subst (λ it. IsAtomic attempt it now.has_accessed now.rest) is_own
-        (is_atomic _ _ is_at has_gpr suits is_valid code attempt now gets)
+        (is_atomic laws _ _ is_at has_gpr suits is_valid code attempt now gets)
 
 -- ## The rule
 
 pub executes :
-    {host : Host} {image : Image} {pc next : ℕ} {i : Inst} {core : Core} {after : State}
-    {cpu : Cpu Registers} (rights : Rights)
+    {host : Host} (laws : Laws host.execution) {image : Image} {pc next : ℕ} {i : Inst}
+    {core : Core} {after : State} {cpu : Cpu Registers} (rights : Rights)
     → HasInst host image pc i next
     → Shows host view core pc cpu
     → Suits core.gpr i rights
@@ -287,7 +287,7 @@ pub executes :
       × ((new : Cpu Registers)
           → Step host image rights cpu new
           → Shows host view after.core after.pc new)
-executes {host} {image} {pc} {next} {i} {core} {after} {cpu} rights code shown suits ran =
+executes {host} laws {image} {pc} {next} {i} {core} {after} {cpu} rights code shown suits ran =
     let spelled = code.encodes.1 in
     let is_valid = valid i spelled.fit spelled.real in
     let row = (performs i spelled).out in
@@ -307,10 +307,10 @@ executes {host} {image} {pc} {next} {i} {core} {after} {cpu} rights code shown s
       none_holds (enters_kernel (instr i)) (is_ordinary_family (instr i))
         (is_ordinary_unit (ExecUnit.simd (state i))) code.is_simple in
     let is_low = exec_low i next before after is_valid runs code.ends.1 in
-    (row_may_run rights row (units_of i spelled.real) code.can_run.1 (has_instruction code) is_shown
-        refl (dull_twice row.is_lost core.flags) runs is_low usual.0
+    (row_may_run laws rights row (units_of i spelled.real) code.can_run.1 (has_instruction code)
+        is_shown refl (dull_twice row.is_lost core.flags) runs is_low usual.0
         (simple_is_in_subset i host.uses_avx512 spelled.real code.is_simple)
-        (keeps_atomicity core.gpr rights suits is_valid code),
-      row_steps rights row (units_of i spelled.real) code.can_run.1 (has_instruction code) is_shown
-        refl (dull_twice row.is_lost core.flags) runs is_low
+        (keeps_atomicity laws core.gpr rights suits is_valid code),
+      row_steps laws rights row (units_of i spelled.real) code.can_run.1 (has_instruction code)
+        is_shown refl (dull_twice row.is_lost core.flags) runs is_low
         (exec-Left i next before after is_valid runs).mem)

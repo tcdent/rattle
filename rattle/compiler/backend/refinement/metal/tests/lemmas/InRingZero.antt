@@ -1,0 +1,169 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first instruction of `Whole`, as the theorem about processes sees it: with the registers of
+-- `TurningOn`, once all is on, an attempt at it exists, a process may run it in ring 0, and it is no
+-- service. So what `NoService` assumes is met.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_example.specs.Lemmas.OneImage use contents
+from Rattle.metal_example.specs.Lemmas.TurningOn use has_started, is_supervisor, ready
+from Rattle.metal_example.specs.Lemmas.Whole use byte_at, held_there
+from Rattle.metal_example.specs.Lemmas.WholeCode use addresses, code
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Lemmas.NoService use no_service
+from Rattle.metal_image.specs.Lemmas.RingZero use it_follows, ring_0_laws
+from Rattle.metal_image.specs.Lemmas.Routines use reg
+from Rattle.metal_image.specs.Lemmas.Services use service_at
+from Rattle.metal_image.specs.RingZero use in_ring_0
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, little
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Coding, Inst, Op-Type as Op
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Attempt, Host, MayRun, Registers, registers_of
+from Rattle.x86_processor.specs.Lemmas.Execute use
+    HasInst, core_of, executes, runs_baseline, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Rights, plain
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+use X86.Config.Feature as Feature
+from X86.State.Regs use Regs
+from X86.Std.BitVec use toNat_ofNat
+from X86User.Machine.UserConfig use Supports
+from native.Bool use all_below, eqb, ltb, of_all_below
+from native.List use get_or
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## The host
+
+-- Compiled code may run where `TurningOn` gets to, for a host that says what is on.
+pub suits : in_ring_0.Suits (record Zen.settings { xcr0 = ready.xcr0 }) ready false
+suits = it_follows is_supervisor has_started (record { osxsave = refl; xcr0 = refl })
+
+pub is_baseline :
+    Supports
+      (record Zen.settings { xcr0 = ready.xcr0 })
+      [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
+unfolding Zen.all
+is_baseline _ = refl
+
+abbrev pub host : Host
+host = record {
+  toChip = record {
+    config = record Zen.settings { xcr0 = ready.xcr0 };
+    has_baseline = is_baseline;
+    uses_avx512 = false;
+    has_avx512 = λ never. absurd (false≢true never);
+  };
+  execution = in_ring_0;
+}
+
+-- ## An attempt there
+
+abbrev pub here : Regs
+here = record ready { user.rip = ofNat 64 0xE000 }
+
+abbrev pub cpu : Cpu Registers
+cpu = record {
+  registers = registers_of here.user;
+  bytes = λ address. toNat (Table.get contents address);
+}
+
+abbrev pub nothing : Rights
+nothing = plain (λ _. false) λ _. false
+
+pub suits_here : in_ring_0.Suits host.config here false
+unfolding Zen.all
+suits_here =
+    let (zero, one) = suits in
+    (record {
+      is_long_mode = zero.is_long_mode;
+      is_in_ring_0 = zero.is_in_ring_0;
+      copies_forward = zero.copies_forward;
+      has_no_traps = zero.has_no_traps;
+      has_default_floats = zero.has_default_floats;
+      sse = zero.sse;
+      osxsave = zero.osxsave;
+      xcr0 = zero.xcr0;
+      no_extensions = zero.no_extensions;
+    },
+      one)
+
+pub has_its_byte : (address : ℕ) → cpu.bytes address ≡ byte_at address
+has_its_byte address =
+    ap toNat (held_there address)
+    ∙ toNat_ofNat 8 (byte_at address)
+    ∙ let small : byte_at address % 2 ^ 8 ≡ byte_at address = omega in small
+
+-- Its memory is where its addresses say, as in ring 0 with the loader's tables.
+pub attempt : Attempt host code nothing cpu
+attempt = record {
+  core = record { val = 0; isLt = omega };
+  start = here;
+  has_registers = refl;
+  resumes = λ same. same;
+  may_page = false;
+  is_ordinary = suits_here;
+  frame_of = λ page. page;
+  contents = contents;
+  has_bytes = λ address granted.
+      let there : (0xE000 ≤ address) × (address < 0xE120) = grind_qf only granted in
+      let same : address / 4096 * 4096 + address % 4096 ≡ address = omega in
+      (ap (λ at. toNat (Table.get contents at)) same, omega there, omega there);
+  has_image = λ address n found _.
+      let same : byte_at address ≡ n = grind_qf only found in (has_its_byte address ∙ same, refl);
+  has_no_aliases = λ a b _ _ same. omega same;
+}
+
+-- ## A process may run it
+
+abbrev pub first : Inst
+first = Inst.Op Coding.Plain (Op.Const (reg 7) 0x3F8)
+
+abbrev is_spelled_at : (j : ℕ) → Bool
+is_spelled_at j =
+    eqb (byte_at (0xE000 + j)) (get_or (bytes_of first) j 0)
+    && ltb (get_or (bytes_of first) j 0) 256
+
+is_there : all_below 5 is_spelled_at ≡ true
+unfolding lay_head lay_rm lay_disp little
+is_there = refl
+
+pub has_first : HasInst host code 0xE000 first 0xE005
+unfolding lay_head lay_rm lay_disp little
+has_first = record {
+  bytes = bytes_of first;
+  in_image = λ j inside. grind_qf only (of_all_below 5 is_spelled_at is_there j inside, inside);
+  ends = (refl, omega);
+  encodes = ((encodes first omega omega).0, record { fit = omega; real = omega });
+  can_run = runs_baseline host first refl refl;
+  is_simple = refl;
+}
+
+pub is_at : toNat cpu.registers.rip ≡ 0xE000
+is_at = let small : 0xE000 % 2 ^ 64 ≡ 0xE000 = omega in toNat_ofNat 64 0xE000 ∙ small
+
+pub gives_it : (core : Core)
+    → exec first 0xE005 core
+      ≡ some (record { core = record core { gpr = update core.gpr 7 0x3F8 }; pc = 0xE005 })
+unfolding exec meaning perform
+gives_it core = refl
+
+pub may_run : MayRun host code nothing cpu
+may_run =
+    (executes ring_0_laws nothing has_first
+      (subst (λ at. Shows host view (core_of cpu) at cpu) is_at (shows_its_core host cpu)) tt
+      (gives_it _)).0
+
+-- So it is no service, by the theorem and not by a look at the bytes.
+pub is_no_service : service_at addresses code cpu.registers ≡ none
+is_no_service = no_service addresses host code nothing cpu may_run

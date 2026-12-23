@@ -5,9 +5,8 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌
 from Rattle.x86_processor.specs.Instruction use
-    Attempt, Host, IsAllowed, IsOrdinary, MayResume, Registers, at_first, control_state, grants,
+    Attempt, Chip, IsAllowed, IsOrdinary, MayResume, Registers, at_first, control_state, grants,
     has_byte, is_access, is_code, is_kernel_entry, physical, registers_of, registers_with
-from Rattle.x86_processor.specs.Lemmas.Attempt use is_usual
 from Rattle.x86_processor.specs.Lemmas.Entry use enters
 from Rattle.x86_processor.specs.Lemmas.Fetching use IsFetching, code_read, starts_by_fetching
 from Rattle.x86_processor.specs.Lemmas.SystemCall use IsSystemCall
@@ -34,7 +33,9 @@ from Rattle.x86_processor.specs.Lemmas.User.Thread use
     after_last_access, before_instruction, before_retry, by_interrupt, by_page_fault, by_syscall,
     by_trap, code_only, enters_the_kernel, for_entry, for_instruction, in_entry, in_instruction,
     is_between, stays_in_user_mode
+from Rattle.x86_processor.specs.Lemmas.UserMode use is_usual
 from Rattle.x86_processor.specs.Processor use Abi, x86
+from Rattle.x86_processor.specs.UserMode use process_on
 from RattleFunction.Processor use Cpu, Rights
 from RattleLanguage.Options use is_some
 from RattleLemmas.Proofs.Tests use by_equality
@@ -104,11 +105,12 @@ is_context {start} called low = record {
       ap (λ (it : Registers). it.mask) called.registers);
 }
 
-mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : Interface}
-    {κ : Type 0} {K : Kernel I κ} {real : UserMachine I κ} {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool}
-    {seat : ℕ → Option ThreadId} {now : Process (x86 machine abi)} {slot : ℕ} {id : ThreadId}
+mod _ {machine : Chip} {abi : Abi} {host : Executable (x86 (process_on machine) abi)}
+    {I : Interface} {κ : Type 0} {K : Kernel I κ} {real : UserMachine I κ} {frame_of : ℕ → ℕ}
+    {is_spare : ℕ → Bool} {seat : ℕ → Option ThreadId}
+    {now : Process (x86 (process_on machine) abi)} {slot : ℕ} {id : ThreadId}
     (tied : IsTied machine abi host K real frame_of is_spare seat now slot id) where
-  abbrev Runs : Regs → Bool → Prog Regs → Task (x86 machine abi) → Bool → Type 0
+  abbrev Runs : Regs → Bool → Prog Regs → Task (x86 (process_on machine) abi) → Bool → Type 0
   Runs = IsRunning machine abi host frame_of now.mapped (now.stable id)
 
   -- ## An attempt starts
@@ -134,24 +136,23 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
               in_entry (record { registers = registers_with resumes r.user; bytes = current })
                 service asks is_entry
                 λ may_page _.
-                  new_attempt valid (code_has_rights valid) machine core r ordinary may current
-                    (λ _. toNat_lt _)
-                    (λ address byte found.
+                  new_attempt valid (code_has_rights valid) (process_on machine) core r may_page
+                    ordinary may current (λ _. toNat_lt _)
+                    λ address byte found.
                       tied.matches.ram address
                         (valid.image_is_constant address (ap is_some found)).0
-                      ∙ tied.matches.has_image address byte found)
-                    may_page))
+                      ∙ tied.matches.has_image address byte found))
             λ is_outside. InUserMode.is_fetching service asks is_outside ordinary.0 (
               starts_by_fetching (machine.config.cfg.cpu core) r
                 (is_usual r ordinary.1 ordinary.0 ordinary.2)
                 (tied.emulates _ _ asks is_outside).0)))
         λ never. cc never
   follows_beginning core r {resumes} ordinary may is_task none asks =
-      let task : Task (x86 machine abi) = Task.executing (registers_with resumes r.user) [] in
-      let held : HasStablePages machine abi host frame_of is_spare now.mapped now.mapped = record {
-        are_valid = tied.has_pages.are_valid;
-        are_mapped = λ _ mapped. mapped;
-      } in
+      let task : Task (x86 (process_on machine) abi) =
+        Task.executing (registers_with resumes r.user) [] in
+      let held : HasStablePages (process_on machine) abi host frame_of is_spare now.mapped
+          now.mapped =
+        record { are_valid = tied.has_pages.are_valid; are_mapped = λ _ mapped. mapped } in
       record {
         labels = [ Label.other_step ];
         task = task;
@@ -173,8 +174,8 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
         matches = tied.matches;
         becomes = stays_in_user_mode (InUserMode.is_running (
               in_instruction held.are_mapped λ _ _ may_page alone _.
-                starts_executing held alone core r ordinary may at_first
-                  (λ address. (alone.has_bytes address, λ _. refl)) may_page));
+                starts_executing held alone core r may_page ordinary may at_first
+                  λ address. (alone.has_bytes address, λ _. refl)));
         on_retiring = λ never. never;
         on_commit = λ never. absurd (cc never);
       }
@@ -182,7 +183,7 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
   follows_start : (core : Fin (suc machine.config.lastCore)) (r : Regs)
       → UserMode machine.config r.system
       → NothingPending r.hidden
-      → (task : Task (x86 machine abi)) → now.tasks id ≡ task
+      → (task : Task (x86 (process_on machine) abi)) → now.tasks id ≡ task
       → IsBetween machine abi host frame_of now.mapped (now.stable id) r.user task
       → IsFollowed tied false
           (Activity.progress slot)
@@ -194,8 +195,9 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
       stands_still tied is_task tied.matches
         (stays_in_user_mode (InUserMode.is_running (
             in_instruction within λ rights bytes may_page alone _.
-              starts_executing (held_pages tied within) alone core r (ordinary, mode, settled) may
-                (retries rights bytes alone).0 (retries rights bytes alone).1 may_page)))
+              starts_executing (held_pages tied within) alone core r may_page
+                (ordinary, mode, settled) may (retries rights bytes alone).0
+                (retries rights bytes alone).1)))
         λ never. cc never
 
   -- ## A request is answered
@@ -203,12 +205,19 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
   entry_goes_on :
       {cpu : Cpu Registers} {saved new_saved : Regs} {may_page has_fenced : Bool} {request : Req}
       {next : Req-Ans request → Prog Regs} {answer : Req-Ans request}
-      → InAttempt machine host.image frame_of code_only cpu cpu.bytes saved may_page
+      → InAttempt
+          (process_on machine)
+          host.image frame_of code_only cpu cpu.bytes saved may_page
           (Prog.ask request next)
           has_fenced
-      → Effect machine (tied_pages tied) may_page saved request answer new_saved nothing
+      → Effect
+          (process_on machine)
+          (tied_pages tied)
+          may_page saved request answer new_saved nothing
       → is_kernel_entry host.image (toNat cpu.registers.rip) ≡ true
-      → InAttempt machine host.image frame_of code_only cpu cpu.bytes new_saved may_page
+      → InAttempt
+          (process_on machine)
+          host.image frame_of code_only cpu cpu.bytes new_saved may_page
           (next answer)
           (is_access request || has_fenced)
   entry_goes_on old effect is_entry =
@@ -219,19 +228,27 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
         λ _ _ never. cc never
 
   drain_does_nothing : {saved new_saved : Regs} {action : Action}
-      → Effect machine (tied_pages tied) true saved (Req.fence Fence.drain) tt new_saved action
+      → Effect
+          (process_on machine)
+          (tied_pages tied)
+          true saved
+          (Req.fence Fence.drain)
+          tt new_saved action
       → action ≡ nothing
   drain_does_nothing fenced = refl
 
   runs_on :
       {saved new_saved : Regs} {delayed has_retired : Bool} {request : Req}
       {next : Req-Ans request → Prog Regs} {answer : Req-Ans request}
-      {task : Task (x86 machine abi)} (now_delayed : Bool)
+      {task : Task (x86 (process_on machine) abi)} (now_delayed : Bool)
       → (delayed ≡ true → now_delayed ≡ true)
       → is_access request ≡ false
       → ((may_page : Bool)
           → (now_delayed ≡ true → may_page ≡ true)
-          → Effect machine (tied_pages tied) may_page saved request answer new_saved nothing)
+          → Effect
+              (process_on machine)
+              (tied_pages tied)
+              may_page saved request answer new_saved nothing)
       → Runs saved delayed (Prog.ask request next) task has_retired
       → Runs new_saved now_delayed (next answer) task false
   runs_on _ stays_delayed silent effect (in_instruction within each) =
@@ -257,7 +274,7 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
     changes_calmly :
         {saved new_saved : Regs} {request : Req} {answer : Req-Ans request} {action : Action}
         (next : Req-Ans request → Prog Regs)
-        → Effect machine (tied_pages tied) true saved request answer new_saved action
+        → Effect (process_on machine) (tied_pages tied) true saved request answer new_saved action
         → EachExecutes tied start log saved (Prog.ask request next)
         → CanAct now.memory id action
         → ChangesCalmly tied action
@@ -280,7 +297,9 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
         → ((rights : Rights) (bytes : ℕ → ℕ) (may_page : Bool)
             → MayBeAlone host (now.stable id) start log rights bytes
             → (delayed ≡ true → may_page ≡ true)
-            → IsExecuting machine host.image frame_of rights start bytes log saved may_page
+            → IsExecuting
+                (process_on machine)
+                host.image frame_of rights start bytes log saved may_page
                 (Prog.ask request next))
         → is_access request ≡ true
         → IsMatched tied saved request answer new_saved new_memory
@@ -353,7 +372,7 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
   follows_answer :
       {saved new_saved : Regs} {delayed had_retired : Bool} {request : Req}
       {next : Req-Ans request → Prog Regs} {answer : Req-Ans request} {new_memory : Memory ℕ}
-      (task : Task (x86 machine abi))
+      (task : Task (x86 (process_on machine) abi))
       → now.tasks id ≡ task
       → (accesses : Bool) → is_access request ≡ accesses
       → Runs saved delayed (Prog.ask request next) task had_retired
@@ -372,7 +391,9 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
         (stays_in_user_mode (InUserMode.is_running (
             runs_on delayed (λ same. same) silent
               (λ may_page _.
-                subst (Effect machine (tied_pages tied) may_page saved request answer new_saved)
+                subst
+                  (Effect (process_on machine) (tied_pages tied) may_page saved request answer
+                    new_saved)
                   is_nothing (effect may_page))
               runs)))
         λ never. cc never
@@ -400,7 +421,8 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
   after_commit saved r false =
       Thread.inKernel Pins-empty (K.enter slot (syscallContext saved r) KernelEntry.syscall)
 
-  follows_commit : {saved r : Regs} {delayed had_retired : Bool} (task : Task (x86 machine abi))
+  follows_commit :
+      {saved r : Regs} {delayed had_retired : Bool} (task : Task (x86 (process_on machine) abi))
       → now.tasks id ≡ task
       → Runs saved delayed (Prog.ret r) task had_retired
       → (in_user : Bool) × (Regs-inUserMode r ≡ in_user)
@@ -474,8 +496,8 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
         (λ never. absurd (false≢true never)) (inl refl)
 
   is_page_fault :
-      {rights : Rights} {cpu : Cpu Registers} (attempt : Attempt machine host.image rights cpu)
-      (fault : Exception)
+      {rights : Rights} {cpu : Cpu Registers}
+      (attempt : Attempt (process_on machine) host.image rights cpu) (fault : Exception)
       → IsAllowed attempt (Prog.exit (Exit.raise fault))
       → (address : Bits 64) × (access : PageAccess) × (cause : PageFaultCause) × (fault
           ≡ Exception.pageFault address access cause)
@@ -488,7 +510,9 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
   follows_entry_fault :
       {saved : Regs} {delayed has_fenced : Bool} (activity : Activity) (fault : Exception)
       (cpu : Cpu Registers) (service : Service)
-      (inside : InAttempt machine host.image frame_of code_only cpu cpu.bytes saved delayed
+      (inside : InAttempt
+        (process_on machine)
+        host.image frame_of code_only cpu cpu.bytes saved delayed
         (Prog.exit (Exit.raise fault))
         has_fenced)
       → now.tasks id ≡ Task.ready cpu.registers
@@ -527,7 +551,7 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
   -- A page fault comes only after a delay, so it never counts as a commit.
   follows_fault :
       {saved : Regs} {delayed had_retired : Bool} (activity : Activity) (fault : Exception)
-      (task : Task (x86 machine abi))
+      (task : Task (x86 (process_on machine) abi))
       → now.tasks id ≡ task
       → Runs saved delayed (Prog.exit (Exit.raise fault)) task had_retired
       → (delayed ≡ true → activity ≢ Activity.commit slot)
@@ -644,7 +668,7 @@ mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : In
       by_task :
           {old new : Thread I κ} {label : StepLabel I} {new_memory : Memory ℕ} {had_retired : Bool}
           → UserStep x86Isa machine.config K real slot old label new new_memory
-          → (task : Task (x86 machine abi)) → now.tasks id ≡ task
+          → (task : Task (x86 (process_on machine) abi)) → now.tasks id ≡ task
           → InUserMode machine abi host frame_of now.mapped (now.stable id) old task had_retired
           → label.0 ≢ Activity.signal slot
           → (label.1 ≡ none) × IsFollowed tied had_retired label.0 new new_memory

@@ -1,0 +1,241 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An image that runs as its source on any host and wherever it is loaded, `IsExecutableOf`. The
+-- start code's bytes and the runtime's routines are the link's part, and the same for every launch.
+-- What the compiler's code does from where the start code ends is asked for each launch: that it is
+-- a stretch, and that the process where it arrives follows the source.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Executable use
+    IsExecutableOf, IsHost, RunsAs, memory_size_offset, sends_none
+from Rattle.metal_image.specs.Lemmas.Carried use StandsFor
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions
+from Rattle.metal_image.specs.Lemmas.FindingRoutines use has_routines, is_block
+from Rattle.metal_image.specs.Lemmas.FromLoader use
+    IsLinkedOwnStart, IsLinkedStart, image_starts, image_starts_own
+from Rattle.metal_image.specs.Lemmas.Handing use hands_over, may_begin, process_at, seen_by
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.ItsChip use IsHosts, its_chip
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use
+    AreNamed, IsLinkedRoutines, Routines, placed_at
+from Rattle.metal_image.specs.Lemmas.LongMode use runs_code64
+from Rattle.metal_image.specs.Lemmas.OwnStart use own_started
+from Rattle.metal_image.specs.Lemmas.Preparing use Places
+from Rattle.metal_image.specs.Lemmas.RunningAs use runs_as
+from Rattle.metal_image.specs.Lemmas.StartCode use gpr_started
+from Rattle.metal_image.specs.Lemmas.Started use HasStarted
+from Rattle.metal_image.specs.Lemmas.Starting use first
+from Rattle.metal_image.specs.Lemmas.Story use Story
+from Rattle.metal_image.specs.Lemmas.Stretching use StretchOf
+use Rattle.metal_image.specs.Loaded as Metal
+from Rattle.metal_image.specs.Loaded use IsCode, IsLoaded, IsStack, Launch
+from Rattle.metal_image.specs.Passed use ArePassed
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from Rattle.x86_processor.specs.Processor use Abi
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Behavior use HangingCalls
+from RattleFunction.Processor use Cpu, Image
+from RattleInstances.Behavior use IsSafe, Source
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Static
+from RattleThreads.Buffers use Holds
+from RattleThreads.Machine use code_bytes
+from RattleThreads.Runs use FollowsSource
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Regs
+from X86.State.Segment use codeSize
+from X86.Std.Fin use Fin
+use X86.Std.List
+from native.List use get_elem?
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- ## What the start code leaves
+
+-- The registers and the memory where the start code ends, on the loader's stack or on the image's
+-- own. Outside that stack memory is as it was loaded.
+pub record StartsOnLoaders (image : Metal.Image) (launch : Launch) (it : Places) (one last : Regs)
+    (seen final : Contents) : Type 0 where
+  pub is_at : toNat last.rip ≡ launch.base + it.at + 35
+  pub same_gpr : last.gpr ≡ gpr_started image.stack_size one
+  pub same_rest : (place : PAddr)
+      → (IsStack image launch place → ⊥)
+      → Table.get final place ≡ Table.get seen place
+
+pub record StartsOnItsOwn (size bottom : ℕ) (launch : Launch) (it : Places) (one last : Regs)
+    (seen final : Contents) : Type 0 where
+  pub is_at : toNat last.rip ≡ launch.base + it.at + 48
+  pub same_gpr : last.gpr ≡ own_started size (Bits.ofNat 64 (launch.base + bottom)) one
+  pub same_rest : (place : PAddr)
+      → ((launch.base + bottom ≤ place) × (place < launch.base + bottom + size) → ⊥)
+      → Table.get final place ≡ Table.get seen place
+
+-- Which of the two the link made.
+pub data StartCode (image : Metal.Image) : Type 0 where
+  on_loaders : (it : Places) → IsLinkedStart image it → StartCode image
+  on_its_own : (size bottom : ℕ) (far : ℤ) (it : Places)
+      → IsLinkedOwnStart image size bottom far it
+      → StartCode image
+
+abbrev pub Leaves : {image : Metal.Image}
+    → StartCode image
+    → Launch
+    → (one last : Regs) (seen final : Contents) → Type 0
+Leaves {image} (on_loaders it _) launch = StartsOnLoaders image launch it
+Leaves (on_its_own size bottom _ it _) launch = StartsOnItsOwn size bottom launch it
+
+-- ## One launch
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Metal.Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (host : IsHost cfg) where
+  abbrev regs : Regs
+  regs = (first cfg boot image launch start loaded code_fits).regs
+
+  -- Either start code runs to its end.
+  pub starts_up : (code : StartCode image) {Aim : _} {told : Story}
+      → ((last : Regs) (final : Contents)
+          → HasStarted regs last
+          → Leaves code launch regs last start.mem.contents final
+          → Instructions cfg boot image launch start loaded code_fits Aim last final told)
+      → Instructions cfg boot image launch start loaded code_fits Aim regs start.mem.contents told
+  starts_up (on_loaders it linked) goes_on =
+      image_starts cfg boot image launch start loaded code_fits host it linked
+        λ last final started is_at same_gpr _ same_rest.
+          goes_on last final started
+            (record { is_at = is_at; same_gpr = same_gpr; same_rest = same_rest })
+  starts_up (on_its_own size bottom far it linked) goes_on =
+      image_starts_own cfg boot image launch start loaded code_fits host size bottom far it linked
+        λ last final started is_at same_gpr _ same_rest.
+          goes_on last final started
+            (record { is_at = is_at; same_gpr = same_gpr; same_rest = same_rest })
+
+  -- What the compiler and the link owe where the start code ends. `code` is the image as the
+  -- compiler has it, at the addresses of this launch.
+  pub record IsCompiled (starts : StartCode image) (it : Routines) (source : Source) : Type 1 where
+    pub code : Image
+    pub abi : Chip → Abi
+    pub has_code : HasItsCode image launch (launch.base + it.block) code
+    pub are_named : AreNamed code launch.base it
+    -- The bytes that the compiler knows are those that the loader put there.
+    pub holds_code :
+        Holds (λ address. toNat (Table.get start.mem.contents address)) (code_bytes code)
+    -- The code runs from there until this holds, and then a process begins that follows the source.
+    pub IsAtMain : (last : Regs) (final : Contents) → Cpu Registers → Type 0
+    pub gets_there : {last : Regs} {final : Contents} (chip : Chip)
+        → IsHosts chip
+        → HasStarted regs last
+        → Leaves starts launch regs last start.mem.contents final
+        → StretchOf image launch chip code (IsAtMain last final) (seen_by last final)
+    pub follows : {last : Regs} {final : Contents} (chip : Chip)
+        → IsHosts chip
+        → HasStarted regs last
+        → Leaves starts launch regs last start.mem.contents final
+        → (there : Cpu Registers) → IsAtMain last final there
+        → FollowsSource
+            (metal_host image launch
+              (launch.base + it.block)
+              chip
+              (abi chip)
+              (placed_at launch.base it)
+              code)
+            source
+            (process_at chip (abi chip) there)
+
+  -- The start code writes only its stack, which is no code.
+  code_stays :
+      (starts : StartCode image) {last : Regs} {final : Contents} {code : Image} {block : ℕ}
+      → HasItsCode image launch block code
+      → Leaves starts launch regs last start.mem.contents final
+      → Holds (λ address. toNat (Table.get start.mem.contents address)) (code_bytes code)
+      → Holds (λ address. toNat (Table.get final address)) (code_bytes code)
+  code_stays (on_loaders _ _) has_code left holds address byte found =
+      let is_code = has_code.is_code address (ap is_some found) in
+      ap toNat (
+        left.same_rest address λ stack. absurd (elim (loaded.stack_is_apart address stack) [
+          | inl below ↦ omega only (below, is_code.0)
+          | inr above ↦ omega only (above, is_code.1, code_fits)
+        ]))
+      ∙ holds address byte found
+  code_stays (on_its_own _ _ _ _ linked) has_code left holds address byte found =
+      let is_code = has_code.is_code address (ap is_some found) in
+      let past = linked.is_past_code in
+      ap toNat (left.same_rest address λ stack. absurd (omega only (past, stack.0, is_code.1)))
+      ∙ holds address byte found
+
+  mod _ (starts : StartCode image) (it : Routines) (linked : IsLinkedRoutines image it)
+      (source : Source) (built : IsCompiled starts it source) where
+    pub runs_here : {old : Given.Source} (may_hang : HangingCalls)
+        → StandsFor source old
+        → RunsAs old cfg boot (IsCode image launch) sends_none may_hang start
+    runs_here may_hang stands =
+        let its = its_chip cfg boot regs host in
+        let block = launch.base + it.block in
+        let addresses = placed_at launch.base it in
+        runs_as cfg boot image launch start loaded code_fits block built.code its.chip
+          (built.abi its.chip) addresses source
+          (starts_up starts λ last final started left.
+            hands_over cfg boot image launch start loaded code_fits block built.code its.chip
+              (built.abi its.chip) addresses source built.has_code its.same_profile
+              its.is_hosts.is_plain its.core its.same_model
+              (built.gets_there its.chip its.is_hosts started left)
+              (may_begin image launch its.chip built.code loaded.is_supervisor started
+                (its.describes started) (code_stays starts built.has_code left built.holds_code))
+              (ap (λ flags. flags.ie) started.same_flags ∙ loaded.is_quiet.interrupts_are_off)
+              (ap codeSize started.same_code
+                ∙ runs_code64 _ loaded.is_supervisor.is_long_mode loaded.has_possible_settings.cs)
+              (built.follows its.chip its.is_hosts started left))
+          (is_block cfg boot image launch start loaded code_fits it linked) built.has_code
+          its.same_profile its.is_hosts.is_plain its.core its.same_model
+          (has_routines cfg boot image launch start loaded code_fits it linked host built.code
+            its.chip (built.abi its.chip) built.are_named)
+          stands may_hang
+
+-- ## Every launch
+
+fits_too : {code file memory : ℕ} → code ≤ file → file ≤ memory → code ≤ memory
+fits_too first second = omega only (first, second)
+
+-- `new` is the program that was compiled, and may differ from the one that was given.
+pub is_executable :
+    {image : Metal.Image} (old : Given.Source) (added : List Static) (starts : StartCode image)
+    (it : Routines) (new : Source)
+    → image.code_end ≤ List.length image.file
+    → List.length image.file ≤ image.memory_size
+    → ((image.memory_size < 2 ^ 64)
+        × ((index : ℕ)
+            → index < 8
+            → get_elem? image.file (memory_size_offset + index)
+              ≡ some (Bits.lane (Bits.ofNat 64 image.memory_size) 8 index)))
+    → IsLinkedRoutines image it
+    → (Given.IsSafe old → StandsFor new old)
+    → ((n : ℕ) (cfg : Config n) (boot : Fin n) (launch : Launch) (start : X86Machine n)
+          (code_fits : image.code_end ≤ image.memory_size) (host : IsHost cfg)
+          (loaded : IsLoaded cfg boot image launch start)
+        → ArePassed old.program added launch.input
+        → launch.usable ≡ old.program.usable
+        → IsSafe new
+        → IsCompiled cfg boot image launch start loaded code_fits host starts it new)
+    → IsExecutableOf old image added
+is_executable {image = image} old added starts it new in_file in_memory names_size linked stands
+      built =
+    let code_fits = fits_too in_file in_memory in
+    record {
+      code_is_in_file = in_file;
+      file_is_in_memory = in_memory;
+      names_its_size = names_size;
+      runs = λ cfg boot launch may_hang start passed usable safe host loaded.
+          runs_here cfg boot image launch start loaded code_fits host starts it linked new
+            (built _ cfg boot launch start code_fits host loaded passed usable
+              (stands safe).is_safe)
+            may_hang (stands safe);
+    }

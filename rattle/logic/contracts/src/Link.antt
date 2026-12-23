@@ -19,6 +19,7 @@ from RattleContracts.Proofs.Start {𝓁} use
 from RattleContracts.Weakening {𝓁} use WeakeningsAreSound
 from RattleDenotation.Operations use Invocation, call
 from RattleDenotation.Program use Program, enter
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use Callee
 from RattleMachine.Machine use Starts, State, start
@@ -86,13 +87,14 @@ may_start loads main =
 abbrev pub IsConsistent : Guarantee {𝓁} → Type 𝓁
 IsConsistent g = g.Allowed []
 
-mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (platform : Platform) (crates : List Crate) where
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (platform : Platform) (usable : List Range)
+    (crates : List Crate) where
   -- What the link knows of the setting.
   pub record Linked (g : Guarantee {𝓁}) : Type (𝓁 + 1) where
     pub sees : SeesAll crates
     pub sees_foreign : Sees platform.assumed
     pub declarations : declarations_of platform crates ≡ S.declarations
-    pub program : program_of platform crates ≡ the_program
+    pub program : program_of platform usable crates ≡ the_program
     pub bodies : HasAllBodies crates
     pub weakenings : AreListed (AnyWeakens S.declarations crates)
     pub claims : g ≡ guarantee
@@ -103,12 +105,12 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (platform : Platform) (crates : List
     -- The only assumptions that are left over.
     pub foreign : (f : Callee) (s : Row)
         → (specs_of platform.assumed).Declares f s
-        → MeetsIn (program_of platform crates) f s
+        → MeetsIn (program_of platform usable crates) f s
     pub credits : ℕ
     pub starts : (placement : Placement platform.target)
         → ((first_name ∗ second_name) ∗ ghost_variable S.home whole nil)
-            ∗ statics_bytes (program_of platform crates) placement (statics_in crates)
-            ∗ memory_given (program_of platform crates).usable
+            ∗ statics_bytes (program_of platform usable crates) placement (statics_in crates)
+            ∗ memory_given (program_of platform usable crates).usable
             ∗ first_log
             ∗ thread_start 0
             ∗ exists setbacks_at_most
@@ -149,7 +151,8 @@ all_bodies ⦃R⦄ ⦃S⦄ (c ∷ rest) included =
     let parts = peel (λ it. it.functions) c rest S.code.functions included in
     (parts.0, all_bodies rest parts.1)
 
-mod _ (platform : Platform) (crates : List Crate) (main : Invocation) (g : Guarantee {𝓁}) where
+mod _ (platform : Platform) (usable : List Range) (crates : List Crate) (main : Invocation)
+    (g : Guarantee {𝓁}) where
   pub record AlwaysProved : Type (𝓁 + 2) where
     pub mark : Name → Mark
     pub marked :
@@ -157,9 +160,9 @@ mod _ (platform : Platform) (crates : List Crate) (main : Invocation) (g : Guara
           (interface_of (declarations_of platform crates) (with_foreign platform crates))
           mark
     pub in_any_setting : ⦃R : Resources⦄ ⦃S : Setting⦄
-        → Linked platform crates g
+        → Linked platform usable crates g
         → mark ≡ S.mark
-        → Proofs platform crates main
+        → Proofs platform usable crates main
 
   mod _ (no_clash : has_no_clash platform crates ≡ true) (consistent : IsConsistent g)
       (proofs : AlwaysProved) where
@@ -167,7 +170,8 @@ mod _ (platform : Platform) (crates : List Crate) (main : Invocation) (g : Guara
         (placement : Placement platform.target) where
       abbrev run_claims : RunClaims
       run_claims = record {
-        static_pointer = static_from (program_of platform crates) placement 0 (statics_in crates);
+        static_pointer =
+            static_from (program_of platform usable crates) placement 0 (statics_in crates);
         system_calls = platform.system_calls;
         fold = g.fold;
         is_free = g.is_free;
@@ -182,11 +186,12 @@ mod _ (platform : Platform) (crates : List Crate) (main : Invocation) (g : Guara
         abbrev pub setting_on : Setting
         setting_on =
             let D = declarations_of platform crates in
-            setting_of available run_claims (program_of platform crates) platform.valid_target
-              (interface_of D (with_foreign platform crates)) proofs.mark proofs.marked home
+            setting_of available run_claims (program_of platform usable crates)
+              platform.valid_target (interface_of D (with_foreign platform crates)) proofs.mark
+              proofs.marked home
 
         pub facts_on :
-            Linked ⦃S = setting_on⦄ platform crates g × WeakeningsAreSound ⦃S = setting_on⦄
+            Linked ⦃S = setting_on⦄ platform usable crates g × WeakeningsAreSound ⦃S = setting_on⦄
         facts_on =
             let all = with_foreign platform crates in
             let parts = clash_free platform crates no_clash in
@@ -194,7 +199,7 @@ mod _ (platform : Platform) (crates : List Crate) (main : Invocation) (g : Guara
               λ _ _ _ h. inr h in
             let sees : SeesAll ⦃S = setting_on⦄ all =
               sees_all ⦃S = setting_on⦄ all parts.1 parts.2 parts.3 parts.4 λ _ _ h. h in
-            let linked : Linked ⦃S = setting_on⦄ platform crates g = record {
+            let linked : Linked ⦃S = setting_on⦄ platform usable crates g = record {
               sees = sees.1;
               sees_foreign = sees.0;
               declarations = refl;
@@ -218,13 +223,13 @@ mod _ (platform : Platform) (crates : List Crate) (main : Invocation) (g : Guara
       instance abbrev the_setting : Setting
       the_setting = linked_setting
 
-      pub linked_facts : Linked platform crates g × WeakeningsAreSound
+      pub linked_facts : Linked platform usable crates g × WeakeningsAreSound
       linked_facts = facts_on 0
 
       -- The premises of adequacy.
-      pub linked_proof : Adequacy.Proved (program_of platform crates) placement main
+      pub linked_proof : Adequacy.Proved (program_of platform usable crates) placement main
       linked_proof =
-          let program = program_of platform crates in
+          let program = program_of platform usable crates in
           let proved = proofs.in_any_setting (linked_facts).0 refl in
           record {
             target = refl;
@@ -258,15 +263,15 @@ mod _ (platform : Platform) (crates : List Crate) (main : Invocation) (g : Guara
           }
 
       pub linked_keeps : (memory : Memory)
-          → initial_memory (program_of platform crates) placement ≡ done memory
-          → Keeps (program_of platform crates) g (first_state main memory)
-      linked_keeps = adequacy (program_of platform crates) placement main linked_proof
+          → initial_memory (program_of platform usable crates) placement ≡ done memory
+          → Keeps (program_of platform usable crates) g (first_state main memory)
+      linked_keeps = adequacy (program_of platform usable crates) placement main linked_proof
 
     -- What follows in every linked setting is true, since there is one.
     pub in_some_setting : (fact : Type (𝓁 + 1))
-        → Loads (program_of platform crates)
+        → Loads (program_of platform usable crates)
         → ((R : Resources) (S : Setting ⦃R = R⦄)
-            → Linked ⦃R = R⦄ ⦃S = S⦄ platform crates g
+            → Linked ⦃R = R⦄ ⦃S = S⦄ platform usable crates g
             → proofs.mark ≡ S.mark
             → fact)
         → fact
@@ -275,16 +280,18 @@ mod _ (platform : Platform) (crates : List Crate) (main : Invocation) (g : Guara
         follows it.0 (linked_setting ⦃R = it.0⦄ it.1 loads.somewhere.0)
           (linked_facts ⦃R = it.0⦄ it.1 loads.somewhere.0).0 refl
 
-    pub link : Loads (program_of platform crates) → Guarantees (program_of platform crates) main g
+    pub link :
+        Loads (program_of platform usable crates)
+        → Guarantees (program_of platform usable crates) main g
     link loads initial (placement, started) =
-        by_loading (initial_memory (program_of platform crates) placement) refl started
+        by_loading (initial_memory (program_of platform usable crates) placement) refl started
       where
         by_loading : (loaded : Result Memory)
-            → initial_memory (program_of platform crates) placement ≡ loaded
+            → initial_memory (program_of platform usable crates) placement ≡ loaded
             → start main loaded ≡ some initial
-            → Keeps (program_of platform crates) g initial
+            → Keeps (program_of platform usable crates) g initial
         by_loading (done memory) e is_first =
-            subst (Keeps (program_of platform crates) g) (ap (or_else initial) is_first)
+            subst (Keeps (program_of platform usable crates) g) (ap (or_else initial) is_first)
               (linked_keeps ⦃R = (model all_wanted).0⦄ (model all_wanted).1 placement memory e)
         by_loading undefined e _ = absurd (loads.never_fails placement e)
         by_loading impossible _ is_first = absurd (std.Option.none-ne-some initial is_first)

@@ -1,0 +1,74 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The processors that an image's code is proved for, as the machine has them. The theorem about
+-- compiled code takes any `Chip`, and says the same of each. This is the one of a given host, with
+-- what the start code turns on, for a program that uses no AVX-512.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.metal_image.specs.Executable use IsHost
+from Rattle.metal_image.specs.Lemmas.Baseline use has_baseline
+from Rattle.metal_image.specs.Lemmas.RingZero use Describes
+from Rattle.metal_image.specs.Lemmas.Started use HasStarted, with_vectors
+from Rattle.x86_processor.specs.Instruction use Chip
+from X86.Config.Config use Config
+from X86.Config.Feature use avx, avx2, bmi1, bmi2, fma, lzcnt, popcnt, sse3, sse41, sse42, ssse3
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+from X86User.Machine.UserConfig use Supports, UserConfig
+from std.Bool use false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- What compiled code may rely on: the features that every host has, and that AVX is on.
+pub record IsHosts (chip : Chip) : Type 0 where
+  pub is_plain : chip.uses_avx512 ≡ false
+  pub has_features :
+      Supports chip.config [ sse3, ssse3, sse41, sse42, popcnt, lzcnt, bmi1, bmi2, avx, avx2, fma ]
+  pub enables_avx : chip.config.osxsave && chip.config.xcr0.sse && chip.config.xcr0.avx ≡ true
+
+pub record ItsChip {n : ℕ} (cfg : Config n) (boot : Fin n) (loaded : Regs) : Type 0 where
+  pub chip : Chip
+  pub same_profile : chip.config.cfg.profile ≡ cfg.profile
+  pub is_hosts : IsHosts chip
+  pub core : Fin (suc chip.config.lastCore)
+  pub same_model : chip.config.cfg.cpu core ≡ cfg.cpu boot
+  -- Wherever the start code ends.
+  pub describes : {now : Regs} → HasStarted loaded now → Describes chip.config now
+
+-- With all of the host's processors, whichever starts.
+pub its_chip :
+    {n : ℕ} (cfg : Config n) (boot : Fin n) (loaded : Regs) → IsHost cfg → ItsChip cfg boot loaded
+its_chip {n = zero} _ boot _ _ = absurd (omega only boot.isLt)
+its_chip {n = suc last} cfg boot loaded host = record {
+  chip = record {
+    config = config;
+    has_baseline = has_baseline config host.is_modeled;
+    uses_avx512 = false;
+    has_avx512 = λ never. absurd (false≢true never);
+  };
+  same_profile = refl;
+  is_hosts = record {
+    is_plain = refl;
+    has_features = λ core. grind_qf only (host.has_features core);
+    enables_avx = refl;
+  };
+  core = boot;
+  same_model = refl;
+  describes = λ started. record { osxsave = refl; xcr0 = ap (λ it. it.xcr0) (sym started.system) };
+}
+  where
+    config : UserConfig
+    config = record {
+      lastCore = last;
+      cfg = cfg;
+      osxsave = true;
+      rdtsc = false;
+      fsgsbase = false;
+      busLockDetect = false;
+      la57 = false;
+      lass = false;
+      linuxGdt = false;
+      xcr0 = (with_vectors loaded.system).xcr0;
+      fixedMsr = λ _. none;
+    }

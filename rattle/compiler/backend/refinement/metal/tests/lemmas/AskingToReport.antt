@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process of `Whole`'s image that has just asked to report its message, on Metal's host. It is
+-- sound, so the kernel may read the message, and may write the block that lies in the image but
+-- outside the process. This meets all that `Hosted` assumes, and gives what the run of `report`
+-- needs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.Whole use byte_at, image, is_loaded, launch, start
+from Rattle.metal_example.specs.Lemmas.WholeCode use addresses, code
+from Rattle.metal_example.specs.Lemmas.WholeRuns use block, code_fits
+from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, is_loaded_at, metal_host, report_may_copy
+from Rattle.metal_image.specs.Lemmas.Layout use permission_at
+from Rattle.metal_image.specs.Lemmas.Reporting use MayCopy
+from Rattle.metal_image.specs.Lemmas.Services use service_at
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleLanguage.Bytes use in_range, range
+from RattleLemmas.Memory use can_read
+from RattleThreads.Kernel use Transfer, finds_transfer, in_lent, in_ranges, transfers
+from RattleThreads.Machine use HasReturn, Process, Task, absent, entered, in_kernel, is_new
+from RattleThreads.Runs use IsSound, is_being_filled, is_pinned
+from X86.Base.Bits use ofNat
+use X86.Base.Table
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, eqGpr
+from std.Bool use false, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub is_block : IsBlock image launch block
+is_block = record { is_past_code = omega; is_in_image = omega; is_inside = (omega, omega) }
+
+-- At the `cli` of `report`, with five bytes at 0xE0A8 to report.
+mod _ (chip : Chip) (abi : Abi) (others : Registers) where
+  abbrev pub asking : Registers
+  asking = record others {
+    rip = ofNat 64 0xE068;
+    gpr = Table.set (Table.set others.gpr Gpr.rdi (ofNat 64 0xE0A8)) Gpr.rsi (ofNat 64 5);
+  }
+
+  abbrev pub report : Transfer
+  report = record {
+    name = "report";
+    arguments = [ 5 ];
+    sent = [ range 0xE0A8 5 ];
+    unshown = 0;
+    filled = [];
+    lent = none;
+  }
+
+  abbrev pub tasks : ℕ → Task (x86 (on_metal chip) abi)
+  tasks zero = in_kernel asking (transfers report) entered
+  tasks (suc _) = absent
+
+  abbrev pub now : Process (x86 (on_metal chip) abi)
+  now = record {
+    tasks = tasks;
+    task_count = 1;
+    memory = record { ram = byte_at; buffers = λ _. [] };
+    mapped = λ _. false;
+    leaving = λ _. false;
+    stable = λ _ _. false;
+    trace = [];
+    ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+    is_set_up = true;
+    has_stack = true;
+    main_stack = range 0 0;
+    ended = none;
+  }
+
+  -- Its bytes and its registers say that it asks for this.
+  asks_it :
+      (metal_host image launch block chip abi addresses code).kernel.service_at asking
+      ≡ some (finds_transfer λ _. some report)
+  unfolding X86.Proofs.Unfold.all service_at
+  asks_it = refl
+
+  abbrev IsAsked : ℕ → Type 0
+  IsAsked address = in_range (range 0xE0A8 5) address ≡ true
+
+  text_is_loaded :
+      (address : ℕ) → IsAsked address → is_loaded_at image launch block address || false ≡ true
+  text_is_loaded address asked =
+      let (from, until) : (0xE0A8 ≤ address) × (address < 0xE0AD) = grind_qf only asked in
+      let there : can_read (permission_at image launch address) ≡ true =
+        grind_qf only (from, until) in
+      grind_qf only (there, until)
+
+  pinned_is_text : (address : ℕ) → is_pinned (now.tasks 0) address ≡ true → IsAsked address
+  pinned_is_text address pinned = grind_qf only pinned
+
+  nothing_new : (other address : ℕ) → is_new (now.tasks other) address ≡ false
+  nothing_new zero _ = refl
+  nothing_new (suc _) _ = refl
+
+  nothing_filled : (other address : ℕ) → is_being_filled (now.tasks other) address ≡ false
+  nothing_filled zero _ = refl
+  nothing_filled (suc _) _ = refl
+
+  pub is_sound : IsSound (metal_host image launch block chip abi addresses code) now 0
+  is_sound = record {
+    instruction = λ _ _ never. absurd (cc never);
+    update = λ _ _ _ _ _ never. absurd (cc never);
+    is_set_up = λ _ _. refl;
+    has_stack = λ _. refl;
+    claims_once = λ _ _ never. absurd (cc never);
+    main_stays = λ _. refl;
+    buffer = λ _ never. absurd (cc never);
+    pins = λ address pinned. record {
+      is_mapped = text_is_loaded address (pinned_is_text address pinned);
+      no_race = λ other filled. absurd (cc (nothing_filled other address, filled));
+    };
+    fills = λ address filled. absurd (cc (nothing_filled 0 address, filled));
+    is_found = λ registers it find same finds bytes _.
+        let asked : asking ≡ registers = cc same in
+        let is_it : report ≡ it = cc same in
+        let finder : (λ _. some report) ≡ find = cc (
+          sym asks_it
+          ∙ ap (metal_host image launch block chip abi addresses code).kernel.service_at asked
+          ∙ finds) in
+        ap (λ by. by bytes) (sym finder) ∙ ap some is_it;
+    lends = λ registers it same.
+        let is_it : report ≡ it = cc same in
+        subst
+          (λ (it : Transfer).
+            HasReturn it.lent byte_at
+            × ((address : ℕ)
+                → in_lent it.lent address ≡ true
+                → in_ranges it.filled address ≡ false))
+          is_it (tt, λ _ _. refl);
+    gathered = λ _ _ _ never. absurd (cc never);
+    futex = λ _ never. absurd (cc never);
+    unmapping = λ _ never. absurd (cc never);
+    discarding = λ _ _ _ never. absurd (cc never);
+    still_leaving = λ _ _ _ never. absurd (cc never);
+    remapping = λ _ _ _ never. absurd (cc never);
+    uses_delivered = λ address _ other new. absurd (cc (nothing_new other address, new));
+    claims_alone = λ _ _ never. absurd (cc never);
+  }
+
+  pub may_copy : MayCopy cfg boot image launch start is_loaded code_fits block 0xE0A8 5
+  may_copy =
+      report_may_copy image launch block cfg boot start is_loaded code_fits 0xE0A8 5 is_block
+        is_sound (λ _. refl) refl refl omega

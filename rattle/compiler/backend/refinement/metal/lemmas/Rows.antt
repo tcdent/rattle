@@ -7,7 +7,8 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.metal_image.specs.Executable use metal, sends_none
 from Rattle.metal_image.specs.Lemmas.KeepingCode use KeepsNext, step_keeps_code
-from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_itself
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_after, keeps_itself
+from Rattle.metal_image.specs.Lemmas.Marked use can_end
 from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext, is_next_too, keeps_to_subset
 from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
 from Rattle.metal_image.specs.Lemmas.Parked use IsStopped
@@ -165,6 +166,54 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             (subst (λ it. Row Aim it seen_between left) (sym ended.0.0) rest)))
         λ _ _ _ never. absurd never.0
 
+  -- A way for a row to end. A run that isn't fair may never get there.
+  pub record HasEnd (Aim : Goal) (one : Regs) : Type 0 where
+    pub way : Way
+    pub last : Regs
+    pub final : Contents
+    pub ended : Aim way last final
+    pub keeps : way ≡ Way.goes_on → Keeps one last
+
+  -- Every row has one, since each instruction can end whatever it asks.
+  pub row_has_end : {Aim : Goal} {one : Regs} {seen : Contents} {told : Story}
+      → IsSupervisorState one
+      → Row Aim one seen told
+      → HasEnd Aim one
+  row_has_end is_supervisor (Row.ends reached) = record {
+    way = Way.goes_on;
+    last = _;
+    final = _;
+    ended = reached;
+    keeps = λ _. keeps_itself is_supervisor;
+  }
+  row_has_end {Aim} {one} _ (Row.then Then _ asks keeps rest halted) =
+      let it = can_end asks in
+      by_way it.way it.last it.final it.left it.ended λ last final left ended.
+        row_has_end (keeps last final left ended).is_supervisor (rest last final left ended)
+    where
+      by_way : (way : Way) (last : Regs) (final : Contents) (left : Story)
+          → Then way last final left
+          → ((last : Regs) (final : Contents) (left : Story)
+              → Then Way.goes_on last final left
+              → HasEnd Aim last)
+          → HasEnd Aim one
+      by_way Way.goes_on last final left ended goes =
+          let further = goes last final left ended in
+          record {
+            way = further.way;
+            last = further.last;
+            final = further.final;
+            ended = further.ended;
+            keeps = λ same. keeps_after (keeps last final left ended) (further.keeps same);
+          }
+      by_way Way.halts last final left ended _ = record {
+        way = Way.halts;
+        last = last;
+        final = final;
+        ended = (halted last final left ended).0;
+        keeps = λ never. absurd (cc never);
+      }
+
   -- What this processor's clock is counted from. No instruction of an image changes it.
   abbrev pub clock_of : X86Machine n → Bits 64
   clock_of machine = (Table.get machine.processors boot).regs.tscAdjust
@@ -247,6 +296,28 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         λ last final left ended.
           let (aim, is_done, same_clock) = halted last final left ended in
           (goes _ last final aim, is_done, same_clock)
+
+  -- Its end also keeps from its start what each instruction keeps.
+  abbrev pub Keeping : Goal → Regs → Goal
+  Keeping Aim one Way.goes_on last final = Aim Way.goes_on last final × Keeps one last
+  Keeping Aim _ Way.halts last final = Aim Way.halts last final
+
+  pub row_keeps : {Aim : Goal} {one : Regs} {seen : Contents} {told : Story}
+      → IsSupervisorState one
+      → Row Aim one seen told
+      → Row (Keeping Aim one) one seen told
+  row_keeps is_supervisor (Row.ends reached) = Row.ends (reached, keeps_itself is_supervisor)
+  row_keeps {Aim} {one} _ (Row.then Then next asks keeps rest halted) =
+      Row.then Then next asks keeps
+        (λ last final left ended.
+          let kept = keeps last final left ended in
+          row_weaken
+            (elim [
+              | Way.goes_on ↦ λ _ _ (reached, further). (reached, keeps_after kept further)
+              | Way.halts ↦ λ _ _ reached. reached
+            ])
+            (row_keeps kept.is_supervisor (rest last final left ended)))
+        halted
 
   pub starts_weaken : {One Other : Goal} {one : Regs} {seen : Contents} {told : Story}
       → ((way : Way) (last : Regs) (final : Contents) → One way last final → Other way last final)

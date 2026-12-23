@@ -1,0 +1,153 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Metal's host for the theorem about processes. A process has the image's memory and the loader's
+-- stack, but for the block that keeps why a program ended: that is the kernel's, which writes it
+-- after a `cli`. So a process neither sees nor owns it, and what a report writes changes nothing
+-- that a process has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Endings use KeepsOutside, block_size
+from Rattle.metal_image.specs.Lemmas.Layout use is_code_at, is_inside, is_own_at, permission_at
+from Rattle.metal_image.specs.Lemmas.Reporting use MayCopy
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, Forks, Resumes, service_at
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from Rattle.x86_processor.specs.Processor use Abi, x86
+use RattleFunction.Processor as Compiled
+from RattleLanguage.Bytes use in_range, range
+from RattleLemmas.Memory use allowed, can_read, can_write
+from RattleLemmas.Proofs.Memory use allowed_of_each
+from RattleLemmas.Tests use Passes
+from RattleMemory.Memory use ThreadId
+from RattleMetal.Calls use metal_calls
+from RattleThreads.Kernel use Transfer, in_ranges, transfers
+from RattleThreads.Machine use Host, Process, entered, in_kernel
+from RattleThreads.Runs use IsSound, is_pinned
+from RattleThreads.Start use no_pages
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Path use refl, subst, ◌≡◌
+
+mod _ (image : Image) (launch : Launch) (block : ℕ) where
+  abbrev pub in_block : ℕ → Bool
+  in_block = in_range (range block block_size)
+
+  -- What a process may read, and what it may write.
+  abbrev pub is_loaded_at : ℕ → Bool
+  is_loaded_at address = can_read (permission_at image launch address) && not (in_block address)
+
+  abbrev pub is_writable_at : ℕ → Bool
+  is_writable_at address = can_write (permission_at image launch address) && not (in_block address)
+
+  -- `code` is the image as the compiler has it, and `addresses` where the link put
+  -- the kernel's routines. Nothing is mapped, so there is no room to claim.
+  abbrev pub metal_host : (chip : Chip) (abi : Abi) (addresses : Addresses)
+      → Compiled.Image
+      → Host (x86 (on_metal chip) abi)
+  metal_host _ _ addresses code = record {
+    kernel = record {
+      service_at = service_at addresses code;
+      Resumes = Resumes addresses code;
+      Forks = Forks;
+    };
+    image = code;
+    system_calls = metal_calls;
+    is_loaded = is_loaded_at;
+    is_loaded_writable = is_writable_at;
+    stack_limit = 0;
+    stack_room = no_pages;
+  }
+
+  -- Where the link puts the block: in the image's memory, past its code. The rules for compiled code
+  -- keep a page from either end of the lower half.
+  pub record IsBlock : Type 0 where
+    pub is_past_code : launch.base + image.code_end ≤ block
+    pub is_in_image : block + block_size ≤ launch.base + image.memory_size
+    pub is_inside : 4096 ≤ block × block + block_size ≤ 2 ^ 47 - 4096
+
+  passes_true : (it : Bool) → it ≡ true → Passes it
+  passes_true true _ = tt
+  passes_true false never = absurd (cc never)
+
+  all_allowed : (test : _) (size address : ℕ)
+      → ((offset : ℕ) → offset < size → test (permission_at image launch (address + offset)) ≡ true)
+      → allowed test (permission_at image launch) size address ≡ true
+  all_allowed test size address each = it_holds _ (
+      allowed_of_each test (permission_at image launch) size address
+        λ offset inside. passes_true _ (each offset inside))
+    where
+      it_holds : (it : Bool) → Passes it → it ≡ true
+      it_holds true _ = refl
+      it_holds false never = absurd never
+
+  mod _ (is_block : IsBlock) where
+    writes_there : (offset : ℕ)
+        → offset < block_size
+        → can_write (permission_at image launch (block + offset)) ≡ true
+    writes_there offset within =
+        let inside : is_inside image launch (block + offset) ≡ true =
+          grind_qf only (within, is_block.is_inside.0, is_block.is_inside.1) in
+        let not_code : is_code_at image launch (block + offset) ≡ false =
+          grind_qf only (within, is_block.is_past_code) in
+        let is_own : is_own_at image launch (block + offset) ≡ true =
+          grind_qf only (within, is_block.is_past_code, is_block.is_in_image) in
+        rw (inside, not_code, is_own) refl
+
+    -- The kernel may write it.
+    pub may_write_block : allowed can_write (permission_at image launch) block_size block ≡ true
+    may_write_block = all_allowed can_write block_size block writes_there
+
+  -- A process can't tell that a report was made: the bytes that it has are as they were.
+  pub process_keeps : {old new : ℕ → ℕ}
+      → KeepsOutside block old new
+      → (address : ℕ) → is_loaded_at address ≡ true
+      → new address ≡ old address
+  process_keeps keeps address is_loaded = keeps address (grind_qf only is_loaded)
+
+  readable : (address : ℕ)
+      → is_loaded_at address ≡ true
+      → (can_read (permission_at image launch address) ≡ true) × (address < 2 ^ 47)
+  readable address is_loaded = grind_qf only is_loaded
+
+  -- What a sound process asks to report, the kernel may read. It has the text for as long as the
+  -- request lasts, and here nothing is ever mapped.
+  pub report_may_copy :
+      {n : ℕ} (cfg : Config n) (boot : Fin n) (start : X86Machine n)
+      (loaded : IsLoaded cfg boot image launch start)
+      (code_fits : image.code_end ≤ image.memory_size) {chip : Chip} {abi : Abi}
+      {addresses : Addresses} {code : Compiled.Image} {now : Process (x86 (on_metal chip) abi)}
+      {id : ThreadId} {registers : Registers} {it : Transfer} (text size : ℕ)
+      → IsBlock
+      → IsSound (metal_host chip abi addresses code) now id
+      → ((address : ℕ) → now.mapped address ≡ false)
+      → now.tasks id ≡ in_kernel registers (transfers it) entered
+      → it.sent ≡ [ range text size ]
+      → text < 2 ^ 64
+      → MayCopy cfg boot image launch start loaded code_fits block text size
+  report_may_copy _ _ _ _ _ {now} {id} {it} text size is_block sound none_mapped asks sent low =
+      let has_text : (index : ℕ) → index < size → is_loaded_at (text + index) ≡ true =
+        λ index inside.
+          let is_sent : in_ranges it.sent (text + index) ≡ true = rw sent (grind_qf only inside) in
+          let pinned : is_pinned (now.tasks id) (text + index) ≡ true = rw (asks, is_sent) refl in
+          let there = (sound.pins (text + index) pinned).is_mapped in
+          grind_qf only (there, none_mapped (text + index)) in
+      record {
+        may_write = may_write_block is_block;
+        is_low = omega only is_block.is_inside.1;
+        is_low_text = ends_low size has_text;
+        may_read = λ index inside. all_allowed can_read 1 (text + index) λ offset only_one.
+            let same : text + index ≡ text + index + offset = omega only only_one in
+            subst (λ at. can_read (permission_at image launch at) ≡ true) same
+              (readable (text + index) (has_text index inside)).0;
+      }
+    where
+      ends_low : (size : ℕ)
+          → ((index : ℕ) → index < size → is_loaded_at (text + index) ≡ true)
+          → text + size < 2 ^ 64
+      ends_low zero _ = omega only low
+      ends_low (suc size) has_text =
+          let last = (readable (text + size) (has_text size omega)).1 in omega only last

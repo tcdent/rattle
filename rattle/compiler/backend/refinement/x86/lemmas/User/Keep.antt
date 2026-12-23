@@ -4,7 +4,7 @@
 -- What other threads and the kernel leave true of a thread in user mode.
 
 from Prim.Native.Nat use ℕ
-from Rattle.x86_processor.specs.Instruction use Host, Registers, grants, physical
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, grants, physical
 from Rattle.x86_processor.specs.Lemmas.Entry use clobber_is_harmless
 from Rattle.x86_processor.specs.Lemmas.User.Alone use granted_has_right
 from Rattle.x86_processor.specs.Lemmas.User.Executing use
@@ -14,6 +14,7 @@ from Rattle.x86_processor.specs.Lemmas.User.Thread use
     InAttempt, InUserMode, IsBetween, IsRunning, Needs, after_last_access, before_instruction,
     before_retry, for_entry, for_instruction, in_entry, in_instruction, is_between, pages_of
 from Rattle.x86_processor.specs.Processor use Abi, x86
+from Rattle.x86_processor.specs.UserMode use process_on
 from RattleFunction.Processor use Cpu, Image, Rights
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Log, lets_read, lets_write
@@ -31,13 +32,15 @@ from std.Bool use Bool, true, ◌||◌
 from std.Path use ap, sym, ◌∙◌, ◌≡◌
 
 with_frames :
-    {machine : Host} {image : Image} {frame_of : ℕ → ℕ} {rights : Rights} {last : Cpu Registers}
+    {machine : Chip} {image : Image} {frame_of : ℕ → ℕ} {rights : Rights} {last : Cpu Registers}
     {current : ℕ → ℕ} {saved : Regs} {may_page has_accessed : Bool} {rest : Prog Regs} (new : ℕ → ℕ)
     → ((address : ℕ)
         → grants image rights AccessKind.read address ≡ true
         → physical new address ≡ physical frame_of address)
-    → InAttempt machine image frame_of rights last current saved may_page rest has_accessed
-    → InAttempt machine image new rights last current saved may_page rest has_accessed
+    → InAttempt
+        (process_on machine)
+        image frame_of rights last current saved may_page rest has_accessed
+    → InAttempt (process_on machine) image new rights last current saved may_page rest has_accessed
 with_frames new same inside = record {
   attempt = inside.attempt;
   paging = inside.paging;
@@ -49,14 +52,14 @@ with_frames new same inside = record {
 }
 
 stable_pages :
-    (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) (frame_of : ℕ → ℕ)
-    (is_spare mapped : ℕ → Bool) {stable : ℕ → Bool}
-    → AreValid (pages_of machine abi host frame_of is_spare mapped)
+    (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) abi))
+    (frame_of : ℕ → ℕ) (is_spare mapped : ℕ → Bool) {stable : ℕ → Bool}
+    → AreValid (pages_of (process_on machine) abi host frame_of is_spare mapped)
     → ((address : ℕ) → stable address ≡ true → mapped address ≡ true)
-    → HasStablePages machine abi host frame_of is_spare mapped stable
+    → HasStablePages (process_on machine) abi host frame_of is_spare mapped stable
 stable_pages _ _ _ _ _ _ valid within = record { are_valid = valid; are_mapped = within }
 
-mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
+mod _ (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) abi)) where
   mod _ {stable : ℕ → Bool} (new_stable : ℕ → Bool)
       (shrinks : (address : ℕ) → new_stable address ≡ true → stable address ≡ true) where
     alone_before : {start : Registers} {log : Log} {rights : Rights} {bytes : ℕ → ℕ}
@@ -73,7 +76,7 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
           λ address may. grind_qf only (alone.can_write address may, shrinks address) in
         assumption (reading, writing, alone)
 
-    pub still_needs : {kind : AccessKind} {address : ℕ} {task : Task (x86 machine abi)}
+    pub still_needs : {kind : AccessKind} {address : ℕ} {task : Task (x86 (process_on machine) abi)}
         → Needs machine abi host stable kind address task
         → Needs machine abi host new_stable kind address task
     still_needs (for_entry may) = for_entry may
@@ -86,7 +89,7 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
           → new_stable address ≡ true
           → mapped address ≡ true
           → new_mapped address ≡ true) where
-      pub still_between : {u : UserRegs} {task : Task (x86 machine abi)}
+      pub still_between : {u : UserRegs} {task : Task (x86 (process_on machine) abi)}
           → IsBetween machine abi host frame_of mapped stable u task
           → IsBetween machine abi host new_frame_of new_mapped new_stable u task
       still_between (before_instruction ordinary may) = before_instruction ordinary may
@@ -96,16 +99,17 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
             λ rights bytes alone. retries rights bytes (alone_before alone)
 
       mod _ (is_spare : ℕ → Bool)
-          (valid : AreValid (pages_of machine abi host frame_of is_spare mapped))
+          (valid : AreValid (pages_of (process_on machine) abi host frame_of is_spare mapped))
           (new_spare : ℕ → Bool)
-          (new_valid : AreValid (pages_of machine abi host new_frame_of new_spare new_mapped))
+          (new_valid : AreValid
+            (pages_of (process_on machine) abi host new_frame_of new_spare new_mapped))
           (unmoved : (address : ℕ)
             → host.is_loaded address || mapped address ≡ true
             → host.is_loaded address || new_mapped address ≡ true
             → physical new_frame_of address ≡ physical frame_of address) where
         still_running :
             {saved : Regs} {delayed has_retired : Bool} {rest : Prog Regs}
-            {task : Task (x86 machine abi)}
+            {task : Task (x86 (process_on machine) abi)}
             → IsRunning machine abi host frame_of mapped stable saved delayed rest task has_retired
             → IsRunning machine abi host new_frame_of new_mapped new_stable saved delayed rest task
                 has_retired
@@ -149,8 +153,8 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
             after_last_access ordinary in_user unchanged
 
         pub still_in_user_mode :
-            {I : Interface} {κ : Type 0} {thread : Thread I κ} {task : Task (x86 machine abi)}
-            {has_retired : Bool}
+            {I : Interface} {κ : Type 0} {thread : Thread I κ}
+            {task : Task (x86 (process_on machine) abi)} {has_retired : Bool}
             → InUserMode machine abi host frame_of mapped stable thread task has_retired
             → InUserMode machine abi host new_frame_of new_mapped new_stable thread task has_retired
         still_in_user_mode (is_between between) = is_between (still_between between)
@@ -160,7 +164,7 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
             InUserMode.is_fetching service asks is_outside ordinary fetching
 
   mod _ {frame_of : ℕ → ℕ} {mapped stable : ℕ → Bool} {u : UserRegs} where
-    pub between_after_clobber : {task : Task (x86 machine abi)} (junk : Bits 896)
+    pub between_after_clobber : {task : Task (x86 (process_on machine) abi)} (junk : Bits 896)
         → IsBetween machine abi host frame_of mapped stable u task
         → IsBetween machine abi host frame_of mapped stable (clobber u junk) task
     unfolding clobber
@@ -170,16 +174,20 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
         let kept = clobber_is_harmless u junk ordinary in
         before_retry kept.0 (kept.1 _ may) within retries
 
-  mod _ {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool} {now : Process (x86 machine abi)} {id : ThreadId}
-      (sound : IsSound host now id)
-      (valid : AreValid (pages_of machine abi host frame_of is_spare now.mapped)) where
+  mod _ {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool} {now : Process (x86 (process_on machine) abi)}
+      {id : ThreadId} (sound : IsSound host now id)
+      (valid : AreValid (pages_of (process_on machine) abi host frame_of is_spare now.mapped)) where
     -- With `HasPages.looks_up`, the kernel finds the page that the thread faulted on.
     pub needed_is_mapped :
-        {u : UserRegs} {kind : AccessKind} {address : ℕ} (task : Task (x86 machine abi))
+        {u : UserRegs} {kind : AccessKind} {address : ℕ}
+        (task : Task (x86 (process_on machine) abi))
         → now.tasks id ≡ task
         → Needs machine abi host (now.stable id) kind address task
         → IsBetween machine abi host frame_of now.mapped (now.stable id) u task
-        → has_right (pages_of machine abi host frame_of is_spare now.mapped) kind address ≡ true
+        → has_right
+            (pages_of (process_on machine) abi host frame_of is_spare now.mapped)
+            kind address
+          ≡ true
     needed_is_mapped {kind} {address} _ _ (for_entry may) _ =
         granted_has_right (code_has_rights valid) kind address may
     needed_is_mapped {kind} {address} _ is_task (for_instruction may) (before_retry _ _ within _) =
