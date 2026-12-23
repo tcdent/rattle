@@ -5,9 +5,11 @@
 -- isn't known beforehand, so the core after it depends on the answer.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.metal_image.specs.Lemmas.Cores use HasCode, Stands, environment_at, stands_on
+from Rattle.metal_image.specs.Lemmas.Cores use
+    HasCode, Stands, core_is_next, environment_at, in_memory, stands_on
 from Rattle.metal_image.specs.Lemmas.Fetching use IsCode as HasBytesAt
 from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext
 from Rattle.metal_image.specs.Lemmas.Rows use Row, StartsWithOne
 from Rattle.metal_image.specs.Lemmas.Shared use in_place
 from Rattle.metal_image.specs.Lemmas.Special use
@@ -16,6 +18,7 @@ from Rattle.metal_image.specs.Lemmas.Special use
     rdtsc_decodes, rdtsc_tree, stamped, with_rax
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_of_tree
 from Rattle.metal_image.specs.Lemmas.Story use End, Goal, Story, Way
+from Rattle.metal_image.specs.Subset use is_for_ring_0
 from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
 from RattleLemmas.Processor use Core, set_gpr
 from RattleX86Decoding.Decoding use Decodes
@@ -50,7 +53,7 @@ from X86.Std.BitVec use toNat_lt
 from X86.Std.Fin use Fin
 use X86.Std.List
 from X86.Syntax.Instr use Instr
-from std.Logic use ◌⊎◌
+from std.Logic use inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
 -- The port whose number is in this word, `dx` of `rdx`.
@@ -189,20 +192,22 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
           perm = represents.perm;
         }
 
-    in_memory : {bytes : List Byte}
+    own_code : {bytes : List Byte}
         → HasCodeAt core pc bytes
         → HasBytesAt IsCode seen (toNat regs.rip) bytes
-    in_memory has_code index byte listed =
-        let (may_run, same) = has_code index byte listed in
-        let at : toNat regs.rip + index ≡ pc + index =
-          ap (λ it. it + index) stands.represents.rip in
-        let may_read : can_read (permissions (pc + index)) ≡ true = grind_qf only may_run in
-        let held : toNat (Table.get seen (pc + index)) ≡ core.mem (pc + index) =
-          ap (λ it. toNat (Table.get seen it))
-            (sym (in_place cfg.profile regs IsCode IsOwn IsData (pc + index)))
-          ∙ stands.represents.mem.out (pc + index) may_read in
-        (subst IsCode (sym at) (is_code (pc + index) may_run),
-          ap (Table.get seen) at ∙ BitVec.ext _ _ (held ∙ sym same))
+    own_code =
+        in_memory cfg boot IsCode IsOwn IsData permissions in_user_space is_own is_data is_code view
+          stands
+
+    -- One that the subset lists for ring 0.
+    is_next : {instr : Instr} {bytes : List Byte}
+        → is_for_ring_0 instr ≡ true
+        → Decodes (cfg.cpu boot) bytes instr
+        → HasCodeAt core pc bytes
+        → IsNext (cfg.cpu boot) IsCode regs seen
+    is_next is_listed =
+        core_is_next cfg boot IsCode IsOwn IsData permissions in_user_space is_own is_data is_code
+          view stands (inr is_listed)
 
     -- From what it asks once it is fetched, to all that it asks.
     asks_all :
@@ -221,7 +226,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
     asks_all {bytes} decodes asks is_fit has_code rest =
         let (next, ends, leads) =
           cycle_of is_low code_is_own (cfg.cpu boot) stands.is_supervisor decodes asks is_fit
-            (in_memory has_code) in
+            (own_code has_code) in
         let at = ends ∙ ap (λ it. it + List.length bytes) stands.represents.rip in
         asks_of_tree (rest next (fetched next at)) leads
 
@@ -239,6 +244,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
     row_of_fixed :
         {Aim : Goal} {told : Story} {A : Type 0} {later : A → Story} {after : A → Core view.isa}
         {pc : ℕ}
+        → IsNext (cfg.cpu boot) IsCode regs seen
         → Asks cfg.profile regs IsCode IsOwn IsData
             (Answered later λ answer. NextAt (after answer) pc)
             regs seen told
@@ -248,8 +254,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
             → fixed_part last ≡ fixed_part regs
             → RowTo Aim last final (later answer))
         → StartsTo Aim regs seen told
-    row_of_fixed {Aim} asks rest =
-        (Row.then _ asks (λ _ _ _ ended. ended.2.0)
+    row_of_fixed {Aim} next asks rest =
+        (Row.then _ next asks (λ _ _ _ ended. ended.2.0)
             (λ last final _ ended.
               subst (RowTo Aim last final) (sym ended.1)
                 (rest ended.0 last final ended.2.1 ended.2.2))
@@ -259,6 +265,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
     row_of :
         {Aim : Goal} {told : Story} {A : Type 0} {later : A → Story} {after : A → Core view.isa}
         {pc : ℕ}
+        → IsNext (cfg.cpu boot) IsCode regs seen
         → Asks cfg.profile regs IsCode IsOwn IsData
             (Answered later λ answer. NextAt (after answer) pc)
             regs seen told
@@ -267,7 +274,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
             → StandsAt (after answer) pc last final
             → RowTo Aim last final (later answer))
         → RowTo Aim regs seen told
-    row_of asks rest = (row_of_fixed asks λ answer last final here _. rest answer last final here).0
+    row_of next asks rest =
+        (row_of_fixed next asks λ answer last final here _. rest answer last final here).0
 
     next_at : {core : Core view.isa} {at : ℕ} {last : Regs}
         → IsStanding core at last
@@ -309,6 +317,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
     then_in width {later} is_aligned has_code rest =
         row_of {later = later}
           {after = λ answer. set_gpr core 0 (received width (core.gpr 0) (toNat answer))}
+          (is_next refl (in_decodes (cfg.cpu boot) width) has_code)
           (asks_all (in_decodes (cfg.cpu boot) width) (in_asks width) (fits_in width is_aligned)
             has_code
             λ next here. asks_in _ (after_fetch regs next) width _ (same_number next) λ answer.
@@ -333,6 +342,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
               told)
     then_out width {told} is_aligned has_code rest =
         row_of {later = λ (_ : Unit {0}). told} {after = λ _. core}
+          (is_next refl (out_decodes (cfg.cpu boot) width) has_code)
           (asks_all (out_decodes (cfg.cpu boot) width) (out_asks width) (fits_in width is_aligned)
             has_code
             λ next here.
@@ -378,6 +388,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
           {after = λ time.
             set_gpr (set_gpr core 0 (toNat (stamp_at time) % 2 ^ 32)) 2
               (toNat (stamp_at time) / 2 ^ 32)}
+          (is_next refl (rdtsc_decodes (cfg.cpu boot)) has_code)
           (asks_all (rdtsc_decodes (cfg.cpu boot)) rdtsc_asks (λ _. tt) has_code
             λ next here. asks_rdtsc _ (after_fetch regs next) λ time.
               let same = ap toNat (same_stamp next time) in
@@ -399,6 +410,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
     unfolding Prog.bind
     then_cli_fixed {told} has_code rest =
         row_of_fixed {later = λ (_ : Unit {0}). told}
+          (is_next refl (cli_decodes (cfg.cpu boot)) has_code)
           (asks_all (cli_decodes (cfg.cpu boot)) cli_asks (λ _. tt) has_code
             λ next here. Asks.returns (tt, refl,
               next_at (
@@ -430,6 +442,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
             × Aim way last final
             × (left ≡ Story.done)
             × (last.tscAdjust ≡ regs.tscAdjust))
+          (is_next refl (hlt_decodes (cfg.cpu boot)) has_code)
           (asks_all (hlt_decodes (cfg.cpu boot)) hlt_asks (λ _. tt) has_code
             λ next here.
               let (keeps, there, _) = next_at here in

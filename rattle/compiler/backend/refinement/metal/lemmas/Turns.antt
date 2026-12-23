@@ -9,9 +9,10 @@ from Rattle.metal_image.specs.Executable use metal, sends_none
 from Rattle.metal_image.specs.Lemmas.KeepingCode use KeepsNext, step_keeps_code
 from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_itself
 from Rattle.metal_image.specs.Lemmas.Marked use CanEnd, can_end
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext
 from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
 from Rattle.metal_image.specs.Lemmas.Rows use
-    After, BeginsWithOne, Between, Row, halt_lasts, row_moves_on, trace_joined
+    After, BeginsWithOne, Between, Row, halt_lasts, row_moves_on, trace_joined, under_way_in_subset
 from Rattle.metal_image.specs.Lemmas.Running use Stage, UnderWay, follows
 from Rattle.metal_image.specs.Lemmas.Starting use under_way_not_stuck
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks
@@ -19,6 +20,7 @@ from Rattle.metal_image.specs.Lemmas.Story use
     End, Goal, Story, Tells, Way, status_after, told_nothing
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
 from Rattle.metal_image.specs.Observe use trace_of
+from Rattle.metal_image.specs.Subset use KeepsToSubset
 from RattleDenotation.Platform use Event
 from X86.Base.Address use Contents, PAddr
 from X86.Base.Bits use Bits
@@ -31,6 +33,7 @@ from X86.Machine.Machine use X86Machine
 from X86.Machine.Outcome use Machine-NotStuck
 from X86.Machine.Processor use EntryPoint
 from X86.State.Regs use Regs
+from X86.State.Segment use CodeSize, codeSize
 from X86.Std.Fin use Fin
 from native.List use length
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -74,6 +77,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
   -- One instruction, which may show something, or several that show nothing.
   pub data Turn (now : State) (regs : Regs) (seen : Contents) : Type 1 where
     shows_one : (Then : End) (told : Story)
+        → IsNext (cfg.cpu boot) Code regs seen
         → Asks cfg.profile regs Code Own Data Then regs seen told
             (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
         → ((last : Regs) (final : Contents) (left : Story)
@@ -120,6 +124,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     pub is_going : IsGoing (Table.get machine.processors boot).status
     pub same_clock : clock_of machine ≡ clock
     pub keeps_next : KeepsNext cfg Code machine
+    pub keeps_subset : KeepsToSubset cfg machine
 
   -- The processor has halted, and what is followed has ended. Until its last stores have landed the
   -- machine still runs. Then what is followed is where it was before the end, with the same shown.
@@ -170,6 +175,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           is_going = it.is_going;
           same_clock = it.same_clock ∙ same_clock;
           keeps_next = it.keeps_next;
+          keeps_subset = it.keeps_subset;
         })
         | inr it ↦ inr (record {
           before_end = it.before_end;
@@ -199,31 +205,35 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           aligned one Then seen left machine
       → CanEnd Then left × IsGoing (Table.get machine.processors boot).status
   still_going _ _ way = elim way.stage [
-    | Stage.begins ready _ asks ↦ (can_end asks, inl ready)
+    | Stage.begins ready _ _ asks ↦ (can_end asks, inl ready)
     | Stage.runs rest running asks ↦ (can_end asks, inr (rest, running))
   ]
 
   under_way : {one : Regs} (Then : End) {seen : Contents} {told : Story} {machine : X86Machine n}
       → Middle one seen machine
+      → IsNext (cfg.cpu boot) Code one seen
       → Asks cfg.profile one Code Own Data Then one seen told
           (x86Isa (cfg.cpu boot) one EntryPoint.instruction)
       → UnderWay cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
           aligned one Then seen told machine
-  under_way {one} _ stands asks =
+  under_way {one} _ stands next asks =
       let is_supervisor =
         subst IsSupervisorState stands.same_regs stands.calm.setting.is_supervisor in
       record {
         calm = stands.calm;
         still = stands.still;
         kept = subst (Keeps one) (sym stands.same_regs) (keeps_itself is_supervisor);
-        stage = Stage.begins stands.status stands.same_regs asks;
+        stage = Stage.begins stands.status stands.same_regs next asks;
         others = stands.others;
       }
 
   mod _
       (turn : (now : State) (regs : Regs) (seen : Contents)
         → Place now regs seen
-        → Turn now regs seen) where
+        → Turn now regs seen)
+      (is_64_bit_at : (now : State) (regs : Regs) (seen : Contents)
+        → Place now regs seen
+        → codeSize regs.cs ≡ CodeSize.code64) where
     -- What is left after a turn has fewer steps.
     abbrev ForShorter : List (Label n) → X86Machine n → Type 0
     ForShorter labels machine =
@@ -257,14 +267,15 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         {labels : List (Label n)}
         → ForShorter labels machine
         → IsOn now
+        → codeSize regs.cs ≡ CodeSize.code64
         → Turn now regs seen
         → Middle regs seen start
         → Lts.Steps (metal cfg sends_none) start labels machine
         → Result regs.tscAdjust now labels machine
-    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter _
-          (Turn.shows_one Then told asks keeps inside _ at_end) stands steps =
+    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter _ is_64_bit
+          (Turn.shows_one Then told is_next asks keeps inside _ at_end) stands steps =
         elim (follows cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
-          aligned regs Then keeps (under_way Then stands asks) steps) [
+          aligned regs Then keeps (under_way Then stands is_next asks) steps) [
             | inl stays_in ↦
                 let (can, going) = still_going regs Then stays_in.under_way in
                 let (next, comes, on) =
@@ -279,6 +290,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   keeps_next = λ _ _ step.
                       step_keeps_code cfg boot contents Code Own Data Entry code_is_own data_is_own
                         not_data apart aligned regs Then stays_in.under_way step;
+                  keeps_subset =
+                      under_way_in_subset cfg boot contents Code Own Data Entry code_is_own
+                        data_is_own not_data apart aligned Then stays_in.under_way
+                        (ap codeSize stays_in.under_way.kept.same_code ∙ is_64_bit);
                 })
             | inr passes ↦
                 let over = passes.over in
@@ -299,11 +314,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                     subst (λ it. Then it over.last over.final over.left) goes
                       over.ended)).same_clock
           ]
-    one_turn _ _ (Turn.shows_none (Row.ends _) never) _ _ = absurd never
-    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter on
-          (Turn.shows_none (Row.then Then asks keeps rest halted) _) stands steps =
+    one_turn _ _ _ (Turn.shows_none (Row.ends _) never) _ _ = absurd never
+    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter on is_64_bit
+          (Turn.shows_none (Row.then Then is_next asks keeps rest halted) _) stands steps =
         elim (row_moves_on cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
-          apart aligned (Row.then Then asks keeps rest halted) stands steps) [
+          apart aligned (Row.then Then is_next asks keeps rest halted) stands steps) [
             | inl inside ↦ inl (record {
               next = now;
               comes =
@@ -312,6 +327,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               is_on = on;
               not_stuck = inside.not_stuck;
               keeps_next = inside.keeps_next;
+              keeps_subset = inside.keeps_subset (
+                  ap codeSize (inside.same_code ∙ ap (λ (it : Regs). it.cs) stands.same_regs)
+                  ∙ is_64_bit);
               is_going = inside.is_going;
               same_clock = inside.same_clock ∙ ap (λ (it : Regs). it.tscAdjust) stands.same_regs;
             })
@@ -370,12 +388,12 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         → Result regs.tscAdjust now labels machine
     within zero small place stands steps =
         one_turn (λ _ _ _ _ _ less. absurd (omega only (small, less))) (place_is_on _ _ _ place)
-          (turn _ _ _ place) stands steps
+          (is_64_bit_at _ _ _ place) (turn _ _ _ place) stands steps
     within (suc most) small place stands steps =
         one_turn
           (λ next last final between after less place stands steps.
             within most (omega only (small, less)) place stands steps)
-          (place_is_on _ _ _ place) (turn _ _ _ place) stands steps
+          (place_is_on _ _ _ place) (is_64_bit_at _ _ _ place) (turn _ _ _ place) stands steps
 
     -- On any run, at any of its states.
     pub any_run :

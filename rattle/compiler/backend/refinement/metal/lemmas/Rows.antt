@@ -8,32 +8,39 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.metal_image.specs.Executable use metal, sends_none
 from Rattle.metal_image.specs.Lemmas.KeepingCode use KeepsNext, step_keeps_code
 from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_itself
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext, is_next_too, keeps_to_subset
 from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
+from Rattle.metal_image.specs.Lemmas.Parked use IsStopped
 from Rattle.metal_image.specs.Lemmas.Running use
-    AlwaysShows, IsStill, Others, Passes, Stage, TellsBy, follows, stays_halted, waits_no_more
+    AlwaysShows, IsStill, Others, Passes, Stage, TellsBy, UnderWay, follows, holds_code,
+    stays_halted, waits_no_more
 from Rattle.metal_image.specs.Lemmas.Starting use under_way_not_stuck
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, Exactly, IsCalm
 from Rattle.metal_image.specs.Lemmas.Story use
     End, Goal, Goes, Story, Tells, Way, status_after, told_nothing, told_on
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
 from Rattle.metal_image.specs.Observe use events_of, trace_of
+from Rattle.metal_image.specs.Subset use KeepsToSubset
+from RattleX86Words.Proofs.Equality use beq_of_eq
 from X86.Base.Address use Contents, PAddr
 from X86.Base.Bits use Bits
 use X86.Base.Lts
 use X86.Base.Table
 use X86.Config.Config
 from X86.Config.Config use Config
-from X86.Init use List, [], ◌++◌, ◌∷◌
+from X86.Init use List, [], eqFin, false, ◌++◌, ◌==◌, ◌∷◌
 from X86.Isa use x86Isa
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
 from X86.Machine.Memory use Agent
 from X86.Machine.Outcome use Machine-NotStuck
-from X86.Machine.Processor use EntryPoint
+from X86.Machine.Processor use EntryPoint, Status
 from X86.State.Regs use Regs
+from X86.State.Segment use CodeSize, Segment, codeSize
 from X86.Std.Fin use Fin
 use X86.Std.List
-from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use false≢true
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 joined : {A : Type 0} (one two three : List A) → (one ++ two) ++ three ≡ one ++ (two ++ three)
@@ -75,6 +82,13 @@ steps_to (Lts.Reachable.step before step) =
 first_is_empty : {A : Type 0} (one two : List A) → one ++ two ≡ [] → one ≡ []
 first_is_empty [] _ _ = refl
 first_is_empty (_ ∷ _) _ never = absurd (cc never)
+
+parked_not_ready : {status : Status} → IsStopped status → status ≡ Status.ready → ⊥
+parked_not_ready (IsStopped.halted same) is_ready = absurd (cc (sym same ∙ is_ready))
+parked_not_ready (IsStopped.unstarted same) is_ready = absurd (cc (sym same ∙ is_ready))
+
+pub is_other : {n : ℕ} {boot : Fin n} (i : Fin n) → (i == boot) ≡ false → i ≢ boot
+is_other {boot} i other same = absurd (false≢true (sym other ∙ beq_of_eq _ _ same))
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
@@ -118,6 +132,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
   pub data Row (Aim : Goal) : (one : Regs) (seen : Contents) → Story → Type 1 where
     ends : {one : Regs} {seen : Contents} → Aim Way.goes_on one seen → Row Aim one seen Story.done
     then : {one : Regs} {seen : Contents} {told : Story} (Then : End)
+        → IsNext (cfg.cpu boot) Code one seen
         → Asks cfg.profile one Code Own Data Then one seen told
             (x86Isa (cfg.cpu boot) one EntryPoint.instruction)
         → ((between : Regs) (seen_between : Contents) (left : Story)
@@ -134,6 +149,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
   -- After an instruction with just one end.
   pub then_exactly :
       {Aim : Goal} {one between : Regs} {seen seen_between : Contents} {told left : Story}
+      → IsNext (cfg.cpu boot) Code one seen
       → Asks cfg.profile one Code Own Data
           (Goes left (Exactly between seen_between))
           one seen told
@@ -141,8 +157,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       → Keeps one between
       → Row Aim between seen_between left
       → Row Aim one seen told
-  then_exactly {Aim} {one} {between} {seen_between} {left} asks keeps rest =
-      Row.then (Goes left (Exactly between seen_between)) asks
+  then_exactly {Aim} {one} {between} {seen_between} {left} next asks keeps rest =
+      Row.then (Goes left (Exactly between seen_between)) next asks
         (λ _ _ _ ended. subst (Keeps one) (sym ended.0.0) keeps)
         (λ regs seen_then _ ended. subst (Row Aim regs seen_then) (sym ended.1) (
           subst (λ it. Row Aim regs it left) (sym ended.0.1)
@@ -153,6 +169,31 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
   abbrev pub clock_of : X86Machine n → Bits 64
   clock_of machine = (Table.get machine.processors boot).regs.tscAdjust
 
+  -- The segment that it runs code from. No instruction of an image changes that either.
+  abbrev pub code_of : X86Machine n → Segment
+  code_of machine = (Table.get machine.processors boot).regs.cs
+
+  -- While an instruction is under way no other processor is ready, and this one only before it begins.
+  -- What it is about to run is in the subset.
+  pub under_way_in_subset :
+      {one : Regs} (Then : End) {seen : Contents} {told : Story} {machine : X86Machine n}
+      → UnderWay cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned one Then seen told machine
+      → codeSize (code_of machine) ≡ CodeSize.code64
+      → KeepsToSubset cfg machine
+  under_way_in_subset _ {machine = machine} way is_64_bit =
+      keeps_to_subset cfg boot machine
+        (λ i other is_ready. parked_not_ready (way.others i (is_other i other)).stopped is_ready)
+        λ is_ready. (is_64_bit,
+          elim way.stage [
+            | Stage.begins _ same next _ ↦
+                is_next_too
+                  (holds_code cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+                    apart aligned {machine = machine} way.still)
+                  (subst (λ regs. IsNext (cfg.cpu boot) Code regs _) (sym same) next)
+            | Stage.runs _ running _ ↦ absurd (cc (sym is_ready ∙ running))
+          ])
+
   -- The run is still inside the row, and has told some of the story.
   pub record Inside (told : Story) (start : X86Machine n) (labels : List (Label n))
       (now : X86Machine n) : Type 0 where
@@ -162,6 +203,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     pub is_going : IsGoing (Table.get now.processors boot).status
     pub same_clock : clock_of now ≡ clock_of start
     pub keeps_next : KeepsNext cfg Code now
+    pub same_code : code_of now ≡ code_of start
+    pub keeps_subset : codeSize (code_of now) ≡ CodeSize.code64 → KeepsToSubset cfg now
 
   -- It has gone past the row, or halted at its end, and had told all of it by then.
   pub record Past (Aim : Goal) (told : Story) (start : X86Machine n) (labels : List (Label n))
@@ -188,7 +231,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
   abbrev pub BeginsWithOne :
       {Aim : Goal} {one : Regs} {seen : Contents} {told : Story} → Row Aim one seen told → Type 0
   BeginsWithOne (Row.ends _) = ⊥
-  BeginsWithOne (Row.then _ _ _ _ _) = Unit
+  BeginsWithOne (Row.then _ _ _ _ _ _) = Unit
 
   abbrev pub StartsWithOne : (Aim : Goal) → Regs → Contents → Story → Type 1
   StartsWithOne Aim one seen told = (row : Row Aim one seen told) × BeginsWithOne row
@@ -198,8 +241,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       → Row One one seen told
       → Row Other one seen told
   row_weaken goes (Row.ends ended) = Row.ends (goes _ _ _ ended)
-  row_weaken goes (Row.then Then asks keeps rest halted) =
-      Row.then Then asks keeps
+  row_weaken goes (Row.then Then next asks keeps rest halted) =
+      Row.then Then next asks keeps
         (λ between seen_between left ended. row_weaken goes (rest between seen_between left ended))
         λ last final left ended.
           let (aim, is_done, same_clock) = halted last final left ended in
@@ -211,8 +254,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       → StartsWithOne Other one seen told
   unfolding row_weaken
   starts_weaken _ (Row.ends _, never) = absurd never
-  starts_weaken goes (Row.then Then asks keeps rest halted, _) =
-      (row_weaken goes (Row.then Then asks keeps rest halted), tt)
+  starts_weaken goes (Row.then Then next asks keeps rest halted, _) =
+      (row_weaken goes (Row.then Then next asks keeps rest halted), tt)
 
   -- A row that begins with an instruction isn't past without a step.
   abbrev pub Moves : {Aim : Goal} {one : Regs} {seen : Contents} {told : Story}
@@ -220,7 +263,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       → List (Label n)
       → Type 0
   Moves (Row.ends _) _ = Unit
-  Moves (Row.then _ _ _ _ _) before = before ≡ [] → ⊥
+  Moves (Row.then _ _ _ _ _ _) before = before ≡ [] → ⊥
 
   pub row_moves_on :
       {Aim : Goal} {one : Regs} {seen : Contents} {told : Story} {start now : X86Machine n}
@@ -248,7 +291,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         },
           tt)
   row_moves_on {Aim} {start} {now} {labels}
-        (Row.then {one} {seen} {told} Then asks keeps rest halted) stands steps =
+        (Row.then {one} {seen} {told} Then next asks keeps rest halted) stands steps =
       let is_supervisor = stands.calm.setting.is_supervisor in
       elim (follows cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
         aligned one Then keeps
@@ -258,7 +301,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           kept =
               subst (Keeps one) (sym stands.same_regs)
                 (keeps_itself (subst IsSupervisorState stands.same_regs is_supervisor));
-          stage = Stage.begins stands.status stands.same_regs asks;
+          stage = Stage.begins stands.status stands.same_regs next asks;
           others = stands.others;
         })
         steps) [
@@ -267,7 +310,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             showed = stays.showed;
             not_stuck = under_way_not_stuck now stays.under_way;
             is_going = elim stays.under_way.stage [
-              | Stage.begins ready _ _ ↦ inl ready
+              | Stage.begins ready _ _ _ ↦ inl ready
               | Stage.runs rest running _ ↦ inr (rest, running)
             ];
             same_clock =
@@ -276,6 +319,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             keeps_next = λ _ _ step.
                 step_keeps_code cfg boot contents Code Own Data Entry code_is_own data_is_own
                   not_data apart aligned one Then stays.under_way step;
+            same_code =
+                stays.under_way.kept.same_code ∙ ap (λ (it : Regs). it.cs) (sym stands.same_regs);
+            keeps_subset = under_way_in_subset Then stays.under_way;
           })
           | inr passes ↦ by_way passes passes.over.way refl λ last final left ended here.
               forgets (row_moves_on (rest last final left ended) here passes.goes_on)
@@ -337,6 +383,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             ap (λ (it : Regs). it.tscAdjust) passes.over.regs
             ∙ (keeps passes.over.last passes.over.final passes.over.left ended).same_clock
             ∙ ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs) in
+          let same_code : code_of passes.between ≡ code_of start =
+            ap (λ (it : Regs). it.cs) passes.over.regs
+            ∙ (keeps passes.over.last passes.over.final passes.over.left ended).same_code
+            ∙ ap (λ (it : Regs). it.cs) (sym stands.same_regs) in
           elim (goes passes.over.last passes.over.final passes.over.left ended
             (after_it passes Way.goes_on same)) [
               | inl inside ↦ inl (record {
@@ -349,6 +399,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 is_going = inside.is_going;
                 same_clock = inside.same_clock ∙ same_clock;
                 keeps_next = inside.keeps_next;
+                same_code = inside.same_code ∙ same_code;
+                keeps_subset = inside.keeps_subset;
               })
               | inr past ↦
                   inr
@@ -432,6 +484,15 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           others = stands.others;
         })
         step
+
+  -- And no processor is ready for an instruction.
+  pub halt_in_subset : {regs : Regs} {seen : Contents} {machine : X86Machine n}
+      → After Way.halts regs seen machine
+      → KeepsToSubset cfg machine
+  halt_in_subset {machine = machine} stands =
+      keeps_to_subset {IsCode = Code} cfg boot machine
+        (λ i other is_ready. parked_not_ready (stands.others i (is_other i other)).stopped is_ready)
+        λ is_ready. absurd (cc (sym is_ready ∙ stands.status))
 
   -- Nor does it store anything more.
   pub halt_stores_no_more :

@@ -5,12 +5,15 @@
 -- The machine may still be anywhere inside the instruction, and its stores may still wait.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode as HasBytesAt
 from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_fixed, keeps_flags, keeps_raised
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext, next_by_bytes
 from Rattle.metal_image.specs.Lemmas.Rows use Row
 from Rattle.metal_image.specs.Lemmas.Shared use cycle_asks, in_place, metal_environment
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_weaken
 from Rattle.metal_image.specs.Lemmas.Story use Goal, Goes, Story, Way
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.metal_image.specs.Subset use IsInMetalSubset
 from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
 from RattleLemmas.Processor use Core, State
 from RattleX86Decoding.Decoding use Decodes
@@ -32,7 +35,7 @@ from X86.Isa use x86Isa
 from X86.Machine.Processor use EntryPoint
 from X86.State.Regs use Gpr-ofNumber, Regs
 from X86.State.Translation use Privilege
-from X86.Std.BitVec use toNat_lt
+from X86.Std.BitVec use ext, toNat_lt
 from X86.Std.Fin use Fin
 use X86.Std.List
 from X86.Syntax.Instr use Instr
@@ -149,6 +152,30 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
       → List.get? bytes index ≡ some byte
       → (can_fetch (permissions (pc + index)) ≡ true) × (toNat byte ≡ core.mem (pc + index))
 
+  mod _ {core : Core view.isa} {pc : ℕ} {regs : Regs} {seen : Contents}
+      (stands : Stands core pc regs seen) where
+    pub in_memory :
+        {bytes : List Byte} → HasCode core pc bytes → HasBytesAt IsCode seen (toNat regs.rip) bytes
+    in_memory has_code index byte listed =
+        let (may_run, same) = has_code index byte listed in
+        let at : toNat regs.rip + index ≡ pc + index =
+          ap (λ it. it + index) stands.represents.rip in
+        let may_read : can_read (permissions (pc + index)) ≡ true = grind_qf only may_run in
+        let held : toNat (Table.get seen (pc + index)) ≡ core.mem (pc + index) =
+          ap (λ it. toNat (Table.get seen it))
+            (sym (in_place cfg.profile regs IsCode IsOwn IsData (pc + index)))
+          ∙ stands.represents.mem.out (pc + index) may_read in
+        (subst IsCode (sym at) (is_code (pc + index) may_run),
+          ap (Table.get seen) at ∙ ext _ _ (held ∙ sym same))
+
+    -- So the processor is about to run it.
+    pub core_is_next : {instruction : Instr} {bytes : List Byte}
+        → IsInMetalSubset instruction
+        → Decodes (cfg.cpu boot) bytes instruction
+        → HasCode core pc bytes
+        → IsNext (cfg.cpu boot) IsCode regs seen
+    core_is_next is_in decodes has_code = next_by_bytes is_in decodes (in_memory has_code)
+
   mod _ {encoding : Encoding} {meaning : Meaning view.isa} {instruction : Instr}
       (executes : ExecutesRestartably view encoding meaning instruction)
       (has_unit : enables_unit encoding (Instr-unit instruction) ≡ true) {core : Core view.isa}
@@ -221,6 +248,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
         → enables_unit encoding (Instr-unit instruction) ≡ true
         → {core : Core view.isa} {pc : ℕ} {regs : Regs} {seen : Contents} → Stands core pc regs seen
         → IsEnabled regs encoding
+        → IsInMetalSubset instruction
         → (bytes : List Byte) → Decodes (cfg.cpu boot) bytes instruction
         → HasCode core pc bytes
         → {after : State view.isa} → meaning (pc + List.length bytes) core ≡ some after
@@ -230,9 +258,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
             → fixed_part last ≡ fixed_part regs
             → RowTo Aim last final told)
         → RowTo Aim regs seen told
-    then_core_fixed {Aim} executes has_unit stands is_enabled bytes decodes has_code {after} ran
-          is_low rest =
-        Row.then _ (core_asks executes has_unit stands is_enabled bytes decodes has_code ran is_low)
+    then_core_fixed {Aim} executes has_unit stands is_enabled is_in bytes decodes has_code {after}
+          ran is_low rest =
+        Row.then _ (core_is_next stands is_in decodes has_code)
+          (core_asks executes has_unit stands is_enabled bytes decodes has_code ran is_low)
           (λ _ _ _ ended. ended.0.0)
           (λ last final _ ended.
             subst (RowTo Aim last final) (sym ended.1) (rest last final ended.0.1 ended.0.2))
@@ -244,6 +273,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
         → enables_unit encoding (Instr-unit instruction) ≡ true
         → {core : Core view.isa} {pc : ℕ} {regs : Regs} {seen : Contents} → Stands core pc regs seen
         → IsEnabled regs encoding
+        → IsInMetalSubset instruction
         → (bytes : List Byte) → Decodes (cfg.cpu boot) bytes instruction
         → HasCode core pc bytes
         → {after : State view.isa} → meaning (pc + List.length bytes) core ≡ some after
@@ -252,6 +282,6 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (IsCode IsOwn IsData : PAddr →
             → Stands after.core after.pc last final
             → RowTo Aim last final told)
         → RowTo Aim regs seen told
-    then_core executes has_unit stands is_enabled bytes decodes has_code ran is_low rest =
-        then_core_fixed executes has_unit stands is_enabled bytes decodes has_code ran is_low
+    then_core executes has_unit stands is_enabled is_in bytes decodes has_code ran is_low rest =
+        then_core_fixed executes has_unit stands is_enabled is_in bytes decodes has_code ran is_low
           λ last final here _. rest last final here

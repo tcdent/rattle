@@ -17,12 +17,13 @@ from Rattle.metal_image.specs.Executable use KeepsCode, metal, sends_none
 from Rattle.metal_image.specs.Lemmas.AskedThere use bytes_of, has_its_bytes, is_at_its
 from Rattle.metal_image.specs.Lemmas.Compiled use IsInside, IsPast, image_runs
 from Rattle.metal_image.specs.Lemmas.Explained use
-    IsShownBy, keeps_next, looks_the_same, never_stuck
+    IsShownBy, keeps_next, keeps_subset, looks_the_same, never_stuck
 from Rattle.metal_image.specs.Lemmas.Followed use
     HasFollowed, HasRoutines, Place, StandsWith, follows_it
 from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
 from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, is_loaded_at, metal_host
 from Rattle.metal_image.specs.Lemmas.KeepingCode use KeepsNext, run_keeps_code
+from Rattle.metal_image.specs.Lemmas.LongMode use runs_code64
 from Rattle.metal_image.specs.Lemmas.RingZero use it_follows, ring_0_laws
 from Rattle.metal_image.specs.Lemmas.Rows use After, steps_to, trace_joined
 from Rattle.metal_image.specs.Lemmas.Services use Addresses, Asked, asked_at, has_bytes
@@ -33,6 +34,7 @@ from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story, Way, status_after
 from Rattle.metal_image.specs.Loaded use IsCode, IsSupervisorState
 from Rattle.metal_image.specs.Observe use observe, trace_of
 from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_image.specs.Subset use KeepsToSubset
 from Rattle.parts.specs.Lay use lay_head
 from Rattle.parts.specs.Lemmas.Rows use encodes
 from Rattle.x64_performs.specs.Lemmas.Performs use view
@@ -58,6 +60,7 @@ from X86.Machine.Machine use X86Machine
 from X86.Machine.Outcome use Lts-Defined, Machine-NotStuck
 use X86.Proofs.Unfold
 from X86.State.Regs use Regs
+from X86.State.Segment use codeSize
 from X86.Std.BitVec use toNat_lt
 from X86.Std.List use ◌∈◌
 from X86User.Machine.UserConfig use Supports, UserConfig
@@ -308,6 +311,9 @@ mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
     is_supervisor = is_supervisor;
     interrupts_are_off = is_off;
     has_clock = refl;
+    is_64_bit =
+        ap codeSize ready.6.same_code
+        ∙ runs_code64 _ is_loaded.is_supervisor.is_long_mode is_loaded.has_possible_settings.cs;
   }
 
   -- From there on, however long the run is.
@@ -319,7 +325,7 @@ mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
           regs.tscAdjust first labels now
   follows_for_ever stands steps =
       follows_it cfg boot image launch start is_loaded code_fits block code chip abi addresses
-        regs.tscAdjust first is_block has_code refl boot refl
+        regs.tscAdjust first is_block has_code refl refl boot refl
         (λ _ _ steps _.
           quiet_is_sound chip abi addresses image launch block code ram is_byte holds loaded_there
             IsThere (λ it there. (runs_there it there).0) (quiet_later steps))
@@ -484,6 +490,51 @@ keeps_code abi _ _ steps =
           ap (λ (at : Regs). at.systemFlags.ie) (sym past.stands.same_regs)
           ∙ past.stands.calm.undisturbed.interrupts_are_off in
         keeps_next cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          past.last.tscAdjust (first abi ready is_supervisor is_off)
+          (follows_for_ever abi ready is_supervisor is_off
+            (record {
+              calm = past.stands.calm;
+              still = past.stands.still;
+              same_regs = past.stands.same_regs;
+              status = past.stands.status ∙ ap status_after same;
+              others = past.stands.others;
+            })
+            past.goes_on)
+
+-- Wherever a run gets to, what a processor is about to run is one of the instructions that an image
+-- may run: `RunsAs.keeps_to_subset`.
+pub keeps_to_subset :
+    Abi
+    → (now : X86Machine 1) → Lts.Reachable (metal cfg sends_none) start now
+    → KeepsToSubset cfg now
+unfolding Table.get Table.const
+keeps_to_subset abi _ reached =
+    let (_, steps) = steps_to reached in
+    elim (image_runs cfg boot image launch start is_loaded code_fits row steps) [
+      | inl inside ↦ inside.keeps_subset (
+          ap codeSize inside.same_code
+          ∙ runs_code64 _ is_loaded.is_supervisor.is_long_mode is_loaded.has_possible_settings.cs)
+      | inr past ↦ by_way past past.way refl
+    ]
+  where
+    by_way :
+        {now : X86Machine 1} {labels : List (Label 1)}
+        (past : IsPast cfg boot image launch start is_loaded code_fits
+          (Reaches IsReady)
+          Story.done start labels now)
+        (way : Way)
+        → past.way ≡ way
+        → KeepsToSubset cfg now
+    by_way past Way.halts same =
+        absurd (subst (λ way. Reaches IsReady way past.last past.final) same past.ended)
+    by_way past Way.goes_on same =
+        let ready = subst (λ way. Reaches IsReady way past.last past.final) same past.ended in
+        let is_supervisor =
+          subst IsSupervisorState past.stands.same_regs past.stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (at : Regs). at.systemFlags.ie) (sym past.stands.same_regs)
+          ∙ past.stands.calm.undisturbed.interrupts_are_off in
+        keeps_subset cfg boot image launch start is_loaded code_fits block code chip abi addresses
           past.last.tscAdjust (first abi ready is_supervisor is_off)
           (follows_for_ever abi ready is_supervisor is_off
             (record {

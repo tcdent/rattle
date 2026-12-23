@@ -13,7 +13,8 @@ from Rattle.metal_image.specs.Lemmas.Cores use core_of, stands_for_itself
 from Rattle.metal_image.specs.Lemmas.Ended use HaltsWith, core_has, halts, overflows, panics
 from Rattle.metal_image.specs.Lemmas.Endings use IsEnd
 from Rattle.metal_image.specs.Lemmas.Exchanged use
-    Exchanged, reads_clock, reads_none, reads_port, writes_none, writes_port
+    Exchanged, clock_is_next, in_is_next, out_is_next, reads_clock, reads_none, reads_port,
+    writes_none, writes_port
 from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode, is_held
 from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, metal_host
 from Rattle.metal_image.specs.Lemmas.Kept use Keeps
@@ -22,6 +23,8 @@ from Rattle.metal_image.specs.Lemmas.Layout use
 from Rattle.metal_image.specs.Lemmas.Marked use
     TellsOne, Under, all_of_it, clock_read, mark, port_read, same_mark, shows_at_once, tells_read,
     tells_received, tells_sent
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext
+from Rattle.metal_image.specs.Lemmas.NextOfProcess use process_is_next
 from Rattle.metal_image.specs.Lemmas.Reported use reports
 from Rattle.metal_image.specs.Lemmas.Reporting use IsReport
 from Rattle.metal_image.specs.Lemmas.Reports use
@@ -68,6 +71,7 @@ from X86.Machine.Machine use X86Machine
 from X86.Machine.Outcome use Outcome
 from X86.Machine.Processor use EntryPoint
 from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Segment use CodeSize, codeSize
 from X86.Std.BitVec use add
 from X86.Std.Fin use Fin
 from native.Bool use eqb
@@ -86,6 +90,9 @@ mod _ {one last : Regs} where
 
   same_clock : control_state last ≡ control_state one → last.tscAdjust ≡ one.tscAdjust
   same_clock same = ap (λ (it : Regs). it.tscAdjust) same
+
+  same_code : control_state last ≡ control_state one → last.cs ≡ one.cs
+  same_code same = ap (λ (it : Regs). it.cs) same
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
@@ -198,6 +205,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       pub is_supervisor : IsSupervisorState regs
       pub interrupts_are_off : regs.systemFlags.ie ≡ false
       pub has_clock : regs.tscAdjust ≡ adjust
+      pub is_64_bit : codeSize regs.cs ≡ CodeSize.code64
 
     pub place_is_on :
         (now : Followed) (regs : Regs) (seen : Contents) → Place now regs seen → IsOn now
@@ -257,6 +265,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             is_supervisor = is_supervisor;
             interrupts_are_off = same_interrupts same ∙ place.interrupts_are_off;
             has_clock = same_clock same ∙ place.has_clock;
+            is_64_bit = ap codeSize (same_code same) ∙ place.is_64_bit;
           }
 
       comes_there :
@@ -327,15 +336,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         at_end Way.halts _ never = absurd never
 
         exchange_turn :
-            Asks cfg.profile regs
-              (Code cfg boot image launch start loaded code_fits)
-              (Own cfg boot image launch start loaded code_fits)
-              (Data cfg boot image launch start loaded code_fits)
-              Then regs seen told
-              (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+            IsNext (cfg.cpu boot) (Code cfg boot image launch start loaded code_fits) regs seen
+            → Asks cfg.profile regs
+                (Code cfg boot image launch start loaded code_fits)
+                (Own cfg boot image launch start loaded code_fits)
+                (Data cfg boot image launch start loaded code_fits)
+                Then regs seen told
+                (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
             → TurnAt now regs seen
-        exchange_turn asks =
-            Turn.shows_one Then told asks (λ _ _ _ ended. ended.2.0)
+        exchange_turn next asks =
+            Turn.shows_one Then told next asks (λ _ _ _ ended. ended.2.0)
               (λ _ _ tells_it can. inside can.way tells_it can.ended can.is_part)
               (λ _ _ left _ _ rest first second (_, same, _).
                 shows_at_once tells first (subst (λ it. Tells adjust it left rest) same second))
@@ -345,7 +355,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
 
       mod _ (is_block : IsBlock image launch block) (has_code : HasItsCode image launch block code)
           (same_profile : chip.config.cfg.profile ≡ cfg.profile)
-          (core : Fin (suc chip.config.lastCore))
+          (is_plain : chip.uses_avx512 ≡ false) (core : Fin (suc chip.config.lastCore))
           (same_model : chip.config.cfg.cpu core ≡ cfg.cpu boot)
           (sound : (labels : List Label) (later : Followed)
             → ProcessSteps its_host first labels later
@@ -363,6 +373,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             service_at addresses code (registers_of regs.user) ≡ none → TurnAt now regs seen
         instruction_turn no_service =
             Turn.shows_one _ Story.done
+              (process_is_next its_host common place.stands is_plain core same_model no_service
+                still_sound)
               (subst
                 (λ profile.
                   Asks profile regs (Code cfg boot image launch start loaded code_fits)
@@ -517,6 +529,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                 ap (λ it. call (in_name width) [ toNat (port_in_dx width regs).number ] (pos it))
                   same)
               (λ _. keeps_read width _ _ [])
+              (in_is_next image launch block code chip abi addresses common is_low
+                (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
+                {profile = cfg.profile} place.is_supervisor place.stands width asked)
               (reads_port image launch block code chip abi addresses common is_low
                 (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
                 place.is_supervisor place.stands width asked is)
@@ -533,6 +548,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             exchange_turn _ _ (λ (_ : Unit {0}). pos 0) (λ _. 0) _
               (tells_sent adjust (port_in_dx width regs) _) (λ _ _ _. refl)
               (λ _. keeps_write width _ _ [])
+              (out_is_next image launch block code chip abi addresses common is_low
+                (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
+                {profile = cfg.profile} place.is_supervisor place.stands width asked)
               (writes_port image launch block code chip abi addresses common is_low
                 (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
                 place.is_supervisor place.stands width asked is)
@@ -551,6 +569,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                 call "read_tsc" []
                   (from_bits i64 (toNat (add (ofNat 64 (same i)) (place.has_clock i)))))
               (λ _. keeps_clock _ [])
+              (clock_is_next image launch block code chip abi addresses common is_low
+                (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
+                {profile = cfg.profile} place.is_supervisor place.stands asked)
               (reads_clock image launch block code chip abi addresses common is_low
                 (code_is_own cfg boot image launch start loaded code_fits) (cfg.cpu boot)
                 place.is_supervisor place.stands asked)
@@ -619,6 +640,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         → IsBlock image launch block
         → HasItsCode image launch block code
         → chip.config.cfg.profile ≡ cfg.profile
+        → chip.uses_avx512 ≡ false
         → (core : Fin (suc chip.config.lastCore)) → chip.config.cfg.cpu core ≡ cfg.cpu boot
         -- No fault of the program: each process that the first one may come to is sound.
         → ((labels : List Label) (later : Followed)
@@ -630,7 +652,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         → StandsWith regs seen begun
         → Lts.Steps (metal cfg sends_none) begun labels now
         → HasFollowed labels now
-    follows_it is_block has_code same_profile core same_model sound routines place stands steps =
+    follows_it is_block has_code same_profile is_plain core same_model sound routines place stands
+          steps =
         subst (λ clock. HasFollowedBy clock _ _) place.has_clock
           (any_run cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
             (Own cfg boot image launch start loaded code_fits)
@@ -643,5 +666,5 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             (aligned cfg boot image launch start loaded code_fits) adjust Followed Place Comes IsOn
             Moves moves_come HasEnded place_is_on comes_nowhere comes_on
             (λ _ _ _ here.
-              its_turn here is_block has_code same_profile core same_model sound routines)
-            place stands steps)
+              its_turn here is_block has_code same_profile is_plain core same_model sound routines)
+            (λ _ _ _ here. here.is_64_bit) place stands steps)

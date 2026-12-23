@@ -10,10 +10,12 @@ from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
 from Rattle.metal_example.specs.Lemmas.StartingOnItsOwn use
     IsReady, code_fits, every_run_starts_up, image, is_loaded, launch, start
 from Rattle.metal_image.specs.Executable use metal, sends_none
-from Rattle.metal_image.specs.Lemmas.Compiled use HasCodeAt, StandsFor, compiled_asks
+from Rattle.metal_image.specs.Lemmas.Compiled use
+    HasCodeAt, StandsFor, compiled_asks, compiled_is_next
 from Rattle.metal_image.specs.Lemmas.Cores use core_of, stands_for_itself
 from Rattle.metal_image.specs.Lemmas.Layout use
     is_code_at, is_inside, only_code, only_data, only_own, permission_at, stays_inside
+from Rattle.metal_image.specs.Lemmas.LongMode use runs_code64
 from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
 from Rattle.metal_image.specs.Lemmas.Routines use Reads, on_either
 from Rattle.metal_image.specs.Lemmas.Rows use After, Between, Row, trace_joined
@@ -42,6 +44,7 @@ from X86.Machine.Outcome use Machine-NotStuck
 from X86.Proofs.Encode.Feed use Parser-feed
 use X86.Proofs.Unfold
 from X86.State.Regs use Regs
+from X86.State.Segment use CodeSize, codeSize
 use X86.Std.BitVec
 from std.Bool use false, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -70,6 +73,7 @@ Place _ regs seen =
     (core : Core) × StandsFor cfg boot image launch start is_loaded code_fits core 0x1_2050 regs
       seen
     × HasCodeAt cfg boot image launch start is_loaded code_fits core 0x1_2050 loop_bytes
+    × (codeSize regs.cs ≡ CodeSize.code64)
 
 -- ## The loop
 
@@ -102,9 +106,11 @@ turn : (adjust : Bits 64) (now : Unit {0}) (regs : Regs) (seen : Contents)
         (λ _. refl)
         (λ _ _ _. both_empty)
         now regs seen
-turn _ _ regs seen (core, stands, has_code) =
+turn _ _ regs seen (core, stands, has_code, is_64_bit) =
     Turn.shows_none
       (Row.then _
+        (compiled_is_next cfg boot image launch start is_loaded code_fits {it = loops}
+          (record { fit = omega; real = tt }) refl stands (reads_loop (cfg.cpu boot)) has_code)
         (compiled_asks cfg boot image launch start is_loaded code_fits
           (record { fit = omega; real = tt }) stands tt loop_bytes (reads_loop (cfg.cpu boot))
           has_code (stays_there core) omega)
@@ -120,7 +126,9 @@ turn _ _ regs seen (core, stands, has_code) =
               (not_data cfg boot image launch start is_loaded code_fits)
               (apart cfg boot image launch start is_loaded code_fits)
               (aligned cfg boot image launch start is_loaded code_fits) _ last final)
-            (sym ended.1) (Row.ends (tt, refl, (core, ended.0.1, has_code))))
+            (sym ended.1)
+            (Row.ends
+              (tt, refl, (core, ended.0.1, has_code, ap codeSize ended.0.0.same_code ∙ is_64_bit))))
         λ _ _ _ never. absurd never.0)
       tt
 
@@ -155,10 +163,8 @@ stays_in_loop adjust place stands steps =
       (apart cfg boot image launch start is_loaded code_fits)
       (aligned cfg boot image launch start is_loaded code_fits) adjust (Unit {0}) Place Comes
       (λ _. Unit {0}) Comes (λ _ _ _ comes. comes) (λ _ _. ⊥) (λ _ _ _ _. tt) (λ _. refl)
-      (λ _ _ _. both_empty) (turn adjust) place stands steps) [
-        | inl it ↦ (it.comes, it.not_stuck, it.is_going)
-        | inr it ↦ absurd it.has_ended
-      ]
+      (λ _ _ _. both_empty) (turn adjust) (λ _ _ _ (_, _, _, is_64_bit). is_64_bit) place stands
+      steps) [ inl it ↦ (it.comes, it.not_stuck, it.is_going) | inr it ↦ absurd it.has_ended ]
 
 -- ## From the start
 
@@ -200,6 +206,7 @@ in_loop : {regs : Regs} {seen : Contents}
     → regs.systemFlags.ie ≡ false
     → IsReady regs seen
     → Place tt regs seen
+unfolding Table.get Table.const
 in_loop {regs} {seen} is_supervisor is_off ready = (core_after regs seen,
     subst
       (λ at.
@@ -212,7 +219,9 @@ in_loop {regs} {seen} is_supervisor is_off ready = (core_after regs seen,
         (stays_inside image launch) (only_own image launch code_fits)
         (only_data image launch code_fits) (only_code image launch) view is_supervisor ready.1
         is_off (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl })),
-    loop_is_there ready)
+    loop_is_there ready,
+    ap codeSize ready.6.same_code
+      ∙ runs_code64 _ is_loaded.is_supervisor.is_long_mode is_loaded.has_possible_settings.cs)
 
 -- However the machine orders its steps, and however many there are.
 pub runs_for_ever : (adjust : Bits 64) {now : X86Machine 1} {labels : List (Label 1)}

@@ -30,6 +30,7 @@ from Rattle.x64.types use AluOp, Coding, Inst, Narrow, Op-Type as Op, Rm, ShiftO
 from Rattle.x64_performs.specs.Lemmas.Performs use Spelled, view
 from Rattle.x64_theory.specs.Lemmas.Alu use alu_val_cut, or_flags, xor_flags, xor_same
 from Rattle.x64_theory.specs.Lemmas.Shifts use shift_shl
+from Rattle.x86_processor.specs.Lemmas.Execute use is_special
 from RattleDenotation.Platform use Event
 from RattleIntegers.Integer use pos
 from RattleLanguage.Syntax use i64
@@ -399,6 +400,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       {it : Inst} {byte : Byte} {rest : List Byte}
       → Reads (byte ∷ rest) it
       → Spelled it
+      → is_special it ≡ false
       → IsEnabled regs (state it)
       → Leaves it core after
       → List.length rest < 32
@@ -408,9 +410,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           → Stand after (pc + List.length (byte ∷ rest)) last final
           → Row Aim last final told)
       → Row Aim regs seen told
-  runs {core} {byte} {rest} reads spelled is_enabled leaves is_short stands has_code goes_on =
+  runs {core} {byte} {rest} reads spelled is_simple is_enabled leaves is_short stands has_code
+        goes_on =
       let is_low = is_low_at core byte rest has_code in
-      then_compiled cfg boot image launch start loaded code_fits spelled stands is_enabled
+      then_compiled cfg boot image launch start loaded code_fits spelled is_simple stands is_enabled
         (byte ∷ rest) (reads (cfg.cpu boot)) has_code (leaves _) omega goes_on
 
   pub runs_ret :
@@ -424,8 +427,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → Row Aim regs seen told
   runs_ret {core} {back} returns stands has_code goes_on =
       then_compiled cfg boot image launch start loaded code_fits {it = Inst.Ret}
-        (record { fit = tt; real = tt }) stands tt [ 0xC3 # 8 ] (reads_ret (cfg.cpu boot)) has_code
-        (goes_back core _ back returns) returns.is_low goes_on
+        (record { fit = tt; real = tt }) refl stands tt [ 0xC3 # 8 ] (reads_ret (cfg.cpu boot))
+        has_code (goes_back core _ back returns) returns.is_low goes_on
 
   -- The `ret` of a routine that wrote `rdx` and `rax`, and left the stack alone.
   ends :
@@ -505,7 +508,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   widened core Size32Down.b8 rdx old answer returns stands has_code goes_on =
       let small = toNat_lt answer in
       let all_of_it : received Size32Down.b8 old (toNat answer) % 2 ^ 8 ≡ toNat answer = omega in
-      runs reads_byte (record { fit = tt; real = (omega, omega) }) tt (widens_byte _ 0 0) omega
+      runs reads_byte (record { fit = tt; real = (omega, omega) }) refl tt (widens_byte _ 0 0) omega
         stands (front core [ 0x0F # 8, 0xB6 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] has_code)
         λ last final here.
           ends core _ rdx (toNat answer) refl
@@ -517,7 +520,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   widened core Size32Down.b16 rdx old answer returns stands has_code goes_on =
       let small = toNat_lt answer in
       let all_of_it : received Size32Down.b16 old (toNat answer) % 2 ^ 16 ≡ toNat answer = omega in
-      runs reads_half (record { fit = tt; real = (omega, omega) }) tt (widens_half _ 0 0) omega
+      runs reads_half (record { fit = tt; real = (omega, omega) }) refl tt (widens_half _ 0 0) omega
         stands (front core [ 0x0F # 8, 0xB7 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] has_code)
         λ last final here.
           ends core _ rdx (toNat answer) refl
@@ -545,8 +548,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   in_runs {Aim} {core} {pc} {back} width {later} stands has_code returns is_aligned goes_on =
       let last_part = widens_it width ++ [ 0xC3 # 8 ] in
       let after_mov = behind core [ 0x89 # 8, 0xFA # 8 ] (in_bytes width ++ last_part) has_code in
-      runs reads_port (record { fit = tt; real = (omega, omega) }) tt (copies core 2 7) omega stands
-        (front core [ 0x89 # 8, 0xFA # 8 ] (in_bytes width ++ last_part) has_code)
+      runs reads_port (record { fit = tt; real = (omega, omega) }) refl tt (copies core 2 7) omega
+        stands (front core [ 0x89 # 8, 0xFA # 8 ] (in_bytes width ++ last_part) has_code)
         λ last final here.
           subst
             (λ (number : Bits 16).
@@ -669,12 +672,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           has_code in
       let after_value = behind core [ 0x89 # 8, 0xF0 # 8 ] (out_bytes width ++ third) after_port in
       let after_out = behind core (out_bytes width) third after_value in
-      runs reads_port (record { fit = tt; real = (omega, omega) }) tt (copies core 2 7) omega stands
+      runs reads_port (record { fit = tt; real = (omega, omega) }) refl tt (copies core 2 7) omega
+        stands
         (front core [ 0x89 # 8, 0xFA # 8 ] ([ 0x89 # 8, 0xF0 # 8 ] ++ (out_bytes width ++ third))
           has_code)
         λ _ _ here.
-          runs reads_value (record { fit = tt; real = (omega, omega) }) tt (copies _ 0 6) omega here
-            (front core [ 0x89 # 8, 0xF0 # 8 ] (out_bytes width ++ third) after_port)
+          runs reads_value (record { fit = tt; real = (omega, omega) }) refl tt (copies _ 0 6) omega
+            here (front core [ 0x89 # 8, 0xF0 # 8 ] (out_bytes width ++ third) after_port)
             λ last final here.
               subst
                 (λ (it : Bits 16 × Bits (port_bits width)).
@@ -688,8 +692,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                     (sym (same_port (core.gpr 7))) is_aligned)
                   (front core (out_bytes width) third after_value)
                   λ _ _ here.
-                    runs reads_clears (record { fit = tt; real = (omega, omega) }) tt (clears_rax _)
-                      omega here (front core [ 0x31 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] after_out)
+                    runs reads_clears (record { fit = tt; real = (omega, omega) }) refl tt
+                      (clears_rax _) omega here
+                      (front core [ 0x31 # 8, 0xC0 # 8 ] [ 0xC3 # 8 ] after_out)
                       λ _ _ here.
                         ends (record core { flags = flags_of Width.W32 0 }) _ (core.gpr 7 % 2 ^ 32)
                           0 refl (λ rsp. one_rax core.gpr _ _ _ rsp)
@@ -727,11 +732,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       let after_status = behind core [ 0x40 # 8, 0x0F # 8, 0xB6 # 8, 0xD7 # 8 ] clearing has_code in
       let after_kind = behind core [ 0x31 # 8, 0xC0 # 8 ] ([ 0xFA # 8 ] ++ stops) after_status in
       let after_cli = behind core [ 0xFA # 8 ] stops after_kind in
-      runs reads_status (record { fit = tt; real = (omega, omega) }) tt (widens_byte core 2 7) omega
-        stands (front core [ 0x40 # 8, 0x0F # 8, 0xB6 # 8, 0xD7 # 8 ] clearing has_code)
+      runs reads_status (record { fit = tt; real = (omega, omega) }) refl tt (widens_byte core 2 7)
+        omega stands (front core [ 0x40 # 8, 0x0F # 8, 0xB6 # 8, 0xD7 # 8 ] clearing has_code)
         λ _ _ here.
-          runs reads_clears (record { fit = tt; real = (omega, omega) }) tt (clears_rax _) omega
-            here (front core [ 0x31 # 8, 0xC0 # 8 ] ([ 0xFA # 8 ] ++ stops) after_status)
+          runs reads_clears (record { fit = tt; real = (omega, omega) }) refl tt (clears_rax _)
+            omega here (front core [ 0x31 # 8, 0xC0 # 8 ] ([ 0xFA # 8 ] ++ stops) after_status)
             λ _ _ here. turns_off here (front core [ 0xFA # 8 ] stops after_kind) λ _ final here.
               stops_there here (front core [ 0xF4 # 8 ] [ 0xEB # 8, 0xFD # 8 ] after_cli)
                 λ last. ended last final
@@ -800,10 +805,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         behind core [ 0x48 # 8, 0xC1 # 8, 0xE2 # 8, 0x20 # 8 ] joining after_clock in
       reads_the_clock stands (front core [ 0x0F # 8, 0x31 # 8 ] raising has_code) λ time _ _ here.
         let small = toNat_lt (Regs.timeStamp regs time) in
-        runs reads_raises (record { fit = omega; real = omega }) tt (raises_high _ omega) omega here
-          (front core [ 0x48 # 8, 0xC1 # 8, 0xE2 # 8, 0x20 # 8 ] joining after_clock)
+        runs reads_raises (record { fit = omega; real = omega }) refl tt (raises_high _ omega) omega
+          here (front core [ 0x48 # 8, 0xC1 # 8, 0xE2 # 8, 0x20 # 8 ] joining after_clock)
           λ _ _ here.
-            runs reads_joins (record { fit = tt; real = (omega, omega) }) tt
+            runs reads_joins (record { fit = tt; real = (omega, omega) }) refl tt
               (joins_halves _ (stamp_of regs time) small refl refl) omega here
               (front core [ 0x48 # 8, 0x09 # 8, 0xD0 # 8 ] [ 0xC3 # 8 ] after_shift)
               λ _ _ here.

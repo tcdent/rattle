@@ -22,43 +22,81 @@ from X86.State.Regs use Regs
 from X86.State.Segment use CodeSize, codeSize
 from X86.Std.Fin use Fin
 from X86.Syntax.Instr use Instr
-from std.Bool use false
+from std.Bool use Bool, false
 from std.List use List, [], ◌∷◌
 from std.Option use none, some, some-injective
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The parser finds this instruction in memory from `address` on, and all that it reads is code.
+abbrev pub ReadsCode : (IsCode : PAddr → Type 0) → Contents → Instr → Parser Instr → ℕ → Type 0
+ReadsCode _ _ it (Parser.ret other) _ = other ≡ it
+ReadsCode IsCode memory it (Parser.next rest) address =
+    IsCode address × ReadsCode IsCode memory it (rest (Table.get memory address)) (suc address)
+ReadsCode _ _ _ _ _ = ⊥
 
 pub record IsNext (cpu : CpuModel) (IsCode : PAddr → Type 0) (regs : Regs) (seen : Contents)
     : Type 0 where
   pub instruction : Instr
   pub in_subset : IsInMetalSubset instruction
-  pub bytes : List Byte
-  pub decodes : Decodes cpu bytes instruction
-  pub has_code : HasBytesAt IsCode seen (toNat regs.rip) bytes
-
-decodes_there :
-    (IsCode : PAddr → Type 0) (memory : Contents) {result : Instr × List Byte}
-    (parser : Parser Instr) (bytes : List Byte) (address : ℕ)
-    → HasBytesAt IsCode memory address bytes
-    → Parser-feed parser bytes ≡ some result
-    → decode_at memory parser address ≡ some result.0
-unfolding Parser-feed
-decodes_there _ _ (Parser.ret _) _ _ _ fed =
-    ap some (ap (λ (it : _ × _). it.0) (some-injective _ _ fed))
-decodes_there IsCode memory (Parser.next rest) (byte ∷ bytes) address has fed =
-    let here : address + 0 ≡ address = omega in
-    let is_byte : Table.get memory address ≡ byte =
-      ap (Table.get memory) (sym here) ∙ (has 0 byte refl).1 in
-    ap (λ it. decode_at memory (rest it) (suc address)) is_byte
-    ∙ decodes_there IsCode memory (rest byte) bytes (suc address)
-        (λ index other listed.
-          let shift : address + suc index ≡ suc address + index = omega in
-          subst (λ at. IsCode at × (Table.get memory at ≡ other)) shift
-            (has (suc index) other listed))
-        fed
-decodes_there _ _ (Parser.next _) [] _ _ never = absurd (cc never)
-decodes_there _ _ _ _ _ _ never = absurd (cc never)
+  pub reads : (has_apx : Bool)
+      → ReadsCode IsCode seen instruction (decode (user_dialect cpu has_apx)) (toNat regs.rip)
 
 mod _ {IsCode : PAddr → Type 0} where
+  decodes_there : (memory : Contents) {it : Instr} (parser : Parser Instr) (address : ℕ)
+      → ReadsCode IsCode memory it parser address
+      → decode_at memory parser address ≡ some it
+  decodes_there _ (Parser.ret _) _ same = ap some same
+  decodes_there memory (Parser.next rest) address (_, further) =
+      decodes_there memory (rest (Table.get memory address)) (suc address) further
+  decodes_there _ _ _ never = absurd never
+
+  reads_too : {seen memory : Contents} {it : Instr}
+      → ((place : PAddr) → IsCode place → Table.get memory place ≡ Table.get seen place)
+      → (parser : Parser Instr) (address : ℕ) → ReadsCode IsCode seen it parser address
+      → ReadsCode IsCode memory it parser address
+  reads_too _ (Parser.ret _) _ same = same
+  reads_too {memory = memory} {it = it} alike (Parser.next rest) address (is_code, further) =
+      (is_code,
+        subst⁻¹ (λ byte. ReadsCode IsCode memory it (rest byte) (suc address))
+          (alike address is_code) (reads_too alike (rest _) (suc address) further))
+  reads_too _ _ _ never = absurd never
+
+  reads_as_fed :
+      {memory : Contents} {it : Instr} (parser : Parser Instr) (bytes : List Byte) (address : ℕ)
+      → HasBytesAt IsCode memory address bytes
+      → Parser-feed parser bytes ≡ some (it, [])
+      → ReadsCode IsCode memory it parser address
+  unfolding Parser-feed
+  reads_as_fed (Parser.ret _) _ _ _ fed =
+      ap (λ (found : Instr × List Byte). found.0) (some-injective _ _ fed)
+  reads_as_fed {memory} {it} (Parser.next rest) (byte ∷ bytes) address has fed =
+      let here : address + 0 ≡ address = omega in
+      let (is_code, held) = has 0 byte refl in
+      (subst IsCode here is_code,
+        subst⁻¹ (λ found. ReadsCode IsCode memory it (rest found) (suc address))
+          (ap (Table.get memory) (sym here) ∙ held)
+          (reads_as_fed (rest byte) bytes (suc address)
+            (λ index other listed.
+              let shift : address + suc index ≡ suc address + index = omega in
+              subst (λ at. IsCode at × (Table.get memory at ≡ other)) shift
+                (has (suc index) other listed))
+            fed))
+  reads_as_fed (Parser.next _) [] _ _ never = absurd (cc never)
+  reads_as_fed _ _ _ _ never = absurd (cc never)
+
+  -- Where the code's bytes are known.
+  pub next_by_bytes :
+      {cpu : CpuModel} {regs : Regs} {seen : Contents} {instruction : Instr} {bytes : List Byte}
+      → IsInMetalSubset instruction
+      → Decodes cpu bytes instruction
+      → HasBytesAt IsCode seen (toNat regs.rip) bytes
+      → IsNext cpu IsCode regs seen
+  next_by_bytes {bytes = bytes} is_in decodes has_code = record {
+    instruction = _;
+    in_subset = is_in;
+    reads = λ has_apx. reads_as_fed _ bytes _ has_code (decodes.out has_apx);
+  }
+
   -- The code's bytes are all that it looks at.
   pub is_next_too : {cpu : CpuModel} {regs : Regs} {seen memory : Contents}
       → ((place : PAddr) → IsCode place → Table.get memory place ≡ Table.get seen place)
@@ -67,11 +105,7 @@ mod _ {IsCode : PAddr → Type 0} where
   is_next_too same it = record {
     instruction = it.instruction;
     in_subset = it.in_subset;
-    bytes = it.bytes;
-    decodes = it.decodes;
-    has_code = λ index byte listed.
-        let (is_code, is_byte) = it.has_code index byte listed in
-        (is_code, same _ is_code ∙ is_byte);
+    reads = λ has_apx. reads_too same _ _ (it.reads has_apx);
   }
 
   -- One processor runs the image, and no other is ever ready.
@@ -80,15 +114,15 @@ mod _ {IsCode : PAddr → Type 0} where
           → (i == boot) ≡ false
           → (Table.get machine.processors i).status ≡ Status.ready
           → ⊥)
-      → codeSize (Table.get machine.processors boot).regs.cs ≡ CodeSize.code64
       → ((Table.get machine.processors boot).status ≡ Status.ready
-          → IsNext
-              (cfg.cpu boot)
-              IsCode
-              (Table.get machine.processors boot).regs
-              machine.mem.contents)
+          → (codeSize (Table.get machine.processors boot).regs.cs ≡ CodeSize.code64)
+            × IsNext
+                (cfg.cpu boot)
+                IsCode
+                (Table.get machine.processors boot).regs
+                machine.mem.contents)
       → KeepsToSubset cfg machine
-  keeps_to_subset cfg boot machine others is_64_bit next i has_apx is_ready =
+  keeps_to_subset cfg boot machine others next i has_apx is_ready =
       by_cases (i == boot)
         (λ same.
           let is_boot : i ≡ boot = eq_of_beq i boot same in
@@ -102,10 +136,9 @@ mod _ {IsCode : PAddr → Type 0} where
                         ≡ some it)))
             (sym is_boot)
             (λ ready.
-              let it = next ready in
+              let (is_64_bit, it) = next ready in
               (is_64_bit, (it.instruction, it.in_subset,
-                decodes_there IsCode machine.mem.contents
-                  (decode (user_dialect (cfg.cpu boot) has_apx)) it.bytes _ it.has_code
-                  (it.decodes.out has_apx))))
+                decodes_there machine.mem.contents (decode (user_dialect (cfg.cpu boot) has_apx)) _
+                  (it.reads has_apx))))
             is_ready)
         λ other. absurd (others i other is_ready)
