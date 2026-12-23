@@ -135,14 +135,16 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
         writable = item.writable;
       }
 
-  -- The block is a static's, which comes before the rest.
-  pub record IsStatic (fill : Bytes → Bytes) (rest : List Static) (block : Block) : Type 0 where
+  -- The block is a static's, which comes before the rest. `Suits` is what is known of the program's own.
+  pub record IsStatic (Suits : Static → Type 0) (fill : Bytes → Bytes) (rest : List Static)
+      (block : Block) : Type 0 where
     pub item : Static
     pub emitted : IsEmitted item
     pub is_block : block ≡ block_of item emitted (fill emitted.bytes)
     pub differs : Each (λ (other : Static). ¬ (item.id ≡ other.id)) rest
+    pub suits : Suits item
 
-  mod _
+  mod _ (Suits : Static → Type 0)
       (is_placed : (id : StaticId) → placement.of_static id ≡ address_of placed (Symbols.Static id))
       (is_for_x86 : IsOnX86 program.declarations.target) where
     mod _ (contents : Static → Context → Layout → Option Bytes) (fill : Bytes → Bytes)
@@ -150,7 +152,7 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
           → contents item emitted.context emitted.layout ≡ some (fill emitted.bytes)) where
       adds_static :
           (item : Static) (emitted : IsEmitted item) (rest : List Static) (memory : Memory)
-          → Each (IsStatic fill (item ∷ rest)) memory
+          → Each (IsStatic Suits fill (item ∷ rest)) memory
           → add_static program placement contents item memory
             ≡ done (memory ++ [ block_of item emitted (fill emitted.bytes) ])
       adds_static item emitted rest memory earlier =
@@ -165,10 +167,10 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
               emitted.context =
             rw (← emitted.has_context.0) in
           let is_new =
-            each_passes (IsStatic fill (item ∷ rest)) (λ old. not (holds_static item.id old))
+            each_passes (IsStatic Suits fill (item ∷ rest)) (λ old. not (holds_static item.id old))
               (λ _ old. rw old.is_block (grind_qf only old.differs.0)) memory earlier in
           let is_clear =
-            each_passes (IsStatic fill (item ∷ rest)) (is_clear_of addresses)
+            each_passes (IsStatic Suits fill (item ∷ rest)) (is_clear_of addresses)
               (λ _ old. elim (same_or_apart placed old.emitted.is_item emitted.is_item) [
                 | inl same ↦ absurd (old.differs.0 (
                       cc only
@@ -180,7 +182,7 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
               ])
               memory earlier in
           let is_apart =
-            each_passes (IsStatic fill (item ∷ rest)) (is_outside addresses)
+            each_passes (IsStatic Suits fill (item ∷ rest)) (is_outside addresses)
               (λ _ old. rw old.is_block) memory earlier in
           let is_aligned : addresses.start % emitted.layout.align ≡ 0 =
             let has = has_item placed emitted.is_item in
@@ -219,25 +221,33 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
       pub adds_statics : (rest : List Static)
           → Each IsEmitted rest
           → AreDistinct rest
-          → (memory : Memory) → Each (IsStatic fill rest) memory
+          → Each Suits rest
+          → (memory : Memory) → Each (IsStatic Suits fill rest) memory
           → (larger : Memory) × (add_statics program placement contents rest memory ≡ done larger)
-            × Each (IsStatic fill []) larger
+            × Each (IsStatic Suits fill []) larger
             × (length larger ≡ length memory + length rest)
-      adds_statics [] _ _ memory earlier = (memory, refl, earlier, omega)
-      adds_statics (item ∷ rest) (emitted, others) (differs, distinct) memory earlier =
+      adds_statics [] _ _ _ memory earlier = (memory, refl, earlier, omega)
+      adds_statics (item ∷ rest) (emitted, others) (differs, distinct) (suits, others_suit) memory
+            earlier =
           let block = block_of item emitted (fill emitted.bytes) in
           let still =
-            each_weaken (IsStatic fill (item ∷ rest)) (IsStatic fill rest)
+            each_weaken (IsStatic Suits fill (item ∷ rest)) (IsStatic Suits fill rest)
               (λ _ old. record {
                 item = old.item;
                 emitted = old.emitted;
                 is_block = old.is_block;
                 differs = old.differs.1;
+                suits = old.suits;
               })
               memory earlier in
           let (larger, is_done, are_statics, has_count) =
-            adds_statics rest others distinct (memory ++ [ block ]) (
-              each_with_last (IsStatic fill rest) memory block still
-                (record { item = item; emitted = emitted; is_block = refl; differs = differs })) in
+            adds_statics rest others distinct others_suit (memory ++ [ block ]) (
+              each_with_last (IsStatic Suits fill rest) memory block still (record {
+                item = item;
+                emitted = emitted;
+                is_block = refl;
+                differs = differs;
+                suits = suits;
+              })) in
           (larger, rw (adds_static item emitted rest memory earlier) is_done, are_statics,
             omega only (has_count, length-append memory [ block ]))
