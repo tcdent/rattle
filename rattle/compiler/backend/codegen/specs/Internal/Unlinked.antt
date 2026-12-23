@@ -1,0 +1,107 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a build's code gives before it is linked: with the routines that it calls beside it, it is the
+-- program's, whatever that runs on. A platform's own link takes it from there.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.codegen.specs.Closed use IsClosed
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Internal.Bare use IsBareLink
+from Rattle.codegen.specs.Internal.Copies use AreListed, with_foreign
+from Rattle.codegen.specs.Internal.Definitions use HasByteRoutines, IsPartOf
+from Rattle.codegen.specs.Internal.Fills use AreHolders, FillsObjects, StartsHolders
+from Rattle.codegen.specs.Internal.Index use Every, declarations_of
+from Rattle.codegen.specs.Internal.Parts use IsStoredIn
+from Rattle.codegen.specs.Program use code_of
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.object.specs.Object use Definition, Object
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.specs.Routines use Hole
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch
+from Rattle.runtime_theory.specs.Built use entry_of
+from Rattle.tables.specs.Object use DefinesRuntime
+from Rattle.x64_linking.specs.Fills use HoldsFills, holes_of
+from Rattle.x64_linking.specs.Foreign use HoldsForeign
+from Rattle.x64_linking.specs.Objects use Choices, HoldsCode
+from Rattle.x64_linking.specs.Statics use HoldsStatics
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, link
+from RattleInstances.Program use Instances
+from RattleInstances.Proofs.Calls.Trees use Foreign
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Target use x86_64
+from RattleTables.Table use IsIn
+from std.Bool use Bool, false, true
+from std.List use List, map
+from std.Option use Option
+from std.Path use ◌≡◌
+
+pub record Unlinked : Type 0 where
+  pub definitions : List Definition
+  pub entry : Symbol  -- what the runtime calls
+  pub copies : List ℕ  -- those that the runtime first puts behind descriptors
+
+-- What a link of it with nothing under it ensures. The runtime starts the copies, then fills the holes.
+pub record IsLinkedBare (it : Unlinked) (config : BareConfig) (launch : Option Launch)
+    (limits : CompilationConfig) (defaults : RuntimeConfig) (reserve : ℕ) (file : List ℕ)
+    : Type 0 where
+  pub ids : List ℕ
+  pub holders : List ℕ
+  pub are_holders : AreHolders (holes_of it.definitions) holders
+  pub starts : StartsHolders it.copies holders ids
+  pub linked :
+      IsBareLink it.definitions ids
+        (holes_of it.definitions)
+        config launch limits it.entry defaults reserve file
+
+-- The program's own part of what a platform's theorem takes.
+pub record HoldsCompiled (program : Program) (declarations : List (Named Declaration)) (main : ℕ)
+    (copies : List ℕ) (instances : Instances) (by_thunk : Bool) (definitions : List Definition)
+    : Type 1 where
+  pub statics : HoldsStatics program definitions
+  pub choices : Choices
+  pub code : HoldsCode program choices definitions
+  pub has_entry : by_thunk ≡ true → choices.tables.has_thunk main ≡ true
+  pub same_copies : choices.tables.copies ≡ instances
+  pub fills : (holders : List ℕ) (objects : List Object) (ids : List ℕ) (holes : List Hole)
+      → Every (IsStoredIn false declarations) holders
+      → FillsObjects copies holders objects ids holes
+      → HoldsFills program choices.tables.needs choices.tables.has_globals statics.compiled ids
+          holes
+
+abbrev pub program_on :
+    (calls : String → Option SystemCall) → Foreign → CompilationConfig → List CrateCode → Program
+program_on calls foreign limits crates = with_foreign (link x86_64 limits calls crates) foreign
+
+-- Among these definitions, which may be all that a link has.
+pub record HoldsBuilt (program : Program) (crates : List Crate) (copies : List (Named Function))
+    (main : ℕ) (it : Unlinked) (definitions : List Definition) : Type 1 where
+  pub instances : Instances
+  pub are_listed : AreListed copies instances
+  pub by_thunk : Bool
+  pub is_entry : it.entry ≡ entry_of by_thunk main
+  pub if_closed :
+      IsClosed program
+      → HoldsCompiled program (declarations_of crates) main it.copies instances by_thunk definitions
+
+pub record IsUnlinked (limits : CompilationConfig) (crates : List Crate)
+    (copies : List (Named Function)) (more : List Definition) (main : ℕ) (it : Unlinked)
+    : Type 1 where
+  pub holds :
+      (calls : String → Option SystemCall) (foreign : Foreign) (definitions : List Definition)
+      → IsPartOf it.definitions definitions
+      → HasByteRoutines definitions
+      → ((own : List Definition) × DefinesRuntime limits own
+          × ((one : Definition) → IsIn one own → IsIn one definitions))
+      → HoldsBuilt
+          (program_on calls foreign limits (map code_of crates))
+          crates copies main it definitions
+  pub has_foreign : (uses_avx512 : Bool) (foreign : Foreign)
+      → HoldsForeign uses_avx512 foreign more
+      → (definitions : List Definition) → IsPartOf it.definitions definitions
+      → HoldsForeign uses_avx512 foreign definitions

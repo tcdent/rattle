@@ -4,6 +4,11 @@
 //! A proved build's code, for linking again with the hosted runtime, or with the one for a machine
 //! with nothing under the program.
 
+ghost { use Rattle.codegen.specs.Internal.Unlinked as spec };
+ghost { from Rattle.codegen.specs.Internal.Definitions use flattened };
+ghost { from Rattle.link.types use Image };
+ghost { from RattleLemmas.Results use IfOk };
+
 use crate::program::{link_on_nothing, link_with_libc};
 use crate::{BuildError, fills};
 use base::ItemId;
@@ -12,6 +17,7 @@ use link::Rope;
 use object::{Batch, Declaration, Object};
 use pool::Pool;
 use runtime::{BareConfig, Launch, RuntimeConfig};
+use std::marker::Model;
 
 /// All of an executable but its runtime.
 #[derive(Clone, Drop)]
@@ -23,9 +29,29 @@ pub struct Unlinked {
     copies: Vec<ItemId>,
 }
 
+impl Model for Unlinked {
+    ghost Value = { spec.Unlinked };
+
+    ghost Unlinked = {
+        λ batches entry copies. record {
+          definitions = flattened batches;
+          entry = entry.symbol;
+          copies = copies;
+        }
+    };
+}
+
 impl Unlinked {
     #[never_panics]
-    pub(crate) fn of(batches: &[Batch], entry: &Declaration, copies: &[ItemId]) -> Self {
+    pub(crate) fn of(batches: &[Batch], entry: &Declaration, copies: &[ItemId]) -> Self
+        ensures {
+            result ≡ record {
+              definitions = flattened batches.now;
+              entry = entry.now.symbol;
+              copies = copies.now;
+            }
+        }
+    {
         Unlinked {
             batches: batches.to_vec(),
             entry: entry.clone(),
@@ -34,7 +60,7 @@ impl Unlinked {
     }
 
     /// Links it as a program with nothing under it. It already has the routines that its imports
-    /// name, those of its system calls, and the block of its launch value. No theorem covers this.
+    /// name, those of its system calls, and the block of its launch value.
     #[never_panics]
     pub fn link_bare(
         self,
@@ -45,7 +71,12 @@ impl Unlinked {
         launch: Option<Launch>,
         stack: tables::Stack,
         pool: &Pool,
-    ) -> Result<Rope, BuildError> {
+    ) -> Result<Rope, BuildError>
+        ensures {
+            format ≡ Image
+            → IfOk result (spec.IsLinkedBare self bare launch limits config stack.reserve)
+        }
+    {
         let objects = vec![Object::from_batches(self.batches, Vec::new())];
         let (fills, _) = fills::of_statics(&objects, self.copies)?;
         fills::check_short(&fills)?;
