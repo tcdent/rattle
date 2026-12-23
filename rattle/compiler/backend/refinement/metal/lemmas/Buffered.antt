@@ -5,6 +5,7 @@
 -- are numbers, and for stores of any kind.
 
 from Rattle.metal_image.specs.Lemmas.Lists use mem_of_parts
+from RattleX86Execution.Trees use IsOrdered
 from RattleX86Process.Proofs.Memory use after_all, after_twice, overtakes
 from RattleX86Words.Proofs.Lists use mem_of_contains
 from X86.Base.Address use
@@ -42,14 +43,19 @@ unwritten contents bytes place missed =
 
 -- ## What waits
 
--- Every byte that waits is for a place that meets `Fact`. A fence has none. The entries may be of
--- any kind, so one may overtake another that it doesn't overlap.
+-- Fairness promises nothing of a non-temporal store, which may wait for ever.
+abbrev pub WaitsInOrder : BufferEntry → Type 0
+WaitsInOrder (BufferEntry.write kind _) = IsOrdered kind
+WaitsInOrder (BufferEntry.fence _) = Unit
+
+-- Every byte that waits is for a place that meets `Fact`. A fence has none. No store is
+-- non-temporal, and one may still overtake another that it doesn't overlap.
 abbrev pub AreFor : (PAddr → Type 0) → List BufferEntry → Type 0
 AreFor Fact entries =
     (entry : BufferEntry)
     → entry ∈ entries
-    → (place : PAddr) → place ∈ Bytes-loc (BufferEntry-bytes entry)
-    → Fact place
+    → WaitsInOrder entry
+      × ((place : PAddr) → place ∈ Bytes-loc (BufferEntry-bytes entry) → Fact place)
 
 pub nothing_waits :
     {Fact : PAddr → Type 0} {entries : List BufferEntry} → entries ≡ [] → AreFor Fact entries
@@ -76,7 +82,7 @@ mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {Fact : PAddr → Type 0} {profi
         ≡ Table.get before.contents place
   missed entry listed place apart =
       unwritten before.contents (BufferEntry-bytes entry) place
-        λ among. apart (are_for entry listed place among)
+        λ among. apart ((are_for entry listed).1 place among)
 
   pub lands : {now : Memory π} → Memory.Internal profile before agent now → Lands now
   unfolding Memory.view Memory.pending Memory.setBuffer Memory.land Memory.overwrite
@@ -122,7 +128,7 @@ view_elsewhere {Fact} memory agent are_for place apart =
     through (first ∷ rest) all start =
         through rest (λ it among. all it (◌∈◌.tail among)) _
         ∙ unwritten start (BufferEntry-bytes first) place
-            λ among. apart (all first ◌∈◌.head place among)
+            λ among. apart ((all first ◌∈◌.head).1 place among)
 
 -- What a processor sees at a place depends on what memory holds there, and on its own stores.
 pub same_seen : {π : Type 0} (one other : Memory π) (agent : Agent π) (place : PAddr)
@@ -151,10 +157,11 @@ pub record Joins {π : Type 0} ⦃eqπ : DecidableEq π⦄ (Fact : PAddr → Typ
 mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {Fact : PAddr → Type 0} {before : Memory π}
     {agent : Agent π} (are_for : AreFor Fact (Table.get before.buffer agent)) where
   joins : (entry : BufferEntry)
+      → WaitsInOrder entry
       → ((place : PAddr) → place ∈ Bytes-loc (BufferEntry-bytes entry) → Fact place)
       → Joins Fact before agent (BufferEntry-bytes entry) (Memory.enqueue before agent entry)
   unfolding Memory.setBuffer Memory.enqueue Memory.pending
-  joins entry where_to = record {
+  joins entry in_order where_to = record {
     view =
         rw (seenBy_eq _ agent, seenBy_eq before agent, get_set_same before.buffer agent)
           (last (Table.get before.buffer agent) before.contents);
@@ -175,21 +182,22 @@ mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {Fact : PAddr → Type 0} {befor
 
       added :
           (entries : List BufferEntry) → AreFor Fact entries → AreFor Fact (entries ++ [ entry ])
-      added [] _ _ ◌∈◌.head = where_to
+      added [] _ _ ◌∈◌.head = (in_order, where_to)
       added [] _ _ (◌∈◌.tail later) = elim later [ ]
       added (_ ∷ _) all it ◌∈◌.head = all it ◌∈◌.head
       added (_ ∷ rest) all it (◌∈◌.tail later) =
           added rest (λ it among. all it (◌∈◌.tail among)) it later
 
-  -- A store of any kind.
+  -- A store of any kind but one.
   pub stores : {profile : Profile} {kind : StoreKind} {bytes : Bytes} {now : Memory π}
+      → IsOrdered kind
       → ((place : PAddr) → place ∈ Bytes-loc bytes → Fact place)
       → Memory.Serve profile before agent (MemEvent.store kind bytes) now
       → Joins Fact before agent bytes now
   unfolding Memory.noteWrites Memory.setPrefetched Memory.enqueue Memory.setBuffer Memory.view
       Memory.pending BufferEntry-bytes
-  stores where_to (Memory.Serve.store kind bytes) =
-      let joined = joins (BufferEntry.write kind bytes) where_to in
+  stores is_ordered where_to (Memory.Serve.store kind bytes) =
+      let joined = joins (BufferEntry.write kind bytes) is_ordered where_to in
       record {
         view = joined.view;
         still_for = joined.still_for;
@@ -203,7 +211,7 @@ mod _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ {Fact : PAddr → Type 0} {befor
       → Joins Fact before agent [] now
   unfolding BufferEntry-bytes Bytes-loc
   fence_joins (Memory.Serve.buffered which) =
-      joins (BufferEntry.fence which) λ _ among. elim among [ ]
+      joins (BufferEntry.fence which) tt λ _ among. elim among [ ]
 
   empty_of : (entries : List BufferEntry) → List.isEmpty entries ≡ true → entries ≡ []
   empty_of [] _ = refl

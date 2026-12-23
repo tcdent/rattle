@@ -24,6 +24,7 @@ from Rattle.metal_image.specs.Lemmas.Settled use IsHarmless, IsWalkRead, Shows
 from Rattle.metal_image.specs.Lemmas.Story use End, Goes, Says, Story, Way, status_after
 from Rattle.metal_image.specs.Loaded use
     AgreesOnOwn, HeldAlike, IsSupervisorState, MapsItself, WalksTo
+from RattleX86Execution.Trees use IsOrdered
 from X86.Base.Address use
     ByteUpdate, Bytes, Bytes-loc, Contents, Contents-read, Contents-write, Loc, Loc-Value,
     Loc-change, Loc-place, PAddr, newBytes
@@ -128,6 +129,7 @@ pub data Asks (profile : Profile) (one : Regs) (IsCode IsOwn IsData : PAddr → 
   stores :
       {saved : Regs} {seen : Contents} {told : Story} {kind : StoreKind} {bytes : Bytes}
       {next : Unit → Prog Regs}
+      → IsOrdered kind
       → ((place : PAddr) → place ∈ Bytes-loc bytes → IsData place)
       → Asks profile one IsCode IsOwn IsData Then saved (Contents-write seen bytes) told (next tt)
       → Asks profile one IsCode IsOwn IsData Then saved seen told
@@ -217,7 +219,8 @@ asks_weaken goes (Asks.translates is_own is_kernel is_plain later) =
     Asks.translates is_own is_kernel is_plain (asks_weaken goes later)
 asks_weaken goes (Asks.fetches are_code later) = Asks.fetches are_code (asks_weaken goes later)
 asks_weaken goes (Asks.loads are_own later) = Asks.loads are_own (asks_weaken goes later)
-asks_weaken goes (Asks.stores to_data later) = Asks.stores to_data (asks_weaken goes later)
+asks_weaken goes (Asks.stores is_ordered to_data later) =
+    Asks.stores is_ordered to_data (asks_weaken goes later)
 asks_weaken goes (Asks.swaps are_data later) = Asks.swaps are_data (asks_weaken goes later)
 asks_weaken goes (Asks.fences which later) = Asks.fences which (asks_weaken goes later)
 asks_weaken goes (Asks.drops later) = Asks.drops (asks_weaken goes later)
@@ -393,7 +396,9 @@ harmless_read (MemEvent.walkUpdate _) is_read = absurd is_read
 -- The processor sees these bytes in memory from now on: a store's, a locked exchange's, or none for
 -- a fence that waits its turn.
 pub data Joining : MemEvent → Bytes → Type 0 where
-  store : (kind : StoreKind) (bytes : Bytes) → Joining (MemEvent.store kind bytes) bytes
+  store : (kind : StoreKind) (bytes : Bytes)
+      → IsOrdered kind
+      → Joining (MemEvent.store kind bytes) bytes
   swap :
       (changes : List ByteUpdate) → Joining (MemEvent.rmw RmwKind.lock changes) (newBytes changes)
   fence : (which : BufferedFence) → Joining (MemEvent.fence (Fence.buffered which)) []
@@ -802,8 +807,8 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
                 places))
           kept refl (subst (λ it. AsksAt Then processor.regs seen _ (next it)) (sym right) later)
           (Leaves.all tt)
-    answered (Asks.stores {kind} {bytes} to_data later) Processor-Answer.store _ =
-        Proceeds.writes_memory _ bytes _ (Joining.store kind bytes) to_data
+    answered (Asks.stores {kind} {bytes} is_ordered to_data later) Processor-Answer.store _ =
+        Proceeds.writes_memory _ bytes _ (Joining.store kind bytes is_ordered) to_data
           (record {
             setting = calm.setting;
             holds_tables = calm.holds_tables;
@@ -943,7 +948,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
           kept refl (subst (λ it. AsksAt Then processor.regs seen _ (next it)) (sym right) later) tt
     early_answered _ (Asks.chooses _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.picks _ _) _ answered = absurd (cc answered)
-    early_answered _ (Asks.stores _ _) _ answered = absurd (cc answered)
+    early_answered _ (Asks.stores _ _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.swaps _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.persists _ _) _ answered = absurd (cc answered)
     early_answered _ (Asks.translates _ _ _ _) _ answered = absurd (cc answered)

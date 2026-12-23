@@ -1,0 +1,216 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- In a fair run a halted machine comes to rest. The processor stores nothing more, and fairness has
+-- the oldest of its stores leave the buffer again and again. So at some time none is left, and from
+-- then on the whole machine counts as halted.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.metal_image.specs.Executable use labels_until, metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Arriving use steps_of, stretch_to
+from Rattle.metal_image.specs.Lemmas.Buffered use AreFor
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, IsPast, image_gets_past
+from Rattle.metal_image.specs.Lemmas.Idling use counts_as_halted
+from Rattle.metal_image.specs.Lemmas.Rows use After, halt_lasts, halt_stores_no_more
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, first, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story, Way, status_after
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use !◌
+from X86.Machine.Fair use Fair, Memory-ordered
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Memory use Agent, BufferEntry, BufferEntry-isWrite, Memory, StoreKind
+from X86.Machine.Outcome use Machine-outcome, Outcome
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- None of what waits is a store that may wait for ever.
+keeps_each : {Fact : PAddr → Type 0} (entries : List BufferEntry)
+    → AreFor Fact entries
+    → List.filter (λ entry. ! BufferEntry-isWrite StoreKind.nonTemporal entry) entries ≡ entries
+unfolding BufferEntry-isWrite
+keeps_each [] _ = refl
+keeps_each (BufferEntry.fence which ∷ rest) all =
+    ap (λ it. BufferEntry.fence which ∷ it) (keeps_each rest λ it among. all it (◌∈◌.tail among))
+keeps_each (BufferEntry.write StoreKind.plain bytes ∷ rest) all =
+    ap (λ it. BufferEntry.write StoreKind.plain bytes ∷ it)
+      (keeps_each rest λ it among. all it (◌∈◌.tail among))
+keeps_each (BufferEntry.write StoreKind.string bytes ∷ rest) all =
+    ap (λ it. BufferEntry.write StoreKind.string bytes ∷ it)
+      (keeps_each rest λ it among. all it (◌∈◌.tail among))
+keeps_each (BufferEntry.write StoreKind.nonTemporal _ ∷ _) all = absurd (all _ ◌∈◌.head).0
+
+all_in_order : {Fact : PAddr → Type 0} {π : Type 0} (memory : Memory π) (agent : Agent π)
+    → AreFor Fact (Table.get memory.buffer agent)
+    → Memory-ordered memory agent ≡ Table.get memory.buffer agent
+unfolding Memory-ordered
+all_in_order memory agent = keeps_each (Table.get memory.buffer agent)
+
+none_left : {A : Type 0} (items : List A) → List.length items ≤ 0 → items ≡ []
+none_left [] _ = refl
+none_left (_ ∷ _) never = absurd (omega only never)
+
+one_less : {A : Type 0} (items : List A) (most : ℕ)
+    → List.length items ≤ suc most
+    → List.length (List.drop 1 items) ≤ most
+one_less [] _ _ = omega
+one_less (_ ∷ _) _ few = omega only few
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0) (run : Lts.Run (metal cfg sends_none))
+    (fair : Fair run.state run.label) {regs : Regs} {seen : Contents} where
+  abbrev HaltedAt : ℕ → Type 0
+  HaltedAt time =
+      After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+        Way.halts regs seen (run.state time)
+
+  abbrev waiting : ℕ → List BufferEntry
+  waiting time = Table.get (run.state time).mem.buffer (Agent.processor boot)
+
+  later_on : (from until : ℕ)
+      → from ≤ until
+      → HaltedAt from
+      → HaltedAt until × (List.length (waiting until) ≤ List.length (waiting from))
+  later_on from until after halted =
+      let (_, stretch) =
+        stretch_to cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned run fair (until - from) from until (omega only after) in
+      let steps =
+        steps_of cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned run fair stretch in
+      ((halt_lasts cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned halted steps).0,
+        halt_stores_no_more cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+          apart aligned halted steps)
+
+  -- At some time from here on none is left.
+  lands_all : (most from : ℕ)
+      → HaltedAt from
+      → List.length (waiting from) ≤ most
+      → (time : ℕ) × (from ≤ time) × (waiting time ≡ [])
+  lands_all zero from _ few = (from, omega, none_left (waiting from) few)
+  lands_all (suc most) from halted few =
+      let (time, after, drains) = fair.drains (Agent.processor boot) from in
+      let (now, fewer) = later_on from time after halted in
+      let (next, _) = later_on time (time + 1) omega now in
+      let left : waiting (time + 1) ≡ List.drop 1 (waiting time) =
+        sym
+          (all_in_order (run.state (time + 1)).mem (Agent.processor boot) next.still.code.buffered)
+        ∙ drains
+        ∙ ap (List.drop 1)
+            (all_in_order (run.state time).mem (Agent.processor boot) now.still.code.buffered) in
+      let one = one_less (waiting time) most (omega only (few, fewer)) in
+      let count = ap (λ it. List.length it) left in
+      let (last, later, empty) = lands_all most (time + 1) next (omega only (one, count)) in
+      (last, omega only (after, later), empty)
+
+  pub comes_to_rest : (from : ℕ)
+      → HaltedAt from
+      → (time : ℕ) × (from ≤ time)
+        × ((later : ℕ)
+            → time ≤ later
+            → HaltedAt later × (Machine-outcome (run.state later) ≡ Outcome.halted))
+  comes_to_rest from halted =
+      let (time, after, empty) = lands_all (List.length (waiting from)) from halted omega in
+      let (there, _) = later_on from time after halted in
+      (time, after,
+        λ later past.
+          let (now, fewer) = later_on time later past there in
+          let count = ap (λ it. List.length it) empty in
+          (now,
+            counts_as_halted cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+              apart aligned now (none_left (waiting later) (omega only (fewer, count)))))
+
+-- ## A loaded image
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) where
+  -- How its row ends, and that the whole machine counts as halted.
+  pub record HasEnded (Aim : Goal) (machine : X86Machine n) : Type 0 where
+    pub last : Regs
+    pub final : Contents
+    pub ended : Aim Way.halts last final
+    pub same_regs : (Table.get machine.processors boot).regs ≡ last
+    pub outcome : Machine-outcome machine ≡ Outcome.halted
+
+  -- An image whose row only ends in a halt does so in every fair run, for good.
+  pub image_ends : {Aim : Goal} {told : Story} (run : Lts.Run (metal cfg sends_none))
+      → run.state 0 ≡ start
+      → Fair run.state run.label
+      → Instructions cfg boot image launch start loaded code_fits Aim
+          (first cfg boot image launch start loaded code_fits).regs
+          start.mem.contents told
+      → ((last : Regs) (final : Contents) → Aim Way.goes_on last final → ⊥)
+      → (time : ℕ) × ((later : ℕ) → time ≤ later → HasEnded Aim (run.state later))
+  image_ends {Aim} {told} run is_start fair row ends =
+      let (from, past) =
+        image_gets_past cfg boot image launch start loaded code_fits run is_start fair row in
+      let it = past from omega in by_way from it it.way refl
+    where
+      by_way :
+          (from : ℕ)
+          (it : IsPast cfg boot image launch start loaded code_fits Aim told start
+            (labels_until run.label from)
+            (run.state from))
+          (way : Way)
+          → it.way ≡ way
+          → (time : ℕ) × ((later : ℕ) → time ≤ later → HasEnded Aim (run.state later))
+      by_way from it Way.goes_on same =
+          absurd (ends it.last it.final (subst (λ way. Aim way it.last it.final) same it.ended))
+      by_way from it Way.halts same =
+          let (there, _) =
+            halt_lasts cfg boot start.mem.contents
+              (Code cfg boot image launch start loaded code_fits)
+              (Own cfg boot image launch start loaded code_fits)
+              (Data cfg boot image launch start loaded code_fits)
+              (IsEntry cfg boot image launch start loaded code_fits)
+              (code_is_own cfg boot image launch start loaded code_fits)
+              (data_is_own cfg boot image launch start loaded code_fits)
+              (not_data cfg boot image launch start loaded code_fits)
+              (apart cfg boot image launch start loaded code_fits)
+              (aligned cfg boot image launch start loaded code_fits)
+              (record {
+                calm = it.stands.calm;
+                still = it.stands.still;
+                same_regs = it.stands.same_regs;
+                status = it.stands.status ∙ ap status_after same;
+                others = it.stands.others;
+              })
+              it.goes_on in
+          let (time, _, rests) =
+            comes_to_rest cfg boot start.mem.contents
+              (Code cfg boot image launch start loaded code_fits)
+              (Own cfg boot image launch start loaded code_fits)
+              (Data cfg boot image launch start loaded code_fits)
+              (IsEntry cfg boot image launch start loaded code_fits)
+              (code_is_own cfg boot image launch start loaded code_fits)
+              (data_is_own cfg boot image launch start loaded code_fits)
+              (not_data cfg boot image launch start loaded code_fits)
+              (apart cfg boot image launch start loaded code_fits)
+              (aligned cfg boot image launch start loaded code_fits) run fair from there in
+          (time,
+            λ later after.
+              let (now, outcome) = rests later after in
+              record {
+                last = it.last;
+                final = it.final;
+                ended = subst (λ way. Aim way it.last it.final) same it.ended;
+                same_regs = now.same_regs;
+                outcome = outcome;
+              })
