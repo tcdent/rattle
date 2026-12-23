@@ -16,7 +16,7 @@ from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Operating use
 from Rattle.o3_rules.specs.Lemmas.Reading.Following use as_tree, is_now, knowing, learning_shared
 from Rattle.o3_rules.specs.Lemmas.Reading.Within use finds_given, finds_keeping, finds_less
 from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use still_public
-from Rattle.o3_rules.specs.Lemmas.Runtime.Finding use by_finding, by_pausing
+from Rattle.o3_rules.specs.Lemmas.Runtime.Finding use by_claiming, by_finding, by_pausing
 from Rattle.o3_tracking.specs.Activation use Describes, Public, setting
 from Rattle.o3_tracking.specs.Known use Known
 from Rattle.o3_tracking.specs.Reading.Calling use IsCall, IsReply, callee_at
@@ -31,27 +31,32 @@ from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Offsets use moved_address
 from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use to_word
 from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use fits-wrap, to_bits-wrap
 from Rattle.x64_refinement.specs.Lemmas.Values use Represents, represents_of_holds, scalar_size
-from RattleDenotation.Context use as_number, as_usize, gives, usize_value
+from RattleDenotation.Context use as_number, as_usize, gives, performs, usize_value
 from RattleDenotation.Denotation use or_fault, run_action
 from RattleDenotation.Intrinsics use in_one_block, intrinsic_action, moved_by
 from RattleDenotation.Operations use on_memory
 from RattleFunction.Operations use finds_exposed, resumed
-from RattleFunction.Proofs.Moves use public_is_shared
+from RattleFunction.Proofs.Blocks use claim_is_possible, release_is_possible, unknown_block
+from RattleFunction.Proofs.Moves use
+    frame_after_claim, frame_after_release, mapped_done, public_is_shared
 from RattleIntegers.Integer use difference, negsuc, pos, ℤ
-from RattleLanguage.MemoryOp use expose, find_exposed
+from RattleLanguage.MemoryOp use claim, expose, find_exposed, release
 from RattleLanguage.Operators use wrap
+from RattleLanguage.Options use repeat
 from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
 from RattleLanguage.Syntax use Intrinsic, i64, u64
 from RattleLanguage.Target use Target, signed_word, unsigned_word, x86_64
 from RattleLanguage.Value use Pointer, Provenance, Value, eqb_IntTy, has_nan, int, ptr, unit
 from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory, pointer_into, release_range
+from RattleMemory.Result use done
 from RattleTables.Proofs.View use same_view
 from RattleTables.View use Extends
 from RattleTrees.Proofs.Tree use pure-bind
 from RattleTrees.Tree use ◌>>=◌
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
@@ -330,6 +335,117 @@ mod _ (it : Reader) (taken : Taken) (known : Known) (now : MirState) where
                       λ _ same. rw same (is_in it later _ answer (has.1, has.0, is_public), has.1);
       }
   with_exposed_operates _ _ _ _ _ _ _ _ = faults
+
+  -- MIR claims the memory during either call, so nothing moves across it.
+  pub claim_operates :
+      (number : ℕ) (from to : it.Code) (values : List Value) (first : it.Word) (rest : List it.Word)
+      → ((callee_at it number).action ≡ barrier) ⊎ ((callee_at it number).action ≡ thread_offset)
+      → IsCall it taken from to number
+          (λ _. Unit)
+          (λ _ _. Unit)
+          (λ old _ new. it.operand new first ≡ it.operand old first)
+      → Does from to Intrinsic.claim values (first ∷ rest) first
+  claim_operates number _ _ [ start, count ] _ _ kind is_call =
+      unless_none (as_usize it.context start) _ λ address found.
+        unless_none (as_usize it.context count) _ λ size _. record {
+          finds = λ next hidden.
+              is_call.finds known now _ _ _ _ _ _ (λ _ _ _ _. tt)
+                λ _ _ _ _ _ _ calling given _ resumes.
+                  let onward = λ (pointer : Pointer). or_fault (some (ptr pointer)) >>= next in
+                  let has = usize_input it now _ start address found given.0 in
+                  let (results, is_kind, reply) = replies it number kind in
+                  by_claiming it.call (claim address size) onward it.call.site.callers tt
+                    (λ pointer later.
+                      (pointer.address ≡ address) × Public it.call later pointer.provenance)
+                    results
+                    (calling.is_running
+                      ∙ at_operation (on_memory (claim address size)) (λ own. some (ptr own)) next
+                          it.call.site.callers)
+                    refl is_kind (steady it calling.settled).is_laid_out calling.shows.0
+                    (λ old well_formed frame. (tt,
+                      λ skipped.
+                        claim_is_possible (now.memory ++ repeat skipped unknown_block)
+                          (pointer_into 0 0) size address,
+                      λ skipped pointer memory went.
+                        let (is_at, is_public, in_frame, grows) =
+                          frame_after_claim frame well_formed address size skipped pointer memory
+                            went in
+                        ((is_at, is_public), in_frame, grows)))
+                    λ pointer later new has_moved (is_at, is_public) passed.
+                      resumes.resume true (λ _. false) (ptr pointer) results later new (λ _. refl)
+                        (has_moved
+                          ∙ ap (λ tree. resumed tree it.call.site.callers)
+                              (pure-bind (ptr pointer) next))
+                        passed (inl hidden, inl hidden) reply refl
+                        λ _ same.
+                          rw same
+                            (is_in it later _ (ptr pointer) (has.1, has.0 ∙ sym is_at, is_public),
+                              has.1);
+        }
+  claim_operates _ _ _ _ _ _ _ _ = faults
+
+  -- The code may access the memory until the call, and not after it.
+  pub finds_by_releasing :
+      (number : ℕ) (from to : it.Code) (pointer : Pointer) (size : ℕ) (next : Value → Computation)
+      → ((callee_at it number).action ≡ barrier) ⊎ ((callee_at it number).action ≡ thread_offset)
+      → IsCall it taken from to number (λ _. Unit) (λ _ _. Unit) (λ _ _ _. Unit)
+      → AreHidden known.loans
+      → Finds it taken from to known now
+          (run_action (performs (on_memory (release pointer size)) λ _. some unit) >>= next)
+          (λ _ _. Public it.call now pointer.provenance)
+          {Answer = Unit {0}}
+          (λ _. next unit)
+          (λ _ _. Unit)
+          λ _ _ _ _. Unit
+  finds_by_releasing number _ _ pointer size next kind is_call hidden =
+      is_call.finds known now _ _ _ _ _ _ (λ _ _ _ _. tt)
+        λ _ _ _ _ _ _ calling is_public _ resumes.
+          let onward = λ (_ : Unit {0}). or_fault (some unit) >>= next in
+          let is_shared =
+            public_is_shared (Describes it.call now) now.memory pointer is_public in
+          let (results, is_kind, reply) = replies it number kind in
+          by_claiming it.call (release pointer size) onward it.call.site.callers tt (λ _ _. Unit)
+            results
+            (calling.is_running
+              ∙ at_operation (on_memory (release pointer size)) (λ _. some unit) next
+                  it.call.site.callers)
+            refl is_kind (steady it calling.settled).is_laid_out calling.shows.0
+            (λ old _ frame. (is_shared,
+              λ _. release_is_possible now.memory pointer size,
+              λ _ answer memory went.
+                let (after, releases, is_result) =
+                  mapped_done (release_range now.memory pointer size) _ _ went in
+                let (in_frame, grows) =
+                  frame_after_release frame pointer size memory
+                    (releases ∙ ap (λ (it : Unit {0} × Memory). done it.1) is_result) in
+                (tt, in_frame, grows)))
+            λ _ later new has_moved _ passed.
+              resumes.resume true (λ _. false) tt results later new (λ _. refl)
+                (has_moved ∙ ap (λ tree. resumed tree it.call.site.callers) (pure-bind unit next))
+                passed (inl hidden, inl hidden) reply tt λ _ _. tt
+
+  pub release_operates : (number : ℕ) (from to : it.Code) (nothing : it.Word)
+      → ((regs : it.Regs) → it.operand regs nothing < 2 ^ 64)
+      → (values : List Value) (words : List it.Word)
+      → ((callee_at it number).action ≡ barrier) ⊎ ((callee_at it number).action ≡ thread_offset)
+      → IsCall it taken from to number (λ _. Unit) (λ _ _. Unit) (λ _ _ _. Unit)
+      → Does from to Intrinsic.release values words nothing
+  release_operates number from to _ is_word [ ptr pointer, count ] words kind is_call =
+      unless_none (as_usize it.context count) _ λ size _. record {
+        finds = λ next hidden.
+            finds_less (finds_by_releasing number from to pointer size next kind is_call hidden)
+              (λ regs _ _ given. is_public regs words given)
+              λ _ later _ _. (unit, refl, refl,
+                λ regs _ _ _. (unit_is_in it later _, is_word regs));
+      }
+    where
+      is_public : (regs : it.Regs) (words : List it.Word)
+          → AreInputs it now regs words [ ptr pointer, count ]
+          → Public it.call now pointer.provenance
+      is_public regs (first ∷ _) given =
+          (pointer_input it now (it.operand regs first) pointer given.0).2
+      is_public _ [] given = absurd given
+  release_operates _ _ _ _ _ _ _ _ _ = faults
 
   mod _ (from to : it.Code) (first second result : it.Word) (rest : List it.Word) where
     pub offset_operates : (values : List Value)
