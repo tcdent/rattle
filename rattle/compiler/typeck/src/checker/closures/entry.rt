@@ -11,9 +11,9 @@ ghost {
 use crate::checker::Checker;
 use crate::context::{Frame, Target};
 use crate::{Callee, Error, Expr, ExprKind, Feature, Pattern, PatternKind, Statement};
-use base::{SmallVec, Span};
+use base::{ItemId, SmallVec, Span};
 use syntax::{Block, Function, Parameter};
-use types::{Head, IntTy, Item, LangItem, Scalar, Ty};
+use types::{Access, Head, IntTy, Item, LangItem, Scalar, Ty};
 
 impl<'src> Checker<'src> {
     /// The result that `main` writes, and where.
@@ -51,6 +51,42 @@ impl<'src> Checker<'src> {
             pattern: self.cx.add_pattern(PatternKind::Construct(0, run), pair, span),
             written: None,
             value: Some(words),
+            otherwise: None,
+        }
+    }
+
+    /// `let it = &<launch>;`, of the read-only static that the start code puts the loader's value in.
+    pub(crate) fn launch_value(&mut self, main: Function<'src>) -> Statement
+        ensures { Grows self.old.cx self.new.cx × HasStatement self.new.cx result }
+    {
+        let (span, first_name) = (main.name().span(), self.cx.names().len());
+        let written = main.parameters().get(0);
+        let ty = match written {
+            Some(Parameter::Pattern { ty: Some(ty), .. }) => self.resolve_type(ty),
+            _ => self.fresh(),
+        };
+        // Its header has been checked to have that form.
+        let value = match self.as_reference(ty) {
+            Some((Access::Shared, pointee)) => {
+                match self.cx.lang(LangItem::Launch) {
+                    Some(trait_id) => {
+                        self.require_trait(span, trait_id, &[pointee]);
+                    }
+                    None => {
+                        self.reject(span, Error::MissingLangItem);
+                    }
+                }
+                let launch = ExprKind::Static(ItemId::launch_value());
+                let place = self.cx.add(launch, pointee, span);
+                self.borrow(Access::Shared, place)
+            }
+            _ => self.reject(span, Error::Internal),
+        };
+        let ty = self.cx.ty(value);
+        Statement::Let {
+            pattern: self.entry_word(written, ty, first_name, span),
+            written: None,
+            value: Some(value),
             otherwise: None,
         }
     }
