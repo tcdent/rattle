@@ -1,0 +1,349 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the backend's own crates owe of one program, and with it every premise of `Program`: the
+-- build is linked, and memory at `main` holds the program's statics.
+--
+-- Open: no program is shown to have it yet. That is to be rattle.codegen's.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_follows
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.metal_image.specs.Executable use IsExecutableOf, IsHost
+from Rattle.metal_image.specs.Lemmas.Carried use StandsFor
+from Rattle.metal_image.specs.Lemmas.Handing use seen_by
+from Rattle.metal_image.specs.Lemmas.ItsChip use IsHosts
+from Rattle.metal_image.specs.Lemmas.NoService use same_resuming, same_services
+from Rattle.metal_image.specs.Loaded use IsLoaded, Launch
+from Rattle.metal_image.specs.Passed use ArePassed
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Apart use stands
+from Rattle.metal_runtime.specs.Lemmas.Asked use AsksOnlyCalls, calls_are_served
+from Rattle.metal_runtime.specs.Lemmas.Coded use are_named, has_code
+from Rattle.metal_runtime.specs.Lemmas.Joining use stack_size_of
+from Rattle.metal_runtime.specs.Lemmas.Linked use is_linked as build_is_linked
+from Rattle.metal_runtime.specs.Lemmas.Linking use HasWords, is_base, is_linked_at, its_settings
+from Rattle.metal_runtime.specs.Lemmas.Loaded use IsTheProgramsOwn, fits_space, is_loaded, its_space
+from Rattle.metal_runtime.specs.Lemmas.Program use
+    GetsReady, HasNames, addresses, build_at, code, has_ending, has_program, here, its_abi,
+    stands_here, unsettled as unsettled_space
+from Rattle.metal_runtime.specs.Lemmas.Reaching use has_extensions
+from Rattle.metal_runtime.specs.Lemmas.Stubs use IsServed, has_stubs
+from Rattle.metal_runtime.specs.Lemmas.Whole use
+    begins, its_routines, linked_image, linked_is_executable, loaders_stack
+from Rattle.metal_runtime.specs.Lemmas.Zeros use memory_there
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Bare use IsBareRuntimeWith, ending_symbol
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launches
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Own use own_memory
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    FitsSpace, Placed, address_of, code_stays, image_has_bytes, image_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use AreDistinct, Each, IsEmitted
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x64_refinement.specs.Interface use Interface
+from Rattle.x86_processor.specs.Instruction use Chip
+from Rattle.x86_processor.specs.Processor use x86
+use RattleBehavior.Behavior
+from RattleBehavior.Behavior use all_statics, all_usable
+from RattleBehavior.Budget use RuntimeConfig
+from RattleFunction.Function use Implements
+from RattleFunction.Processor use Routine, in_cache
+from RattleInstances.Behavior use as_loaded
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use Instances, initial_memory, with_instances
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use FunctionId, Static, StaticId
+use RattleMachine.Statics as Mir
+from RattleMachine.Statics use Placement
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleMetal.Calls use metal_calls
+from RattleThreads.Build use Build, IsRegion, Region, setting_of
+from RattleThreads.Stubs use Stubs
+from RattleThreads.Theorem use IsLinked
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from std.Bool use Bool, cond, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use refl, subst⁻¹, sym, ◌≡◌
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) {object : Object} (is_linked : IsIn objects object)
+    {config : BareConfig} {has_words : Bool} {main : Symbol} {defaults : RuntimeConfig}
+    {reserve : ℕ}
+    (runtime : IsBareRuntimeWith [] [] config
+      (cond has_words (some Launches.Words) none)
+      (pos 16)
+      (pos 24)
+      main defaults reserve object)
+    (has_room : reserve + 64 ≤ defaults.stack_size × defaults.stack_size < 2 ^ 32)
+    (words : HasWords has_words objects) (instances : Instances) (interface : Interface)
+    (symbol_for : Routine → Option Symbol) (source : Behavior.Source) (way : ℕ)
+    (id : FunctionId) where
+  abbrev Names : Type 0
+  Names =
+      HasNames can_link it is_linked runtime has_room words instances interface symbol_for source
+        way id
+
+  mod _ (names : Names) {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch)
+      (start : X86Machine n)
+      (loaded : IsLoaded cfg boot
+        (linked_image can_link it is_linked runtime has_room)
+        launch start) where
+    abbrev there_is : Placed
+    there_is =
+        here can_link it is_linked runtime has_room words instances interface symbol_for source way
+          id names cfg boot launch start loaded
+
+    abbrev pub built : (chip : Chip) → Space → Build (x86 (on_metal chip) (its_abi interface chip))
+    built =
+        build_at can_link it is_linked runtime has_room words instances interface symbol_for source
+          way id names cfg boot launch start loaded
+
+    pub record Compiles : Type 1 where
+      -- The program: what it takes from its platform, which is nothing, and which calls it makes.
+      pub no_inputs : source.config.inputs ≡ none
+      pub none_usable : source.program.usable ≡ []
+      pub has_calls : source.program.system_calls ≡ metal_calls
+      pub has_routine : (name : String) → Bool
+      pub asks : AsksOnlyCalls has_routine (declaring source instances)
+      -- Its statics, each emitted at its place, and none with an id that the runtime keeps.
+      pub placement : Placement source.program.declarations.target
+      pub is_placed :
+          (id : StaticId) → placement.of_static id ≡ address_of there_is (Symbols.Static id)
+      pub HasTables : Type 0
+      pub has_tables : HasTables
+      pub emitted :
+          Each
+            (IsEmitted there_is source.program placement
+              (interface.cache.Describes interface.cache.empty)
+              [] HasTables)
+            source.program.statics
+      pub distinct : AreDistinct source.program.statics
+      pub suit :
+          Each (λ (item : Static). IsTheProgramsOwn (Symbols.Static item.id)) source.program.statics
+      -- The convention's cache, before any table is made.
+      pub is_empty : (space : Space) (address : ℕ)
+          → in_cache (image_of there_is space symbol_for) address ≡ true
+          → interface.cache.bytes interface.cache.empty address ≡ 0
+      -- The code: each function's, and each routine's that the program calls.
+      pub implements : (chip : Chip) (space : Space)
+          → IsHosts chip
+          → FitsSpace there_is space
+          → (region : Region) → IsRegion (built chip space) region
+          → (f : FunctionId)
+          → Implements
+              (x86 (on_metal chip) (its_abi interface chip))
+              (setting_of (built chip space) region)
+              f
+      pub serves : (chip : Chip) (space : Space)
+          → IsHosts chip
+          → (name : String) → has_routine name ≡ true
+          → IsServed (built chip space) name
+
+    abbrev the_size : ℕ
+    the_size = stack_size_of (begins can_link it is_linked runtime has_room).starts
+
+    small_size : the_size ≤ 2 ^ 46
+    small_size =
+        let chosen = begins can_link it is_linked runtime has_room in
+        omega only (chosen.same_size, has_room)
+
+    enough : reserve + 64 ≤ the_size
+    enough =
+        let chosen = begins can_link it is_linked runtime has_room in
+        omega only (chosen.same_size, has_room)
+
+    -- MIR's first memory takes nothing from the platform, so it is the program's own statics.
+    first_memory : (own : Compiles) (statics : Memory)
+        → Mir.initial_memory source.program own.placement ≡ done statics
+        → initial_memory
+            (as_loaded source.config (with_instances source.program instances))
+            own.placement
+          ≡ done statics
+    first_memory own statics given =
+        subst⁻¹
+          (λ inputs.
+            Mir.initial_memory
+              (record source.program {
+                statics = all_statics inputs source.program.statics;
+                usable = all_usable inputs source.program.usable;
+              })
+              own.placement
+            ≡ done statics)
+          own.no_inputs given
+
+    mod _ (own : Compiles) (chip : Chip) (hosts : IsHosts chip) (space : Space)
+        (fits : FitsSpace there_is space) where
+      stubs_there : Stubs (built chip space)
+      stubs_there =
+          let settled = image_of there_is space symbol_for in
+          let unsettled =
+            code can_link it is_linked runtime has_room words instances interface symbol_for source
+              way id names cfg boot launch start loaded in
+          let where_it_is =
+            addresses can_link it is_linked runtime has_room words instances interface symbol_for
+              source way id names cfg boot launch start loaded in
+          let same =
+            code_stays there_is
+              (unsettled_space can_link it is_linked runtime has_room words instances interface
+                symbol_for source way id names cfg boot launch start loaded)
+              symbol_for space in
+          let can : IsRunnable (x86_chip (on_metal chip)) interface (built chip space) = record {
+            follows = x86_follows (on_metal chip) (has_extensions chip hosts);
+            is_for_x86 = names.is_for_x86;
+            has_bytes = image_has_bytes there_is space symbol_for;
+          } in
+          has_stubs (linked_image can_link it is_linked runtime has_room) launch
+            (address_of there_is ending_symbol)
+            (its_routines can_link it is_linked runtime has_room words instances
+              (declaring source instances))
+            can
+            (has_code can_link it
+              (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+                runtime has_room words instances cfg boot launch start loaded)
+              runtime.0.tables runtime.0.settings.1
+              (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+                is_linked runtime has_room words instances cfg boot launch start loaded)
+              instances space symbol_for (loaders_stack can_link it is_linked runtime has_room)
+              (address_of there_is ending_symbol) launch refl)
+            (are_named can_link it
+              (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+                runtime has_room words instances cfg boot launch start loaded)
+              runtime.0.tables runtime.0.settings.1
+              (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+                is_linked runtime has_room words instances cfg boot launch start loaded)
+              instances space symbol_for (loaders_stack can_link it is_linked runtime has_room)
+              object is_linked runtime.0 names.overflow names.panic names.report)
+            (sym (same_services where_it_is unsettled settled same))
+            (sym (same_resuming where_it_is unsettled settled same))
+            (calls_are_served (built chip space) own.has_routine own.asks
+              (own.serves chip space hosts))
+
+      linked_there : IsLinked (built chip space)
+      linked_there =
+          build_is_linked can_link it (loaders_stack can_link it is_linked runtime has_room) launch
+            (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+              runtime has_room words instances cfg boot launch start loaded)
+            runtime.0.tables runtime.0.settings.1
+            (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+              is_linked runtime has_room words instances cfg boot launch start loaded)
+            instances cfg boot start loaded
+            (has_ending can_link it is_linked runtime has_room words instances interface symbol_for
+              source way id names cfg boot launch start loaded)
+            space symbol_for chip (its_abi interface chip)
+            (addresses can_link it is_linked runtime has_room words instances interface symbol_for
+              source way id names cfg boot launch start loaded)
+            (code can_link it is_linked runtime has_room words instances interface symbol_for source
+              way id names cfg boot launch start loaded)
+            source own.has_routine fits names.is_for_x86 own.has_calls
+            (rw (own.no_inputs, own.none_usable) refl) own.asks stubs_there
+            (own.implements chip space hosts fits)
+
+    pub is_ready_there :
+        Compiles
+        → GetsReady can_link it is_linked runtime has_room words instances interface symbol_for
+            source way id names cfg boot launch start loaded
+    unfolding is_linked_at
+    is_ready_there own last final chip hosts agrees sized there at_main =
+        let first = core_of (x86_chip (on_metal chip)) (seen_by last final) in
+        let standing =
+          stands_here can_link it is_linked runtime has_room words instances interface symbol_for
+            source way id names cfg boot launch start loaded in
+        let are_bytes : (address : ℕ) → there.bytes address < 256 = λ address.
+          subst⁻¹ (λ (bytes : ℕ → ℕ). bytes address < 256) at_main.same_bytes
+            (at_main.is_at_main.are_bytes address) in
+        let has_memory =
+          memory_there can_link it
+            (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+              runtime has_room words instances cfg boot launch start loaded)
+            runtime.0.tables runtime.0.settings.1
+            (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+              is_linked runtime has_room words instances cfg boot launch start loaded)
+            instances words first at_main in
+        let fits =
+          fits_space can_link it (loaders_stack can_link it is_linked runtime has_room) launch
+            (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+              runtime has_room words instances cfg boot launch start loaded)
+            runtime.0.tables runtime.0.settings.1
+            (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+              is_linked runtime has_room words instances cfg boot launch start loaded)
+            instances cfg boot start loaded
+            (has_ending can_link it is_linked runtime has_room words instances interface symbol_for
+              source way id names cfg boot launch start loaded)
+            source.program own.placement (interface.cache.Describes interface.cache.empty)
+            own.HasTables own.is_placed words first there.bytes are_bytes enough standing has_memory
+            agrees runtime.0.has_page (omega only (sized, small_size)) in
+        let space =
+          its_space can_link it (loaders_stack can_link it is_linked runtime has_room) launch
+            (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+              runtime has_room words instances cfg boot launch start loaded)
+            runtime.0.tables runtime.0.settings.1
+            (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+              is_linked runtime has_room words instances cfg boot launch start loaded)
+            instances cfg boot start loaded
+            (has_ending can_link it is_linked runtime has_room words instances interface symbol_for
+              source way id names cfg boot launch start loaded)
+            source.program own.placement (interface.cache.Describes interface.cache.empty)
+            own.HasTables own.is_placed words first there.bytes are_bytes enough standing in
+        let (statics, is_initial, each, has_count) =
+          own_memory there_is source.program own.placement
+            (interface.cache.Describes interface.cache.empty) [] own.HasTables
+            (λ (item : Static). IsTheProgramsOwn (Symbols.Static item.id)) own.is_placed
+            names.is_for_x86 own.emitted own.distinct own.suit own.none_usable in
+        record {
+          space = space;
+          linked = linked_there own chip hosts space fits;
+          placement = own.placement;
+          statics = statics;
+          is_initial = first_memory own statics is_initial;
+          holds =
+              is_loaded can_link it (loaders_stack can_link it is_linked runtime has_room) launch
+                (is_base can_link it (loaders_stack can_link it is_linked runtime has_room)
+                  is_linked runtime has_room words instances cfg boot launch start loaded)
+                runtime.0.tables runtime.0.settings.1
+                (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+                  is_linked runtime has_room words instances cfg boot launch start loaded)
+                instances cfg boot start loaded
+                (has_ending can_link it is_linked runtime has_room words instances interface
+                  symbol_for source way id names cfg boot launch start loaded)
+                source.program own.placement (interface.cache.Describes interface.cache.empty)
+                own.HasTables own.is_placed words first there.bytes are_bytes enough standing
+                has_memory agrees fits symbol_for chip (its_abi interface chip)
+                (addresses can_link it is_linked runtime has_room words instances interface
+                  symbol_for source way id names cfg boot launch start loaded)
+                (code can_link it is_linked runtime has_room words instances interface symbol_for
+                  source way id names cfg boot launch start loaded)
+                source (omega only names.same_reserve) interface.cache.empty (own.is_empty space)
+                statics each has_count own.has_tables refl;
+        }
+
+  -- ## The whole image
+
+  -- On every host and wherever a loader puts it, the linked image does what the program says.
+  pub is_executable_there : (names : Names) (old : Behavior.Source) (added : List Static)
+      → (Behavior.IsSafe old → StandsFor (declaring source instances) old)
+      → ((n : ℕ) (cfg : Config n) (boot : Fin n) (launch : Launch) (start : X86Machine n)
+            (loaded : IsLoaded cfg boot
+              (linked_image can_link it is_linked runtime has_room)
+              launch start)
+          → IsHost cfg
+          → ArePassed old.program added launch.input
+          → launch.usable ≡ old.program.usable
+          → Compiles names cfg boot launch start loaded)
+      → IsExecutableOf old (linked_image can_link it is_linked runtime has_room) added
+  is_executable_there names old added stands compiles =
+      linked_is_executable can_link it is_linked runtime has_room words instances
+        (declaring source instances) old added stands
+        λ n cfg boot launch start loaded host passed usable safe.
+          has_program can_link it is_linked runtime has_room words instances interface symbol_for
+            source way id names cfg boot launch start loaded safe
+            (is_ready_there names cfg boot launch start loaded
+              (compiles n cfg boot launch start loaded host passed usable))
