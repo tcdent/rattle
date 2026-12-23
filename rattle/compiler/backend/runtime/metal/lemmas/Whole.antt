@@ -1,0 +1,186 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A linked image of a program with nothing under it, `IsExecutableOf`: on every host and wherever a
+-- loader puts it. The link's part comes from its contract.
+--
+-- Open: no linked image is shown to meet the premises yet, so this isn't yet a theorem about any
+-- program. The compiler owes `HasProgram` at each launch, that its code is in the image and that
+-- the process at `main` follows the source. The link owes `are_bytes`. The example is to be
+-- rattle.codegen's linked image.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use HasCode
+from Rattle.link.specs.Image use CanLinkFlat, HasImage, first_words
+from Rattle.metal_image.specs.Executable use IsExecutableOf, IsHost, memory_size_offset
+from Rattle.metal_image.specs.Lemmas.Carried use StandsFor
+from Rattle.metal_image.specs.Lemmas.EachLaunch use StartCode, is_executable, on_its_own, on_loaders
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use Routines
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.Passed use ArePassed
+from Rattle.metal_runtime.specs.Lemmas.Joining use
+    IsProgramAt, StartsPast, is_compiled, is_own, places_of, stack_size_of
+from Rattle.metal_runtime.specs.Lemmas.Linking use HasWords, is_linked_at, its
+from Rattle.metal_runtime.specs.Lemmas.Routines use has_number, image, is_linked_routines, routines
+from Rattle.metal_runtime.specs.Lemmas.Starts use loaders_start, own_start
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use Start, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Bare use IsBareRuntimeWith, ending_symbol
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launches
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use linked_of
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Budget use RuntimeConfig
+use RattleFunction.Processor as Compiled
+from RattleInstances.Behavior use IsSafe, Source
+from RattleInstances.Program use Instances
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use Static
+from RattleX86Words.Proofs.Words use ofNat-toNat, toNat-lane
+use X86.Base.Bits
+from X86.Base.Bits use ofNat, toNat
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.BitVec use toNat_ofNat
+from X86.Std.Fin use Fin
+use X86.Std.List
+from native.List use get_elem?, get_or, length, length-map, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) (are_bytes : (index : ℕ) → get_or file index 0 < 256)
+    {object : Object} (is_linked : IsIn objects object) {config : BareConfig} {has_words : Bool}
+    {main : Symbol} {defaults : RuntimeConfig} {reserve : ℕ}
+    (runtime : IsBareRuntimeWith [] [] config
+      (cond has_words (some Launches.Words) none)
+      (pos 16)
+      (pos 24)
+      main defaults reserve object)
+    (has_room : reserve + 64 ≤ defaults.stack_size × defaults.stack_size < 2 ^ 32) where
+  -- An image with a stack of its own asks its loader for none.
+  abbrev pub loaders_stack : ℕ
+  loaders_stack = cond config.own_stack 0 defaults.stack_size
+
+  abbrev pub linked_image : Image
+  linked_image = image can_link it loaders_stack
+
+  -- ## The start code
+
+  pub record Begins (own : Bool) : Type 0 where
+    pub starts : StartCode (image can_link it (cond own 0 defaults.stack_size))
+    pub same_kind : is_own starts ≡ own
+    pub same_size : stack_size_of starts ≡ defaults.stack_size
+    pub same_place : (places_of starts).at ≡ it.offset (Symbols.Runtime Start)
+    pub starts_past : StartsPast starts it.zeros_start
+
+  begins_as : (own : Bool) → config.own_stack ≡ own → Begins own
+  begins_as false kind =
+      let (places, is_at, linked) =
+        loaders_start can_link it object is_linked runtime.0 (omega only has_room) kind in
+      record {
+        starts = on_loaders places linked;
+        same_kind = refl;
+        same_size = refl;
+        same_place = is_at;
+        starts_past = tt;
+      }
+  begins_as true kind =
+      let (places, bottom, far, is_at, past, linked) =
+        own_start can_link it object is_linked runtime.0 (omega only has_room) kind in
+      record {
+        starts = on_its_own defaults.stack_size bottom far places linked;
+        same_kind = refl;
+        same_size = refl;
+        same_place = is_at;
+        starts_past = past;
+      }
+
+  pub begins : Begins config.own_stack
+  begins = begins_as config.own_stack refl
+
+  -- ## The file
+
+  file_size : List.length linked_image.file ≡ it.zeros_start
+  file_size = length-map file (ofNat 8) ∙ it.file_ends
+
+  abbrev page : List ℕ
+  page =
+      first_words (it.offset (Symbols.Runtime Start)) it.zeros_start it.memory_size it.ending_offset
+
+  -- The lowest byte first, from byte 24 on.
+  is_digit :
+      (index : ℕ) → index < 8 → get_or page (24 + index) 0 ≡ it.memory_size / 2 ^ (8 * index) % 256
+  unfolding replicate
+  is_digit zero _ = omega
+  is_digit (suc zero) _ = omega
+  is_digit (suc (suc zero)) _ = omega
+  is_digit (suc (suc (suc zero))) _ = omega
+  is_digit (suc (suc (suc (suc zero)))) _ = omega
+  is_digit (suc (suc (suc (suc (suc zero))))) _ = omega
+  is_digit (suc (suc (suc (suc (suc (suc zero)))))) _ = omega
+  is_digit (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega
+  is_digit (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) never = absurd (omega only never)
+
+  page_size : length page ≡ 40
+  unfolding replicate
+  page_size = refl
+
+  names_its_size : (index : ℕ)
+      → index < 8
+      → get_elem? linked_image.file (memory_size_offset + index)
+        ≡ some (Bits.lane (Bits.ofNat 64 it.memory_size) 8 index)
+  names_its_size index inside =
+      let there = it.has_first_page.byte (24 + index) (omega only (inside, page_size)) in
+      let same : 24 + index ≡ 0 + (24 + index) = omega in
+      let in_file : 24 + index < length file = omega only (inside, it.file_ends, it.is_in_order) in
+      let lane = Bits.lane (Bits.ofNat 64 it.memory_size) 8 index in
+      let number : toNat lane ≡ it.memory_size / 2 ^ (8 * index) % 256 =
+        toNat-lane (Bits.ofNat 64 it.memory_size) 8 index
+        ∙ ap (λ n. n / 2 ^ (8 * index) % 256)
+            (toNat_ofNat 64 it.memory_size ∙ omega only it.is_in_order) in
+      has_number file (24 + index) in_file
+      ∙ ap (λ n. some (ofNat 8 n))
+          (ap (λ place. get_or file place 0) same ∙ there ∙ is_digit index inside ∙ sym number)
+      ∙ ap some (ofNat-toNat lane)
+
+  -- ## Every launch
+
+  mod _ (words : HasWords has_words objects) (instances : Instances) (new : Source) where
+    abbrev its_routines : Routines
+    its_routines = routines can_link it loaders_stack object is_linked runtime.0
+
+    -- What the compiler owes at one launch: its image of the code, and what holds of the program.
+    pub record HasProgram {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch)
+        (start : X86Machine n) (loaded : IsLoaded cfg boot linked_image launch start) : Type 1 where
+      pub code : Compiled.Image
+      pub has_code : HasCode code (
+          linked_of (
+            its can_link it loaders_stack are_bytes is_linked runtime has_room words instances cfg
+              boot launch start loaded))
+      pub has_bytes : (address n : ℕ) → code.bytes address ≡ some n → n < 256
+      pub program : IsProgramAt linked_image launch begins.starts its_routines new (
+          is_linked_at can_link it loaders_stack are_bytes is_linked runtime has_room words
+            instances cfg boot launch start loaded code has_code has_bytes begins.starts
+            begins.same_kind begins.same_size begins.same_place begins.starts_past)
+
+    pub linked_is_executable : (old : Given.Source) (added : List Static)
+        → (Given.IsSafe old → StandsFor new old)
+        → ((n : ℕ) (cfg : Config n) (boot : Fin n) (launch : Launch) (start : X86Machine n)
+              (loaded : IsLoaded cfg boot linked_image launch start)
+            → IsHost cfg
+            → ArePassed old.program added launch.input
+            → launch.usable ≡ old.program.usable
+            → IsSafe new
+            → HasProgram cfg boot launch start loaded)
+        → IsExecutableOf old linked_image added
+    linked_is_executable old added stands has_program =
+        is_executable old added begins.starts its_routines new
+          (omega only (file_size, it.is_in_order)) (omega only (file_size, it.is_in_order))
+          (omega only it.is_in_order, names_its_size)
+          (is_linked_routines can_link it loaders_stack object is_linked runtime.0) stands
+          λ n cfg boot launch start code_fits host loaded passed usable safe.
+            let its = has_program n cfg boot launch start loaded host passed usable safe in
+            is_compiled cfg boot linked_image launch start loaded code_fits host begins.starts
+              its_routines new _ its.program
