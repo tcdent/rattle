@@ -1,0 +1,210 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the proof about the machine asks of the link: where a flat image has the routines that a program
+-- ends or reports by, in bytes and signed distances. The runtime's theory has it in the linker's numbers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Encoding use
+    based, constant, direct, encode, head, immediate, indirect, load, memory, opcode_bytes,
+    relative_opcode, rex_prefix, sized
+use Rattle.assembler.specs.Loaded as Assembled
+from Rattle.assembler.specs.Loaded use HasText, sign_extend
+from Rattle.base.specs.Item use child_id
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.link.specs.Link use is_from_linux
+from Rattle.metal_image.specs.Lemmas.EndingBytes use end_bytes, report_bytes
+from Rattle.metal_image.specs.Lemmas.FromLoader use HasInFile
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use IsLinkedRoutines, Reaches, Routines
+from Rattle.metal_image.specs.Loaded use Image
+from Rattle.object.specs.Code use little_endian
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use Overflow, Panic, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.parts.specs.Lay use little
+from Rattle.runtime.specs.Bare use IsBareRuntime, ending_symbol, own_routine, stop
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch
+from Rattle.runtime_theory.specs.Lemmas.Flat.Ends use end_numbers
+from Rattle.runtime_theory.specs.Lemmas.Flat.Found use
+    HasBareRoutines, HasBlock, has_bare_routines, has_block
+from Rattle.runtime_theory.specs.Lemmas.Flat.Loaded use in_file, places
+from Rattle.runtime_theory.specs.Lemmas.Flat.Reports use kept_numbers
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from RattleBehavior.Budget use RuntimeConfig
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use only_if
+from RattleLemmas.Widths use of_ℤ, to_ℤ, w32
+from X86.Base.Bits use Byte, ofNat
+from X86.Init use ◌#◌
+use X86.Std.List as XList
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use false
+use std.List
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The signed distance that a word stands for.
+abbrev pub far_of : ℕ → ℤ
+far_of word = to_ℤ w32 word
+
+pub same_word : (word : ℕ) → word < 2 ^ 32 → of_ℤ w32 (far_of word) ≡ word
+same_word _ small = grind_qf only small
+
+pub reaches : (from word to : ℕ)
+    → word < 2 ^ 32
+    → Assembled.displace from word ≡ to
+    → Reaches from (far_of word) to
+unfolding sign_extend
+reaches from word to small leads = (grind_qf only (small, leads), grind_qf only small)
+
+-- ## The bytes
+
+abbrev pub as_bytes : List ℕ → List Byte
+as_bytes numbers = List.map (ofNat 8) numbers
+
+has_number : (numbers : List ℕ) (index : ℕ)
+    → index < length numbers
+    → get_elem? (as_bytes numbers) index ≡ some (ofNat 8 (get_or numbers index 0))
+has_number [] _ never = absurd (omega only never)
+has_number (_ ∷ _) zero _ = refl
+has_number (_ ∷ rest) (suc index) inside = has_number rest index (omega only inside)
+
+is_number : (numbers : List ℕ) (index : ℕ) {byte : Byte}
+    → XList.get? (as_bytes numbers) index ≡ some byte
+    → (index < length numbers) × (byte ≡ ofNat 8 (get_or numbers index 0))
+is_number [] _ never = absurd (cc only never)
+is_number (_ ∷ _) zero found = (omega, sym (some-injective _ _ found))
+is_number (_ ∷ rest) (suc index) found =
+    let (inside, same) = is_number rest index found in (omega only inside, same)
+
+is_text : (place end n m : ℕ)
+    → only_if (ltb place end) n ≡ some m
+    → (place < end) × (n ≡ m)
+is_text place end n m found = grind_qf only found
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) (stack_size : ℕ) where
+  abbrev pub image : Image
+  image = record {
+    file = as_bytes file;
+    memory_size = it.memory_size;
+    code_end = it.code_end;
+    stack_size = stack_size;
+  }
+
+  pub in_its_file : {place : ℕ} (numbers : List ℕ)
+      → HasText (in_file can_link it).text place numbers
+      → HasInFile image place (as_bytes numbers)
+  in_its_file {place} numbers text index byte found =
+      let (inside, same) = is_number numbers index found in
+      let (in_code, equal) =
+        is_text (place + index) it.code_end (get_or file (place + index) 0)
+          (get_or numbers index 0) (text.byte index inside) in
+      (in_code,
+        has_number file (place + index)
+          (omega only (in_code, it.is_in_order, it.file_ends))
+        ∙ ap (λ n. some (ofNat 8 n)) equal
+        ∙ ap some (sym same))
+
+-- ## The routines
+
+end_is : (value to_block to_stop : ℕ)
+    → to_block < 2 ^ 32
+    → to_stop < 2 ^ 32
+    → as_bytes (end_numbers value to_block to_stop)
+      ≡ end_bytes (far_of to_block) value (far_of to_stop)
+unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based
+    little_endian little
+end_is value to_block to_stop one other = rw (same_word to_block one, same_word to_stop other) refl
+
+report_is : (to_block : ℕ)
+    → to_block < 2 ^ 32
+    → as_bytes (kept_numbers to_block 0x19 0xFFFF_FFDD) ≡ report_bytes (far_of to_block)
+unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based direct
+    immediate load constant little_endian little
+report_is to_block small = rw (same_word to_block small) refl
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) (stack_size : ℕ) (object : Object)
+    (is_linked : IsIn objects object) {config : BareConfig} {launch : Option Launch}
+    {zeros_start memory_end : ℤ} {main : Symbol} {defaults : RuntimeConfig} {reserve : ℕ}
+    (runtime : IsBareRuntime config launch zeros_start memory_end main defaults reserve object)
+    where
+  abbrev its : HasBareRoutines can_link it object is_linked
+  its = has_bare_routines can_link it object is_linked runtime
+
+  abbrev pub routines : Routines
+  routines = record {
+    report = it.offset (own_routine "report");
+    panic = it.offset (Symbols.Runtime Panic);
+    overflow = it.offset (Symbols.Runtime Overflow);
+    stop = it.offset (own_routine "stop");
+    block = it.offset ending_symbol;
+    report_to_block = far_of its.reports.to_block;
+    panic_to_block = far_of its.panics.to_block;
+    panic_to_stop = far_of its.panics.to_stop;
+    overflow_to_block = far_of its.overflows.to_block;
+    overflow_to_stop = far_of its.overflows.to_stop;
+  }
+
+  not_linux : (symbol : Symbol)
+      → is_from_linux symbol ≡ false
+      → places can_link it symbol ≡ it.offset symbol
+  not_linux _ is_not = rw is_not refl
+
+  block_is : places can_link it ending_symbol ≡ it.offset ending_symbol
+  unfolding child_id
+  block_is = not_linux ending_symbol refl
+
+  stop_is : places can_link it (own_routine "stop") ≡ it.offset (own_routine "stop")
+  stop_is = not_linux (own_routine "stop") refl
+
+  its_block : HasBlock can_link it object is_linked (it.offset ending_symbol)
+  its_block = has_block can_link it object is_linked runtime
+
+  pub is_linked_routines : IsLinkedRoutines (image can_link it stack_size) routines
+  is_linked_routines = record {
+    has_report =
+        subst (HasInFile (image can_link it stack_size) routines.report)
+          (report_is its.reports.to_block its.reports.is_word)
+          (in_its_file can_link it stack_size _ its.reports.has_text);
+    finds_block =
+        reaches _ its.reports.to_block _ its.reports.is_word (its.reports.finds_block ∙ block_is);
+    has_panic = record {
+      has_bytes =
+          subst (HasInFile (image can_link it stack_size) routines.panic)
+            (end_is 1 its.panics.to_block its.panics.to_stop its.panics.are_words.0
+              its.panics.are_words.1)
+            (in_its_file can_link it stack_size _ its.panics.has_text);
+      finds_block =
+          reaches _ its.panics.to_block _ its.panics.are_words.0 (its.panics.finds_block ∙ block_is);
+      leaves =
+          reaches _ its.panics.to_stop _ its.panics.are_words.1 (its.panics.leaves ∙ stop_is);
+    };
+    has_overflow = record {
+      has_bytes =
+          subst (HasInFile (image can_link it stack_size) routines.overflow)
+            (end_is 2 its.overflows.to_block its.overflows.to_stop its.overflows.are_words.0
+              its.overflows.are_words.1)
+            (in_its_file can_link it stack_size _ its.overflows.has_text);
+      finds_block =
+          reaches _ its.overflows.to_block _ its.overflows.are_words.0
+            (its.overflows.finds_block ∙ block_is);
+      leaves =
+          reaches _ its.overflows.to_stop _ its.overflows.are_words.1
+            (its.overflows.leaves ∙ stop_is);
+    };
+    has_stop = λ index byte found.
+        in_its_file can_link it stack_size stop its.stops index byte (starts_so index byte found);
+    is_past_code = its_block.is_past_code;
+    is_past_start = its_block.is_past_start;
+    is_in_image = its_block.is_in_image;
+    are_pages = its_block.are_pages;
+  }
+    where
+      starts_so : (index : ℕ) (byte : Byte)
+          → XList.get? [ 0xFA # 8, 0xF4 # 8 ] index ≡ some byte
+          → XList.get? (as_bytes stop) index ≡ some byte
+      starts_so zero _ found = found
+      starts_so (suc zero) _ found = found
+      starts_so (suc (suc _)) _ never = absurd (cc only never)
