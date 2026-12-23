@@ -10,7 +10,7 @@ from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_itself
 from Rattle.metal_image.specs.Lemmas.Marked use CanEnd, can_end
 from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
 from Rattle.metal_image.specs.Lemmas.Rows use
-    After, Between, Row, halt_lasts, row_moves_on, trace_joined
+    After, BeginsWithOne, Between, Row, halt_lasts, row_moves_on, trace_joined
 from Rattle.metal_image.specs.Lemmas.Running use Stage, UnderWay, follows
 from Rattle.metal_image.specs.Lemmas.Starting use under_way_not_stuck
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks
@@ -52,7 +52,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     -- What is followed: where it stands with the machine, how it comes from one state to another
     -- while these events show, and how it has ended when the machine halts with these registers.
     (State : Type 0) (Place : State → Regs → Contents → Type 0)
-    (Comes : State → List Event → State → Type 0) (HasEnded : State → Regs → Type 0)
+    (Comes : State → List Event → State → Type 0) (IsOn : State → Type 0)
+    (HasEnded : State → Regs → Type 0)
+    (place_is_on : (now : State) (regs : Regs) (seen : Contents) → Place now regs seen → IsOn now)
     (stays : (now : State) → Comes now [] now)
     (goes_on : (one two three : State) (before after : List Event)
       → Comes one before two
@@ -75,27 +77,19 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         → ((left : Story) (shown : List Event)
             → Tells adjust left told shown
             → CanEnd Then left
-            → (next : State) × Comes now shown next)
+            → (next : State) × Comes now shown next × IsOn next)
         → ((way : Way) (last : Regs) (final : Contents) (left : Story) (shown : List Event)
             → Tells adjust left told shown
             → Then way last final left
             → (way ≡ Way.goes_on) × (next : State) × Comes now shown next × Place next last final)
         → Turn now regs seen
-    shows_none : (Then : End)
-        → Asks cfg.profile regs Code Own Data Then regs seen Story.done
-            (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
-        → ((last : Regs) (final : Contents) (left : Story)
-            → Then Way.goes_on last final left
-            → Keeps regs last)
-        → ((last : Regs) (final : Contents) (left : Story)
-            → Then Way.goes_on last final left
-            → Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
-                aligned
-                (NextPlace now)
-                last final left)
-        → ((last : Regs) (final : Contents) (left : Story)
-            → Then Way.halts last final left
-            → NextPlace now Way.halts last final × (left ≡ Story.done))
+    shows_none :
+        (row : Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned
+          (NextPlace now)
+          regs seen Story.done)
+        → BeginsWithOne cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+            aligned row
         → Turn now regs seen
 
   -- ## Any run
@@ -105,6 +99,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       : Type 0 where
     pub next : State
     pub comes : Comes now (trace_of adjust labels) next
+    pub is_on : IsOn next
     pub not_stuck : Machine-NotStuck machine
     pub is_going : IsGoing (Table.get machine.processors boot).status
 
@@ -142,6 +137,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         | inl it ↦ inl (record {
           next = it.next;
           comes = further it.next it.comes;
+          is_on = it.is_on;
           not_stuck = it.not_stuck;
           is_going = it.is_going;
         })
@@ -225,21 +221,23 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         {now : State} {regs : Regs} {seen : Contents} {start machine : X86Machine n}
         {labels : List (Label n)}
         → ForShorter labels machine
+        → IsOn now
         → Turn now regs seen
         → Middle regs seen start
         → Lts.Steps (metal cfg sends_none) start labels machine
         → Result now labels machine
-    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter
+    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter _
           (Turn.shows_one Then told asks keeps inside at_end) stands steps =
         elim (follows cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
           aligned regs Then keeps (under_way Then stands asks) steps) [
             | inl stays_in ↦
                 let (can, going) = still_going regs Then stays_in.under_way in
-                let (next, comes) =
+                let (next, comes, on) =
                   inside stays_in.left (trace_of adjust labels) (stays_in.showed adjust) can in
                 inl (record {
                   next = next;
                   comes = comes;
+                  is_on = on;
                   not_stuck = under_way_not_stuck machine stays_in.under_way;
                   is_going = going;
                 })
@@ -258,8 +256,9 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   })
                   passes.goes_on
           ]
-    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter
-          (Turn.shows_none Then asks keeps rest halted) stands steps =
+    one_turn _ _ (Turn.shows_none (Row.ends _) never) _ _ = absurd never
+    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter on
+          (Turn.shows_none (Row.then Then asks keeps rest halted) _) stands steps =
         elim (row_moves_on cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
           apart aligned (Row.then Then asks keeps rest halted) stands steps) [
             | inl inside ↦ inl (record {
@@ -267,6 +266,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               comes =
                   subst (λ shown. Comes now shown now) (sym (told_nothing (inside.showed adjust)).0)
                     (stays now);
+              is_on = on;
               not_stuck = inside.not_stuck;
               is_going = inside.is_going;
             })
@@ -314,13 +314,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         → Lts.Steps (metal cfg sends_none) start labels machine
         → Result now labels machine
     within zero small place stands steps =
-        one_turn (λ _ _ _ _ _ less. absurd (omega only (small, less))) (turn _ _ _ place) stands
-          steps
+        one_turn (λ _ _ _ _ _ less. absurd (omega only (small, less))) (place_is_on _ _ _ place)
+          (turn _ _ _ place) stands steps
     within (suc most) small place stands steps =
         one_turn
           (λ next last final between after less place stands steps.
             within most (omega only (small, less)) place stands steps)
-          (turn _ _ _ place) stands steps
+          (place_is_on _ _ _ place) (turn _ _ _ place) stands steps
 
     -- On any run, at any of its states.
     pub any_run :
