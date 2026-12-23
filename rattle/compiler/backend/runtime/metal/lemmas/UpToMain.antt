@@ -2,12 +2,12 @@
 
 -- All that the compiler's part of the start code does, on the assembler's small machine: from the
 -- instruction after the call of `reset_floats` to `main`'s first one. It is for a program with no
--- tables in its statics, whose launch passes nothing or two words.
+-- tables in its statics. Its launch may pass nothing, a PE image's two words, or a value to copy.
 --
 -- No linked image meets these premises yet. `GetsThere` lists what is open.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Assembler use Fragment, Is, ◌▹◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, IsLarge, ◌▹◌
 from Rattle.assembler.specs.Follows use AllPass
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, load, stored
@@ -16,35 +16,38 @@ from Rattle.metal_runtime.specs.Lemmas.AtMain use with_sizes
 from Rattle.metal_runtime.specs.Lemmas.Calling use
     IsCalled, ReturnsDirectly, records_settings, runs_main
 from Rattle.metal_runtime.specs.Lemmas.Clearing use cleared, clears_zeros, others_in
+from Rattle.metal_runtime.specs.Lemmas.Copying use copied, copies_launch, kept_in
 from Rattle.metal_runtime.specs.Lemmas.Straight use
     finds_limit, keeps_words, limit_of, records_entry
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.runtime.specs.Bare use
-    ClearsZeros, FindsLimit, RecordsEntry, RunsMain, TakesLaunch, launch_symbol, top_register
+    ClearsZeros, FindsLimit, RecordsEntry, RunsMain, TakesLaunch, launch_symbol, own_routine,
+    top_register
 from Rattle.runtime.specs.Launch use RecordsSettings
 from Rattle.runtime.specs.Routines use FillsTables
-from Rattle.runtime.types use bare-Launch as Launches
+from Rattle.runtime.types use bare-Launch as Launch, bare-Launch as Launches
 from Rattle.runtime_theory.specs.Built use first_local, settings_address
 from Rattle.runtime_theory.specs.Lemmas.Regions use IsStack, Stack
-from Rattle.runtime_theory.specs.Lemmas.Runs use Performs, Site, Task, does_nothing, plainly, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Site, Task, does_nothing, plainly, stops, ◌◁◌
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, HasEntries, filled_in, load_address
 from RattleIntegers.Integer use pos
-from RattleLanguage.Bytes use range
+from RattleLanguage.Bytes use Range, in_range, range
 from native.List use get_or
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
-from std.Option use none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 -- With no tables to fill.
 abbrev pub AfterCalls :
-    (has_own_stack has_words : Bool) (main : Symbol) (tables reserve : ℕ) → Fragment
-AfterCalls has_own_stack has_words main tables reserve =
+    (has_own_stack : Bool) (value : Option Launch) (main : Symbol) (tables reserve : ℕ) → Fragment
+AfterCalls has_own_stack value main tables reserve =
     Is (Mov Rcx (Reg R13))
     ▹ Is (Mov Rdx (Reg R14))
     ▹ ClearsZeros (pos 16) (pos 24)
     ▹ RecordsEntry
-    ▹ TakesLaunch (cond has_words (some Launches.Words) none)
+    ▹ TakesLaunch value
     ▹ FindsLimit (top_register has_own_stack)
     ▹ RecordsSettings tables
     ▹ RunsMain main (pos reserve) (FillsTables [] [])
@@ -63,25 +66,55 @@ recorded_words settings it bytes = stored 8 (settings + 80) (get_or it 6 0) (
             stored 8 (settings + 40) (get_or it 1 0)
               (stored 8 (settings + 32) (get_or it 0 0) bytes))))))
 
-abbrev pub kept_words : (has_words : Bool) (at : ℕ) (entry : List ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
-kept_words false _ _ bytes = bytes
-kept_words true at entry bytes =
+-- How many bytes of the block it fills.
+abbrev pub size_of_value : Launch → ℕ
+size_of_value (Launches.Copied size _) = size
+size_of_value Launches.Words = 16
+
+abbrev pub taken : (value : Option Launch) (at : ℕ) (entry : List ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+taken none _ _ bytes = bytes
+taken (some (Launches.Copied size _)) at entry bytes = copied size (get_or entry 0 0) at bytes
+taken (some Launches.Words) at entry bytes =
     stored 8 (at + 8) (get_or entry 2 0) (stored 8 at (get_or entry 3 0) bytes)
 
 -- Memory when the pointers are about to be filled in.
 abbrev pub before_pointers :
-    (linked : Linked) (has_words : Bool) (tables count start : ℕ) (s : Core) → ℕ → ℕ
-before_pointers linked has_words tables count start s =
+    (linked : Linked) (value : Option Launch) (tables count start : ℕ) (s : Core) → ℕ → ℕ
+before_pointers linked value tables count start s =
     let settings = settings_address linked in
     with_sizes settings tables (s.register R12) (
-      kept_words has_words (linked.address launch_symbol) (entry_of s) (
+      taken value (linked.address launch_symbol) (entry_of s) (
         recorded_words settings (entry_of s) (cleared count (load_address linked + start) s.bytes)))
 
--- What has to be so where the start code of this program begins, and what it may touch.
-pub record MayPrepare (linked : Linked) (readable writable : ℕ → Bool)
-    (has_own_stack has_words : Bool) (tables count start : ℕ) (entries : List Entry) (stack : Stack)
+-- The loader passes a value of the right size, in memory that may be read and that the start code
+-- doesn't write. `cleared` is the part of the image that begins as zeros, where the settings are too.
+pub record MayCopy (linked : Linked) (readable writable : ℕ → Bool) (size : ℕ) (cleared : Range)
     (s : Core) : Type 0 where
-  -- The first page says where the zeros begin and end.
+  pub same_size : s.register Rsi ≡ size
+  -- An empty value may be anywhere.
+  pub reads : 0 < size → AllPass readable (range (s.register Rdi) size)
+  pub writes : AllPass writable (range (linked.address launch_symbol) size)
+  pub misses : (place : ℕ)
+      → (s.register Rdi ≤ place) × (place < s.register Rdi + size)
+      → in_range cleared place ≡ false
+  pub is_inside : (place : ℕ)
+      → in_range (range (linked.address launch_symbol) size) place ≡ true
+      → in_range cleared place ≡ true
+
+abbrev pub MayTake :
+    (linked : Linked) (readable writable : ℕ → Bool) (value : Option Launch) (cleared : Range)
+    (s : Core)
+    → Type 0
+MayTake _ _ _ none _ _ = Unit
+MayTake linked readable writable (some (Launches.Copied size _)) cleared s =
+    MayCopy linked readable writable size cleared s
+MayTake linked _ writable (some Launches.Words) _ _ =
+    AllPass writable (range (linked.address launch_symbol) 16)
+
+-- What the start code may touch before it takes a value: the first page says where the zeros begin
+-- and end, and the settings are among them.
+pub record MayClear (linked : Linked) (readable writable : ℕ → Bool) (count start : ℕ) (s : Core)
+    : Type 0 where
   pub reads_page :
       AllPass readable (range (load_address linked + 16) 8)
       × AllPass readable (range (load_address linked + 24) 8)
@@ -93,11 +126,21 @@ pub record MayPrepare (linked : Linked) (readable writable : ℕ → Bool)
       → load_address linked + start ≤ place
       → place < load_address linked + start + 8 * count
       → writable place ≡ true
+  pub clears_settings : (place : ℕ)
+      → in_range (range (settings_address linked) 112) place ≡ true
+      → in_range (range (load_address linked + start) (8 * count)) place ≡ true
   pub writes_settings : AllPass writable (range (settings_address linked) 112)
-  pub writes_words : has_words ≡ true → AllPass writable (range (linked.address launch_symbol) 16)
+
+-- What has to be so where the start code of this program begins, and what it may touch.
+pub record MayPrepare (linked : Linked) (readable writable : ℕ → Bool) (has_own_stack : Bool)
+    (value : Option Launch) (tables count start : ℕ) (entries : List Entry) (stack : Stack)
+    (s : Core) : Type 0 where
+  pub clears : MayClear linked readable writable count start s
+  pub takes :
+      MayTake linked readable writable value (range (load_address linked + start) (8 * count)) s
   pub has_entries :
       HasEntries linked readable writable
-        (before_pointers linked has_words tables count start s)
+        (before_pointers linked value tables count start s)
         entries
   -- The stack that it takes: where the program's bytes end, and as many as `R12` says.
   pub is_stack : IsStack stack
@@ -108,31 +151,60 @@ pub record MayPrepare (linked : Linked) (readable writable : ℕ → Bool)
   pub is_low : (s.register (top_register has_own_stack) < 2 ^ 47) × (s.register Rsp < 2 ^ 47)
   pub may_push : AllPass writable (range (stack.top - 8) 8)
 
--- Only the third and the fourth word count.
-same_kept : (has_words : Bool) (at : ℕ) (one two : List ℕ) (bytes : ℕ → ℕ)
-    → (get_or one 2 0 ≡ get_or two 2 0) × (get_or one 3 0 ≡ get_or two 3 0)
-    → kept_words has_words at one bytes ≡ kept_words has_words at two bytes
-same_kept false _ _ _ _ _ = refl
-same_kept true at _ _ bytes same = λ i. stored 8 (at + 8) (same.0 i) (stored 8 at (same.1 i) bytes)
+-- Only the first, the third and the fourth word count.
+same_taken : (value : Option Launch) (at : ℕ) (one two : List ℕ) (bytes : ℕ → ℕ)
+    → (get_or one 0 0 ≡ get_or two 0 0)
+      × (get_or one 2 0 ≡ get_or two 2 0)
+      × (get_or one 3 0 ≡ get_or two 3 0)
+    → taken value at one bytes ≡ taken value at two bytes
+same_taken none _ _ _ _ _ = refl
+same_taken (some (Launches.Copied size _)) at _ _ bytes same = λ i. copied size (same.0 i) at bytes
+same_taken (some Launches.Words) at _ _ bytes same =
+    λ i. stored 8 (at + 8) (same.1 i) (stored 8 at (same.2 i) bytes)
 
-takes_launch : {task : Task} {Rest : Fragment} {s : Core} (has_words : Bool)
-    → let at = task.site.at.image.address launch_symbol in
-      (has_words ≡ true → AllPass task.writable (range at 16))
+-- The loader's registers are in the settings by then, so the copy may use them up.
+takes_launch : {task : Task} {Rest : Fragment} {s : Core} (value : Option Launch) (cleared : Range)
+    → (IsLarge task.site.at → ⊥)
+    → let linked = task.site.at.image in
+      MayTake linked task.readable task.writable value cleared s
       → ((after : Core)
-          → after.bytes ≡ kept_words has_words at (others_in s) s.bytes
-          → others_in after ≡ others_in s
+          → after.bytes ≡ taken value (linked.address launch_symbol) (others_in s) s.bytes
+          → kept_in after ≡ kept_in s
           → Performs task Rest after)
-      → Performs task (TakesLaunch (cond has_words (some Launches.Words) none) ▹ Rest) s
-takes_launch false _ next = does_nothing ◁ next _ refl refl
-takes_launch true may_write next = keeps_words (may_write refl) ◁ next _ refl refl
+      → Performs task (TakesLaunch value ▹ Rest) s
+takes_launch none _ _ _ next = does_nothing ◁ next _ refl refl
+takes_launch {s = s} (some (Launches.Copied size _)) _ is_small may next =
+    copies_launch size (s.register Rdi) is_small refl
+      (λ _ some_bytes. (may.reads some_bytes, may.writes))
+      (λ _ _ _ differs. absurd (differs may.same_size)) λ after _. next after
+takes_launch (some Launches.Words) _ _ may_write next = keeps_words may_write ◁ next _ refl refl
+
+still_takes :
+    (linked : Linked) (readable writable : ℕ → Bool) {cleared : Range} {s after : Core}
+    (value : Option Launch)
+    → after.register Rdi ≡ s.register Rdi
+    → after.register Rsi ≡ s.register Rsi
+    → MayTake linked readable writable value cleared s
+    → MayTake linked readable writable value cleared after
+still_takes _ _ _ none _ _ _ = tt
+still_takes _ _ _ (some Launches.Words) _ _ may = may
+still_takes _ readable _ {after = after} (some (Launches.Copied size _)) from count may = record {
+  same_size = count ∙ may.same_size;
+  reads =
+      λ some_bytes. subst⁻¹ (λ at. AllPass readable (range at size)) from (may.reads some_bytes);
+  writes = may.writes;
+  is_inside = may.is_inside;
+  misses = λ place inside. may.misses place (omega only (inside, from), omega only (inside, from));
+}
 
 pub gets_to_main :
-    (site : Site) (main : Symbol) (readable writable : ℕ → Bool) (has_own_stack has_words : Bool)
-    (tables count start : ℕ) (entries : List Entry) (stack : Stack) (s : Core)
+    (site : Site) (main : Symbol) (readable writable : ℕ → Bool) (has_own_stack : Bool)
+    (value : Option Launch) (tables count start : ℕ) (entries : List Entry) (stack : Stack)
+    (s : Core)
     → let linked = site.at.image in
-      ReturnsDirectly site.at
-      → MayPrepare linked readable writable has_own_stack has_words tables count start entries stack
-          s
+      (IsLarge site.at → ⊥)
+      → ReturnsDirectly site.at
+      → MayPrepare linked readable writable has_own_stack value tables count start entries stack s
       → Performs
           (record {
             site = site;
@@ -142,54 +214,56 @@ pub gets_to_main :
                 filled_in
                   (load_address linked)
                   entries
-                  (before_pointers linked has_words tables count start s));
+                  (before_pointers linked value tables count start s));
           })
-          (AfterCalls has_own_stack has_words main tables stack.reserve)
+          (AfterCalls has_own_stack value main tables stack.reserve)
           s
-gets_to_main site main readable writable has_own_stack has_words tables count start entries stack s
-      direct may =
+gets_to_main site main readable writable has_own_stack value tables count start entries stack s
+      is_small direct may =
     let linked = site.at.image in
     let settings = settings_address linked in
     plainly
     ◁ plainly
-    ◁ clears_zeros 16 24 count start
-        (may.reads_page, may.says_zeros, may.zeros_are_low, may.writes_zeros)
+    ◁ clears_zeros 16 24 count start (may.clears.reads_page, may.clears.says_zeros,
+          may.clears.zeros_are_low, may.clears.writes_zeros)
         λ one one_bytes one_others.
-          records_entry may.writes_settings
-          ◁ takes_launch has_words may.writes_words λ two two_bytes two_others.
-            let others = two_others ∙ one_others in
-            let at = λ (index : ℕ). ap (λ words. get_or words index 0) others in
-            let size : two.register R12 ≡ s.register R12 = at 7 in
-            let top : two.register (top_register has_own_stack)
-                ≡ s.register (top_register has_own_stack) =
-              which_top has_own_stack two s (at 10) (at 6) in
-            let pointer : two.register Rsp ≡ s.register Rsp = at 10 in
-            let is_stack = may.is_stack in
-            finds_limit {top = top_register has_own_stack} (omega only (size, top, may.fits_size))
-              (omega only (top, may.is_low))
-              (omega only (pointer, may.is_top), omega only (pointer, may.is_low))
-              λ three three_bytes three_kept.
-                let kept = λ (index : ℕ). ap (λ words. get_or words index 0) three_kept in
-                let base : three.register R13 ≡ stack.base =
-                  kept 1 ∙ (λ i. limit_of (top i) (size i)) ∙ sym may.is_base in
-                let pushed : three.register Rsp ≡ stack.top =
-                  kept 2 ∙ omega only (pointer, may.is_top) in
-                let at_launch = linked.address launch_symbol in
-                let zeroed = cleared count (load_address linked + start) s.bytes in
-                let inner : three.bytes ≡ kept_words has_words at_launch (entry_of s)
-                      (recorded_words settings (entry_of s) zeroed) =
-                  three_bytes
-                  ∙ two_bytes
-                  ∙ (λ i.
-                      kept_words has_words at_launch (one_others i)
-                        (recorded_words settings (one_others i) (one_bytes i)))
-                  ∙ same_kept has_words at_launch _ (entry_of s) _ (refl, refl) in
-                records_settings tables may.writes_settings λ four four_bytes four_kept.
-                  runs_main site main readable writable four entries stack
-                    (before_pointers linked has_words tables count start s)
-                    (four_bytes ∙ λ i. with_sizes settings tables ((kept 0 ∙ size) i) (inner i))
-                    may.has_entries (four_kept ∙ λ i. [ base i, pushed i ]) may.has_locals
-                    may.is_stack may.may_push direct
+          let was = λ (index : ℕ). ap (λ words. get_or words index 0) one_others in
+          records_entry may.clears.writes_settings
+          ◁ takes_launch value (range (load_address linked + start) (8 * count)) is_small
+              (still_takes linked readable writable value (was 0) (was 1) may.takes)
+              λ two two_bytes two_others.
+                let kept = λ (index : ℕ). ap (λ words. get_or words index 0) two_others in
+                let size : two.register R12 ≡ s.register R12 = kept 5 ∙ was 7 in
+                let top : two.register (top_register has_own_stack)
+                    ≡ s.register (top_register has_own_stack) =
+                  which_top has_own_stack two s (kept 8 ∙ was 10) (kept 4 ∙ was 6) in
+                let pointer : two.register Rsp ≡ s.register Rsp = kept 8 ∙ was 10 in
+                let is_stack = may.is_stack in
+                finds_limit {top = top_register has_own_stack}
+                  (omega only (size, top, may.fits_size)) (omega only (top, may.is_low))
+                  (omega only (pointer, may.is_top), omega only (pointer, may.is_low))
+                  λ three three_bytes three_kept.
+                    let last = λ (index : ℕ). ap (λ words. get_or words index 0) three_kept in
+                    let base : three.register R13 ≡ stack.base =
+                      last 1 ∙ (λ i. limit_of (top i) (size i)) ∙ sym may.is_base in
+                    let pushed : three.register Rsp ≡ stack.top =
+                      last 2 ∙ omega only (pointer, may.is_top) in
+                    let at_launch = linked.address launch_symbol in
+                    let zeroed = cleared count (load_address linked + start) s.bytes in
+                    let inner : three.bytes ≡ taken value at_launch (entry_of s)
+                          (recorded_words settings (entry_of s) zeroed) =
+                      three_bytes
+                      ∙ two_bytes
+                      ∙ (λ i.
+                          taken value at_launch (one_others i)
+                            (recorded_words settings (one_others i) (one_bytes i)))
+                      ∙ same_taken value at_launch _ (entry_of s) _ (refl, refl, refl) in
+                    records_settings tables may.clears.writes_settings λ four four_bytes four_kept.
+                      runs_main site main readable writable four entries stack
+                        (before_pointers linked value tables count start s)
+                        (four_bytes ∙ λ i. with_sizes settings tables ((last 0 ∙ size) i) (inner i))
+                        may.has_entries (four_kept ∙ λ i. [ base i, pushed i ]) may.has_locals
+                        may.is_stack may.may_push direct
   where
     which_top : (own : Bool) (one two : Core)
         → one.register Rsp ≡ two.register Rsp
@@ -197,3 +271,34 @@ gets_to_main site main readable writable has_own_stack has_words tables count st
         → one.register (top_register own) ≡ two.register (top_register own)
     which_top true _ _ same _ = same
     which_top false _ _ _ same = same
+
+-- With a value of another size it gets no further than the test, whatever the stack is.
+pub gets_to_refusal :
+    (site : Site) (main : Symbol) (readable writable : ℕ → Bool) (has_own_stack : Bool)
+    (size align tables count start reserve : ℕ) (s : Core)
+    → let linked = site.at.image in
+      (IsLarge site.at → ⊥)
+      → MayClear linked readable writable count start s
+      → (s.register Rsi ≡ size → ⊥)
+      → Performs
+          (record {
+            site = site;
+            readable = readable;
+            writable = writable;
+            Then = λ pc _. pc ≡ linked.address (own_routine "refuse_launch");
+          })
+          (AfterCalls has_own_stack (some (Launches.Copied size align)) main tables reserve)
+          s
+gets_to_refusal site main readable writable has_own_stack size align tables count start reserve s
+      is_small clears differs =
+    plainly
+    ◁ plainly
+    ◁ clears_zeros 16 24 count start
+        (clears.reads_page, clears.says_zeros, clears.zeros_are_low, clears.writes_zeros)
+        λ one _ one_others.
+          let same : one.register Rsi ≡ s.register Rsi =
+            ap (λ words. get_or words 1 0) one_others in
+          records_entry clears.writes_settings
+          ◁ copies_launch size (one.register Rdi) is_small refl
+              (λ is_it. absurd (differs (sym same ∙ is_it))) (λ _ _ _ _. stops refl)
+              λ _ is_it. absurd (differs (sym same ∙ is_it))

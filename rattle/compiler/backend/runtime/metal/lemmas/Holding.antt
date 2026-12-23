@@ -3,45 +3,41 @@
 -- What memory holds at `main`, in the linker's words: every item as `Placed` says, but for the settings
 -- and the launch value, which the start code writes.
 
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
 from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
 from Rattle.assembler.specs.Loaded use Linked
-from Rattle.assembler.specs.Machine use stored
 from Rattle.metal_runtime.specs.Lemmas.AtMain use
-    Began, memory_at_main, with_entry, with_sizes, with_words, with_zeros
+    Began, Passed, memory_at_main, with_entry, with_passed, with_sizes, with_zeros
 from Rattle.runtime.specs.Bare use launch_symbol
 from Rattle.runtime_theory.specs.Built use settings_address
 from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use Placed, all_entries, final_ram, linked_of
 from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use filling_is_pointwise
 from RattleLanguage.Bytes use in_range, range
-from RattleLanguage.Options use is_some
-from std.Bool use false, true
-from std.Option use Option, none, some
+from RattleLists.Cases use by_test
+from std.Bool use false
 from std.Path use refl, ◌∙◌, ◌≡◌
 
 -- A program that takes no launch value has no place for one, so nothing says where that would be.
-abbrev pub IsNoLaunchValue : Linked → Option (ℕ × ℕ) → (address : ℕ) → Type 0
-IsNoLaunchValue linked words address =
-    is_some words ≡ true → in_range (range (linked.address launch_symbol) 16) address ≡ false
+abbrev pub IsNoLaunchValue : Linked → Passed → (address : ℕ) → Type 0
+IsNoLaunchValue linked passed address =
+    0 < passed.size → in_range (range (linked.address launch_symbol) passed.size) address ≡ false
 
--- The start code writes the first 112 bytes of the settings, and the launch value's 16.
-keeps_words : (linked : Linked) (words : Option (ℕ × ℕ)) (bytes : ℕ → ℕ) (address : ℕ)
-    → IsNoLaunchValue linked words address
-    → with_words linked words bytes address ≡ bytes address
-keeps_words _ none _ _ _ = refl
-keeps_words linked (some (first, second)) bytes address apart =
-    let outside = apart refl in
-    let at = linked.address launch_symbol in
-    (stored_writes 8 (at + 8) second (stored 8 at first bytes)).keeps address
-      (grind_qf only outside)
-    ∙ (stored_writes 8 at first bytes).keeps address (grind_qf only outside)
+-- The start code writes the first 112 bytes of the settings, and the launch value.
+keeps_others : (linked : Linked) (passed : Passed) (bytes : ℕ → ℕ) (address : ℕ)
+    → IsNoLaunchValue linked passed address
+    → with_passed linked passed bytes address ≡ bytes address
+keeps_others linked passed bytes address apart =
+    let outside : in_range (range (linked.address launch_symbol) passed.size) address ≡ false =
+      by_test (in_range (range (linked.address launch_symbol) passed.size) address)
+        (λ inside. cc only (inside, apart (grind_qf only inside))) λ is_not. is_not in
+    rw outside refl
 
 keeps_rest : (linked : Linked) (began : Began) (address : ℕ)
     → in_range (range (settings_address linked) 112) address ≡ false
-    → IsNoLaunchValue linked began.words address
+    → IsNoLaunchValue linked began.passed address
     → let at = settings_address linked in
       with_sizes at began.tables began.stack_size
-        (with_words linked began.words
+        (with_passed linked began.passed
           (with_entry at began.entry (with_zeros began.zeros began.loaded)))
         address
       ≡ with_zeros began.zeros began.loaded address
@@ -50,7 +46,8 @@ keeps_rest linked began address outside elsewhere =
     (stored_writes 8 (at + 16) began.stack_size _).keeps address (grind_qf only outside)
     ∙ (stored_writes 8 (at + 8) began.tables _).keeps address (grind_qf only outside)
     ∙ (stored_writes 8 at (at + 128) _).keeps address (grind_qf only outside)
-    ∙ keeps_words linked began.words _ address elsewhere
+    ∙ keeps_others linked began.passed
+        (with_entry at began.entry (with_zeros began.zeros began.loaded)) address elsewhere
     ∙ let not_entry : in_range (range (at + 32) 56) address ≡ false = grind_qf only outside in
       rw not_entry refl
 
@@ -60,7 +57,7 @@ pub holds_final : (placed : Placed) (began : Began) (address : ℕ)
     → began.entries ≡ all_entries placed
     → with_zeros began.zeros began.loaded address ≡ placed.raw address
     → in_range (range (settings_address (linked_of placed)) 112) address ≡ false
-    → IsNoLaunchValue (linked_of placed) began.words address
+    → IsNoLaunchValue (linked_of placed) began.passed address
     → memory_at_main (linked_of placed) began address ≡ final_ram placed address
 holds_final placed began address same_base same_entries same outside elsewhere =
     rw (same_base, same_entries)

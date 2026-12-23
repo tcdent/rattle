@@ -4,6 +4,8 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Follows use AllPass, core_of
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use Rsi
 from Rattle.assembler_theory.specs.Chip use x86_chip
 from Rattle.metal_image.specs.Lemmas.Handing use seen_by
 from Rattle.metal_image.specs.Lemmas.OwnStart use own_started, own_top
@@ -12,11 +14,14 @@ from Rattle.metal_image.specs.Lemmas.StartCode use gpr_started
 from Rattle.metal_image.specs.Lemmas.Stretching use is_writable_at
 from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
 from Rattle.metal_image.specs.RingZero use on_metal
-from Rattle.metal_runtime.specs.Lemmas.AtLaunch use FindsStack
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use FindsStack, HandsOver, HasRightSize
 from Rattle.metal_runtime.specs.Lemmas.Permitted use ends_low, writes_data, writes_stack
-from Rattle.metal_runtime.specs.Lemmas.Standing use on_its_own_stack, on_loaders_stack
+from Rattle.metal_runtime.specs.Lemmas.Standing use
+    handed_over, on_its_own_stack, on_loaders_stack, taken_over
+from Rattle.runtime.types use bare-Launch as LaunchValue, bare-Launch as Launches
 from Rattle.x86_processor.specs.Instruction use Chip
 from RattleLanguage.Bytes use range
+from RattleLists.Cases use by_test
 from RattleX86Words.Proofs.Words use toNat-add, toNat-zext
 from X86.Base.Address use Contents
 use X86.Base.Bits
@@ -27,9 +32,43 @@ from X86.Machine.Machine use X86Machine
 from X86.State.Regs use Gpr, Regs
 from X86.Std.BitVec use toNat_ofNat
 from X86.Std.Fin use Fin
-from native.List use get_or
+from native.Bool use eqb
+from native.List use get_or, length
 from std.Bool use false, true
+from std.Option use Option, none, some
 from std.Path use ap, ◌∙◌, ◌≡◌
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start) where
+  -- The system instructions kept the two registers that say where the value is, and its size.
+  pub has_length : {s : Core} {size : ℕ} {first : Bits 64}
+      → taken_over s ≡ handed_over size first (Table.get start.processors boot).regs.gpr
+      → s.register Rsi ≡ length launch.input
+  has_length same =
+      ap (λ words. get_or words 1 0) same
+      ∙ ap toNat loaded.passes_input.1
+      ∙ toNat_ofNat 64 (length launch.input)
+      ∙ by_test (eqb (length launch.input) 0)
+          (λ is_empty.
+            let none_there : length launch.input ≡ 0 = grind_qf only is_empty in
+            omega only none_there)
+          λ is_not.
+            let some_bytes : 0 < length launch.input = grind_qf only is_not in
+            omega only (loaded.input_is_inside some_bytes)
+
+  pub hands_over : (value : Option LaunchValue) {s : Core} {size : ℕ} {first : Bits 64}
+      → HasRightSize value launch
+      → taken_over s ≡ handed_over size first (Table.get start.processors boot).regs.gpr
+      → HandsOver value launch s
+  hands_over none _ _ = tt
+  hands_over (some Launches.Words) _ _ = tt
+  hands_over (some (Launches.Copied size _)) {s = s} same_length same = (same_length,
+      λ some_bytes.
+        ap (λ words. get_or words 0 0) same
+        ∙ ap toNat loaded.passes_input.0
+        ∙ toNat_ofNat 64 launch.input_start
+        ∙ omega only (loaded.input_is_inside (omega only (some_bytes, same_length))),
+      has_length {s = s} same ∙ same_length)
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)

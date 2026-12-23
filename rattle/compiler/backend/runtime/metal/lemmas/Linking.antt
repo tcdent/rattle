@@ -5,35 +5,39 @@
 -- Open: no linked image is shown to meet all of this yet. The compiler has to give its image of the
 -- code with `has_code` and `has_bytes`. The example is to be rattle.codegen's linked image.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Assembler use HasFragment
 from Rattle.assembler.specs.Follows use HasCode
 from Rattle.assembler.specs.Lemmas.Symbols use is_direct
+from Rattle.assembler.specs.Machine use Core
 from Rattle.assembler.types use Jump
 from Rattle.link.specs.Image use CanLinkFlat, HasImage
-from Rattle.link.specs.Link use definitions_of
+from Rattle.link.specs.Link use definitions_of, is_cache
 from Rattle.metal_image.specs.Lemmas.EachLaunch use StartCode
 from Rattle.metal_image.specs.Loaded use IsLoaded, Launch
+from Rattle.metal_runtime.specs.Lemmas.Arriving use passed_by
 from Rattle.metal_runtime.specs.Lemmas.AtLaunch use IsPlacedAt
 from Rattle.metal_runtime.specs.Lemmas.Joining use
     IsLinkedAt, StartsPast, is_own, places_of, stack_size_of, top_of
 from Rattle.metal_runtime.specs.Lemmas.Permitted use
     ends_low, is_past_start, reads_image, writes_data
 from Rattle.metal_runtime.specs.Lemmas.Routines use has_number, image
+from Rattle.metal_runtime.specs.Lemmas.UpToMain use size_of_value
+from Rattle.object.specs.Contents use size_of
 from Rattle.object.specs.Object use Definition, Object, symbol_of
-from Rattle.object.types use
-    Start, contents-Contents as Kinds, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.object.types use Start, symbol-Symbol as Symbol, symbol-Symbol as Symbols
 use Rattle.runtime.specs.Bare
-from Rattle.runtime.specs.Bare use IsBareRuntimeWith, ending_symbol, launch_symbol
+from Rattle.runtime.specs.Bare use IsBareRuntimeWith, block_of, ending_symbol, launch_symbol
 from Rattle.runtime.specs.Object use IsSettings
 from Rattle.runtime.specs.Routines use FillsTables
-from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launches
+from Rattle.runtime.types use
+    bare-BareConfig as BareConfig, bare-Launch as LaunchValue, bare-Launch as Launches
 from Rattle.runtime_theory.specs.Lemmas.Flat.Given use
     block_lies_in_zeros, has_entries, is_small, says_zeros, settings_are_zeros
 from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, placed
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, index_is_in, part_is_in
 from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
-    Placed, address_of, all_entries, code_is_loaded, linked_of
+    Placed, address_of, all_entries, code_is_loaded, is_fixed, is_per_thread, linked_of
 from Rattle.runtime_theory.specs.Lemmas.Runs use Site
 from RattleBehavior.Budget use RuntimeConfig
 use RattleFunction.Processor as Compiled
@@ -44,29 +48,48 @@ from X86.Config.Config use Config
 from X86.Machine.Machine use X86Machine
 from X86.Std.Fin use Fin
 from native.List use get_or, length
-from std.Bool use Bool, cond, true
+from std.Bool use false
 from std.List use List, []
-from std.Option use none, some
-from std.Path use ap, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
--- Two words that a loader passes have a place among the zeros.
-abbrev pub HasWords : (has_words : Bool) → List Object → Type 0
-HasWords has_words objects =
-    has_words ≡ true
+-- What a loader passes has a block among the zeros.
+abbrev pub HasLaunchValue : (value : Option LaunchValue) → List Object → Type 0
+HasLaunchValue value objects =
+    (it : LaunchValue)
+    → value ≡ some it
     → (own : Definition) × IsIn (definitions_of objects) own
-      × ((symbol_of own ≡ launch_symbol) × (own.contents ≡ Kinds.Zeroed 16 8))
+      × ((symbol_of own ≡ launch_symbol) × (own.contents ≡ block_of it))
+
+-- So no byte that the start code takes is another item's.
+pub block_of_value : {objects : List Object} (value : Option LaunchValue) (s : Core)
+    → HasLaunchValue value objects
+    → 0 < (passed_by value s).size
+    → (own : Definition) × IsIn (definitions_of objects) own
+      × (symbol_of own ≡ launch_symbol)
+      × ((passed_by value s).size ≤ size_of own.contents)
+      × ((is_cache own.contents ≡ false)
+          × (is_per_thread own.contents ≡ false)
+          × (is_fixed own.contents ≡ false))
+block_of_value none _ _ never = absurd (omega only never)
+block_of_value (some (Launches.Copied size align)) _ has _ =
+    let (own, is_item, (has_symbol, has_contents)) = has _ refl in
+    let same = ap size_of has_contents in
+    (own, is_item, has_symbol, omega only same, (ap is_cache has_contents,
+      ap is_per_thread has_contents, ap is_fixed has_contents))
+block_of_value (some Launches.Words) _ has _ =
+    let (own, is_item, (has_symbol, has_contents)) = has _ refl in
+    let same = ap size_of has_contents in
+    (own, is_item, has_symbol, omega only same, (ap is_cache has_contents,
+      ap is_per_thread has_contents, ap is_fixed has_contents))
 
 mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
     (it : HasImage objects ending_symbol file) (loaders_stack : ℕ) {object : Object}
-    (is_linked : IsIn objects object) {config : BareConfig} {has_words : Bool} {main : Symbol}
-    {defaults : RuntimeConfig} {reserve : ℕ}
-    (runtime : IsBareRuntimeWith [] [] config
-      (cond has_words (some Launches.Words) none)
-      (pos 16)
-      (pos 24)
-      main defaults reserve object)
+    (is_linked : IsIn objects object) {config : BareConfig} {value : Option LaunchValue}
+    {main : Symbol} {defaults : RuntimeConfig} {reserve : ℕ}
+    (runtime : IsBareRuntimeWith [] [] config value (pos 16) (pos 24) main defaults reserve object)
     (has_room : reserve + 64 ≤ defaults.stack_size × defaults.stack_size < 2 ^ 32)
-    (words : HasWords has_words objects) (instances : Instances) {n : ℕ} (cfg : Config n)
+    (words : HasLaunchValue value objects) (instances : Instances) {n : ℕ} (cfg : Config n)
     (boot : Fin n) (launch : Launch) (start : X86Machine n)
     (loaded : IsLoaded cfg boot (image can_link it loaders_stack) launch start) where
   pub has_memory : 0 < it.memory_size
@@ -98,12 +121,26 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
   abbrev pub its : Placed
   its = placed can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings instances
 
+  in_zeros : (value : LaunchValue) {own : Definition}
+      → IsIn (definitions_of objects) own
+      → (symbol_of own ≡ launch_symbol) × (own.contents ≡ block_of value)
+      → (it.zeros_start ≤ it.offset launch_symbol)
+        × (it.offset launch_symbol + size_of_value value ≤ it.memory_size)
+  in_zeros (Launches.Copied size align) is_item are =
+      let there =
+        block_lies_in_zeros can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings
+          instances launch_symbol (max size 8) (max align 8) is_item are in
+      omega only there
+  in_zeros Launches.Words is_item are =
+      block_lies_in_zeros can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings
+        instances launch_symbol 16 8 is_item are
+
   pub lies :
       IsPlacedAt
         (linked_of its)
         launch.base it.code_end
         (length file)
-        it.memory_size runtime.0.tables has_words
+        it.memory_size runtime.0.tables value
   lies = record {
     is_base = omega only it.first;
     is_in_order = omega only (it.is_in_order, it.file_ends);
@@ -113,17 +150,13 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
           settings_are_zeros can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings
             instances in
         omega only (there, it.file_ends);
-    has_launch = λ has.
-        let (own, is_item, are) = words has in
-        let there =
-          block_lies_in_zeros can_link it is_base runtime.0.tables runtime.0.settings.1 its_settings
-            instances launch_symbol 16 8 is_item are in
-        omega only (there, it.file_ends);
+    has_launch = λ value same.
+        let (_, is_item, are) = words value same in
+        let there = in_zeros value is_item are in omega only (there, it.file_ends);
   }
 
   pub has_start : HasFragment (linked_of its) (address_of its (Symbols.Runtime Start)) (
-      Bare.StartCode config.own_stack
-        (cond has_words (some Launches.Words) none)
+      Bare.StartCode config.own_stack value
         (pos 16)
         (pos 24)
         main defaults.stack_size runtime.0.tables
@@ -169,7 +202,7 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
       site = site;
       main = main;
       tables = runtime.0.tables;
-      has_words = has_words;
+      value = value;
       reserve = reserve;
       entries = all_entries its;
       own = range launch.base it.memory_size;
@@ -206,21 +239,21 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
       has_start =
           subst⁻¹
             (λ place.
-              Bare.StartCode (is_own starts) (cond has_words (some Launches.Words) none) (pos 16)
-                (pos 24) main (stack_size_of starts) runtime.0.tables (pos reserve)
-                (FillsTables [] []) site.at (launch.base + place) has_start.to)
+              Bare.StartCode (is_own starts) value (pos 16) (pos 24) main (stack_size_of starts)
+                runtime.0.tables (pos reserve) (FillsTables [] []) site.at (launch.base + place)
+                has_start.to)
             same_place
             (subst⁻¹
               (λ size.
-                Bare.StartCode (is_own starts) (cond has_words (some Launches.Words) none) (pos 16)
-                  (pos 24) main size runtime.0.tables (pos reserve) (FillsTables [] []) site.at
-                  (address_of its (Symbols.Runtime Start)) has_start.to)
+                Bare.StartCode (is_own starts) value (pos 16) (pos 24) main size runtime.0.tables
+                  (pos reserve) (FillsTables [] []) site.at (address_of its (Symbols.Runtime Start))
+                  has_start.to)
               same_size
               (subst⁻¹
                 (λ kind.
-                  Bare.StartCode kind (cond has_words (some Launches.Words) none) (pos 16) (pos 24)
-                    main defaults.stack_size runtime.0.tables (pos reserve) (FillsTables [] [])
-                    site.at (address_of its (Symbols.Runtime Start)) has_start.to)
+                  Bare.StartCode kind value (pos 16) (pos 24) main defaults.stack_size
+                    runtime.0.tables (pos reserve) (FillsTables [] []) site.at
+                    (address_of its (Symbols.Runtime Start)) has_start.to)
                 same_kind has_start.meets));
       has_room = omega only (same_size, has_room);
       starts_past = subst⁻¹ (StartsPast starts) it.file_ends starts_past;
