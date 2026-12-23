@@ -142,20 +142,23 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
       pub has_calls : source.program.system_calls ≡ metal_calls
       pub has_routine : (name : String) → Bool
       pub asks : AsksOnlyCalls has_routine (declaring source instances)
-      -- Its statics, each emitted at its place, and none with an id that the runtime keeps.
-      pub placement : Placement source.program.declarations.target
-      pub is_placed :
-          (id : StaticId) → placement.of_static id ≡ address_of there_is (Symbols.Static id)
-      pub HasTables : Type 0
-      pub has_tables : HasTables
       -- The tables' cache is at a place of its own in each launch, and starts out empty.
       pub cache : (space : Space) → FitsSpace there_is space → Cache interface.Tables
       pub is_empty : (space : Space) (fits : FitsSpace there_is space) (address : ℕ)
           → in_cache (image_of there_is space symbol_for) address ≡ true
           → (cache space fits).bytes (cache space fits).empty address ≡ 0
+      -- Its statics, each emitted at its place, and none with an id that the runtime keeps. What
+      -- they hold may lead to a table, so it's per space too.
+      pub placement :
+          (space : Space) → FitsSpace there_is space → Placement source.program.declarations.target
+      pub is_placed : (space : Space) (fits : FitsSpace there_is space) (id : StaticId)
+          → (placement space fits).of_static id ≡ address_of there_is (Symbols.Static id)
+      pub HasTables : Type 0
+      pub has_tables : HasTables
       pub emitted : (space : Space) (fits : FitsSpace there_is space)
           → Each
-              (IsEmitted there_is source.program placement
+              (IsEmitted there_is source.program
+                (placement space fits)
                 ((cache space fits).Describes (cache space fits).empty)
                 [] HasTables)
               source.program.statics
@@ -177,6 +180,15 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
           → (fits : FitsSpace there_is space) (name : String) → has_routine name ≡ true
           → IsServed (built chip space (cache space fits)) name
 
+    -- Where the tables go doesn't hang on the statics, which this puts at their places.
+    abbrev unplaced : Placement source.program.declarations.target
+    unplaced = record {
+      of_static = λ id. address_of there_is (Symbols.Static id);
+      of_nans = λ _. 0;
+      of_function = λ _ _. (0, omega);
+      of_table = λ _ _. (0, omega);
+    }
+
     abbrev the_size : ℕ
     the_size = stack_size_of (begins can_link it is_linked runtime has_room).starts
 
@@ -191,13 +203,15 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
         omega only (chosen.same_size, has_room)
 
     -- MIR's first memory takes nothing from the platform, so it is the program's own statics.
-    first_memory : (own : Compiles) (statics : Memory)
-        → Mir.initial_memory source.program own.placement ≡ done statics
+    first_memory :
+        (own : Compiles) (placement : Placement source.program.declarations.target)
+        (statics : Memory)
+        → Mir.initial_memory source.program placement ≡ done statics
         → initial_memory
             (as_loaded source.config (with_instances source.program instances))
-            own.placement
+            placement
           ≡ done statics
-    first_memory own statics given =
+    first_memory own placement statics given =
         subst⁻¹
           (λ inputs.
             Mir.initial_memory
@@ -205,7 +219,7 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
                 statics = all_statics inputs source.program.statics;
                 usable = all_usable inputs source.program.usable;
               })
-              own.placement
+              placement
             ≡ done statics)
           own.no_inputs given
 
@@ -312,8 +326,8 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
             instances cfg boot start loaded
             (has_ending can_link it is_linked runtime has_room words instances interface symbol_for
               source way id names cfg boot launch start loaded)
-            source.program own.placement (λ _. Unit {0}) own.HasTables own.is_placed words first
-            there.bytes are_bytes enough standing has_memory agrees runtime.0.has_page
+            source.program unplaced (λ _. Unit {0}) (Unit {0}) (λ _. refl) words first there.bytes
+            are_bytes enough standing has_memory agrees runtime.0.has_page
             (omega only (sized, small_size)) in
         let space =
           its_space can_link it (loaders_stack can_link it is_linked runtime has_room) launch
@@ -325,21 +339,22 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
             instances cfg boot start loaded
             (has_ending can_link it is_linked runtime has_room words instances interface symbol_for
               source way id names cfg boot launch start loaded)
-            source.program own.placement (λ _. Unit {0}) own.HasTables own.is_placed words first
-            there.bytes are_bytes enough standing in
+            source.program unplaced (λ _. Unit {0}) (Unit {0}) (λ _. refl) words first there.bytes
+            are_bytes enough standing in
         let cache = own.cache space fits in
+        let placement = own.placement space fits in
         let (statics, is_initial, each, has_count) =
-          own_memory there_is source.program own.placement (cache.Describes cache.empty) []
+          own_memory there_is source.program placement (cache.Describes cache.empty) []
             own.HasTables (λ (item : Static). IsTheProgramsOwn (Symbols.Static item.id))
-            own.is_placed names.is_for_x86 (own.emitted space fits) own.distinct own.suit
-            own.none_usable in
+            (own.is_placed space fits) names.is_for_x86 (own.emitted space fits) own.distinct
+            own.suit own.none_usable in
         record {
           space = space;
           cache = cache;
           linked = linked_there own chip hosts space fits;
-          placement = own.placement;
+          placement = placement;
           statics = statics;
-          is_initial = first_memory own statics is_initial;
+          is_initial = first_memory own placement statics is_initial;
           holds =
               is_loaded can_link it (loaders_stack can_link it is_linked runtime has_room) launch
                 (is_base can_link it (loaders_stack can_link it is_linked runtime has_room)
@@ -350,9 +365,9 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
                 instances cfg boot start loaded
                 (has_ending can_link it is_linked runtime has_room words instances interface
                   symbol_for source way id names cfg boot launch start loaded)
-                source.program own.placement (cache.Describes cache.empty) own.HasTables
-                own.is_placed words first there.bytes are_bytes enough standing has_memory agrees
-                fits symbol_for chip (its_abi (with_cache interface cache) chip)
+                source.program placement (cache.Describes cache.empty) own.HasTables
+                (own.is_placed space fits) words first there.bytes are_bytes enough standing
+                has_memory agrees fits symbol_for chip (its_abi (with_cache interface cache) chip)
                 (addresses can_link it is_linked runtime has_room words instances interface
                   symbol_for source way id names cfg boot launch start loaded)
                 (code can_link it is_linked runtime has_room words instances interface symbol_for
