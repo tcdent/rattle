@@ -32,7 +32,7 @@ from RattleThreads.Theorem use IsLinked
 from std.Bool use Bool, false, not, ◌&&◌, ◌||◌
 from std.Path use fun_ext, refl, sym, transport, ◌∙◌, ◌≡◌
 
--- A platform's convention keeps its cache apart from any program and image.
+-- The tables' cache is at a place of its own in each launch, and only once the settings are there.
 abbrev pub with_one_cache : (abi : Abi) → Cache abi.Tables → Abi
 with_one_cache abi cache = record abi { cache = λ _ _. cache }
 
@@ -42,12 +42,14 @@ mod _ (image : Image) (launch : Launch) (block : ℕ) (chip : Chip) (abi : Abi)
   abbrev its_abi : Abi
   its_abi = with_one_cache abi cache
 
-  abbrev host : Host (x86 (on_metal chip) its_abi)
-  host = metal_host image launch block chip its_abi addresses code
+  abbrev host : Host (x86 (on_metal chip) abi)
+  host = metal_host image launch block chip abi addresses code
 
-  -- The same host with the other image.
+  -- The same host with the other image and cache.
   abbrev pub settled_host : Host (x86 (on_metal chip) its_abi)
-  settled_host = record host { image = settled }
+  settled_host = record (metal_host image launch block chip its_abi addresses code) {
+    image = settled;
+  }
 
   no_more : (own : Bool) (address : ℕ) → own || in_range no_pages address ≡ own
   no_more own address = grind_qf
@@ -59,16 +61,19 @@ mod _ (image : Image) (launch : Launch) (block : ℕ) (chip : Chip) (abi : Abi)
   }
 
   mod _ (cpu : Cpu Registers) where
-    abbrev first : Process (x86 (on_metal chip) its_abi)
-    first = process_at chip its_abi cpu
+    abbrev first : Process (x86 (on_metal chip) abi)
+    first = process_at chip abi cpu
 
-    same_task : (id : ThreadId) → converted cache (first.tasks id) ≡ first.tasks id
+    abbrev inner : Process (x86 (on_metal chip) its_abi)
+    inner = process_at chip its_abi cpu
+
+    same_task : (id : ThreadId) → converted cache (first.tasks id) ≡ inner.tasks id
     same_task zero = refl
     same_task (suc _) = refl
 
     view : ViewOf cache no_pages first
     view = record {
-      own_tasks = first.tasks;
+      own_tasks = inner.tasks;
       own_mapped = λ _. false;
       own_stable = λ _ _. false;
       same_tasks = same_task;
@@ -80,16 +85,16 @@ mod _ (image : Image) (launch : Launch) (block : ℕ) (chip : Chip) (abi : Abi)
     none_leaves : (address : ℕ) → not (in_range no_pages address) && false ≡ false
     none_leaves address = grind_qf
 
-    same_process : viewed cache no_pages first view ≡ first
+    same_process : viewed cache no_pages first view ≡ inner
     unfolding view
-    same_process = λ i. record first { leaving = fun_ext none_leaves i }
+    same_process = λ i. record inner { leaving = fun_ext none_leaves i }
 
     -- So what the theorem about compiled programs says of the settled image, it says of the linked
     -- one.
     pub follows_on : (build : Build (x86 (on_metal chip) its_abi))
         → settled_host ≡ build.host
         → IsLinked build
-        → IsReadyToRun build first
+        → IsReadyToRun build inner
         → IsSafe (source_in build)
         → FollowsSource host (source_in build) first
     follows_on build is_its linked ready safe =
@@ -97,6 +102,6 @@ mod _ (image : Image) (launch : Launch) (block : ℕ) (chip : Chip) (abi : Abi)
         let processes = sym same_process in
         Explain.follows_source (
           rehosted host cache settled no_pages
-            (has_same_code (on_metal chip) its_abi code settled same_code) first view (λ _. refl)
+            (has_same_code (on_metal chip) abi code settled same_code) first view (λ _. refl)
             (transport (λ i. Forward (hosts i) (source_in build) (processes i))
-              (it_goes_forward build first linked ready safe)))
+              (it_goes_forward build inner linked ready safe)))
