@@ -22,6 +22,7 @@ from RattleContracts.Threads.Start {𝓁} use ambient_begins, all_statics
 from RattleDenotation.Operations use Invocation, call
 from RattleDenotation.Platform use Event, SystemRequest, replied, requested
 from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Options use all
 from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use Callee, Value
@@ -117,6 +118,8 @@ pub record Executable : Type (𝓁 + 3) where
   pub retires_main : Bool
   -- What ghost name 1 holds from the start, if the statics or `main` need to know.
   pub started : Option Model
+  -- The memory that it may claim, as its launch names it.
+  pub usable : List Range
   pub Returns : Value → List Exchange → Type 𝓁
   pub Exits : (status : ℕ) → List Exchange → Type 𝓁
 
@@ -150,7 +153,7 @@ one_above fold = record fold { measure = raised above fold.measure }
 
 mod _ (e : Executable) where
   abbrev pub program_for : Program
-  program_for = program_of e.platform (runtime e.globals ∷ e.crates)
+  program_for = program_of e.platform e.usable (runtime e.globals ∷ e.crates)
 
   abbrev pub main_call : Invocation
   main_call = call (record { id = e.main; generic_args = [] }) [] e.result
@@ -190,7 +193,7 @@ mod _ (e : Executable) where
     pub keeps : Guarantees program_for main_call guarantee_for
     pub marked : AreSound e.rules
     pub specs : (R : Resources) (S : Setting ⦃R = R⦄)
-        → Linked ⦃R = R⦄ ⦃S = S⦄ e.platform (runtime e.globals ∷ e.crates) guarantee_for
+        → Linked ⦃R = R⦄ ⦃S = S⦄ e.platform e.usable (runtime e.globals ∷ e.crates) guarantee_for
         → GoesBy S.mark e.rules
         → AllSpecsHold ⦃R = R⦄ ⦃S = S⦄ e.crates
     pub predicates : AllPredicates program_for e.crates
@@ -310,7 +313,7 @@ mod _ (e : Executable) where
       if_shared false _ = second _
 
       pub executable_proofs :
-          InExecutable → Proofs e.platform (runtime e.globals ∷ e.crates) main_call
+          InExecutable → Proofs e.platform e.usable (runtime e.globals ∷ e.crates) main_call
       executable_proofs inside = record {
         each_crate = (λ f s h. absurd h.lower,
             all_proved (runtime_in inside proof.globals) e.crates inside.bodies proof.each_crate);
@@ -353,7 +356,7 @@ mod _ (e : Executable) where
       }
 
     pub in_executable :
-        Linked e.platform (runtime e.globals ∷ e.crates) guarantee_for → InExecutable
+        Linked e.platform e.usable (runtime e.globals ∷ e.crates) guarantee_for → InExecutable
     in_executable linked =
         let own = linked.sees.0 in
         record {
@@ -402,7 +405,7 @@ mod _ (e : Executable) where
 
   abbrev pub marked_always : {mark : Name → Mark}
       → VerifiedWith mark
-      → AlwaysProved e.platform (runtime e.globals ∷ e.crates) main_call guarantee_for
+      → AlwaysProved e.platform e.usable (runtime e.globals ∷ e.crates) main_call guarantee_for
   marked_always {mark} v = record {
     mark = mark;
     marked = v.marked;
@@ -412,11 +415,12 @@ mod _ (e : Executable) where
   }
 
   pub verified_always :
-      Verified → AlwaysProved e.platform (runtime e.globals ∷ e.crates) main_call guarantee_for
+      Verified
+      → AlwaysProved e.platform e.usable (runtime e.globals ∷ e.crates) main_call guarantee_for
   verified_always v = marked_always (with_no_marks v)
 
   specs_from : ⦃R : Resources⦄ ⦃S : Setting⦄
-      → Linked e.platform (runtime e.globals ∷ e.crates) guarantee_for
+      → Linked e.platform e.usable (runtime e.globals ∷ e.crates) guarantee_for
       → ExecutableProof
       → AllSpecsHold e.crates
   specs_from linked proof =
@@ -427,7 +431,7 @@ mod _ (e : Executable) where
   verified_specs : {mark : Name → Mark}
       → VerifiedWith mark
       → ⦃R : Resources⦄ ⦃S : Setting⦄
-      → Linked e.platform (runtime e.globals ∷ e.crates) guarantee_for
+      → Linked e.platform e.usable (runtime e.globals ∷ e.crates) guarantee_for
       → mark ≡ S.mark
       → AllSpecsHold e.crates
   verified_specs v linked marks = specs_from linked (v.proof (in_executable linked) marks)
@@ -443,7 +447,7 @@ mod _ (e : Executable) where
       → HasAProof mark
       → Guarantees program_for main_call guarantee_for
   proved_keeps {mark} no_clash loads may_be_silent it =
-      link e.platform (runtime e.globals ∷ e.crates) main_call guarantee_for no_clash
+      link e.platform e.usable (runtime e.globals ∷ e.crates) main_call guarantee_for no_clash
         (refl, may_be_silent)
         (record {
           mark = mark;
@@ -458,19 +462,20 @@ mod _ (e : Executable) where
       → VerifiedWith mark
       → AreSound e.rules
       → ((R : Resources) (S : Setting ⦃R = R⦄)
-          → Linked ⦃R = R⦄ ⦃S = S⦄ e.platform (runtime e.globals ∷ e.crates) guarantee_for
+          → Linked ⦃R = R⦄ ⦃S = S⦄ e.platform e.usable (runtime e.globals ∷ e.crates) guarantee_for
           → GoesBy S.mark e.rules
           → AllSpecsHold ⦃R = R⦄ ⦃S = S⦄ e.crates)
       → IsAdequate
   adequate_by v marked specs = record {
     keeps =
-        link e.platform (runtime e.globals ∷ e.crates) main_call guarantee_for v.no_clash
+        link e.platform e.usable (runtime e.globals ∷ e.crates) main_call guarantee_for v.no_clash
           (refl, v.may_be_silent) (marked_always v) v.loads;
     marked = marked;
     specs = specs;
     predicates =
-        in_some_setting e.platform (runtime e.globals ∷ e.crates) main_call guarantee_for v.no_clash
-          (refl, v.may_be_silent) (marked_always v) (AllPredicates program_for e.crates) v.loads
+        in_some_setting e.platform e.usable (runtime e.globals ∷ e.crates) main_call guarantee_for
+          v.no_clash (refl, v.may_be_silent) (marked_always v) (AllPredicates program_for e.crates)
+          v.loads
           λ R S linked marks.
             subst (λ program. AllPredicates program e.crates) (sym linked.program)
               (all_predicates ⦃R = R⦄ ⦃S = S⦄ e.crates
