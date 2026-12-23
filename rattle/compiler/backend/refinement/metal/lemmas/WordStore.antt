@@ -6,8 +6,8 @@
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.metal_image.specs.Lemmas.Fetching use
     IsCode, LeadsTo, LeadsTo-Yields, LeadsTo-bind, LeadsTo-instructionCycle, LeadsTo-lift,
-    TreeLeadsTo, TreeLeadsTo-bind, TreeLeadsTo-then, TreeLeadsTo-trans, TreeLeadsTo-translate,
-    Yields-linearAligned, arrives
+    MayAccess, TreeLeadsTo, TreeLeadsTo-bind, TreeLeadsTo-then, TreeLeadsTo-trans,
+    TreeLeadsTo-translate, Yields-linearAligned, arrives, may_write
 from Rattle.metal_image.specs.Lemmas.Supervisor use
     IsSupervisorState-after_fetch, Yields-programAccess, supervisor_access
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
@@ -74,8 +74,8 @@ not_empty Size.b64 = omega
 abbrev pub word_at : (first : ℕ) (size : Size) → Bits (bits size) → Bytes
 word_at first size value = Loc-place (range' first (bytes size)) (value >>> 0)
 
-mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env} {regs : Regs}
-    (is_supervisor : IsSupervisorState regs) {size : Size} (address : Address)
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} {context : Sem.Env}
+    {regs : Regs} (is_supervisor : IsSupervisorState regs) {size : Size} (address : Address)
     (is_flat : IsFlat address.seg) (is_aligned : toNat (offset_of address regs) % bytes size ≡ 0)
     (is_low : toNat (offset_of address regs) + bytes size ≤ 2 ^ 47) where
   abbrev pub first : ℕ
@@ -87,8 +87,8 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   -- It lies in one page and one cache line, so it is translated once.
   pub LeadsTo-locateMem : (kind : AccessKind)
       → Access-isShadow (supervisor_access regs kind) ≡ false
-      → IsOwn first
-      → LeadsTo IsFetched IsOwn memory context
+      → MayAccess IsFetched IsOwn IsData kind first
+      → LeadsTo IsFetched IsOwn IsData memory context
           (locateMem address (bytes size) kind)
           regs
           (pure places)
@@ -121,7 +121,8 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   -- The word is stored in one piece, once.
   pub LeadsTo-writeMem : (value : Bits (bits size))
       → IsOwn first
-      → LeadsTo IsFetched IsOwn memory context
+      → IsData first
+      → LeadsTo IsFetched IsOwn IsData memory context
           (writeMem size address value)
           regs
           (Sem.ask (Req.store StoreKind.plain (word_at first size value)))
@@ -129,8 +130,8 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   unfolding Access.store Access.storeAs Physical.store Physical.split Physical.tears
       Physical.storePieces Physical.storePiece Physical.mayRepeat Prog.forM ◌>>=◌ pure Sem.cpu
       Sem.lift Sem.ask Prog.bind Prog.request Access-isShadow
-  LeadsTo-writeMem value is_own =
-      LeadsTo-bind (LeadsTo-locateMem AccessKind.write refl is_own)
+  LeadsTo-writeMem value is_own is_data =
+      LeadsTo-bind (LeadsTo-locateMem AccessKind.write refl (may_write is_own is_data))
         (record { out = arrives (rw (never_tears context.cpu, and-false) refl) })
 
 -- ## The instruction
@@ -142,18 +143,20 @@ mov_to_memory size address register =
 abbrev pub value_of : Regs → (size : Size) → Gpr → Bits (bits size)
 value_of regs size register = zext (bits size) (Table.get regs.gpr register)
 
-mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env} {regs : Regs}
-    (is_supervisor : IsSupervisorState regs) (size : Size) (address : Address) (register : Gpr)
-    (is_flat : IsFlat address.seg) (is_aligned : toNat (offset_of address regs) % bytes size ≡ 0)
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} {context : Sem.Env}
+    {regs : Regs} (is_supervisor : IsSupervisorState regs) (size : Size) (address : Address)
+    (register : Gpr) (is_flat : IsFlat address.seg)
+    (is_aligned : toNat (offset_of address regs) % bytes size ≡ 0)
     (is_low : toNat (offset_of address regs) + bytes size ≤ 2 ^ 47)
-    (is_own : IsOwn (toNat (offset_of address regs))) where
+    (is_own : IsOwn (toNat (offset_of address regs)))
+    (is_data : IsData (toNat (offset_of address regs))) where
   abbrev store_request : Req
   store_request =
       Req.store StoreKind.plain
         (word_at (toNat (offset_of address regs)) size (value_of regs size register))
 
   LeadsTo-dispatch :
-      LeadsTo IsFetched IsOwn memory context
+      LeadsTo IsFetched IsOwn IsData memory context
         (dispatch (mov_to_memory size address register))
         regs
         (Sem.ask store_request)
@@ -163,7 +166,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   LeadsTo-dispatch = record {
     out =
         (LeadsTo-writeMem {context = context} is_supervisor address is_flat is_aligned is_low
-          (value_of regs size register) is_own).out;
+          (value_of regs size register) is_own is_data).out;
   }
 
 -- ## The whole cycle
@@ -172,11 +175,13 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
 abbrev pub store_tree : {A : Type 0} → Bytes → Prog A → Prog A
 store_tree bytes rest = Prog.ask (Req.store StoreKind.plain bytes) λ _. rest
 
-mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env} {regs : Regs}
-    (is_supervisor : IsSupervisorState regs) (size : Size) (address : Address) (register : Gpr)
-    (is_flat : IsFlat address.seg) (is_aligned : toNat (offset_of address regs) % bytes size ≡ 0)
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} {context : Sem.Env}
+    {regs : Regs} (is_supervisor : IsSupervisorState regs) (size : Size) (address : Address)
+    (register : Gpr) (is_flat : IsFlat address.seg)
+    (is_aligned : toNat (offset_of address regs) % bytes size ≡ 0)
     (is_low : toNat (offset_of address regs) + bytes size ≤ 2 ^ 47)
     (is_own : IsOwn (toNat (offset_of address regs)))
+    (is_data : IsData (toNat (offset_of address regs)))
     (not_awaited : Regs-awaitsEndbranch context.start ≡ false)
     (no_step : context.start.systemFlags.tf ≡ false) where
   abbrev moving : Instr
@@ -196,7 +201,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   ends = simp (no_step, is_supervisor.no_single_step)
 
   store_asks :
-      TreeLeadsTo IsFetched IsOwn memory
+      TreeLeadsTo IsFetched IsOwn IsData memory
         (store_tree
           (word_at (toNat (offset_of address regs)) size (value_of regs size register))
           (Prog.ret (tt, regs)))
@@ -205,7 +210,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   store_asks = rw steps_over (
       subst
         (λ rest.
-          TreeLeadsTo IsFetched IsOwn memory
+          TreeLeadsTo IsFetched IsOwn IsData memory
             (store_tree
               (word_at (toNat (offset_of address regs)) size (value_of regs size register)) rest)
             (Prog.bind (dispatch moving context regs)
@@ -213,14 +218,14 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
         ends
         (TreeLeadsTo-then (λ result. singleStep moving context.start context result.1)
           (LeadsTo-dispatch {context = context} is_supervisor size address register is_flat
-            is_aligned is_low is_own).out))
+            is_aligned is_low is_own is_data).out))
 
 -- The word that the instruction stores, by the registers once it is fetched.
 abbrev pub word_of : (size : Size) (address : Address) (register : Gpr) → Regs → Bytes
 word_of size address register regs =
     word_at (toNat (offset_of address regs)) size (value_of regs size register)
 
-mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents}
     (low_code : (place : PAddr) → IsFetched place → place + 1 < 2 ^ 47)
     (fetched_is_own : (place : PAddr) → IsFetched place → IsOwn place) (cpu : CpuModel)
     {regs : Regs} (is_supervisor : IsSupervisorState regs) (code : List Byte) (size : Size)
@@ -231,7 +236,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
     (is_word : (next : Bits 64)
       → toNat next ≡ toNat regs.rip + length code
       → let first = toNat (offset_of address (after_fetch regs next)) in
-        (first % bytes size ≡ 0) × (first + bytes size ≤ 2 ^ 47) × IsOwn first) where
+        (first % bytes size ≡ 0) × (first + bytes size ≤ 2 ^ 47) × IsOwn first × IsData first) where
   not_awaited : Regs-awaitsEndbranch regs ≡ false
   unfolding Regs-awaitsEndbranch
   not_awaited = rw is_supervisor.no_branch_tracking
@@ -240,7 +245,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
   -- leaves its registers as they were but for the instruction pointer.
   pub store_cycle :
       (next : Bits 64) × (toNat next ≡ toNat regs.rip + length code)
-      × TreeLeadsTo IsFetched IsOwn memory
+      × TreeLeadsTo IsFetched IsOwn IsData memory
           (store_tree
             (word_of size address register (after_fetch regs next))
             (Prog.ret (after_fetch regs next)))
@@ -251,13 +256,13 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents}
       let (next, ends, fetched) =
         LeadsTo-instructionCycle {context = context} low_code fetched_is_own code is_supervisor
           is_code decodes in
-      let (is_aligned, is_low, is_own) = is_word next ends in
+      let (is_aligned, is_low, is_own, is_data) = is_word next ends in
       let runs =
         store_asks {memory = memory} {context = context}
           (IsSupervisorState-after_fetch is_supervisor next) size address register is_flat
-          is_aligned is_low is_own not_awaited is_supervisor.no_single_step in
+          is_aligned is_low is_own is_data not_awaited is_supervisor.no_single_step in
       let whole =
         TreeLeadsTo-then (λ result. Prog.ret result.1) (TreeLeadsTo-trans runs fetched.out) in
       (next, ends,
-        subst⁻¹ (TreeLeadsTo IsFetched IsOwn memory _)
+        subst⁻¹ (TreeLeadsTo IsFetched IsOwn IsData memory _)
           (x86Isa_plain regs is_supervisor.runs_plainly cpu) whole)

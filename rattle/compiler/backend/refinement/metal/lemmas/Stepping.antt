@@ -8,7 +8,7 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.metal_image.specs.Lemmas.EarlyReads use
     IsTrusty, Trusts, answers_right, loads_right_early, trusty_load, trusty_pop, trusty_step,
     trusty_store, trusty_swap, trusty_translate
-from Rattle.metal_image.specs.Lemmas.Fetching use TreeLeadsTo
+from Rattle.metal_image.specs.Lemmas.Fetching use MayAccess, TreeLeadsTo
 from Rattle.metal_image.specs.Lemmas.Flags use SameButFlags
 from Rattle.metal_image.specs.Lemmas.Held use
     Fills, MayMark, dirty_alike, fill_alike, own_answer_alike
@@ -105,7 +105,7 @@ pub data Asks (profile : Profile) (one : Regs) (IsCode IsOwn IsData : PAddr → 
   translates :
       {saved : Regs} {seen : Contents} {told : Story} {address : Bits 64} {access : Access}
       {next : Translation → Prog Regs}
-      → IsOwn (toNat address)
+      → MayAccess IsCode IsOwn IsData access.kind (toNat address)
       → Access-isUser access ≡ false
       → Access-isShadow access ≡ false
       → Asks profile one IsCode IsOwn IsData Then saved seen told
@@ -191,13 +191,13 @@ pub asks_of_tree :
     {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} {Then : End}
     {saved : Regs} {seen : Contents} {told : Story} {rest tree : Prog Regs}
     → Asks profile one IsCode IsOwn IsData Then saved seen told rest
-    → TreeLeadsTo IsCode IsOwn seen rest tree
+    → TreeLeadsTo IsCode IsOwn IsData seen rest tree
     → Asks profile one IsCode IsOwn IsData Then saved seen told tree
 asks_of_tree {profile} {one} {IsCode} {IsOwn} {IsData} {Then} {saved} {seen} {told} asks
       (TreeLeadsTo.arrives same) =
     subst (Asks profile one IsCode IsOwn IsData Then saved seen told) (sym same) asks
-asks_of_tree asks (TreeLeadsTo.translates is_own is_kernel is_plain later) =
-    Asks.translates is_own is_kernel is_plain (asks_of_tree asks later)
+asks_of_tree asks (TreeLeadsTo.translates may is_kernel is_plain later) =
+    Asks.translates may is_kernel is_plain (asks_of_tree asks later)
 asks_of_tree asks (TreeLeadsTo.fetches are_code later) =
     Asks.fetches are_code (asks_of_tree asks later)
 
@@ -215,8 +215,8 @@ asks_weaken goes (Asks.chooses which later) =
     Asks.chooses which λ taken admits. asks_weaken goes (later taken admits)
 asks_weaken goes (Asks.picks bound later) =
     Asks.picks bound λ number within. asks_weaken goes (later number within)
-asks_weaken goes (Asks.translates is_own is_kernel is_plain later) =
-    Asks.translates is_own is_kernel is_plain (asks_weaken goes later)
+asks_weaken goes (Asks.translates may is_kernel is_plain later) =
+    Asks.translates may is_kernel is_plain (asks_weaken goes later)
 asks_weaken goes (Asks.fetches are_code later) = Asks.fetches are_code (asks_weaken goes later)
 asks_weaken goes (Asks.loads are_own later) = Asks.loads are_own (asks_weaken goes later)
 asks_weaken goes (Asks.stores is_ordered to_data later) =
@@ -255,13 +255,13 @@ asks_out regs =
 
 -- Facts about the registers and the page tables that no step here changes.
 pub record Setting (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Contents)
-    (IsOwn IsEntry : PAddr → Type 0) (regs : Regs) : Type 0 where
+    (IsCode IsOwn IsData IsEntry : PAddr → Type 0) (regs : Regs) : Type 0 where
   pub is_supervisor : IsSupervisorState regs
   pub is_bare : regs.virt ≡ Virt.initial
   pub is_long : regs.efer.lma ≡ true
   pub is_paging : regs.cr0.pg ≡ true
   pub maps_itself : (address : Bits 64) (access : Access)
-      → IsOwn (toNat address)
+      → MayAccess IsCode IsOwn IsData access.kind (toNat address)
       → Access-isUser access ≡ false
       → Access-isShadow access ≡ false
       → MapsItself cpu (Regs-paging regs) is_ram contents address access
@@ -278,26 +278,26 @@ pub record Setting (cpu : CpuModel) (is_ram : PAddr → Bool) (contents : Conten
 -- `contents` is memory as the loader left it. What the processor has cached is what the tables
 -- gave then, but for the flags. What it has read early is what the program sees now.
 pub record IsCalm (cpu : CpuModel) (is_ram : PAddr → Bool) (contents seen : Contents)
-    (IsCode IsOwn IsEntry : PAddr → Type 0) (processor : Processor) : Type 0 where
-  pub setting : Setting cpu is_ram contents IsOwn IsEntry processor.regs
+    (IsCode IsOwn IsData IsEntry : PAddr → Type 0) (processor : Processor) : Type 0 where
+  pub setting : Setting cpu is_ram contents IsCode IsOwn IsData IsEntry processor.regs
   pub holds_tables : HeldAlike cpu (Regs-paging processor.regs) is_ram contents processor.tlb
   pub trusts : Trusts IsCode IsOwn seen processor.readAhead
   pub undisturbed : IsUndisturbed processor.regs processor.apic
 
 mod _ {cpu : CpuModel} {is_ram : PAddr → Bool} {contents seen : Contents}
-    {IsCode IsOwn IsEntry : PAddr → Type 0} where
+    {IsCode IsOwn IsData IsEntry : PAddr → Type 0} where
   setting_moves : {one last : Regs}
-      → Setting cpu is_ram contents IsOwn IsEntry one
+      → Setting cpu is_ram contents IsCode IsOwn IsData IsEntry one
       → Keeps one last
-      → Setting cpu is_ram contents IsOwn IsEntry last
+      → Setting cpu is_ram contents IsCode IsOwn IsData IsEntry last
   setting_moves setting keeps = record {
     is_supervisor = keeps.is_supervisor;
     is_bare = keeps.same_virt ∙ setting.is_bare;
     is_long = same_long keeps.same_paging ∙ setting.is_long;
     is_paging = same_pg keeps.same_paging ∙ setting.is_paging;
-    maps_itself = λ address access is_own is_kernel is_plain.
+    maps_itself = λ address access may is_kernel is_plain.
         maps_alike (sym keeps.same_paging)
-          (setting.maps_itself address access is_own is_kernel is_plain);
+          (setting.maps_itself address access may is_kernel is_plain);
     tables_in_memory = λ address walk table gives.
         setting.tables_in_memory address walk table (walks_alike keeps.same_paging gives);
     reads_entries = λ address walk table gives.
@@ -306,10 +306,10 @@ mod _ {cpu : CpuModel} {is_ram : PAddr → Bool} {contents seen : Contents}
 
   -- Other registers that keep what the instruction relies on.
   pub calm_moves : {processor : Processor} {last : Regs}
-      → IsCalm cpu is_ram contents seen IsCode IsOwn IsEntry processor
+      → IsCalm cpu is_ram contents seen IsCode IsOwn IsData IsEntry processor
       → Keeps processor.regs last
       → (status : Status)
-      → IsCalm cpu is_ram contents seen IsCode IsOwn IsEntry
+      → IsCalm cpu is_ram contents seen IsCode IsOwn IsData IsEntry
           (record processor { regs = last; status = status })
   calm_moves {processor} calm keeps status = record {
     setting = setting_moves calm.setting keeps;
@@ -429,7 +429,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
       → (place < start) ⊎ (start + 8 ≤ place))
     (marked : MarkedFrom IsEntry contents now) where
   abbrev CalmAt : Contents → Processor → Type 0
-  CalmAt now_seen = IsCalm cpu is_ram contents now_seen IsCode IsOwn IsEntry
+  CalmAt now_seen = IsCalm cpu is_ram contents now_seen IsCode IsOwn IsData IsEntry
 
   abbrev Calm : Processor → Type 0
   Calm = CalmAt seen
@@ -727,7 +727,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
     looked_up_own :
         {address : Bits 64} {access : Access} {event : Option MemEvent} {answer : Translation}
         {after : Mmu}
-        → IsOwn (toNat address)
+        → MayAccess IsCode IsOwn IsData access.kind (toNat address)
         → Access-isUser access ≡ false
         → Access-isShadow access ≡ false
         → Mmu.Translate profile cpu is_ram
@@ -740,13 +740,13 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
           × Given (Regs-paging processor.regs) after.tlb
           × Unseen (ProcessorEvent-ofTranslation event)
     unfolding Lookup-linear? ProcessorEvent-ofTranslation
-    looked_up_own {address} {access} {event} is_own is_kernel is_plain (Mmu.Translate.host look _)
+    looked_up_own {address} {access} {event} may is_kernel is_plain (Mmu.Translate.host look _)
           served =
         let (found, held, did) =
           own_answer_alike cpu (Regs-paging processor.regs) calm.setting.is_long
             calm.setting.is_paging is_ram contents IsEntry now marked calm.setting.tables_in_memory
             calm.setting.reads_entries address access
-            (calm.setting.maps_itself address access is_own is_kernel is_plain) is_plain
+            (calm.setting.maps_itself address access may is_kernel is_plain) is_plain
             calm.holds_tables look (served_look_up event served) in
         (found, held, unseen_answer event did)
     looked_up_own _ _ _ (Mmu.Translate.guest _ inside) _ =

@@ -54,85 +54,116 @@ from std.Path use subst, subst⁻¹
 
 -- ## What a fetch asks
 
--- The tree only translates the image's own addresses, `IsOwn`, and fetches its code, `IsFetched`,
--- until `rest` is left.
+-- What the program sees of memory is `IsOwn`. A store goes to its data, and a fetch to its code.
+pub record MayAccess (IsFetched IsOwn IsData : PAddr → Type 0) (kind : AccessKind) (place : PAddr)
+    : Type 0 where
+  pub is_own : IsOwn place
+  pub is_data : kind ≡ AccessKind.write → IsData place
+  pub is_code : kind ≡ AccessKind.execute → IsFetched place
+
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {place : PAddr} where
+  pub may_read : IsOwn place → MayAccess IsFetched IsOwn IsData AccessKind.read place
+  may_read is_own = record {
+    is_own = is_own;
+    is_data = λ never. absurd (cc never);
+    is_code = λ never. absurd (cc never);
+  }
+
+  pub may_write :
+      IsOwn place → IsData place → MayAccess IsFetched IsOwn IsData AccessKind.write place
+  may_write is_own is_data = record {
+    is_own = is_own;
+    is_data = λ _. is_data;
+    is_code = λ never. absurd (cc never);
+  }
+
+  pub may_run :
+      IsOwn place → IsFetched place → MayAccess IsFetched IsOwn IsData AccessKind.execute place
+  may_run is_own is_code = record {
+    is_own = is_own;
+    is_data = λ never. absurd (cc never);
+    is_code = λ _. is_code;
+  }
+
+-- The tree only translates addresses that it may access so, and fetches code, until `rest` is left.
 -- Each translation finds the address itself.
-pub data TreeLeadsTo {A : Type 0} (IsFetched IsOwn : PAddr → Type 0) (memory : Contents)
+pub data TreeLeadsTo {A : Type 0} (IsFetched IsOwn IsData : PAddr → Type 0) (memory : Contents)
     (rest : Prog A) : Prog A → Type 0 where
-  arrives : {tree : Prog A} → tree ≡ rest → TreeLeadsTo IsFetched IsOwn memory rest tree
+  arrives : {tree : Prog A} → tree ≡ rest → TreeLeadsTo IsFetched IsOwn IsData memory rest tree
   translates : {address : Bits 64} {access : Access} {next : Translation → Prog A}
-      → IsOwn (toNat address)
+      → MayAccess IsFetched IsOwn IsData access.kind (toNat address)
       → Access-isUser access ≡ false
       → Access-isShadow access ≡ false
-      → TreeLeadsTo IsFetched IsOwn memory rest (next (Translation.ok (toNat address)))
-      → TreeLeadsTo IsFetched IsOwn memory rest (Prog.ask (Req.translate address access) next)
+      → TreeLeadsTo IsFetched IsOwn IsData memory rest (next (Translation.ok (toNat address)))
+      → TreeLeadsTo IsFetched IsOwn IsData memory rest
+          (Prog.ask (Req.translate address access) next)
   fetches : {places : Loc} {next : Option (List Byte) → Prog A}
       → Every places IsFetched
-      → TreeLeadsTo IsFetched IsOwn memory rest (next (some (map (Table.get memory) places)))
-      → TreeLeadsTo IsFetched IsOwn memory rest (Prog.ask (Req.fetch places) next)
+      → TreeLeadsTo IsFetched IsOwn IsData memory rest (next (some (map (Table.get memory) places)))
+      → TreeLeadsTo IsFetched IsOwn IsData memory rest (Prog.ask (Req.fetch places) next)
 
-pub record LeadsTo {A : Type 0} (IsFetched IsOwn : PAddr → Type 0) (memory : Contents)
+pub record LeadsTo {A : Type 0} (IsFetched IsOwn IsData : PAddr → Type 0) (memory : Contents)
     (context : Sem.Env) (action : Sem A) (regs : Regs) (rest : Sem A) (after : Regs) : Type 0 where
-  pub out : TreeLeadsTo IsFetched IsOwn memory (rest context after) (action context regs)
+  pub out : TreeLeadsTo IsFetched IsOwn IsData memory (rest context after) (action context regs)
 
-mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} where
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} where
   pub TreeLeadsTo-bind :
       {A B : Type 0} {result : A} {second : A → Prog B} {rest : Prog B} {first : Prog A}
-      → TreeLeadsTo IsFetched IsOwn memory (Prog.ret result) first
-      → TreeLeadsTo IsFetched IsOwn memory rest (second result)
-      → TreeLeadsTo IsFetched IsOwn memory rest (Prog.bind first second)
+      → TreeLeadsTo IsFetched IsOwn IsData memory (Prog.ret result) first
+      → TreeLeadsTo IsFetched IsOwn IsData memory rest (second result)
+      → TreeLeadsTo IsFetched IsOwn IsData memory rest (Prog.bind first second)
   unfolding Prog.bind
   TreeLeadsTo-bind (arrives returns) goes_on = rw returns goes_on
-  TreeLeadsTo-bind {second} (translates is_own is_kernel is_plain later) goes_on =
-      translates is_own is_kernel is_plain (TreeLeadsTo-bind {second = second} later goes_on)
+  TreeLeadsTo-bind {second} (translates may is_kernel is_plain later) goes_on =
+      translates may is_kernel is_plain (TreeLeadsTo-bind {second = second} later goes_on)
   TreeLeadsTo-bind {second} (fetches are_own later) goes_on =
       fetches are_own (TreeLeadsTo-bind {second = second} later goes_on)
 
   -- What follows a tree follows what it leads to.
   pub TreeLeadsTo-then : {A B : Type 0} {rest tree : Prog A} (after : A → Prog B)
-      → TreeLeadsTo IsFetched IsOwn memory rest tree
-      → TreeLeadsTo IsFetched IsOwn memory (Prog.bind rest after) (Prog.bind tree after)
+      → TreeLeadsTo IsFetched IsOwn IsData memory rest tree
+      → TreeLeadsTo IsFetched IsOwn IsData memory (Prog.bind rest after) (Prog.bind tree after)
   unfolding Prog.bind
   TreeLeadsTo-then after (arrives same) = arrives (rw same)
-  TreeLeadsTo-then after (translates is_own is_kernel is_plain later) =
-      translates is_own is_kernel is_plain (TreeLeadsTo-then after later)
+  TreeLeadsTo-then after (translates may is_kernel is_plain later) =
+      translates may is_kernel is_plain (TreeLeadsTo-then after later)
   TreeLeadsTo-then after (fetches are_own later) = fetches are_own (TreeLeadsTo-then after later)
 
   pub TreeLeadsTo-trans : {A : Type 0} {last between tree : Prog A}
-      → TreeLeadsTo IsFetched IsOwn memory last between
-      → TreeLeadsTo IsFetched IsOwn memory between tree
-      → TreeLeadsTo IsFetched IsOwn memory last tree
+      → TreeLeadsTo IsFetched IsOwn IsData memory last between
+      → TreeLeadsTo IsFetched IsOwn IsData memory between tree
+      → TreeLeadsTo IsFetched IsOwn IsData memory last tree
   TreeLeadsTo-trans {last} further (arrives same) =
-      subst⁻¹ (TreeLeadsTo IsFetched IsOwn memory last) same further
-  TreeLeadsTo-trans further (translates is_own is_kernel is_plain later) =
-      translates is_own is_kernel is_plain (TreeLeadsTo-trans further later)
+      subst⁻¹ (TreeLeadsTo IsFetched IsOwn IsData memory last) same further
+  TreeLeadsTo-trans further (translates may is_kernel is_plain later) =
+      translates may is_kernel is_plain (TreeLeadsTo-trans further later)
   TreeLeadsTo-trans further (fetches are_own later) =
       fetches are_own (TreeLeadsTo-trans further later)
 
   mod _ {context : Sem.Env} {A : Type 0} {regs : Regs} where
     pub LeadsTo_refl :
-        {action : Sem A} → LeadsTo IsFetched IsOwn memory context action regs action regs
+        {action : Sem A} → LeadsTo IsFetched IsOwn IsData memory context action regs action regs
     LeadsTo_refl = record { out = arrives refl }
 
     pub LeadsTo-lift : {tree : Prog A} {result : A}
-        → TreeLeadsTo IsFetched IsOwn memory (Prog.ret result) tree
-        → LeadsTo IsFetched IsOwn memory context (Sem.lift tree) regs (pure result) regs
+        → TreeLeadsTo IsFetched IsOwn IsData memory (Prog.ret result) tree
+        → LeadsTo IsFetched IsOwn IsData memory context (Sem.lift tree) regs (pure result) regs
     unfolding Sem.lift pure
     LeadsTo-lift returns = record { out = TreeLeadsTo-bind returns (arrives refl) }
 
     mod _ {B : Type 0} {first : Sem A} {result : A} {second : A → Sem B} {rest : Sem B}
         {after : Regs} where
       pub LeadsTo-bind : {between : Regs}
-          → LeadsTo IsFetched IsOwn memory context first regs (pure result) between
-          → LeadsTo IsFetched IsOwn memory context (second result) between rest after
-          → LeadsTo IsFetched IsOwn memory context (◌>>=◌ first second) regs rest after
+          → LeadsTo IsFetched IsOwn IsData memory context first regs (pure result) between
+          → LeadsTo IsFetched IsOwn IsData memory context (second result) between rest after
+          → LeadsTo IsFetched IsOwn IsData memory context (◌>>=◌ first second) regs rest after
       unfolding ◌>>=◌ pure
       LeadsTo-bind returns goes_on = record { out = TreeLeadsTo-bind returns.out goes_on.out }
 
       pub LeadsTo-Yields :
           Yields context regs first result
-          → LeadsTo IsFetched IsOwn memory context (second result) regs rest after
-          → LeadsTo IsFetched IsOwn memory context (◌>>=◌ first second) regs rest after
+          → LeadsTo IsFetched IsOwn IsData memory context (second result) regs rest after
+          → LeadsTo IsFetched IsOwn IsData memory context (◌>>=◌ first second) regs rest after
       LeadsTo-Yields yields goes_on = record { out = rw (bind_of_Yields yields second) goes_on.out }
 
 -- ## The checks of an address
@@ -200,18 +231,18 @@ IsCode IsOwn memory first code =
 
 -- ## One byte, and then the rest
 
-mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} where
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} where
   pub TreeLeadsTo-translate : (regs : Regs) (address : Bits 64) (kind : AccessKind)
       → Access-isShadow (supervisor_access regs kind) ≡ false
-      → IsOwn (toNat address)
-      → TreeLeadsTo IsFetched IsOwn memory
+      → MayAccess IsFetched IsOwn IsData kind (toNat address)
+      → TreeLeadsTo IsFetched IsOwn IsData memory
           (Prog.ret (toNat address))
           (translate address (supervisor_access regs kind))
   unfolding translate Prog.request Prog.bind Access-isUser
   TreeLeadsTo-translate regs address kind is_plain is_own =
       rw (wrap-b64 address) (translates is_own refl is_plain (arrives refl))
 
-mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env}
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} {context : Sem.Env}
     (is_low : (address : PAddr) → IsFetched address → address + 1 < 2 ^ 47)
     (fetched_is_own : (address : PAddr) → IsFetched address → IsOwn address) where
   -- With each byte the model fetches the earlier ones of its 8-byte block again, and starts over if
@@ -245,7 +276,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
     place = toNat regs.rip
 
     LeadsTo-locateCode :
-        LeadsTo IsFetched IsOwn memory context (locateCode regs.rip) regs (pure place) regs
+        LeadsTo IsFetched IsOwn IsData memory context (locateCode regs.rip) regs (pure place) regs
     unfolding locateCode Access-isShadow
     LeadsTo-locateCode =
         let low : toNat regs.rip < 2 ^ 47 = omega (is_low _ is_own) in
@@ -254,12 +285,12 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
             LeadsTo-Yields (Yields-programAccess is_supervisor AccessKind.execute) (
               LeadsTo-lift (
                 TreeLeadsTo-translate regs regs.rip AccessKind.execute refl
-                  (fetched_is_own _ is_own)))))
+                  (may_run (fetched_is_own _ is_own) is_own)))))
 
     LeadsTo-nextByte : (held : Bytes)
         → IsCurrent held
         → (more : Bytes) × IsCurrent more
-          × LeadsTo IsFetched IsOwn memory context
+          × LeadsTo IsFetched IsOwn IsData memory context
               (nextByte held)
               regs
               (pure (some (Table.get memory place, more)))
@@ -283,7 +314,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
         → IsCode IsFetched memory (toNat regs.rip) code
         → Parser-feed parser code ≡ some (instruction, [])
         → (next : Bits 64) × (toNat next ≡ toNat regs.rip + length code)
-          × LeadsTo IsFetched IsOwn memory context
+          × LeadsTo IsFetched IsOwn IsData memory context
               (fetch (λ _ _. true) seen held parser)
               regs
               (pure (some instruction))
@@ -317,7 +348,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
         → IsCode IsFetched memory (toNat regs.rip) code
         → Decodes context.cpu code instruction
         → (next : Bits 64) × (toNat next ≡ toNat regs.rip + length code)
-          × LeadsTo IsFetched IsOwn memory context instructionCycle regs
+          × LeadsTo IsFetched IsOwn IsData memory context instructionCycle regs
               (do run instruction; singleStep instruction regs)
               (after_fetch regs next)
     unfolding instructionCycle cycleWithin cycleWith

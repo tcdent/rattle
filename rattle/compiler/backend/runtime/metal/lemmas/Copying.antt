@@ -1,0 +1,184 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The start code of a program that takes a value from its loader. It ends the program if the value
+-- has another size than the program expects, and else copies its bytes into the image.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, IsLarge, Label, RefersToLabel, RefersToSymbol, from_far, from_near,
+    label_address, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Machine use Core, effective, is_known, load, set_bytes, stored, test
+from Rattle.assembler.types use
+    Alu, Bits8, Cmp, Equal, Imm, Jump, JumpIf, R12, R13, R14, R8, R9, Rax, Rbx, Rcx, Rdi, Rdx, Rsi,
+    Rsp, Store, instruction-Address as Address, instruction-Condition as Condition,
+    instruction-Register as Register
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.specs.Bare use CopiesByte, CopiesLaunch, launch_symbol, own_routine
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, RunsFrom, Task, adds, branches, goes_on, here, jumps, labeled_first, later,
+    loads_part, marks, plainly, regroups, subtracts, symbol_is_low, takes_address, within, ◌◁◌
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ## Two more instructions
+
+mod _ {task : Task} {Rest : Fragment} {s : Core} where
+  stores_byte : {r : Register} {a : Address} (address : ℕ)
+      → effective a s ≡ address
+      → AllPass task.writable (range address 1)
+      → Performs task Rest (set_bytes 1 address (s.register r) s)
+      → Performs task (Is (Store Bits8 a r) ▹ Rest) s
+  stores_byte _ is_at allowed next = record {
+    from = λ code.
+        goes_on task.site.has_code code.first tt (rw is_at allowed)
+          λ _. rw is_at (next.from code.rest);
+  }
+
+  -- A jump out of this code. Only a huge image has it go by a stub.
+  branches_out : {c : Condition} {symbol : Symbol}
+      → (IsLarge task.site.at → ⊥)
+      → is_known c s.flags ≡ true
+      → (test c s.flags ≡ true → RunsFrom task (task.site.at.image.address symbol) s)
+      → (test c s.flags ≡ false → Performs task Rest s)
+      → Performs task (RefersToSymbol (JumpIf c) symbol ▹ Rest) s
+  branches_out {c} {symbol} is_small known taken not_taken = record {
+    from = λ code. elim code.first [
+      | from_near (_, is, target) ↦
+          let either : (b : Bool)
+              → test c s.flags ≡ b
+              → RunsFrom task (cond b (task.site.at.image.address symbol) code.middle) s =
+            elim [ true ↦ taken | false ↦ λ fails. (not_taken fails).from code.rest ] in
+          goes_on task.site.has_code is (rw target (symbol_is_low task.site.at.image symbol), known)
+            tt λ _. rw target (either _ refl)
+      | from_far far ↦ absurd (is_small far.is_large)
+    ];
+  }
+
+-- ## The loop
+
+-- So many bytes from one place are now at another too.
+abbrev pub copied : (count from to : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+copied zero _ _ bytes = bytes
+copied (suc count) from to bytes =
+    copied count (from + 1) (to + 1) (stored 1 to (load 1 from bytes) bytes)
+
+-- What it leaves alone: all but the four registers that it works with.
+abbrev pub kept_in : Core → List ℕ
+kept_in s = [ s.register Rdx, s.register Rcx, s.register R8, s.register R9, s.register Rbx,
+    s.register R12, s.register R13, s.register R14, s.register Rsp ]
+
+abbrev Turn : (next done : Label) → Fragment
+Turn next done =
+    Is (Alu Cmp Rsi (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ CopiesByte (pos 0) Rsi
+    ▹ RefersToLabel Jump next
+    ▹ Binds done
+
+mod _ (task : Task) (Rest : Fragment) (next done : Label) (wanted : ℕ → ℕ) (from_end to_end : ℕ)
+    (again : (s : Core)
+      → Performs task (Turn next done ▹ Rest) s
+      → RunsFrom task (label_address task.site.at next) s)
+    (kept : List ℕ)
+    (afterwards : (s : Core) → s.bytes ≡ wanted → kept_in s ≡ kept → Performs task Rest s) where
+  turns : (count from to : ℕ) (s : Core)
+      → (from + count ≡ from_end) × (to + count ≡ to_end)
+      → (0 < count → (from_end < 2 ^ 47) × (to_end < 2 ^ 47))
+      → ((place : ℕ) → from ≤ place → place < from_end → task.readable place ≡ true)
+      → ((place : ℕ) → to ≤ place → place < to_end → task.writable place ≡ true)
+      → (s.register Rsi ≡ count)
+        × (s.register Rdi ≡ from)
+        × (s.register Rax ≡ to)
+        × (kept_in s ≡ kept)
+      → copied count from to s.bytes ≡ wanted
+      → Performs task (Turn next done ▹ Rest) s
+  turns zero _ _ _ _ _ _ _ has is_wanted =
+      regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ branches (within (later (within (later here)))) refl (λ _. afterwards _ is_wanted has.3)
+          λ differs. absurd (grind_qf only (differs, has.0))
+  turns (suc count) from to s at_end low may_read may_write has is_wanted =
+      let are_low = low omega in
+      let reads : AllPass task.readable (range from 1) = record {
+        each = λ place above below. may_read place above (omega only (below, at_end));
+        is_low = omega only (at_end, are_low);
+      } in
+      let writes : AllPass task.writable (range to 1) = record {
+        each = λ place above below. may_write place above (omega only (below, at_end));
+        is_low = omega only (at_end, are_low);
+      } in
+      regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ branches (within (later (within (later here)))) refl
+          (λ same. absurd (grind_qf only (same, has.0)))
+          λ _.
+            regroups
+            ◁ regroups
+            ◁ loads_part from (omega only (has.1, at_end, are_low)) reads refl
+            ◁ regroups
+            ◁ stores_byte to (omega only (has.2, at_end, are_low)) writes
+            ◁ regroups
+            ◁ adds (from + 1) refl (omega only (has.1, at_end, are_low)) λ _.
+              regroups
+              ◁ adds (to + 1) refl (omega only (has.2, at_end, are_low)) λ _.
+                subtracts count refl (omega only (has.0, at_end, are_low)) λ _.
+                  regroups
+                  ◁ jumps next
+                  ◁ again _
+                  ◁ turns count (from + 1) (to + 1) _ (omega only at_end.0, omega only at_end.1)
+                      (λ _. are_low) (λ place above below. may_read place (omega only above) below)
+                      (λ place above below. may_write place (omega only above) below)
+                      (refl, refl, refl, has.3) is_wanted
+
+-- ## The test and the loop
+
+pub copies_launch : {task : Task} {Rest : Fragment} {s : Core} (size from : ℕ)
+    → (IsLarge task.site.at → ⊥)
+    → s.register Rdi ≡ from
+    → (s.register Rsi ≡ size
+        → 0 < size
+        → AllPass task.readable (range from size)
+          × AllPass task.writable (range (task.site.at.image.address launch_symbol) size))
+    → ((after : Core)
+        → after.bytes ≡ s.bytes
+        → kept_in after ≡ kept_in s
+        → (s.register Rsi ≡ size → ⊥)
+        → RunsFrom task (task.site.at.image.address (own_routine "refuse_launch")) after)
+    → ((after : Core)
+        → s.register Rsi ≡ size
+        → after.bytes ≡ copied size from (task.site.at.image.address launch_symbol) s.bytes
+        → kept_in after ≡ kept_in s
+        → Performs task Rest after)
+    → Performs task (CopiesLaunch size ▹ Rest) s
+copies_launch {task} {Rest} {s} size from is_small is_from may refuses copies =
+    let to = task.site.at.image.address launch_symbol in
+    labeled_first λ next. labeled_first λ done.
+      regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ branches_out is_small refl
+          (λ differs. refuses _ refl refl λ same. absurd (grind_qf only (differs, same)))
+          λ equal.
+            let same : s.register Rsi ≡ size = grind_qf only equal in
+            regroups
+            ◁ takes_address
+            ◁ regroups
+            ◁ marks next λ again.
+              turns task Rest next done _ (from + size) (to + size) again (kept_in s)
+                (λ after. copies after same) size from to _ (refl, refl)
+                (λ some_bytes.
+                  let (may_read, may_write) = may same some_bytes in
+                  (omega only may_read.is_low, omega only may_write.is_low))
+                (λ place above below.
+                  (may same (omega only (above, below))).0.each place above below)
+                (λ place above below.
+                  (may same (omega only (above, below))).1.each place above below)
+                (same, is_from, refl, refl) refl

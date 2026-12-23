@@ -1,0 +1,199 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a linked image does when its loader passes a value of another size than the program expects: on
+-- every run it ends before `main`, by `refuse_launch`, and shows nothing.
+--
+-- Open: no linked image with such a value is shown to meet the premises yet. The example
+-- is to be `tests/bare/taken`.
+
+from X86.Machine.Fair use Fair
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use Rsi
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip, x86_follows
+from Rattle.metal_image.specs.Executable use IsHost, metal, sends_none, labels_until
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, IsInside, IsPast, image_runs, image_gets_past
+from Rattle.metal_image.specs.Lemmas.EachLaunch use
+    Leaves, StartCode, code_stays, keeps_code, on_its_own, on_loaders, starts_up
+from Rattle.metal_image.specs.Lemmas.FindingRoutines use ends_low
+from Rattle.metal_image.specs.Lemmas.Handing use may_begin, seen_by
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.ItsChip use IsHosts, its_chip
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use EndsAt, IsLinkedRoutines, Routines
+from Rattle.metal_image.specs.Lemmas.Refusing use IsRefused, refuses
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story, Way
+from Rattle.metal_image.specs.Lemmas.Stretching use
+    StretchOf, arrives, goes_on, is_readable_at, is_writable_at, then_stretch
+from Rattle.metal_image.specs.Loaded use Image, IsCode, IsLoaded, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use may_clear, words_to_clear
+from Rattle.metal_runtime.specs.Lemmas.Finding use has_length
+from Rattle.metal_runtime.specs.Lemmas.Joining use
+    IsLinkedAt, is_own, places_of, stack_size_of, still_agrees
+from Rattle.metal_runtime.specs.Lemmas.Placing use after_calls, length_before
+from Rattle.metal_runtime.specs.Lemmas.Reaching use has_extensions
+from Rattle.metal_runtime.specs.Lemmas.Standing use on_its_own_stack, on_loaders_stack
+from Rattle.metal_runtime.specs.Lemmas.UpToMain use AfterCalls, gets_to_refusal
+from Rattle.runtime.specs.Bare use own_routine
+from Rattle.runtime.types use bare-Launch as Launches
+from Rattle.runtime_theory.specs.Lemmas.Bridge use before_run, shows_itself
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from RattleIntegers.Integer use ℤ
+from RattleThreads.Buffers use Holds
+from RattleThreads.Machine use code_bytes
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use toNat
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Regs
+from X86.Std.BitVec use toNat_lt
+from X86.Std.Fin use Fin
+from native.List use length
+from std.Bool use false
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (host : IsHost cfg) {starts : StartCode image}
+    (linked : IsLinkedAt image launch starts) (it : Routines) (routines : IsLinkedRoutines image it)
+    {size align : ℕ} (takes : linked.value ≡ some (Launches.Copied size align))
+    -- The bytes of `refuse_launch`, where the compiled code jumps.
+    {at : ℕ} {to_block to_stop : ℤ} (refusal : EndsAt image at 3 to_block to_stop it)
+    (same_place : linked.site.at.image.address (own_routine "refuse_launch") ≡ launch.base + at)
+    {block : ℕ} (has_code : HasItsCode image launch block linked.site.image)
+    (holds_code : Holds
+      (λ address. toNat (Table.get start.mem.contents address))
+      (code_bytes linked.site.image))
+    (differs : length launch.input ≡ size → ⊥) where
+  abbrev regs : Regs
+  regs = (Table.get start.processors boot).regs
+
+  mod _ (chip : Chip) (its : IsHosts chip) {last : Regs} {final : Contents}
+      (left : Leaves starts launch regs last start.mem.contents final) where
+    abbrev first : Core
+    first = core_of (x86_chip (on_metal chip)) (seen_by last final)
+
+    is_there : (starts : StartCode image) {one last : Regs} {seen final : Contents}
+        → Leaves starts launch one last seen final
+        → toNat last.rip ≡ launch.base + (places_of starts).at + length_before (is_own starts)
+    is_there (on_loaders _ _) left = left.is_at
+    is_there (on_its_own _ _ _ _ _) left = left.is_at
+
+    passes_length : (starts : StartCode image)
+        → stack_size_of starts < 2 ^ 32
+        → Leaves starts launch regs last start.mem.contents final
+        → first.register Rsi ≡ length launch.input
+    passes_length (on_loaders _ _) fits left =
+        has_length cfg boot image launch start loaded {s = first}
+          (on_loaders_stack chip image.stack_size regs last final fits left.same_gpr)
+    passes_length (on_its_own own_size _ _ _ _) fits left =
+        has_length cfg boot image launch start loaded {s = first}
+          (on_its_own_stack chip own_size regs last final fits _ left.same_gpr)
+
+    -- The compiled part of the start code gets to `refuse_launch`.
+    refused_there :
+        StretchOf image launch chip linked.site.image
+          (λ cpu. toNat cpu.registers.rip ≡ launch.base + at)
+          (seen_by last final)
+    refused_there =
+        let follows = x86_follows (on_metal chip) (has_extensions chip its) in
+        let readable = is_readable_at image launch in
+        let writable = is_writable_at image launch in
+        let agrees =
+          still_agrees cfg boot image launch start loaded linked starts linked.starts_past left in
+        let code : AfterCalls (is_own starts) linked.value linked.main linked.tables linked.reserve
+            linked.site.at (toNat last.rip) linked.ends_at =
+          subst⁻¹
+            (λ from.
+              AfterCalls (is_own starts) linked.value linked.main linked.tables linked.reserve
+                linked.site.at from linked.ends_at)
+            (is_there starts left)
+            (after_calls (is_own starts) linked.value linked.main (stack_size_of starts)
+              linked.tables linked.reserve linked.is_small linked.has_room.1 linked.has_start) in
+        let runs =
+          (gets_to_refusal linked.site linked.main readable writable (is_own starts) size align
+              linked.tables (words_to_clear (length linked.file) image.memory_size)
+              (length linked.file) linked.reserve first
+              (λ is_large. omega only (is_large, linked.is_small))
+              (may_clear cfg boot image launch start loaded linked.placed first
+                (linked.says _ agrees))
+              λ same. differs (sym (passes_length starts linked.has_room.1 left) ∙ same)).from
+            (subst
+              (λ value.
+                AfterCalls (is_own starts) value linked.main linked.tables linked.reserve
+                  linked.site.at (toNat last.rip) linked.ends_at)
+              takes code) in
+        before_run follows linked.site.image linked.has_bytes readable writable readable writable
+          (λ _ it. it) (λ _ it. it)
+          (StretchOf image launch chip linked.site.image
+            λ cpu. toNat cpu.registers.rip ≡ launch.base + at)
+          (λ _ may_run next. goes_on may_run next) runs
+          (λ address. toNat_lt (Table.get final address))
+          (λ _ _ is_it _ _ shows. arrives (shows.is_at ∙ is_it ∙ same_place))
+          (seen_by last final).registers (shows_itself follows (seen_by last final))
+
+  -- It has halted, for that reason.
+  abbrev pub EndsRefused : Goal
+  EndsRefused way last final =
+      (way ≡ Way.halts)
+      × IsRefused cfg boot image launch start loaded code_fits it routines host last final
+
+  refused_row :
+      Instructions cfg boot image launch start loaded code_fits EndsRefused regs start.mem.contents
+        Story.done
+  refused_row =
+      let its = its_chip cfg boot regs host in
+      starts_up cfg boot image launch start loaded code_fits host starts λ last final started left.
+        then_stretch cfg boot image launch start loaded code_fits its.chip linked.site.image
+          has_code its.same_profile its.is_hosts.is_plain its.core its.same_model
+          (refused_there its.chip its.is_hosts left)
+          (may_begin image launch its.chip linked.site.image loaded.is_supervisor started
+            (its.describes started)
+            (code_stays cfg boot image launch start loaded code_fits host starts has_code left
+              holds_code))
+          λ there now seen arrived carried since.
+            (refuses cfg boot image launch start loaded code_fits it routines host
+              (λ place is_code.
+                since.same_elsewhere place (never_written place is_code)
+                ∙ keeps_code cfg boot image launch start loaded code_fits host starts left place
+                    is_code)
+              its.chip refusal carried.suits carried.is_supervisor
+              (since.keeps.same_flag
+                ∙ ap (λ flags. flags.ie) started.same_flags
+                ∙ loaded.is_quiet.interrupts_are_off)
+              (ap (λ (all : Registers). toNat all.rip) carried.has_registers ∙ arrived)
+              λ _ _ why. (refl, why)).0
+    where
+      never_written :
+          (place : PAddr) → IsCode image launch place → is_writable_at image launch place ≡ false
+      never_written place is_code =
+          let low : 4096 ≤ launch.base = omega only (loaded.isnt_at_null, loaded.is_aligned) in
+          let high = ends_low cfg boot image launch start loaded code_fits it routines in
+          grind_qf only (is_code.0, is_code.1, low, high, code_fits)
+
+  -- Every run is still on its way there, or has got there. Until then it has shown nothing.
+  pub refuses_the_value : {now : X86Machine n} {labels : List (Label n)}
+      → Lts.Steps (metal cfg sends_none) start labels now
+      → IsInside cfg boot image launch start loaded code_fits Story.done labels now
+        ⊎ IsPast cfg boot image launch start loaded code_fits EndsRefused Story.done start labels
+            now
+  refuses_the_value = image_runs cfg boot image launch start loaded code_fits refused_row
+
+  -- And if no processor is kept from running for ever, it gets there.
+  pub comes_to_refuse : (run : Lts.Run (metal cfg sends_none))
+      → run.state 0 ≡ start
+      → Fair run.state run.label
+      → (time : ℕ) × ((later : ℕ)
+          → time ≤ later
+          → IsPast cfg boot image launch start loaded code_fits EndsRefused Story.done start
+              (labels_until run.label later)
+              (run.state later))
+  comes_to_refuse run is_start fair =
+      image_gets_past cfg boot image launch start loaded code_fits run is_start fair refused_row

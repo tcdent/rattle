@@ -22,7 +22,7 @@ from Rattle.metal_image.specs.Lemmas.Running use
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, Exactly, IsCalm, Setting
 from Rattle.metal_image.specs.Lemmas.Story use End, Goes, Story, Way, status_after
 use Rattle.metal_image.specs.Loaded
-from Rattle.metal_image.specs.Loaded use Image, IsCode, IsLoaded, IsOwn, Launch, WalksTo
+from Rattle.metal_image.specs.Loaded use Image, IsCode, IsInput, IsLoaded, IsOwn, Launch, WalksTo
 from RattleX86Instructions.Cycle use after_fetch
 from RattleX86Words.Proofs.Equality use beq_of_eq
 from X86.Base.Address use Contents, PAddr
@@ -33,7 +33,7 @@ use X86.Config.Config
 from X86.Config.Config use Config
 from X86.Config.Profile use Profile
 from X86.Init use
-    Bool, List, Option, eqFin, false, none, refl, some, true, if◌then◌else◌, ◌++◌, ◌==◌, ◌≡◌
+    Bool, List, Option, eqFin, false, none, refl, some, true, if◌then◌else◌, ◌++◌, ◌==◌, ◌||◌, ◌≡◌
 from X86.Isa use x86Isa
 from X86.Machine.Label use Label
 from X86.Machine.Machine use X86Machine
@@ -50,6 +50,8 @@ from X86.Proofs.Basics use by_cases, eq_of_beq
 from X86.Proofs.Bytes use empty_drained, seenBy_drained
 from X86.State.Mode use Regs-paging
 from X86.State.Regs use Regs
+from X86.State.Translation use
+    Access, Access-isFetch, Access-isShadow, Access-stores, AccessKind, eqAccessKind
 use X86.Std.BitVec
 from X86.Std.Fin use Fin
 use X86.Std.List
@@ -180,6 +182,36 @@ under_way_not_stuck {boot} now way i reason =
         parked_not_stuck _
           (way.others i λ same. absurd (cc (elsewhere, beq_of_eq i boot same))).stopped reason
 
+-- An access that no rule of the program's counts as a store or a fetch is none.
+not_a_store : (access : Access)
+    → Access-isShadow access ≡ false
+    → (access.kind ≡ AccessKind.write → ⊥)
+    → Access-stores access ≡ false
+unfolding Access-isShadow Access-stores
+not_a_store access is_plain never = by_kind access.kind is_plain never
+  where
+    by_kind : (kind : AccessKind)
+        → (kind == AccessKind.shadowRead || kind == AccessKind.shadowWrite) ≡ false
+        → (kind ≡ AccessKind.write → ⊥)
+        → (kind == AccessKind.write || kind == AccessKind.shadowWrite) ≡ false
+    by_kind AccessKind.read _ _ = refl
+    by_kind AccessKind.write _ never = absurd (never refl)
+    by_kind AccessKind.execute _ _ = refl
+    by_kind _ shadow _ = absurd (cc shadow)
+
+not_a_fetch :
+    (access : Access) → (access.kind ≡ AccessKind.execute → ⊥) → Access-isFetch access ≡ false
+unfolding Access-isFetch
+not_a_fetch access never = by_kind access.kind never
+  where
+    by_kind :
+        (kind : AccessKind) → (kind ≡ AccessKind.execute → ⊥) → (kind == AccessKind.execute) ≡ false
+    by_kind AccessKind.execute never = absurd (never refl)
+    by_kind AccessKind.read _ = refl
+    by_kind AccessKind.write _ = refl
+    by_kind AccessKind.shadowRead _ = refl
+    by_kind AccessKind.shadowWrite _ = refl
+
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
     (code_fits : image.code_end ≤ image.memory_size) where
@@ -189,18 +221,22 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   abbrev pub Code : PAddr → Type 0
   Code = IsCode image launch
 
+  -- What the program may read: its own memory, and the value that the loader passes.
   abbrev pub Own : PAddr → Type 0
-  Own = IsOwn image launch
+  Own place = IsOwn image launch place ⊎ IsInput launch place
 
-  -- What the program may write: all that is its own but the code.
+  -- What it may write: all that is its own but the code.
   abbrev pub Data : PAddr → Type 0
-  Data place = Own place × (Code place → ⊥)
+  Data place = IsOwn image launch place × (Code place → ⊥)
+
+  code_in_image : (place : PAddr) → Code place → IsOwn image launch place
+  code_in_image place is_code = inl (is_code.0, omega (is_code.1, code_fits))
 
   pub code_is_own : (place : PAddr) → Code place → Own place
-  code_is_own place is_code = inl (is_code.0, omega (is_code.1, code_fits))
+  code_is_own place is_code = inl (code_in_image place is_code)
 
   pub data_is_own : (place : PAddr) → Data place → Own place
-  data_is_own _ is_data = is_data.0
+  data_is_own _ is_data = inl is_data.0
 
   pub not_data : (place : PAddr) → Code place → Data place → ⊥
   not_data _ is_code is_data = is_data.1 is_code
@@ -228,17 +264,30 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         → place ≡ Walk.entryAddress walk table address
         → IsEntry place
 
+  boot_is_paging : first.regs.cr0.pg ≡ true
+  boot_is_paging =
+      is_paging first.regs loaded.is_supervisor.is_long_mode loaded.starts_clean.is_consistent
+
   pub apart : (place : PAddr)
-      → IsOwn image launch place
+      → Own place
       → (entry : PAddr) → IsEntry entry
       → (place < entry) ⊎ (entry + 8 ≤ place)
-  apart place is_own entry (IsEntry.read_by gives reached at) =
+  apart place is_known entry (IsEntry.read_by gives reached at) =
       subst (λ it. (place < it) ⊎ (it + 8 ≤ place)) (sym at)
-        (loaded.tables_apart place is_own _ _ _ gives reached)
-  apart place is_own entry (IsEntry.read_by_other other differs is_on gives reached at) =
+        (elim is_known [
+          | inl is_own ↦ loaded.tables_apart place is_own _ _ _ gives reached
+          | inr is_input ↦
+              loaded.given_is_apart boot boot_is_paging place (inl is_input) _ _ _ gives reached
+        ])
+  apart place is_known entry (IsEntry.read_by_other other differs is_on gives reached at) =
       subst (λ it. (place < it) ⊎ (it + 8 ≤ place)) (sym at)
-        ((loaded.others_stay_stopped other differs).tables_apart is_on place is_own _ _ _ gives
-          reached)
+        (elim is_known [
+          | inl is_own ↦
+              (loaded.others_stay_stopped other differs).tables_apart is_on place is_own _ _ _ gives
+                reached
+          | inr is_input ↦
+              loaded.given_is_apart other is_on place (inl is_input) _ _ _ gives reached
+        ])
 
   pub aligned : (entry : PAddr) → IsEntry entry → entry % 8 ≡ 0
   aligned entry (IsEntry.read_by {address} {walk} {table} gives reached at) =
@@ -279,15 +328,21 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         holds_tables = loaded.starts_clean.look_ups other;
       }
 
-  pub setting : Setting (cfg.cpu boot) (Config.isRam cfg) start.mem.contents Own IsEntry first.regs
+  pub setting :
+      Setting (cfg.cpu boot) (Config.isRam cfg) start.mem.contents Code Own Data IsEntry first.regs
   setting = record {
     is_supervisor = loaded.is_supervisor;
     is_bare = (loaded.starts_clean.is_bare boot).0;
     is_long = is_long first.regs loaded.is_supervisor.is_long_mode;
-    is_paging =
-        is_paging first.regs loaded.is_supervisor.is_long_mode loaded.starts_clean.is_consistent;
-    maps_itself = λ address access is_own is_kernel is_plain.
-        loaded.maps_itself address access is_own is_kernel is_plain;
+    is_paging = boot_is_paging;
+    maps_itself = λ address access may is_kernel is_plain. elim may.is_own [
+      | inl is_own ↦ loaded.maps_itself address access is_own is_kernel is_plain
+      | inr is_input ↦
+          let not_own = (loaded.input_is_memory (toNat address) is_input).1 in
+          loaded.input_is_mapped address access is_input is_kernel
+            (not_a_store access is_plain λ writes. not_own (may.is_data writes).0)
+            (not_a_fetch access λ runs. not_own (code_in_image _ (may.is_code runs))) is_plain
+    ];
     tables_in_memory = loaded.tables_in_memory;
     reads_entries = λ address walk table gives reached. IsEntry.read_by gives reached refl;
   }
@@ -304,25 +359,31 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
 
   -- What the loader left read early is right on all that is the image's, so also where it matters.
   trusts_code : (found : Option ReadAhead)
-      → Loaded.Trusts Own start.mem.contents found
+      → Loaded.Trusts (IsOwn image launch) start.mem.contents found
+      → Loaded.Trusts (IsInput launch) start.mem.contents found
       → Trusts Code Own start.mem.contents found
-  trusts_code none _ = tt
-  trusts_code (some ahead) trusty = record {
+  trusts_code none _ _ = tt
+  trusts_code (some ahead) of_own of_input = record {
     reads = λ early listed byte inside is_right.
-        trusty.reads early listed byte inside
-          (right_is_own Code Own code_is_own early.code byte.0 is_right);
-    marked = trusty.marked;
+        elim (right_is_own Code Own code_is_own early.code byte.0 is_right) [
+          | inl is_own ↦ of_own.reads early listed byte inside is_own
+          | inr is_input ↦ of_input.reads early listed byte inside is_input
+        ];
+    marked = λ update listed is_known. elim is_known [
+      | inl is_own ↦ of_own.marked update listed is_own
+      | inr is_input ↦ of_input.marked update listed is_input
+    ];
   }
 
   pub calm :
       IsCalm
         (cfg.cpu boot)
         (Config.isRam cfg)
-        start.mem.contents start.mem.contents Code Own IsEntry first
+        start.mem.contents start.mem.contents Code Own Data IsEntry first
   calm = record {
     setting = setting;
     holds_tables = loaded.starts_clean.look_ups boot setting.is_paging;
-    trusts = trusts_code first.readAhead loaded.starts_clean.early_reads;
+    trusts = trusts_code first.readAhead loaded.starts_clean.early_reads loaded.input_reads;
     undisturbed = undisturbed;
   }
 
@@ -333,7 +394,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     code = record {
       buffered = nothing_waits (loaded.starts_clean.nothing_buffered (Agent.processor boot));
       copies = λ copy listed byte inside is_code.
-          loaded.starts_clean.copies_of_code copy listed byte inside (code_is_own byte.0 is_code);
+          loaded.starts_clean.copies_of_code copy listed byte inside (code_in_image byte.0 is_code);
     };
     sees = λ place _.
         ap (λ it. Table.get it place)
@@ -350,7 +411,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
 
   pub starts_at : 1 ≤ image.code_end → toNat first.regs.rip ≡ launch.base
   starts_at some_code =
-      let own_base = code_is_own launch.base (omega, omega some_code) in
+      let own_base = code_in_image launch.base (omega, omega some_code) in
       ap toNat loaded.is_at_start
       ∙ BitVec.toNat_ofNat 64 launch.base
       ∙ mod-eq_of_lt (omega (loaded.is_low launch.base own_base))
@@ -371,7 +432,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           (loaded.holds_file index byte (starts_with index byte listed)))
 
   pub low_code : (place : PAddr) → Code place → place + 1 < 2 ^ 47
-  low_code place is_code = loaded.is_low place (code_is_own place is_code)
+  low_code place is_code = loaded.is_low place (code_in_image place is_code)
 
   -- ## Its first instruction
 
