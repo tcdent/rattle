@@ -1,0 +1,69 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run on the small machine is one on the processor, on any platform. Nothing here asks a kernel
+-- for anything.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.assembler.specs.Follows use Chip, Follows
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Machine use Core
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, Implies, before_run
+from Rattle.runtime_theory.specs.Lemmas.Requests use Goal
+from Rattle.runtime_theory.specs.Lemmas.Runs use Runs
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleFunction.Operations use is_readable
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.OnX86 use IsOnX86
+from RattleThreads.Build use Build
+use RattleThreads.Stubs
+from RattleThreads.Stubs use HasImage, RunsTo, RunsWithin, has_run, knows_image, runs_one
+from std.Bool use Bool, false, ◌||◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- What every platform's build has.
+pub record IsRunnable (chip : Chip) (interface : Interface)
+    (build : Build (processor_of chip (abi_for chip interface))) : Type 0 where
+  pub follows : Follows chip
+  pub is_for_x86 : IsOnX86 build.source.program.declarations.target
+  pub has_bytes : (address n : ℕ) → build.host.image.bytes address ≡ some n → n < 256
+
+mod _ {chip : Chip} {interface : Interface}
+    {build : Build (processor_of chip (abi_for chip interface))}
+    (can : IsRunnable chip interface build) where
+  abbrev image : Image
+  image = build.host.image
+
+  pub gets_reading :
+      (readable scratch also : ℕ → Bool) (Done : Stubs.Condition build) (Then : Goal) (pc : ℕ)
+      (s : Core)
+      → Implies readable
+          (λ address. scratch address || is_some (image.bytes address) || also address)
+      → (HasImage build s.bytes → Runs image readable scratch Then pc s)
+      → ((end : ℕ) (last : Core) → HasImage build s.bytes → Then end last → At chip Done end last)
+      → At chip (RunsWithin build scratch also Done) pc s
+  gets_reading readable scratch also Done _ _ s is_readable runs afterwards registers shows may_read
+        may_write writes_less reads_less =
+      knows_image λ has_image.
+        let Ends = λ (last : Cpu chip.Registers).
+          ((address : ℕ) → scratch address ≡ false → last.bytes address ≡ s.bytes address)
+          × Done last in
+        before_run can.follows image can.has_bytes readable scratch may_read may_write
+          (λ address wanted.
+            reads_less address (grind_qf only (is_readable address wanted, writes_less address)))
+          writes_less (RunsTo build (plain may_read may_write) Ends)
+          (λ _ may_run next. runs_one may_run next) (runs has_image) has_image.0
+          (λ end last done changes final shows_last.
+            has_run (λ address outside. grind_qf only (outside, changes address),
+              afterwards end last has_image done final shows_last))
+          registers shows
+
+  pub gets : {scratch : ℕ → Bool} {Then : Goal} {pc : ℕ} {s : Core} (Done : Stubs.Condition build)
+      → Runs image scratch scratch Then pc s
+      → ((end : ℕ) (last : Core) → Then end last → At chip Done end last)
+      → At chip (RunsWithin build scratch (λ _. false) Done) pc s
+  gets {scratch} {Then} {pc} {s} Done runs afterwards =
+      gets_reading scratch scratch (λ _. false) Done Then pc s (λ _ wanted. rw wanted) (λ _. runs)
+        λ end last _. afterwards end last
