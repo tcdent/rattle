@@ -4,7 +4,8 @@
 # boot.sh IMAGE [SECONDS [FILE]]: boots a flat image under QEMU, and prints what it writes to the first serial
 # port. FILE gets the block that says why the program ended, as a debugger would read it, and FILE.registers gets
 # rax and rdx. With LAUNCH_SIZE set,
-# the loader passes a value, and says that it has that size. With INTERRUPTED set, an interrupt arrives after each
+# the loader passes a value, and says that it has that size. LAUNCH_VALUE names a file with the value, whose own
+# size it then says if LAUNCH_SIZE isn't set. With INTERRUPTED set, an interrupt arrives after each
 # of the image's instructions, and this says on stderr how many did. With CALLED set, the loader's stack ends that
 # many bytes lower, and this says on stderr what the program took as its stack's limit, and what is in the bytes
 # from the multiple of 16 below that end up to it, which are zeros if nobody wrote there. BOOT_SECONDS is another way to give the time.
@@ -20,7 +21,11 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cp "$1" "$work/image.bin"
-gcc -m32 -c ${INTERRUPTED:+-DINTERRUPTED} ${LAUNCH_SIZE:+"-DLAUNCH_SIZE=$LAUNCH_SIZE"} ${CALLED:+"-DCALLED=$CALLED"} -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
+if [ -n "${LAUNCH_VALUE:-}" ]; then
+  cp "$LAUNCH_VALUE" "$work/value.bin"
+  LAUNCH_SIZE=${LAUNCH_SIZE:-$(stat -c %s "$LAUNCH_VALUE")}
+fi
+gcc -m32 -c ${INTERRUPTED:+-DINTERRUPTED} ${LAUNCH_SIZE:+"-DLAUNCH_SIZE=$LAUNCH_SIZE"} ${LAUNCH_VALUE:+-DLAUNCH_VALUE} ${CALLED:+"-DCALLED=$CALLED"} -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
 ld -m elf_i386 -Ttext=0x100000 -o "$work/stub.elf" "$work/stub.o"
 
 # The loader puts the image at 2 MiB, and byte 32 of its first page has the block's offset.

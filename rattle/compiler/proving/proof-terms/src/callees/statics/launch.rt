@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The value that `main` takes from its program's loader. No crate declares its static, and all that is known of
+//! the value is that this run started with it.
+
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::handles::Variable;
+use crate::ownership::values::{Typed, Value};
+use crate::terms::instances::Type;
+use base::ItemId;
+
+const OWN_TYPE: &str = "a `main` whose launch type is in its own crate; put the type into a crate that this one depends on";
+
+const NOT_MAIN: &str = "a launch value outside of the `main` that takes it";
+
+impl<'a> Builder<'a> {
+    /// Whether this is a `main` with such a value.
+    pub(super) fn takes_launch_value(&self) -> bool {
+        self.plan
+            .launched_main()
+            .is_some_and(|main| main.id() == self.own.id())
+    }
+
+    pub(super) fn borrow_launch(
+        &mut self,
+        ty: &Type<'a>,
+        variable: Variable<'a>,
+    ) -> Result<Value<'a>, Unsupported> {
+        let Some(terms) = self.plan.launch_terms() else {
+            return self.unsupported(NOT_MAIN);
+        };
+        if terms.is_own {
+            return self.unsupported(OWN_TYPE);
+        }
+        let Some(target) = self.state.machine else {
+            return self.unsupported("a static in a function whose goals have no target");
+        };
+        let (x, reference) = (self.exprs, self.at_static(ty));
+        let name = self.type_name(&self.borrowed(&reference)?.target);
+        let launched = self.import(&terms.launched, &[]);
+
+        self.begin_callee();
+        let about = [
+            self.own_givens(),
+            x.field(launched, "type"),
+            name,
+            self.import(&terms.id, &[]),
+            self.import(&terms.name, &[]),
+            self.import(&terms.taken, &[]),
+        ];
+        let proofs = [
+            x.refl(),
+            x.constantly(x.refl()),
+            x.refl(),
+            x.refl(),
+            x.refl(),
+        ];
+        let meaning = x.apply(x.call("taken_callee", &about), &proofs);
+        let id = self.import(&quote::quote_id(ItemId::launch_value()), &[]);
+        self.static_step(x.value(&[("id", id)]), meaning, ty, variable);
+        self.show_pointer_goals(x.unit());
+
+        let (model, is_read) = (self.assume("borrowed"), x.lowered(self.assume("is_read")));
+        let ends = self.state.this_call.typed.field(x, "ends").term;
+        let started = self.logic("RattleDescriptions.Io.Launched", "started_in", &[ends]);
+        let seen = x.apply(x.field(launched, "view"), &[started]);
+        let typed = Typed {
+            term: x.value(&[("now", seen)]),
+            path: x.call(
+                "decode_on",
+                &[
+                    self.source_anywhere(&reference),
+                    x.the("declarations"),
+                    self.with_known_size(target).path,
+                    x.ends(),
+                    x.on(is_read),
+                ],
+            ),
+        };
+        Ok(Value { model, typed })
+    }
+}

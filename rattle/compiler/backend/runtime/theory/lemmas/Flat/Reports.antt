@@ -1,0 +1,228 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a flat image's file has where the runtime keeps a panic's message.
+
+from Rattle.runtime_theory.specs.Lemmas.Flat.Ends use join_text, moved_text
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use HasFragment, Is, Placement
+from Rattle.assembler.specs.Encoding use
+    based, constant, direct, encode, head, immediate, indirect, load, memory, opcode_bytes,
+    relative_opcode, rex_prefix, sized
+from Rattle.assembler.specs.Instructions use
+    Instruction, Jump, JumpIf, LoadAddress, R10, Rax, Rcx, Rdi, Relative, Rsi
+from Rattle.assembler.specs.Lemmas.Symbols use is_direct
+from Rattle.assembler.specs.Loaded use HasText, Linked, Text, displace, sign_extend
+from Rattle.assembler.types use
+    Add, Alu, Below, Bits64, Bits8, Cmov, Cmp, Equal, Imm, Load, Mov, Reg, Ret, Store, Sub
+from Rattle.object.specs.Code use little_endian
+from Rattle.runtime.specs.Bare use KeepsReport, ending_symbol
+from Rattle.runtime.specs.Routines use offset_from
+from RattleIntegers.Integer use pos
+from native.List use length, length-append
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Runs of instructions that name no address, between the four that do.
+abbrev pub all_of : List Instruction → List ℕ
+all_of [] = []
+all_of (first ∷ rest) = encode first ++ all_of rest
+
+abbrev pub before_loop : List Instruction
+before_loop = [
+  Mov Rcx (Imm (pos 1024)),
+  Alu Cmp Rsi (Reg Rcx),
+  Cmov Below Rcx Rsi,
+  Store Bits64 (offset_from Rax (pos 0)) Rcx,
+  Alu Cmp Rcx (Imm (pos 0)),
+]
+
+abbrev pub in_loop : List Instruction
+in_loop = [
+  Load R10 Bits8 (offset_from Rdi (pos 0)),
+  Store Bits8 (offset_from Rax (pos 8)) R10,
+  Alu Add Rdi (Imm (pos 1)),
+  Alu Add Rax (Imm (pos 1)),
+  Alu Sub Rcx (Imm (pos 1)),
+]
+
+abbrev pub after_loop : List Instruction
+after_loop = [ Mov Rax (Imm (pos 0)), Ret ]
+
+numbers_before : all_of before_loop
+    ≡ [ 0xB9, 0, 4, 0, 0, 0x48, 0x3B, 0xF1, 0x48, 0x0F, 0x42, 0xCE, 0x48, 0x89, 0x08, 0x48, 0x83,
+        0xF9, 0 ]
+unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based direct
+    immediate load constant little_endian
+numbers_before = refl
+
+numbers_in : all_of in_loop
+    ≡ [ 0x44, 0x0F, 0xB6, 0x17, 0x44, 0x88, 0x50, 0x08, 0x48, 0x83, 0xC7, 1, 0x48, 0x83, 0xC0, 1,
+        0x48, 0x83, 0xE9, 1 ]
+unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based direct
+    immediate load constant little_endian
+numbers_in = refl
+
+numbers_after : all_of after_loop ≡ [ 0xB8, 0, 0, 0, 0, 0xC3 ]
+unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based direct
+    immediate load constant little_endian
+numbers_after = refl
+
+-- ## Joining them
+
+-- These numbers lie from one place to the other.
+pub record Spans (text : Text) (from to : ℕ) (numbers : List ℕ) : Type 0 where
+  pub has_text : HasText text from numbers
+  pub ends : to ≡ from + length numbers
+
+infixr 20 ◌⋯◌
+pub ◌⋯◌ : {p : Text} {a b c : ℕ} {xs ys : List ℕ}
+    → Spans p a b xs
+    → Spans p b c ys
+    → Spans p a c (xs ++ ys)
+◌⋯◌ {p} {xs = xs} {ys = ys} first second = record {
+  has_text = join_text xs ys first.has_text (moved_text first.ends second.has_text);
+  ends = omega only (first.ends, second.ends, length-append xs ys);
+}
+
+pub and_none : {p : Text} {a b : ℕ} {xs : List ℕ} → Spans p a b xs → Spans p a b (xs ++ [])
+and_none {p} {a} {b} {xs} it = subst⁻¹ (Spans p a b) (append-nil xs) it
+
+starting : {p : Text} {a b c : ℕ} {xs : List ℕ} → a ≡ b → Spans p b c xs → Spans p a c xs
+starting {p} {c = c} {xs = xs} same = subst⁻¹ (λ from. Spans p from c xs) same
+
+pub spans : {at : Placement} {from to : ℕ} {i : Instruction}
+    → Is i at from to
+    → Spans at.image.text from to (encode i)
+spans it = record { has_text = it.has_text; ends = it.ends }
+
+-- A distance is the only one that leads there.
+pub one_distance : (from to n m : ℕ)
+    → n < 2 ^ 32
+    → m < 2 ^ 32
+    → from < 2 ^ 47
+    → displace from n ≡ to
+    → displace from m ≡ to
+    → n ≡ m
+unfolding sign_extend
+one_distance from to n m n_small m_small from_small one other = grind_qf
+
+-- ## The routine
+
+abbrev pub kept_numbers : (to_block to_done to_loop : ℕ) → List ℕ
+kept_numbers to_block to_done to_loop =
+    [ 0xFA ]
+    ++ (encode (Relative (LoadAddress Rax) to_block)
+      ++ (all_of before_loop
+        ++ (encode (Relative (JumpIf Equal) to_done)
+          ++ (all_of in_loop ++ (encode (Relative Jump to_loop) ++ all_of after_loop)))))
+
+pub record KeepsIn (image : Linked) (at : ℕ) : Type 0 where
+  pub to_block : ℕ
+  pub is_word : to_block < 2 ^ 32
+  pub has_text : HasText image.text at (kept_numbers to_block 0x19 0xFFFF_FFDD)
+  pub finds_block : displace (at + 8) to_block ≡ image.address ending_symbol
+
+relative_sizes : (n : ℕ)
+    → (length (encode (Relative (LoadAddress Rax) n)) ≡ 7)
+      × (length (encode (Relative (JumpIf Equal) n)) ≡ 6)
+      × (length (encode (Relative Jump n)) ≡ 5)
+unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes little_endian
+relative_sizes _ = (refl, refl, refl)
+
+run_sizes : (length (all_of before_loop) ≡ 19) × (length (all_of in_loop) ≡ 20)
+run_sizes = (ap length numbers_before, ap length numbers_in)
+
+-- The four before the loop.
+step_sizes :
+    (length (encode (Mov Rcx (Imm (pos 1024)))) ≡ 5)
+    × (length (encode (Alu Cmp Rsi (Reg Rcx))) ≡ 3)
+    × (length (encode (Cmov Below Rcx Rsi)) ≡ 4)
+    × (length (encode (Store Bits64 (offset_from Rax (pos 0)) Rcx)) ≡ 3)
+unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based direct
+    immediate load constant little_endian
+step_sizes = (refl, refl, refl, refl)
+
+leads_on : (from : ℕ) → from + 25 < 2 ^ 47 → displace from 0x19 ≡ from + 25
+unfolding sign_extend
+leads_on from small = grind_qf only small
+
+leads_back : (from : ℕ) → from < 2 ^ 47 → 35 ≤ from → displace from 0xFFFF_FFDD + 35 ≡ from
+unfolding sign_extend
+leads_back from small large = grind_qf only (small, large)
+
+pub keeps_in : {image : Linked} {at : ℕ}
+    → image.end < 2 ^ 31
+    → HasFragment image at KeepsReport
+    → KeepsIn image at
+keeps_in {image} {at} is_small found =
+    let code = found.meets.code.code in
+    let (cli, cli_ends) = code.first in
+    let after_cli = code.rest in
+    let (to_block, finds, block_is) = is_direct (LoadAddress Rax) is_small after_cli.first in
+    let most = after_cli.rest in
+    let compares = most.rest in
+    let takes = compares.rest in
+    let stores = takes.rest in
+    let copies = stores.rest.first in
+    let last = stores.rest.rest in
+    let (loop_starts, loop_at) = copies.first in
+    let tests = copies.rest in
+    let (to_done, leaves, done_is) = tests.rest.first in
+    let moves = tests.rest.rest.first in
+    let jumps = tests.rest.rest.rest in
+    let (to_loop, repeats, loop_is) = jumps.first in
+    let (done_starts, done_at) = jumps.rest in
+    let begins : Spans image.text at code.middle [ 0xFA ] =
+      record { has_text = cli.has_text; ends = cli_ends } in
+    let before : Spans image.text after_cli.middle tests.middle (all_of before_loop) =
+      spans most.first ⋯ (spans compares.first ⋯ (spans takes.first ⋯ (spans stores.first
+        ⋯ and_none (starting (sym loop_starts) (spans tests.first))))) in
+    let inside : Spans image.text tests.rest.middle tests.rest.rest.middle (all_of in_loop) =
+      spans moves.first ⋯ (spans moves.rest.first ⋯ (spans moves.rest.rest.first
+        ⋯ (spans moves.rest.rest.rest.first ⋯ and_none (spans moves.rest.rest.rest.rest)))) in
+    let after : Spans image.text jumps.middle found.to (all_of after_loop) =
+      starting (sym done_starts) (spans last.first ⋯ and_none (spans last.rest)) in
+    let block_size = (relative_sizes to_block).0 in
+    let done_size = (relative_sizes to_done).1 in
+    let loop_size = (relative_sizes to_loop).2 in
+    let at_block : after_cli.middle ≡ at + 8 = omega only (cli_ends, finds.ends, block_size) in
+    let at_leaves : tests.rest.middle ≡ at + 33 =
+      omega only (at_block, before.ends, run_sizes, leaves.ends, done_size) in
+    let at_done : jumps.middle ≡ at + 58 =
+      omega only (at_leaves, inside.ends, run_sizes, repeats.ends, loop_size) in
+    let at_loop : copies.middle ≡ at + 23 =
+      omega only (at_block, most.first.ends, compares.first.ends, takes.first.ends,
+        stores.first.ends, loop_starts, step_sizes) in
+    let low : at + 58 < 2 ^ 47 = omega only (after.has_text.in_user_space, at_done) in
+    let done_distance : to_done ≡ 0x19 =
+      one_distance tests.rest.middle jumps.middle to_done 0x19 leaves.in_range omega
+        (omega only (low, at_leaves)) (done_is ∙ done_at)
+        (leads_on tests.rest.middle (omega only (low, at_leaves))
+          ∙ omega only (at_leaves, at_done)) in
+    let loop_distance : to_loop ≡ 0xFFFF_FFDD =
+      one_distance jumps.middle copies.middle to_loop 0xFFFF_FFDD repeats.in_range omega
+        (omega only (low, at_done)) (loop_is ∙ loop_at ∙ sym loop_starts)
+        (omega only
+          (leads_back jumps.middle (omega only (low, at_done)) (omega only at_done), at_done,
+            at_loop)) in
+    let whole = begins ⋯ (spans finds ⋯ (before ⋯ (spans leaves
+      ⋯ (inside ⋯ (spans repeats ⋯ after))))) in
+    record {
+      to_block = to_block;
+      is_word = finds.in_range;
+      has_text =
+          subst
+            (λ (both : ℕ × ℕ). HasText image.text at (kept_numbers to_block both.0 both.1))
+            (λ i. (done_distance i, loop_distance i)) whole.has_text;
+      finds_block = ap (λ from. displace from to_block) (sym at_block) ∙ block_is;
+    }
+
+-- With the distance that a real image has, they are that image's 64 bytes.
+a_real_one : kept_numbers 3984 0x19 0xFFFF_FFDD
+    ≡ [ 0xFA, 0x48, 0x8D, 0x05, 0x90, 0x0F, 0, 0, 0xB9, 0, 0x04, 0, 0, 0x48, 0x3B, 0xF1, 0x48, 0x0F,
+        0x42, 0xCE, 0x48, 0x89, 0x08, 0x48, 0x83, 0xF9, 0, 0x0F, 0x84, 0x19, 0, 0, 0, 0x44, 0x0F,
+        0xB6, 0x17, 0x44, 0x88, 0x50, 0x08, 0x48, 0x83, 0xC7, 0x01, 0x48, 0x83, 0xC0, 0x01, 0x48,
+        0x83, 0xE9, 0x01, 0xE9, 0xDD, 0xFF, 0xFF, 0xFF, 0xB8, 0, 0, 0, 0, 0xC3 ]
+unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based direct
+    immediate load constant little_endian
+a_real_one = refl

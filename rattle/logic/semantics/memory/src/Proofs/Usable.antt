@@ -1,0 +1,75 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Setting usable memory aside succeeds just for the lists that `are_usable` accepts, and only where they
+-- leave alone what is there.
+
+from RattleLanguage.Bytes use Range, overlap
+from RattleLanguage.Options use all
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use uninit
+from RattleMemory.Memory use
+    Block, Memory, is_clear_of, is_memory, is_outside, new_block, set_aside, usable
+from RattleMemory.Result use Result, assume, done, ◌>>◌
+from RattleMemory.Usable use are_usable
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- No range has a byte of a live block, such as a static, or of memory that is usable already.
+abbrev pub leave_alone : List Range → Memory → Bool
+leave_alone [] _ = true
+leave_alone (r ∷ rest) memory =
+    all (is_clear_of r) memory && all (is_outside r) memory && leave_alone rest memory
+
+abbrev aside : Range → Block
+aside r = record (new_block usable r λ _. uninit) { live = false }
+
+all_snoc : (test : Block → Bool) (memory : Memory) (new : Block)
+    → all test (memory ++ [ new ]) ≡ (all test memory && test new)
+all_snoc test [] new = grind_qf only tt
+all_snoc test (first ∷ rest) new = grind_qf only (all_snoc test rest new)
+
+-- A block that is set aside is in the way of just what overlaps it.
+one_more : (r : Range) (rest : List Range) (memory : Memory)
+    → leave_alone rest (memory ++ [ aside r ])
+      ≡ (all (λ other. not (overlap r other)) rest && leave_alone rest memory)
+one_more r [] memory = refl
+one_more r (next ∷ rest) memory = grind_qf only (all_snoc (is_clear_of next) memory (aside r),
+    all_snoc (is_outside next) memory (aside r), one_more r rest memory)
+
+assumed : {A : Type 0} (test : Bool) (next : Result A) → test ≡ true → (assume test >> next) ≡ next
+assumed true _ _ = refl
+assumed false _ never = absurd (cc only never)
+
+was_true : {A : Type 0} (test : Bool) (next : Result A) (a : A)
+    → (assume test >> next) ≡ done a
+    → (test ≡ true) × (next ≡ done a)
+was_true true _ _ is = (refl, is)
+was_true false _ _ never = absurd (cc only never)
+
+-- With such a list there is a start,
+pub can_be_set_aside : (target : Target) (ranges : List Range) (memory : Memory)
+    → are_usable target ranges ≡ true
+    → leave_alone ranges memory ≡ true
+    → (later : Memory) × (set_aside target ranges memory ≡ done later)
+can_be_set_aside _ [] memory _ _ = (memory, refl)
+can_be_set_aside target (r ∷ rest) memory good free =
+    let (later, is) =
+      can_be_set_aside target rest (memory ++ [ aside r ]) (grind_qf only good)
+        (one_more r rest memory ∙ grind_qf only (good, free)) in
+    (later,
+      assumed (is_memory target r && all (is_outside r) memory) _ (grind_qf only (good, free))
+        ∙ assumed (all (is_clear_of r) memory) _ (grind_qf only free)
+        ∙ is)
+
+-- and with any other there is none.
+pub was_usable : (target : Target) (ranges : List Range) (memory later : Memory)
+    → set_aside target ranges memory ≡ done later
+    → (are_usable target ranges ≡ true) × (leave_alone ranges memory ≡ true)
+was_usable _ [] _ _ _ = (refl, refl)
+was_usable target (r ∷ rest) memory later is =
+    let (first, next) = was_true (is_memory target r && all (is_outside r) memory) _ later is in
+    let (second, last) = was_true (all (is_clear_of r) memory) _ later next in
+    let (good, free) = was_usable target rest (memory ++ [ aside r ]) later last in
+    let both = sym (one_more r rest memory) ∙ free in
+    (grind_qf only (first, good, both), grind_qf only (first, second, both))

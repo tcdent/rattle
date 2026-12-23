@@ -8,6 +8,7 @@ from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌
 from RattleAssertions.Shares use Share, half
 from RattleChecker.Goals.Constants {𝓁} use ConstantReader
 from RattleChecker.Proofs.Constants {𝓁} use ReadsAs, copies_denoted, written_out
+from RattleContracts.Proofs.Program {𝓁} use both_true
 from RattleDescriptions.Linking.Constant {𝓁} use IsOfVariant, Witnesses, aggregate_type
 from RattleLanguage.Options use repeat
 from RattleLanguage.Syntax use
@@ -53,30 +54,36 @@ from RattleTypes.Slice {𝓁} use HasSlices
 from RattleTypes.Slice.Arrays {𝓁} use array_declared, array_variant, struct_frozen
 from RattleTypes.Slice.Elements {𝓁} use listed_length
 from RattleTyping.Holders.Data {𝓁} use Datatype, IsDeclared
-from native.Bool use ltb
+from native.Bool use eqb, ltb
 from native.List use length
-from std.Bool use false, true
+from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- What a loader may give
 
--- What has to hold of a constant, and the model that it is read as. `ConstantReader` has a test in the place
--- of `Keeps`, so it can't ask for an invariant that nobody computes.
+-- Which constants of a type a loader may give, and the model that each is read as. `fits` computes: it has
+-- all but the invariants, which are in `Owes`, as their authors wrote them.
 pub record Taken : Type 1 where
-  pub Keeps : Constant → Type 0
+  pub fits : Constant → Bool
+  pub Owes : Constant → Type 0
   pub read : Constant → Model
 
+abbrev pub Keeps : Taken → Constant → Type 0
+Keeps it k = (it.fits k ≡ true) × it.Owes k
+
+-- For a type with no invariant in it.
 abbrev pub taken_by : ConstantReader → Taken
-taken_by r = record { Keeps = λ k. r.accepts k ≡ true; read = r.read }
+taken_by r = record { fits = r.accepts; Owes = λ _. Unit {0}; read = r.read }
 
-abbrev pub takes_nothing : Taken
-takes_nothing = record { Keeps = λ _. ⊥; read = λ _. nil }
+abbrev pub fit_fields : List Taken → Constants → Bool
+fit_fields [] no_constants = true
+fit_fields (it ∷ others) (next_constant k ks) = it.fits k && fit_fields others ks
+fit_fields _ _ = false
 
-abbrev pub KeepFields : List Taken → Constants → Type 0
-KeepFields [] no_constants = Unit {0}
-KeepFields (it ∷ others) (next_constant k ks) = it.Keeps k × KeepFields others ks
-KeepFields _ _ = ⊥
+abbrev pub OweFields : List Taken → Constants → Type 0
+OweFields (it ∷ others) (next_constant k ks) = it.Owes k × OweFields others ks
+OweFields _ _ = Unit {0}
 
 abbrev pub take_fields : List Taken → Constants → List Model
 take_fields (it ∷ others) (next_constant k ks) = it.read k ∷ take_fields others ks
@@ -87,15 +94,18 @@ taken_at [] _ = []
 taken_at (fields ∷ _) zero = fields
 taken_at (_ ∷ others) (suc n) = taken_at others n
 
--- Of a struct or an enum: its fields are taken, and its own invariant holds of what they are read as.
+-- Of a struct or an enum: what its fields owe, and its own invariant of what they are read as.
 abbrev pub taken_data : (Invariant : Model → Type 0) → List (List Taken) → Taken
 taken_data Invariant variants = record {
-  Keeps = elim [
+  fits = elim [
+    | aggregate_constant _ n ks ↦ ltb n (length variants) && fit_fields (taken_at variants n) ks
+    | _ ↦ false
+  ];
+  Owes = elim [
     | aggregate_constant _ n ks ↦
-        (ltb n (length variants) ≡ true)
-        × KeepFields (taken_at variants n) ks
+        OweFields (taken_at variants n) ks
         × Invariant (variant n (take_fields (taken_at variants n) ks))
-    | _ ↦ ⊥
+    | _ ↦ Unit {0}
   ];
   read = elim [
     | aggregate_constant _ n ks ↦ variant n (take_fields (taken_at variants n) ks)
@@ -107,13 +117,18 @@ abbrev pub each_taken : (count : ℕ) → Taken → List Taken
 each_taken zero _ = []
 each_taken (suc count) it = it ∷ each_taken count it
 
--- Of an array: each element is taken, and a repeated one once.
+-- Of an array: each element's own, and a repeated one's once.
 abbrev pub taken_array : (count : ℕ) → Taken → Taken
 taken_array count it = record {
-  Keeps = elim [
-    | aggregate_constant _ zero ks ↦ KeepFields (each_taken count it) ks
-    | repeat_constant _ n k ↦ (n ≡ count) × it.Keeps k
-    | _ ↦ ⊥
+  fits = elim [
+    | aggregate_constant _ zero ks ↦ fit_fields (each_taken count it) ks
+    | repeat_constant _ n k ↦ eqb n count && it.fits k
+    | _ ↦ false
+  ];
+  Owes = elim [
+    | aggregate_constant _ zero ks ↦ OweFields (each_taken count it) ks
+    | repeat_constant _ _ k ↦ it.Owes k
+    | _ ↦ Unit {0}
   ];
   read = elim [
     | aggregate_constant _ zero ks ↦ listed (take_fields (each_taken count it) ks)
@@ -123,34 +138,38 @@ taken_array count it = record {
 }
 
 take_as_many : (it : Taken) (count : ℕ) (ks : Constants)
-    → KeepFields (each_taken count it) ks
+    → fit_fields (each_taken count it) ks ≡ true
     → length (take_fields (each_taken count it) ks) ≡ count
 take_as_many _ zero no_constants _ = refl
-take_as_many it (suc count) (next_constant _ ks) keeps = ap suc (take_as_many it count ks keeps.1)
-take_as_many _ zero (next_constant _ _) never = absurd never
-take_as_many _ (suc _) no_constants never = absurd never
+take_as_many it (suc count) (next_constant k ks) e =
+    ap suc
+      (take_as_many it count ks (both_true (it.fits k) (fit_fields (each_taken count it) ks) e).1)
+take_as_many _ zero (next_constant _ _) e = absurd (cc only e)
+take_as_many _ (suc _) no_constants e = absurd (cc only e)
 
 take_copies : (it : Taken) (count : ℕ) (k : Constant)
-    → it.Keeps k
-    → KeepFields (each_taken count it) (written_out count k)
+    → Keeps it k
+    → (fit_fields (each_taken count it) (written_out count k) ≡ true)
+      × OweFields (each_taken count it) (written_out count k)
       × (take_fields (each_taken count it) (written_out count k) ≡ repeat count (it.read k))
-take_copies _ zero _ _ = (tt, refl)
+take_copies _ zero _ _ = (refl, tt, refl)
 take_copies it (suc count) k keeps =
-    let rest = take_copies it count k keeps in ((keeps, rest.0), λ i. it.read k ∷ rest.1 i)
+    let rest = take_copies it count k keeps in
+    (λ i. keeps.0 i && rest.0 i, (keeps.1, rest.1), λ i. it.read k ∷ rest.2 i)
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
   -- Memory that holds such a constant can be shared at the type, at the model that it is read as.
   abbrev pub KeptAs : Name → Taken → Type (𝓁 + 1)
   KeptAs T it =
       (E : Witnesses) (k : Constant) (v : Value) (t : Thread) (q : Share) (p : Pointer)
-      → it.Keeps k
+      → Keeps it k
       → IsValueIn E k v
       → on_thread t ∗ points (concrete_of T) q p v ⇛ on_thread t ∗ shared T [] (it.read k) p
 
   pub kept_by : (T : Name) (r : ConstantReader)
       → ((E : Witnesses) → ReadsAs {E = E} T r)
       → KeptAs T (taken_by r)
-  kept_by _ _ reads E = (reads E).shares
+  kept_by _ _ reads E k v t q p keeps = (reads E).shares k v t q p keeps.0
 
   abbrev pub FieldsKeptAs : (fields : Name) → List Taken → Type (𝓁 + 1)
   FieldsKeptAs nothing [] = Unit {𝓁 + 1}
@@ -177,15 +196,17 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
   mod _ {E : Witnesses} where
     fields_agree : (fields : Name) (its : List Taken) (ks : Constants) (values : Values)
         → FieldsKeptAs fields its
-        → KeepFields its ks
+        → fit_fields its ks ≡ true
         → AreValuesIn E ks values
         → (trimmed fields (listed (take_fields its ks)) ≡ listed (take_fields its ks))
           × (spread fields values ≡ values)
     fields_agree nothing [] no_constants _ _ _ are = (refl, are)
-    fields_agree nothing [] (next_constant _ _) _ _ e _ = absurd e
-    fields_agree (args _ _) (_ ∷ _) no_constants _ _ e _ = absurd e
+    fields_agree nothing [] (next_constant _ _) _ _ e _ = absurd (cc only e)
+    fields_agree (args _ _) (_ ∷ _) no_constants _ _ e _ = absurd (cc only e)
     fields_agree (args _ fields) (it ∷ its) (next_constant k ks) values each e are =
-        let rest = fields_agree fields its ks (other_values values) each.1 e.1 are.2 in
+        let rest =
+          fields_agree fields its ks (other_values values) each.1
+            (both_true (it.fits k) (fit_fields its ks) e).1 are.2 in
         (ap (pair (it.read k)) rest.0, ap (next_value (first_value values)) rest.1 ∙ are.0)
     fields_agree _ _ _ _ clash _ _ = absurd clash.0
 
@@ -194,7 +215,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
           (fields : Name) (its : List Taken) (ks : Constants) (values : Values)
           (address : ℕ → Pointer) (last : Assertion)
           → FieldsKeptAs fields its
-          → KeepFields its ks
+          → fit_fields its ks ≡ true
+          → OweFields its ks
           → AreValuesIn E ks values
           → on_thread t
               ∗ each_field
@@ -205,23 +227,26 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
             ⇛ on_thread t
               ∗ mean (fshared_fields [] fields (listed (take_fields its ks)) address)
               ∗ last
-      fields_shared nothing [] _ _ _ _ _ _ _ = entailed (mono itself add_emp)
-      fields_shared (args _ _) (_ ∷ _) no_constants _ _ _ _ e _ = absurd e
-      fields_shared (args _ fields) (_ ∷ its) (next_constant k ks) values address last each e are =
+      fields_shared nothing [] _ _ _ _ _ _ _ _ = entailed (mono itself add_emp)
+      fields_shared (args _ _) (_ ∷ _) no_constants _ _ _ _ e _ _ = absurd (cc only e)
+      fields_shared (args _ fields) (it ∷ its) (next_constant k ks) values address last each e owed
+            are =
           by do
             begin [ "thread", "first", "rest" ]
+            let fit = both_true (it.fits k) (fit_fields its ks) e
             update [ "thread", "first" ] [ "thread", "first" ]
-                (each.0 E k (first_value values) t q (address 0) e.0 are.1)
+                (each.0 E k (first_value values) t q (address 0) (fit.0, owed.0) are.1)
             update [ "thread", "rest" ] [ "thread", "rest" ] (
                 fields_shared fields its ks (other_values values) (λ i. address (suc i)) last each.1
-                  e.1 are.2)
+                  fit.1 owed.1 are.2)
             finish [ "thread", "first", "rest" ] (mono itself (assoc' _ _ _))
-      fields_shared _ _ _ _ _ _ clash _ _ = absurd clash.0
+      fields_shared _ _ _ _ _ _ clash _ _ _ = absurd clash.0
 
     mod _ (c : Concrete) (variants : Name) (n : ℕ) (its : List Taken) (ks : Constants) (v : Value)
         (declared : HasVariants c false (variant_concretes variants))
         (is_listed : ltb n (name_count variants) ≡ true)
-        (each : FieldsKeptAs (name_at variants n) its) (e : KeepFields its ks)
+        (each : FieldsKeptAs (name_at variants n) its) (e : fit_fields its ks ≡ true)
+        (owed : OweFields its ks)
         (is_value : IsOfVariant n v × AreValuesIn E ks (values_in v)) where
       is_fields :
           HasType c v
@@ -251,7 +276,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
                 (points_fields (half q) p (is_variant variants declared n is_listed) values))
         update [ "thread", "fields" ] [ "thread", "fields", "padding" ] (
             fields_shared t (half q) fields its ks (values_in v) (λ i. field_pointer c n i p)
-              (remainder c (half q) p n) each e is_value.1)
+              (remainder c (half q) p n) each e owed is_value.1)
         update [ "tag" ] [ "tag" ]
             (readable_for_good (λ r. fatom (has_variant c r p n)) (half (half q)))
         update [ "padding" ] [ "padding" ]
@@ -276,14 +301,15 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
         begin [ "thread", "place" ]
         is_place ← learn [ "place" ] (points_place _ _ _ _)
         let m = variant n (take_fields (taken_at all n) ks)
-        let it = variant_kept d.variants all n each keeps.0
+        let fit = both_true (ltb n (length all)) (fit_fields (taken_at all n) ks) keeps.0
+        let it = variant_kept d.variants all n each fit.0
         update [ "thread", "place" ] [ "thread", "shared" ] (
             variant_shared (concrete_of d.name) d.variants n (taken_at all n) ks v
-              declared.has_variants it.0 it.1 keeps.1 is_value t q p)
-        have [] [ "valid" ] (observed_always (valid m keeps.2))
+              declared.has_variants it.0 it.1 fit.1 (keeps.1).0 is_value t q p)
+        have [] [ "valid" ] (observed_always (valid m (keeps.1).1))
         update [ "valid", "shared" ] [ "shared" ] (declared.closes_shared [] m p is_place)
         finish [ "thread", "shared" ] itself
-  kept_data _ _ _ _ _ _ _ _ _ _ _ never _ = absurd never
+  kept_data _ _ _ _ _ _ _ _ _ _ _ never _ = absurd (cc only never.0)
 
   elements_kept : (T : Name) (it : Taken) (count : ℕ)
       → KeptAs T it
@@ -292,27 +318,33 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
   elements_kept _ _ zero _ = tt
   elements_kept T it (suc count) kept = (kept, elements_kept T it count kept)
 
+  same_count : (n count : ℕ) → eqb n count ≡ true → n ≡ count
+  same_count n count e = grind only e
+
   -- Its elements, written out.
   elements_of : (E : Witnesses) (it : Taken) (count : ℕ) (k : Constant) (v : Value)
-      → (taken_array count it).Keeps k
+      → Keeps (taken_array count it) k
       → IsValueIn E k v
-      → (ks : Constants) × KeepFields (each_taken count it) ks
+      → (ks : Constants) × (fit_fields (each_taken count it) ks ≡ true)
+        × OweFields (each_taken count it) ks
         × (IsOfVariant 0 v × AreValuesIn E ks (values_in v))
         × (listed (take_fields (each_taken count it) ks) ≡ (taken_array count it).read k)
-  elements_of _ _ _ (aggregate_constant _ zero ks) _ keeps is_value = (ks, keeps, is_value, refl)
+  elements_of _ _ _ (aggregate_constant _ zero ks) _ keeps is_value =
+      (ks, keeps.0, keeps.1, is_value, refl)
   elements_of E it count (repeat_constant _ n k) _ keeps (w, repeats, is_value) =
-      let copies = take_copies it count k keeps.1 in
+      let both = both_true (eqb n count) (it.fits k) keeps.0 in
+      let copies = take_copies it count k (both.1, keeps.1) in
       let ks = written_out count k in
-      (ks, copies.0,
+      (ks, copies.0, copies.1,
         subst (λ v. IsOfVariant 0 v × AreValuesIn E ks (values_in v)) repeats (refl,
-            subst (λ m. AreValuesIn E ks (to_values (repeat m w))) (sym keeps.0)
+            subst (λ m. AreValuesIn E ks (to_values (repeat m w))) (sym (same_count n count both.0))
               (copies_denoted count k w is_value)),
-        ap listed copies.1)
-  elements_of _ _ _ (aggregate_constant _ (suc _) _) _ never _ = absurd never
-  elements_of _ _ _ (scalar_constant _ _) _ never _ = absurd never
-  elements_of _ _ _ (function_constant _ _) _ never _ = absurd never
-  elements_of _ _ _ (table_constant _) _ never _ = absurd never
-  elements_of _ _ _ (static_constant _ _) _ never _ = absurd never
+        ap listed copies.2)
+  elements_of _ _ _ (aggregate_constant _ (suc _) _) _ never _ = absurd (cc only never.0)
+  elements_of _ _ _ (scalar_constant _ _) _ never _ = absurd (cc only never.0)
+  elements_of _ _ _ (function_constant _ _) _ never _ = absurd (cc only never.0)
+  elements_of _ _ _ (table_constant _) _ never _ = absurd (cc only never.0)
+  elements_of _ _ _ (static_constant _ _) _ never _ = absurd (cc only never.0)
 
   pub kept_array : (slices : HasSlices) (T : Name) (it : Taken) (count : ℕ)
       → KeptAs T it
@@ -324,8 +356,8 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
     let ms = take_fields (each_taken count it) ks.0
     update [ "both" ] [ "thread", "lent" ] (
         variant_shared {E = E} c (array_variant T count) 0 (each_taken count it) ks.0 v
-          (array_declared T count) refl (elements_kept T it count kept) ks.1 ks.2 t q p)
+          (array_declared T count) refl (elements_kept T it count kept) ks.1 ks.2 ks.3 t q p)
     update [ "lent" ] [ "shared" ] (
         struct_frozen ⦃A = slices⦄ T count (listed ms) p
           (listed_length ms (take_as_many it count ks.0 ks.1)))
-    finish [ "thread", "shared" ] (mono itself (along (λ m. shared (Array T count) [] m p) ks.3))
+    finish [ "thread", "shared" ] (mono itself (along (λ m. shared (Array T count) [] m p) ks.4))

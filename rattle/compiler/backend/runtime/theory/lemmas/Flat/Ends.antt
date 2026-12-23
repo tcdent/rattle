@@ -1,0 +1,116 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a flat image's file has where the runtime ends a program.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use HasFragment
+from Rattle.assembler.specs.Encoding use
+    based, encode, head, indirect, memory, opcode_bytes, relative_opcode, rex_prefix, sized
+from Rattle.object.specs.Code use little_endian
+from Rattle.assembler.specs.Instructions use Instruction, Jump, LoadAddress, Rax, Rdx, Relative
+from Rattle.assembler.specs.Lemmas.Appends use get_or-back, get_or-front
+from Rattle.assembler.specs.Lemmas.Symbols use is_direct, jump_is, length-Relative
+from Rattle.assembler.specs.Loaded use HasText, Linked, Text, displace
+from Rattle.assembler.types use Bits32, Store
+from Rattle.runtime.specs.Bare use StopsFor, ending_symbol, own_routine
+from Rattle.runtime.specs.Routines use offset_from
+from RattleIntegers.Integer use pos
+from native.List use get_or, length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The other way from `split_text`.
+pub join_text : {p : Text} {address : ℕ} (xs ys : List ℕ)
+    → HasText p address xs
+    → HasText p (address + length xs) ys
+    → HasText p address (xs ++ ys)
+join_text {p} {address} xs ys first second = record {
+  in_user_space = omega only (second.in_user_space, length-append xs ys);
+  byte = λ i inside.
+      let where_ : (i < length xs) ⊎ (length xs ≤ i) = omega only in
+      elim where_ [
+        | inl front ↦ first.byte i front ∙ ap some (sym (get_or-front xs ys i front))
+        | inr back ↦
+            let j = i - length xs in
+            let same : length xs + j ≡ i = omega only back in
+            ap p (omega only back)
+            ∙ second.byte j (omega only (back, inside, length-append xs ys))
+            ∙ ap some (sym (get_or-back xs ys j) ∙ ap (λ k. get_or (xs ++ ys) k 0) same)
+      ];
+}
+
+abbrev pub end_numbers : (reason to_block to_stop : ℕ) → List ℕ
+end_numbers reason to_block to_stop =
+    [ 0xFA, 0xB8, reason, 0, 0, 0 ]
+    ++ (encode (Relative (LoadAddress Rdx) to_block)
+      ++ (encode (Store Bits32 (offset_from Rdx (pos 1032)) Rax) ++ encode (Relative Jump to_stop)))
+
+pub record EndsIn (image : Linked) (at reason : ℕ) : Type 0 where
+  pub to_block : ℕ
+  pub to_stop : ℕ
+  pub has_text : HasText image.text at (end_numbers reason to_block to_stop)
+  pub are_words : (to_block < 2 ^ 32) × (to_stop < 2 ^ 32)
+  pub finds_block : displace (at + 13) to_block ≡ image.address ending_symbol
+  pub leaves : displace (at + 24) to_stop ≡ image.address (own_routine "stop")
+
+abbrev the_store : Instruction
+the_store = Store Bits32 (offset_from Rdx (pos 1032)) Rax
+
+opcode_size : length (relative_opcode (LoadAddress Rdx)) ≡ 3
+unfolding relative_opcode head rex_prefix opcode_bytes
+opcode_size = refl
+
+store_size : length (encode the_store) ≡ 6
+unfolding encode sized indirect head rex_prefix opcode_bytes memory based little_endian
+store_size = refl
+
+pub moved_text : {p : Text} {a b : ℕ} {bytes : List ℕ} → a ≡ b → HasText p a bytes → HasText p b bytes
+moved_text {p} {bytes = bytes} same = subst (λ at. HasText p at bytes) same
+
+pub ends_in : {image : Linked} {at reason : ℕ}
+    → image.end < 2 ^ 31
+    → HasFragment image at (StopsFor reason)
+    → EndsIn image at reason
+ends_in {image} {at} {reason} is_small found =
+    let code = found.meets in
+    let (first, first_ends) = code.first in
+    let (to_block, finds, block_is) = is_direct (LoadAddress Rdx) is_small code.rest.first in
+    let store = code.rest.rest.first in
+    let (to_stop, leaves, stop_is) = is_direct Jump is_small code.rest.rest.rest in
+    let leads = encode (Relative (LoadAddress Rdx) to_block) in
+    let stores = encode the_store in
+    let jumps = encode (Relative Jump to_stop) in
+    let lead_size : length leads ≡ 7 =
+      omega only (length-Relative (LoadAddress Rdx) to_block, opcode_size) in
+    let jump_size : length jumps ≡ 5 =
+      omega only (length-Relative Jump to_stop, (jump_is to_stop).1) in
+    let at_store : code.rest.middle ≡ at + 13 = omega only (first_ends, finds.ends, lead_size) in
+    let at_jump : code.rest.rest.middle ≡ at + 19 =
+      omega only (at_store, store.ends, store_size) in
+    let at_end : found.to ≡ at + 24 = omega only (at_jump, leaves.ends, jump_size) in
+    record {
+      to_block = to_block;
+      to_stop = to_stop;
+      has_text =
+          join_text [ 0xFA, 0xB8, reason, 0, 0, 0 ] (leads ++ (stores ++ jumps)) first.has_text
+            (moved_text (omega only first_ends)
+              (join_text leads (stores ++ jumps) finds.has_text
+                (moved_text (omega only finds.ends)
+                  (join_text stores jumps store.has_text
+                    (moved_text (omega only store.ends) leaves.has_text)))));
+      are_words = (finds.in_range, leaves.in_range);
+      finds_block = ap (λ from. displace from to_block) (sym at_store) ∙ block_is;
+      leaves = ap (λ from. displace from to_stop) (sym at_end) ∙ stop_is;
+    }
+
+-- In numbers, it is these.
+numbers_are : (reason to_block to_stop : ℕ)
+    → end_numbers reason to_block to_stop
+      ≡ [ 0xFA, 0xB8, reason, 0, 0, 0, 0x48, 0x8D, 0x15 ]
+        ++ (little_endian 4 to_block
+          ++ ([ 0x89, 0x82, 0x08, 0x04, 0, 0, 0xE9 ] ++ little_endian 4 to_stop))
+unfolding encode relative_opcode sized indirect head rex_prefix opcode_bytes memory based
+    little_endian
+numbers_are _ _ _ = refl

@@ -30,7 +30,7 @@ use prover::{
 };
 use resolve::Expansion;
 use runtime::RuntimeConfig;
-use targets::Platform;
+use targets::{Platform, Taken};
 use types::Items;
 
 /// An interface with no records begins with its checksum, which ties it to the rest of its file.
@@ -100,7 +100,7 @@ pub fn contracts(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     let ids = ids_of(&from_bodies);
     let (bodies, expansions) = bodies_of(&session, &ids, pool)?;
 
-    let platform = targets::terms_for(arguments.target, is_entered(arguments, &session));
+    let platform = targets::terms_for(arguments.target, taken_by(arguments, &session));
     let mut sources = Sources::new(
         arguments.crate_name,
         platform,
@@ -347,7 +347,7 @@ pub fn theorem(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
 
     let mut computed = Computed::new(&mir, session.built_constants());
     computed.interfaces = session.codegen_interfaces().to_vec();
-    let platform = targets::terms_for(arguments.target, is_entered(arguments, &session));
+    let platform = targets::terms_for(arguments.target, taken_by(arguments, &session));
     let mut sources = Sources::new(
         arguments.crate_name,
         platform,
@@ -620,14 +620,18 @@ pub fn conditional_verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(),
     crate::hosted::write_executable(arguments, &verdict, platform, ids, &described, pool)
 }
 
-/// Whether `main` is `extern "win64"`, and so is given two words.
+/// What `main` takes from the program's loader. Its header says it, for the item has no parameters.
 #[never_panics]
-fn is_entered(arguments: &Arguments<'_>, session: &Session) -> bool {
+fn taken_by(arguments: &Arguments<'_>, session: &Session) -> Taken {
     let main = ItemId::root(arguments.crate_name).child("main");
     let Some((_, written)) = session.written(main) else {
-        return false;
+        return Taken::Nothing;
     };
-    matches!(written.kind(), syntax::ItemKind::Function(it) if it.abi().is_some())
+    match written.kind() {
+        syntax::ItemKind::Function(it) if it.abi().is_some() => Taken::Words,
+        syntax::ItemKind::Function(it) if it.parameters().len() > 0 => Taken::Value,
+        _ => Taken::Nothing,
+    }
 }
 
 /// The crates say which kind of program it is, so that no option can disagree with the source. A crate
@@ -636,8 +640,14 @@ fn is_entered(arguments: &Arguments<'_>, session: &Session) -> bool {
 fn platform_for(arguments: &Arguments<'_>, theorems: &[Theorem]) -> &'static Platform {
     let crates: Vec<&str> = theorems.iter().map(|it| it.krate()).collect();
     let main = ItemId::root(arguments.crate_name).child("main");
-    let is_entered = theorems.iter().any(|it| crate::hosted::is_entered(it.mir(), main));
-    targets::platform_for(arguments.target, &crates, is_entered)
+    let taken = if theorems.iter().any(|it| crate::hosted::is_entered(it.mir(), main)) {
+        Taken::Words
+    } else if theorems.iter().any(|it| crate::hosted::is_given(it.mir(), main)) {
+        Taken::Value
+    } else {
+        Taken::Nothing
+    };
+    targets::platform_for(arguments.target, &crates, taken)
 }
 
 /// This and the notes come before the executable, so that none is left without them.

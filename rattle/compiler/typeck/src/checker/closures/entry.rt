@@ -13,7 +13,7 @@ use crate::context::{Frame, Target};
 use crate::{Callee, Error, Expr, ExprKind, Feature, Pattern, PatternKind, Statement};
 use base::{ItemId, SmallVec, Span};
 use syntax::{Block, Function, Parameter};
-use types::{Access, Head, IntTy, Item, LangItem, Scalar, Ty};
+use types::{Access, Head, IntTy, Item, ItemKind, LangItem, Scalar, Ty};
 
 impl<'src> Checker<'src> {
     /// The result that `main` writes, and where.
@@ -55,8 +55,9 @@ impl<'src> Checker<'src> {
         }
     }
 
-    /// `let it = &<launch>;`, of the read-only static that the start code puts the loader's value in.
-    pub(crate) fn launch_value(&mut self, main: Function<'src>) -> Statement
+    /// `let it = &<launch>;`, of the read-only static that the start code puts the loader's value in. The
+    /// example is another such static.
+    pub(crate) fn launch_value(&mut self, main: Function<'src>, example: Option<ItemId>) -> Statement
         ensures { Grows self.old.cx self.new.cx × HasStatement self.new.cx result }
     {
         let (span, first_name) = (main.name().span(), self.cx.names().len());
@@ -76,6 +77,9 @@ impl<'src> Checker<'src> {
                         self.reject(span, Error::MissingLangItem);
                     }
                 }
+                if let Some(id) = example {
+                    self.check_example(span, id, pointee);
+                }
                 let launch = ExprKind::Static(ItemId::launch_value());
                 let place = self.cx.add(launch, pointee, span);
                 self.borrow(Access::Shared, place)
@@ -88,6 +92,23 @@ impl<'src> Checker<'src> {
             written: None,
             value: Some(value),
             otherwise: None,
+        }
+    }
+
+    /// It is a static of the launch type. No program can write such a one, since a type that derives `Launch`
+    /// has no cell in it.
+    fn check_example(&mut self, span: Span, id: ItemId, ty: Ty)
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if self.cx.is_item(id)
+            && let item = self.cx.item(id)
+            && let &ItemKind::Static(declared) = item.kind()
+        {
+            let found = self.own_type(span, item, declared);
+            self.expect(span, found, ty);
+        } else {
+            self.reject(span, Error::NoExample);
         }
     }
 

@@ -11,13 +11,14 @@ ghost { from Rattle.prover.specs.Verdict use quote_limits };
 ghost { from RattleLemmas.Text use codes };
 
 use crate::Theorem;
+use crate::constants::launches::EXAMPLE;
 use crate::instances::Added;
 use crate::layers::Place;
 use crate::link::items::pick_name;
 use crate::link::routines::STAND_INS;
 use crate::target::cited;
 use antt::{Fields, Location, Module, Term};
-use base::ItemPath;
+use base::{ItemId, ItemPath};
 use goals::{Library, instances, linking};
 use limits::CompilationConfig;
 use quote::cite;
@@ -124,14 +125,17 @@ pub fn is_verified(
             lower: None,
         });
     }
+    if host.platform.terms.takes_launched {
+        define_known_loader(program, main_crate, host);
+    }
     check_headers(program, &crates, host);
 
     let mut proof = Named::new()
         .with("typed", from_headers("program_is_typed", &crates, host))
-        .with("loads", Term::project(loads(&crates, host), "alone"))
+        .with("loads", Term::project(loads(&crates, main_crate, host), "alone"))
         .with(
             "correct",
-            is_correct(program, theorems, main_crate, host, loads(&crates, host)),
+            is_correct(program, theorems, main_crate, host, loads(&crates, main_crate, host)),
         );
     if host.has_stand_ins() {
         proof.push("stand_ins", stand_ins());
@@ -150,7 +154,7 @@ fn from_headers(lemma: &str, crates: &[Place<'_>], host: &Host) -> Term {
 }
 
 #[never_panics]
-fn loads(crates: &[Place<'_>], host: &Host) -> Term {
+fn loads(crates: &[Place<'_>], main_crate: &str, host: &Host) -> Term {
     let calls = || cited(host.platform.host.calls);
     let loads = from_headers("program_loads", crates, host)
         .apply(calls())
@@ -159,7 +163,7 @@ fn loads(crates: &[Place<'_>], host: &Host) -> Term {
         return loads;
     }
 
-    let loader = cited(host.platform.host.loader);
+    let loader = loader_of(host.platform, host.limits, main_crate, linked_code(host));
     let limits = quote_limits(host.limits);
     apply_all(
         cite("RattleSwapping", "Linking", "without_stand_ins"),
@@ -207,11 +211,26 @@ fn own(name: &str) -> Term {
     Term::global(&program_path(), name)
 }
 
+/// What the link knows of the host. Its record has the loader too, which for a `main` that takes a value is this
+/// program's own.
+#[never_panics]
+fn known_host(host: &Host) -> Term {
+    let known = cited(host.platform.host.known_host).apply(quote_limits(host.limits));
+    if !host.platform.terms.takes_launched {
+        return known;
+    }
+    let programs = ItemPath::root("RattleStatements").child("Linking").child("Programs");
+    apply_all(
+        Term::global(&programs, "loading_by"),
+        vec![own("known_loader"), known],
+    )
+}
+
 #[never_panics]
 fn on_the_host(definition: Term, host: &Host) -> Term {
     let limits = host.limits;
     let terms = &host.platform.host;
-    let mut known = cited(terms.known_host).apply(quote_limits(limits));
+    let mut known = known_host(host);
     if host.has_routines {
         let knowing = cite("RattleSwapping", "Linking", "knowing_routines");
         known = apply_all(knowing, vec![own("routines"), known, linking("refl")]);
@@ -237,7 +256,92 @@ fn of_typed_crates(name: &str, host: &Host) -> Term {
 
 #[never_panics]
 fn with_loader(name: &str, host: &Host) -> Term {
-    of_typed_crates(name, host).apply(cited(host.platform.host.known_loader))
+    let known = if host.platform.terms.takes_launched {
+        own("known_loader")
+    } else {
+        cited(host.platform.host.known_loader)
+    };
+    of_typed_crates(name, host).apply(known)
+}
+
+/// The loader of a program that is made of this code. One that gives `main` a value lays it out by the
+/// program's own declarations, at the type that `main-launched` has.
+#[never_panics]
+pub fn loader_of(
+    platform: &Platform,
+    limits: CompilationConfig,
+    main_crate: &str,
+    code: Term,
+) -> Term {
+    let loader = cited(platform.host.loader);
+    if !platform.terms.takes_launched {
+        return loader;
+    }
+    apply_all(
+        loader,
+        vec![
+            declarations_of(platform, limits, code),
+            launched(main_crate, "type"),
+            launched(main_crate, "Keeps"),
+            // The program can claim no memory of its loader's yet.
+            Term::lambda("_", list(Vec::new())),
+        ],
+    )
+}
+
+/// The same loader with what the link knows of it, which includes that it can give the program its example.
+#[never_panics]
+fn define_known_loader(program: &mut Module, main_crate: &str, host: &Host) {
+    let known = apply_all(
+        cited(host.platform.host.known_loader),
+        vec![
+            declarations_of(host.platform, host.limits, linked_code(host)),
+            launched(main_crate, "type"),
+            launched(main_crate, "Keeps"),
+            launched(main_crate, "read"),
+            own(EXAMPLE),
+            linking("refl"),
+        ],
+    );
+    let launching = ItemPath::root("RattleStatements")
+        .child("Linking")
+        .child("Launching");
+    let ty = Term::global(&launching, "KnownLoader");
+    program.define("known_loader", ty, known, None);
+}
+
+#[never_panics]
+fn declarations_of(platform: &Platform, limits: CompilationConfig, code: Term) -> Term {
+    let linked = apply_all(
+        cite("RattleGuarantees", "Crates", "link"),
+        vec![
+            cited(platform.terms.target),
+            quote_limits(limits),
+            cited(platform.host.calls),
+            code,
+        ],
+    );
+    Term::project(linked, "declarations")
+}
+
+#[never_panics]
+fn launched(main_crate: &str, part: &str) -> Term {
+    Term::project(launched_by(main_crate), part)
+}
+
+/// What the crate of such a `main` says of the value.
+#[never_panics]
+fn launched_by(main_crate: &str) -> Term {
+    let contracts = statements::Library::Contracts.path(main_crate);
+    Term::global(&contracts, "main-launched")
+}
+
+/// Whether the crate has a `main` that takes a value from its loader. Only then does it keep that constant.
+#[never_panics]
+fn takes_launched(theorem: &Theorem) -> bool {
+    let main = ItemId::root(theorem.krate.as_str()).child("main");
+    let constant = foreign::Crossing::constant_of(main);
+    theorem.mir.declarations().iter().any(|it| it.id() == constant)
 }
 
 #[never_panics]
@@ -306,6 +410,12 @@ pub fn define_crates(program: &mut Module, theorems: &[Theorem], added: Vec<Adde
         let proofs = std::mem::replace(&mut more.proofs, Vec::new());
         let meanings = std::mem::replace(&mut more.meanings, Vec::new());
         known.push(more);
+        if takes_launched(theorem) {
+            let example = theorem.place().cite(Library::Link, EXAMPLE);
+            let given = quote::cite("RattleGenerated", "Source", "GivenLaunch")
+                .apply(launched_by(theorem.krate.as_str()));
+            program.define(EXAMPLE, given, with_all_parts(&linked, &known, example), None);
+        }
         let mut body = with_all_parts(&linked, &known, staged_crate(theorem));
         if !proofs.is_empty() || !meanings.is_empty() {
             let proofs = with_all_parts(&linked, &known, list(proofs));
@@ -487,7 +597,7 @@ fn correct_assuming(linked: &[&Theorem], main_crate: &str, host: &Host) -> Term 
         .child("Program");
     Term::global(&module, "correct_assuming")
         .apply(cited(terms.host).apply(quote_limits(host.limits)))
-        .apply(cited(terms.known_host).apply(quote_limits(host.limits)))
+        .apply(known_host(host))
         .apply(own("assumed"))
         .apply(staged_crates(linked))
         .apply(Term::global(

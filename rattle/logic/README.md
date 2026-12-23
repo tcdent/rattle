@@ -56,7 +56,7 @@ All of the logic beyond the choice tree, its folds and the form of a spec may st
 | `triples` | The triple, and the machine's state as an assertion |
 | `ownership` | Lifetimes, borrows, what a type owns, and how a clause reads a value |
 | `specs` | Specs, calls, bounds and markers |
-| `platforms`, `linux/signatures`, `metal/signatures`, `linux/inputs` | How a crate describes each system call, and what Linux gives a program at launch |
+| `platforms`, `linux/signatures`, `metal/signatures`, `linux/inputs`, `metal/inputs` | How a crate describes each system call, and what each platform gives a program at launch |
 | `descriptions` | What the compiler's description of a function, a type or a crate means |
 | `generated` | What a header in source means |
 
@@ -215,7 +215,8 @@ Each of these is argued, not tried.
 - `linux/calls` is the table of system calls that the backend's theorem shares. `linux/signatures` repeats it for crates, and the link checks that copy. `linux/generate.sh` writes the copies. The rows come from `linux/table`, which the build takes from the model of x86-64 and Linux. `linux/host/src/Host.antt` is trusted.
 - `linux/inputs` has the three statics that hold a program's arguments and environment. It is trusted. The link takes any loader, and `linux/host/src/Loading.antt` shows what it needs of this one.
 - `linux/descriptors` says which numbers the kernel may give as descriptors. No verdict assumes that, and the compiler's theorem proves it. With it and `reordering`, which lists its limits, a claim says which file each call reached.
-- `metal/calls` is the table of calls for an x86-64 processor with nothing under it. It is trusted, and written by hand: no model gives its rows. No verdict names that host yet.
+- `metal/calls` is the table of calls for an x86-64 processor with nothing under it. It is trusted, and written by hand: no model gives its rows.
+- `metal/inputs` has the one static that holds a program's launch value, or the two words that it is entered with. It is trusted.
 - Most tests' platform is a toy Linux. It is trusted, and isn't checked against Linux. `Io/Connections` needs it to give new descriptors from 3 up, which Linux's `open` doesn't if standard input is closed.
 - A claim sees only the calls that the program makes, and not what they do outside it:
   - An answer that counts as a setback is assumed to come finitely often, so if `poll`'s does, a loop on it with a timeout of 0 is proved to end.

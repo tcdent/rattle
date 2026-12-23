@@ -9,10 +9,11 @@ use crate::clauses::{
 use crate::functions::specs::spec_of;
 use crate::names::{Library, Named, logic, name_of, quote_bool, quote_id};
 use crate::stating::{Stated, Written};
-use crate::{Error, Summary};
+use crate::terms::Terms as ItemTerms;
+use crate::{Error, Feature, Summary, data};
 use antt::{Level, Term};
 use targets::{Cite, Terms};
-use types::{FunctionRef, Head, IntTy, Item, ItemKind, Scalar};
+use types::{FunctionRef, Head, IntTy, Item, ItemKind, ItemRef, KindRef, Scalar};
 
 /// The least lock limit that `main`'s proof assumes. `main` starts with no lock held, so any number will do.
 pub fn lock_limit(krate: &str) -> Term {
@@ -24,7 +25,7 @@ pub fn is_main(item: &Item) -> bool {
 }
 
 /// The program's claim is about no particular call or run, so `main`'s `this-call` has only `inputs`, or
-/// the two words of one that is `extern "win64"`. Those have the author's names too.
+/// what one with parameters takes. Those have the author's names too.
 pub(crate) fn with_its_call(
     platform: &Terms,
     written: &Written<'_>,
@@ -34,15 +35,14 @@ pub(crate) fn with_its_call(
     if !is_main(written.item.get()) {
         return names;
     }
-    let shown = || cited(platform.call).apply(Term::project(Term::Local(call), "ends"));
+    let main = written.item;
+    let shown = || given(platform, platform.call, main).apply(Term::project(Term::Local(call), "ends"));
     let mut names = names.with("this-call", shown());
-    for (name, word) in parameter_names(written.syntax).iter().zip(WORDS) {
-        names = names.with(name.as_str(), Term::project(shown(), word));
+    for (name, part) in parameter_names(written.syntax).iter().zip(platform.parameters) {
+        names = names.with(name.as_str(), Term::project(shown(), part));
     }
     names
 }
-
-const WORDS: [&str; 2] = ["first", "second"];
 
 /// Nothing calls `main`, so it may only promise things.
 pub(crate) fn check_clauses(
@@ -88,10 +88,63 @@ fn cited(it: Cite) -> Term {
     quote::cite(it.library, it.module, it.name)
 }
 
+/// One of the terms that may depend on what `main`'s loader gives it.
+fn given(platform: &Terms, it: Cite, main: ItemRef<'_>) -> Term {
+    if platform.takes_launched {
+        cited(it).apply(Library::Contracts.cite(main, "launched"))
+    } else {
+        cited(it)
+    }
+}
+
+/// Defines `main-launched`, for a `main` that takes a value from its loader. The example has its type,
+/// which `main`'s own header doesn't have.
+fn define_launched(written: &Written<'_>, stated: &mut Stated) -> Result<(), Error> {
+    if !stated.platform.takes_launched {
+        return Ok(());
+    }
+    let refused = || Error::Unsupported(Feature::LaunchType);
+    let items = written.item.items();
+    let example = written.item.get().example().and_then(|id| items.find(id));
+    let Some(KindRef::Static(ty)) = example.map(|it| it.kind()) else {
+        return Err(refused());
+    };
+
+    let mut terms = ItemTerms::new(ty.item())?;
+    let own = terms.scope.own();
+    let value = terms.scope.evaluate(ty, &own)?;
+    let value_type = terms.value_type(&value)?;
+    // The declarations are variable 0.
+    let source = Term::lambda("this-declarations", terms.source(&value)?);
+
+    let taken = || data::taken(ty).ok_or(refused());
+    let launched = Named::new()
+        .with("type", data::closed_type(ty).ok_or(refused())?)
+        .with("Keeps", data::of_kept("Keeps").apply(taken()?))
+        .with("read", Term::project(taken()?, "read"))
+        .with("Value", value_type)
+        .with("view", logic("constant_value").apply(source));
+    written.define(
+        stated,
+        Library::Contracts,
+        "launched",
+        Named::new(),
+        logic("Launched"),
+        launched.into_record(),
+    );
+    Ok(())
+}
+
 /// Defines `main-guarantee`, which the verdict states, and `main-claim`, `main-lock_limit` and
 /// `main-contract`, which its proof goes through.
-pub(crate) fn define_claim(written: &Written<'_>, summary: &Summary, stated: &mut Stated) {
+pub(crate) fn define_claim(
+    written: &Written<'_>,
+    summary: &Summary,
+    stated: &mut Stated,
+) -> Result<(), Error> {
+    define_launched(written, stated)?;
     let platform = stated.platform;
+    let main = written.item;
     let own = |part: &str| Library::Contracts.cite(written.item.path(), part);
     let promised = |started: Term| {
         own("ensures-as-written")
@@ -100,7 +153,7 @@ pub(crate) fn define_claim(written: &Written<'_>, summary: &Summary, stated: &mu
     };
 
     // The inputs are variable 0, the status is variable 1, and the events come last.
-    let started = || cited(platform.model).apply(Term::Local(0));
+    let started = || given(platform, platform.model, main).apply(Term::Local(0));
     let always = || own("always").apply(started());
     let at_exit = || own("at_exit").apply(started());
     let at_the_end = |claim: Term| Term::lambda("_", Term::lambda("_", claim));
@@ -150,7 +203,7 @@ pub(crate) fn define_claim(written: &Written<'_>, summary: &Summary, stated: &mu
         stated,
         Library::Contracts,
         "guarantee",
-        Named::new().with("_", cited(platform.input)),
+        Named::new().with("_", given(platform, platform.input, main)),
         logic("Claim").at_levels(vec![Level::blank(), Level::blank()]),
         quote::cite("RattleGuarantees", "Guarantee", "apart_from_reports").apply(
             guarantee.into_record(),
@@ -202,6 +255,7 @@ pub(crate) fn define_claim(written: &Written<'_>, summary: &Summary, stated: &mu
         logic("FunctionContract"),
         contract,
     );
+    Ok(())
 }
 
 fn optional_limit(written: &Written<'_>) -> Term {
@@ -252,10 +306,10 @@ fn define_io_clauses(written: &Written<'_>, stated: &mut Stated, promised: Term)
 fn with_log(platform: &Terms, written: &Written<'_>, keyword: &str, io: Term) -> Term {
     match named_clause(written.syntax, keyword, "io") {
         Some(text) => {
-            let shown = || cited(platform.read).apply(Term::Local(0));
+            let shown = || given(platform, platform.read, written.item).apply(Term::Local(0));
             let mut clause = written.snippet(text);
-            for (name, word) in parameter_names(written.syntax).iter().zip(WORDS) {
-                clause = Term::let_in(name.as_str(), Term::project(shown(), word), clause);
+            for (name, part) in parameter_names(written.syntax).iter().zip(platform.parameters) {
+                clause = Term::let_in(name.as_str(), Term::project(shown(), part), clause);
             }
             Term::let_in("io", io, Term::let_in("this-call", shown(), clause))
         }
