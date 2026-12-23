@@ -1,0 +1,165 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `gets_there` of `IsCompiled`: from wherever the start code's system instructions end, on any host
+-- and at any launch, the compiler's part of it gets to `main`.
+--
+-- Open: no linked image meets these premises yet, so this isn't yet a theorem about any program.
+-- They are facts of the link:
+--   * `placed`, that the settings, the zeros and the launch's two words lie where `IsPlacedAt` says
+--   * `HoldsFile`, the first page's two numbers and the linker's list of pointers
+--   * `StartsAt`, the start code's bytes at `launch.base + it.at`
+--   * `is_small`, `direct` and `has_bytes`, on the linked code
+--   * a stack of at least the reserve and 64 bytes, below 2^32
+-- The example is to be rattle.codegen's linked image.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass, core_of
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.metal_image.specs.Lemmas.EachLaunch use StartsOnItsOwn, StartsOnLoaders
+from Rattle.metal_image.specs.Lemmas.Handing use seen_by
+from Rattle.metal_image.specs.Lemmas.ItsChip use IsHosts
+from Rattle.metal_image.specs.Lemmas.Preparing use Places
+from Rattle.metal_image.specs.Lemmas.Stretching use StretchOf, is_readable_at, is_writable_at
+from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Arriving use began_as
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use
+    FindsStack, IsPlacedAt, may_prepare, words_to_clear
+from Rattle.metal_runtime.specs.Lemmas.Calling use ReturnsDirectly
+from Rattle.metal_runtime.specs.Lemmas.Finding use
+    finds_loaders, finds_own, pushes_on_loaders, pushes_on_own
+from Rattle.metal_runtime.specs.Lemmas.Placing use after_calls, length_before
+from Rattle.metal_runtime.specs.Lemmas.Reaching use Reaches, reaches_main
+from Rattle.metal_runtime.specs.Lemmas.Standing use stack_from
+from Rattle.metal_runtime.specs.Lemmas.UpToMain use AfterCalls
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.specs.Bare use StartCode
+from Rattle.runtime.specs.Routines use FillsTables
+from Rattle.runtime.types use bare-Launch as Launches
+from Rattle.runtime_theory.specs.Built use first_local
+from Rattle.runtime_theory.specs.Lemmas.Runs use Site
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, HasEntries
+from Rattle.x86_processor.specs.Instruction use Chip
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, in_range, range
+from X86.Base.Address use Contents
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Regs
+from X86.Std.BitVec use toNat_lt
+from X86.Std.Fin use Fin
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Option use none, some
+from std.Path use subst⁻¹, ◌≡◌
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start) (site : Site)
+    (main : Symbol) {zeros_start tables : ℕ} {has_words : Bool}
+    (placed : IsPlacedAt site.at.image launch.base image.code_end zeros_start image.memory_size
+      tables has_words)
+    (is_small : site.at.image.end < site.at.image.start + 2 ^ 31) (direct : ReturnsDirectly site.at)
+    (has_bytes : (address n : ℕ) → site.image.bytes address ≡ some n → n < 256) (reserve : ℕ)
+    (entries : List Entry) (own used : Range) (chip : Chip) (its : IsHosts chip) (last : Regs)
+    (final : Contents) where
+  abbrev at_end : ℕ → ℕ
+  at_end address = toNat (Table.get final address)
+
+  -- The two words of the first page, and the linker's list, in the memory that is left.
+  pub record HoldsFile : Type 0 where
+    pub says :
+        (load 8 (launch.base + 16) at_end ≡ zeros_start)
+        × (load 8 (launch.base + 24) at_end ≡ image.memory_size)
+    pub lists : (bytes : ℕ → ℕ)
+        → ((address : ℕ) → address < launch.base + zeros_start → bytes address ≡ at_end address)
+        → HasEntries site.at.image
+            (is_readable_at image launch)
+            (is_writable_at image launch)
+            bytes entries
+
+  abbrev pub StartsAt : (has_own_stack : Bool) (stack from to : ℕ) → Type 0
+  StartsAt has_own_stack stack =
+      StartCode has_own_stack (cond has_words (some Launches.Words) none) (pos 16) (pos 24) main
+        stack tables (pos reserve) (FillsTables [] []) site.at
+
+  abbrev pub GetsToMain : (top size : ℕ) → Type 0
+  GetsToMain top size =
+      StretchOf image launch chip site.image
+        (Reaches chip site.image site.at.image main
+          (stack_from top size reserve (first_local site.at.image)) own used
+          (began_as site.at.image has_words tables (words_to_clear zeros_start image.memory_size)
+            zeros_start entries (core_of (x86_chip (on_metal chip)) (seen_by last final))))
+        (seen_by last final)
+
+  either : (has_own_stack : Bool) (top size : ℕ) {from to : ℕ}
+      → StartsAt has_own_stack size from to
+      → toNat last.rip ≡ from + length_before has_own_stack
+      → size < 2 ^ 32
+      → FindsStack has_own_stack top size reserve
+          (core_of (x86_chip (on_metal chip)) (seen_by last final))
+      → AllPass (is_writable_at image launch) (range (top / 16 * 16 - 16 - 8) 8)
+      → HoldsFile
+      → ((address : ℕ)
+          → in_range (range (top / 16 * 16 - 16 - 8) 8) address ≡ true
+          → in_range used address ≡ true)
+      → GetsToMain top size
+  either has_own_stack top size {to = to} code is_at fits finds may_push holds pushes_there =
+      reaches_main image launch chip site main has_own_stack has_words tables
+        (words_to_clear zeros_start image.memory_size) zeros_start entries
+        (stack_from top size reserve (first_local site.at.image)) own used (seen_by last final) its
+        has_bytes
+        (subst⁻¹ (λ from. AfterCalls has_own_stack has_words main tables reserve site.at from to)
+          is_at (after_calls has_own_stack has_words main size tables reserve is_small fits code))
+        direct
+        (may_prepare cfg boot image launch start loaded placed has_own_stack top size reserve
+          entries _ finds may_push holds.says holds.lists)
+        pushes_there λ address. toNat_lt (Table.get final address)
+
+  abbrev regs : Regs
+  regs = (Table.get start.processors boot).regs
+
+  has_memory : 0 < image.memory_size
+  has_memory = omega only placed.is_in_order
+
+  code_fits : image.code_end ≤ image.memory_size
+  code_fits = omega only placed.is_in_order
+
+  -- `it.at` is where the start code begins in the image.
+  pub gets_there_on_loaders : (it : Places) {to : ℕ}
+      → StartsAt false image.stack_size (launch.base + it.at) to
+      → reserve + 64 ≤ image.stack_size × image.stack_size < 2 ^ 32
+      → StartsOnLoaders image launch it regs last start.mem.contents final
+      → HoldsFile
+      → ((address : ℕ)
+          → in_range (range (toNat launch.stack_top / 16 * 16 - 16 - 8) 8) address ≡ true
+          → in_range used address ≡ true)
+      → GetsToMain (toNat launch.stack_top) image.stack_size
+  gets_there_on_loaders it code (enough, fits) left holds pushes_there =
+      either false (toNat launch.stack_top) image.stack_size code left.is_at fits
+        (finds_loaders cfg boot image launch start loaded placed.are_pages.1 has_memory code_fits
+          chip last final reserve enough fits left.same_gpr)
+        (pushes_on_loaders cfg boot image launch start loaded placed.are_pages.1 has_memory
+          code_fits chip last final reserve enough)
+        holds pushes_there
+
+  pub gets_there_on_its_own : (size bottom : ℕ) (it : Places) {to : ℕ}
+      → StartsAt true size (launch.base + it.at) to
+      → reserve + 64 ≤ size × size < 2 ^ 32
+      → image.code_end ≤ bottom × bottom + size ≤ image.memory_size
+      → StartsOnItsOwn size bottom launch it regs last start.mem.contents final
+      → HoldsFile
+      → let top = (launch.base + bottom + size) / 16 * 16 in
+        ((address : ℕ)
+          → in_range (range (top / 16 * 16 - 16 - 8) 8) address ≡ true
+          → in_range used address ≡ true)
+        → GetsToMain top size
+  gets_there_on_its_own size bottom it code (enough, fits) (past, inside) left holds pushes_there =
+      either true _ size code left.is_at fits
+        (finds_own cfg boot image launch start loaded placed.are_pages.1 has_memory code_fits chip
+          last final reserve size bottom fits enough past inside left.same_gpr)
+        (pushes_on_own cfg boot image launch start loaded placed.are_pages.1 has_memory code_fits
+          chip last final reserve size bottom fits enough past inside)
+        holds pushes_there

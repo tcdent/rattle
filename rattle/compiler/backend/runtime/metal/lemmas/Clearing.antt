@@ -1,0 +1,132 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The start code's one loop: it writes zeros over the part of the image's memory that isn't in the
+-- file. Where that part begins and ends are two words of the first page, counted from the load
+-- address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, RefersToLabel, label_address, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Machine use Core, load, stored
+from Rattle.assembler.types use
+    Add, Alu, Bits64, Cmp, Equal, Imm, Jump, JumpIf, R10, R11, R12, R13, R14, R8, R9, Rax, Rbx, Rcx,
+    Rdi, Rdx, Reg, Rsi, Rsp, Store
+from Rattle.runtime.specs.Bare use ClearsZeros
+from Rattle.runtime.specs.Routines use offset_from
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, RunsFrom, Task, adds, branches, here, jumps, labeled_first, later, loads, marks,
+    plainly, regroups, stores, takes_address, within, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Start use load_address
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- So many words of zeros from this address on.
+abbrev pub cleared : (count address : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+cleared zero _ bytes = bytes
+cleared (suc count) address bytes = cleared count (address + 8) (stored 8 address 0 bytes)
+
+-- What the loop leaves alone: all but the three registers that it counts with.
+abbrev pub others_in : Core → List ℕ
+others_in s = [ s.register Rdi, s.register Rsi, s.register Rdx, s.register Rcx, s.register R8,
+    s.register R9, s.register Rbx, s.register R12, s.register R13, s.register R14, s.register Rsp ]
+
+abbrev Turn : (next done : Label) → Fragment
+Turn next done =
+    Is (Alu Cmp R10 (Reg R11))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ Is (Store Bits64 (offset_from R10 (pos 0)) Rax)
+    ▹ Is (Alu Add R10 (Imm (pos 8)))
+    ▹ RefersToLabel Jump next
+    ▹ Binds done
+
+mod _ (task : Task) (Rest : Fragment) (next done : Label) (wanted : ℕ → ℕ) (end : ℕ)
+    (is_low : end < 2 ^ 47)
+    (again : (s : Core)
+      → Performs task (Turn next done ▹ Rest) s
+      → RunsFrom task (label_address task.site.at next) s)
+    (kept : List ℕ)
+    (afterwards : (s : Core) → s.bytes ≡ wanted → others_in s ≡ kept → Performs task Rest s) where
+  turns : (count address : ℕ) (s : Core)
+      → address + 8 * count ≡ end
+      → ((place : ℕ) → address ≤ place → place < end → task.writable place ≡ true)
+      → (s.register Rax ≡ 0)
+        × (s.register R10 ≡ address)
+        × (s.register R11 ≡ end)
+        × (others_in s ≡ kept)
+      → cleared count address s.bytes ≡ wanted
+      → Performs task (Turn next done ▹ Rest) s
+  turns zero _ _ at_end _ has is_wanted =
+      regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ branches (within (later (within (later (within (later here)))))) refl
+          (λ _. afterwards _ is_wanted has.3)
+          λ differs. absurd (grind_qf only (differs, at_end, has.1, has.2))
+  turns (suc count) address s at_end may has is_wanted =
+      let here_low : address + 8 ≤ end = omega only at_end in
+      let passes : AllPass task.writable (range address 8) = record {
+        each = λ place above below. may place above (omega only (below, here_low));
+        is_low = omega only (here_low, is_low);
+      } in
+      regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ branches (within (later (within (later (within (later here)))))) refl
+          (λ same. absurd (grind_qf only (same, has.1, has.2, here_low)))
+          λ _.
+            regroups
+            ◁ stores address (omega only (has.1, here_low, is_low)) passes
+            ◁ regroups
+            ◁ adds (address + 8) refl (omega only (has.1, here_low, is_low)) λ _.
+              regroups
+              ◁ jumps next
+              ◁ again _
+              ◁ turns count (address + 8) _ (omega only at_end)
+                  (λ place above below. may place (omega only above) below)
+                  (has.0, refl, has.2, has.3)
+                  (ap (λ word. cleared count (address + 8) (stored 8 address word s.bytes)) has.0
+                    ∙ is_wanted)
+
+-- The two words are at `zeros_at` and `end_at` in the image, and say where its zeros begin and end.
+pub clears_zeros : {task : Task} {Rest : Fragment} {s : Core} (zeros_at end_at count start : ℕ)
+    → let base = load_address task.site.at.image in
+      (AllPass task.readable (range (base + zeros_at) 8)
+          × AllPass task.readable (range (base + end_at) 8))
+        × ((load 8 (base + zeros_at) s.bytes ≡ start)
+            × (load 8 (base + end_at) s.bytes ≡ start + 8 * count))
+        × (base + start + 8 * count < 2 ^ 47)
+        × ((place : ℕ)
+            → base + start ≤ place
+            → place < base + start + 8 * count
+            → task.writable place ≡ true)
+      → ((after : Core)
+          → after.bytes ≡ cleared count (load_address task.site.at.image + start) s.bytes
+          → others_in after ≡ others_in s
+          → Performs task Rest after)
+      → Performs task (ClearsZeros (pos zeros_at) (pos end_at) ▹ Rest) s
+clears_zeros {task} {Rest} {s} zeros_at end_at count start (may_read, holds, is_low, may_write)
+      afterwards =
+    let base = load_address task.site.at.image in
+    let low : base + zeros_at < 2 ^ 47 × base + end_at < 2 ^ 47 =
+      (omega only may_read.0.is_low, omega only may_read.1.is_low) in
+    labeled_first λ next. labeled_first λ done.
+      regroups
+      ◁ takes_address
+      ◁ regroups
+      ◁ loads (base + zeros_at) (omega only low) may_read.0 holds.0
+      ◁ regroups
+      ◁ loads (base + end_at) (omega only low) may_read.1 holds.1
+      ◁ regroups
+      ◁ adds (base + start) refl (omega only is_low) λ _.
+        regroups
+        ◁ adds (base + start + 8 * count) refl (omega only is_low) λ _.
+          regroups
+          ◁ plainly
+          ◁ regroups
+          ◁ marks next λ again.
+            turns task Rest next done _ (base + start + 8 * count) is_low again (others_in s)
+              afterwards count (base + start) _ refl may_write (refl, refl, refl, refl) refl
