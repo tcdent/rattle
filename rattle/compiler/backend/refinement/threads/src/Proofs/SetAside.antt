@@ -1,0 +1,219 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What setting usable memory aside does to the memory that is there: nothing. It only adds blocks after
+-- it, which are dead and hold no static. So what is loaded for the statics is loaded for all of it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleFunction.Agreement use Encodes, block_is, has_byte, is_real
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleLanguage.Bytes use Range, in_range, overlap
+from RattleLanguage.Options use all, any
+from RattleLanguage.Proofs.OnX86 use IsOnX86, on_x86
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Value use
+    BlockId, Byte, Provenance, byte, no_provenance, to_block, to_c_function, to_function, to_table,
+    uninit
+from RattleMemory.Memory use
+    Block, Memory, has_address, is_clear_of, is_memory, is_outside, is_usable, new_block, set_aside,
+    usable
+from RattleMemory.Proofs.Usable use leave_alone
+from RattleMemory.Result use Result, assume, done, ◌>>◌
+from RattleMemory.Usable use are_usable
+from RattleThreads.Build use Build, Region
+from RattleThreads.Loaded use IsLoaded
+from native.Bool use all_below_of_forall
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Such a block has no bytes and holds no static.
+abbrev pub IsAside : Block → Type 0
+IsAside block = (block.kind ≡ usable) × (block.live ≡ false)
+
+pub record AddsAsides (memory later : Memory) : Type 0 where
+  pub stays : (id : BlockId) (block : Block)
+      → get_elem? memory id ≡ some block
+      → get_elem? later id ≡ some block
+  pub is_old : (id : BlockId) (block : Block)
+      → get_elem? later id ≡ some block
+      → (get_elem? memory id ≡ some block) ⊎ IsAside block
+
+was_assumed : {A : Type 0} (test : Bool) (next : Result A) (a : A)
+    → (assume test >> next) ≡ done a
+    → next ≡ done a
+was_assumed true _ _ went = went
+was_assumed false _ _ never = absurd (cc only never)
+
+appends_after : (memory : Memory) (new block : Block) (id : BlockId)
+    → get_elem? memory id ≡ some block
+    → get_elem? (memory ++ [ new ]) id ≡ some block
+appends_after [] _ block _ never = absurd (none-ne-some block never)
+appends_after (_ ∷ _) _ _ zero found = found
+appends_after (_ ∷ rest) new block (suc id) found = appends_after rest new block id found
+
+was_there : (memory : Memory) (new block : Block) (id : BlockId)
+    → get_elem? (memory ++ [ new ]) id ≡ some block
+    → (get_elem? memory id ≡ some block) ⊎ (new ≡ block)
+was_there [] _ block zero found = inr (some-injective _ block found)
+was_there [] _ block (suc _) never = absurd (none-ne-some block never)
+was_there (_ ∷ _) _ _ zero found = inl found
+was_there (_ ∷ rest) new block (suc id) found = was_there rest new block id found
+
+pub set_aside_adds : (target : Target) (ranges : List Range) (memory later : Memory)
+    → set_aside target ranges memory ≡ done later
+    → AddsAsides memory later
+set_aside_adds _ [] memory later went =
+    subst (AddsAsides memory) (done_same went)
+      (record { stays = λ _ _ found. found; is_old = λ _ _ found. inl found })
+  where
+    done_same : done memory ≡ done later → memory ≡ later
+    done_same same = grind_qf only same
+set_aside_adds target (part ∷ rest) memory later went =
+    let new = record (new_block usable part λ _. uninit) { live = false } in
+    let first = was_assumed (is_memory target part && all (is_outside part) memory) _ later went in
+    let second = was_assumed (all (is_clear_of part) memory) _ later first in
+    let after = set_aside_adds target rest (memory ++ [ new ]) later second in
+    record {
+      stays = λ id block found. after.stays id block (appends_after memory new block id found);
+      is_old = λ id block found. elim (after.is_old id block found) [
+        | inr is_aside ↦ inr is_aside
+        | inl earlier ↦ elim (was_there memory new block id earlier) [
+          | inl older ↦ inl older
+          | inr same ↦ inr (subst IsAside same (refl, refl))
+        ]
+      ];
+    }
+
+-- ## Which lists can be set aside
+
+is_clear : (part : Range) (block : Block)
+    → ((address : ℕ) → in_range part address ≡ true → ¬ (has_address block address ≡ true))
+    → is_clear_of part block ≡ true
+is_clear part block misses =
+    by_test (block.live && overlap block.addresses part)
+      (λ overlaps. rw overlaps (
+        all_below_of_forall part.size (λ i. not (has_address block (part.start + i)))
+          λ i less.
+            by_test (has_address block (part.start + i))
+              (λ has. absurd (misses (part.start + i) (grind_qf only less) has)) (ap not)))
+      λ apart. rw apart
+
+every_block : (test : Block → Bool) (memory : Memory)
+    → ((id : BlockId) (block : Block) → get_elem? memory id ≡ some block → test block ≡ true)
+    → all test memory ≡ true
+every_block _ [] _ = refl
+every_block test (first ∷ rest) each =
+    ap₂ ◌&&◌ (each 0 first refl) (every_block test rest λ id. each (suc id))
+
+-- The blocks that are there have no byte in any of the ranges.
+pub leaves_alone : (ranges : List Range) (memory : Memory)
+    → ((id : BlockId) (block : Block)
+        → get_elem? memory id ≡ some block
+        → (is_usable block.kind ≡ false)
+          × ((address : ℕ)
+              → any (λ part. in_range part address) ranges ≡ true
+              → ¬ (has_address block address ≡ true)))
+    → leave_alone ranges memory ≡ true
+leaves_alone [] _ _ = refl
+leaves_alone (part ∷ rest) memory each =
+    let clear = every_block (is_clear_of part) memory λ id block found.
+      is_clear part block
+        λ address inside. (each id block found).1 address (grind_qf only inside) in
+    let outside =
+      every_block (is_outside part) memory λ id block found. rw (each id block found).0 refl in
+    let others = leaves_alone rest memory λ id block found. ((each id block found).0,
+      λ address inside. (each id block found).1 address (grind_qf only inside)) in
+    grind_qf only (clear, outside, others)
+
+-- The test of a list asks nothing of the target but that it is x86-64.
+pub usable_on_x86 : (target : Target) (ranges : List Range)
+    → IsOnX86 target
+    → are_usable target ranges ≡ are_usable x86_64 ranges
+usable_on_x86 target ranges is_x86 = ap (λ it. are_usable it ranges) is_x86 ∙ go ranges
+  where
+    go : (ranges : List Range) → are_usable (on_x86 target) ranges ≡ are_usable x86_64 ranges
+    go [] = refl
+    go (part ∷ rest) =
+        ap (λ last. is_memory x86_64 part && all (λ other. not (overlap part other)) rest && last)
+          (go rest)
+
+-- ## What is loaded
+
+mod _ {memory later : Memory} (adds : AddsAsides memory later) where
+  block_stays : (test : Block → Bool) (id : BlockId)
+      → block_is test memory id ≡ true
+      → block_is test later id ≡ true
+  block_stays test id passes = by_found (get_elem? memory id) refl
+    where
+      by_found : (found : _) → get_elem? memory id ≡ found → block_is test later id ≡ true
+      by_found none missing = absurd (cc (rw missing at passes))
+      by_found (some block) found = rw (adds.stays id block found) (rw found at passes)
+
+  encodes_too : (Describes : Provenance → Type 0) (it : Byte) (actual : ℕ)
+      → Encodes Describes memory it actual
+      → Encodes Describes later it actual
+  encodes_too _ uninit _ _ = tt
+  encodes_too _ (byte _ no_provenance) _ encodes = encodes
+  encodes_too _ (byte _ (to_block id)) _ (same, real) = (same, block_stays is_real id real)
+  encodes_too _ (byte _ (to_function _ _)) _ encodes = encodes
+  encodes_too _ (byte _ (to_c_function _ _)) _ encodes = encodes
+  encodes_too _ (byte _ (to_table _ _)) _ encodes = encodes
+
+  no_byte : (block : Block) (address : ℕ) → IsAside block → ¬ (has_byte address block ≡ true)
+  no_byte _ _ is_aside has = grind_qf only (is_aside.1, has)
+
+  no_other_has :
+      (address : ℕ) → any (has_byte address) memory ≡ false → any (has_byte address) later ≡ false
+  no_other_has address unused =
+      by_test (any (has_byte address) later)
+        (λ used.
+          let (id, block, found, has) = any_found (has_byte address) later used in
+          elim (adds.is_old id block found) [
+            | inl older ↦ absurd (false≢true
+                  (sym unused ∙ any_at (has_byte address) memory id block older has))
+            | inr is_aside ↦ absurd (no_byte block address is_aside has)
+          ])
+        λ is_not. is_not
+
+  still_false : (first : Bool) (address : ℕ)
+      → first || any (has_byte address) memory ≡ false
+      → first || any (has_byte address) later ≡ false
+  still_false true _ never = never
+  still_false false address unused = no_other_has address unused
+
+  -- What is loaded for the statics is loaded with usable memory beside them.
+  pub loaded_too :
+      {processor : Processor} (build : Build processor) (region : Region)
+      (tables : processor.Tables) (ram : ℕ → ℕ)
+      → IsLoaded build region memory tables ram
+      → IsLoaded build region later tables ram
+  loaded_too {processor} build region tables ram loaded = record {
+    has_bytes = loaded.has_bytes;
+    has_image = loaded.has_image;
+    has_cache = loaded.has_cache;
+    has_statics = λ id block item found holds. elim (adds.is_old id block found) [
+      | inl older ↦ loaded.has_statics id block item older holds
+      | inr is_aside ↦ absurd (grind_qf only (is_aside.0, holds))
+    ];
+    statics_agree = λ id block address found has. elim (adds.is_old id block found) [
+      | inl older ↦
+          encodes_too ((processor.cache build.source.program build.host.image).Describes tables)
+            (block.contents address) (ram address) (loaded.statics_agree id block address older has)
+      | inr is_aside ↦ absurd (no_byte block address is_aside has)
+    ];
+    statics_are_loaded = λ id block address found has. elim (adds.is_old id block found) [
+      | inl older ↦ loaded.statics_are_loaded id block address older has
+      | inr is_aside ↦ absurd (no_byte block address is_aside has)
+    ];
+    is_region = loaded.is_region;
+    main_has_region = λ address inside.
+        let it = loaded.main_has_region address inside in (it.0, still_false _ address it.1);
+    main_is_not_usable = loaded.main_is_not_usable;
+    slots_are_empty = λ address inside.
+        let it = loaded.slots_are_empty address inside in (it.0, still_false _ address it.1);
+    main_locals_are_zero = loaded.main_locals_are_zero;
+  }
