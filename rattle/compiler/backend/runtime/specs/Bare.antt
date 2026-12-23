@@ -1,0 +1,303 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the runtime's object defines for a program with nothing under it, and the code of each part. The
+-- same as `Object`, `Launch` and `Routines` for Linux.
+--
+-- `src/bare.rt` names and explains the numbers. `negsuc n` is -(n + 1).
+
+from Prim.Native.Nat use max, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Assembler use
+    Binds, Contains, Fragment, Is, Label, Nothing, RefersToLabel, RefersToSymbol, WithLabel, ◌▹◌
+from Rattle.assembler.types use
+    Add, Alu, And, Below, Bits32, Bits64, Bits8, Call, Cmov, Cmp, Equal, Imm, Jump, JumpIf, Lea, Load,
+    LoadAddress, Mem, Mov, MovAbs, NotEqual, R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx,
+    Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp, Store, Sub, instruction-Register as Register
+from Rattle.base.specs.Item use child_id, item_id
+from Rattle.base.specs.Text use Text
+from Rattle.object.specs.Code use Code
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.types use
+    Overflow, Panic, Start, contents-Contents as Kinds, symbol-Marker as Markers,
+    symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Inputs use IsInputBounds
+from Rattle.runtime.specs.Launch use RecordsSettings
+from Rattle.runtime.specs.Object use IsRoutineOf, IsSettings, Provides, call_named
+from Rattle.runtime.specs.Routines use
+    FillsInPointers, FillsTables, Hole, LoadsMarker, LoadsSettings, offset_from
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch, bare-Launch as Launches
+from RattleBehavior.Budget use RuntimeConfig
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Quantifiers use Any
+from RattleLemmas.Text use codes
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Names
+
+-- The runtime's own routines, which no program can name.
+abbrev pub routine_symbol : Text → Symbol
+routine_symbol name = Symbols.Runtime (call_named name)
+
+abbrev pub own_routine : String → Symbol
+own_routine name = routine_symbol (codes name)
+
+abbrev pub own_static : String → Symbol
+own_static name = Symbols.Static (child_id (item_id [ codes "extern" ]) (codes name))
+
+-- The block that says why the program ended.
+abbrev pub ending_symbol : Symbol
+ending_symbol = own_static "_ending"
+
+abbrev pub own_stack_symbol : Symbol
+own_stack_symbol = own_static "_own_stack"
+
+abbrev pub launch_symbol : Symbol
+launch_symbol = Symbols.Static 2010
+
+-- ## Bytes that the assembler has no instruction for
+
+abbrev pub plain : List ℕ → Code
+plain bytes = record { bytes = bytes; relocations = [] }
+
+-- `Contains` doesn't say where they end.
+abbrev pub Writes : List ℕ → Fragment
+Writes bytes at from to = Contains (plain bytes) at from to × (to ≡ from + length bytes)
+
+abbrev pub interrupts_off : List ℕ
+interrupts_off = [ 0xFA, 0xC3 ]
+
+abbrev pub enable_vectors : List ℕ
+enable_vectors = [
+  0x0F, 0x20, 0xC0,
+  0x25, 0x33, 0x00, 0x05, 0xE0,
+  0x83, 0xC8, 0x02,
+  0x0F, 0x22, 0xC0,
+  0x0F, 0x20, 0xE0,
+  0x48, 0x0D, 0x00, 0x06, 0x04, 0x00,
+  0x0F, 0x22, 0xE0,
+  0x31, 0xC9,
+  0x0F, 0x01, 0xD0,
+  0x83, 0xC8, 0x07,
+  0x0F, 0x01, 0xD1,
+  0xC3,
+]
+
+abbrev pub reset_floats : List ℕ
+reset_floats = [ 0x0F, 0xAE, 0x15, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x80, 0x1F, 0x00, 0x00 ]
+
+abbrev pub stop : List ℕ
+stop = [ 0xFA, 0xF4, 0xEB, 0xFD ]
+
+abbrev pub returned : List ℕ
+returned = [ 0x0F, 0xB6, 0xD0, 0x31, 0xC0, 0xFA, 0xF4, 0xEB, 0xFD ]
+
+-- ## The ends of a program
+
+abbrev pub StopsFor : (reason : ℕ) → Fragment
+StopsFor reason =
+    Writes [ 0xFA, 0xB8, reason, 0, 0, 0 ]
+    ▹ RefersToSymbol (LoadAddress Rdx) ending_symbol
+    ▹ Is (Store Bits32 (offset_from Rdx (pos 1032)) Rax)
+    ▹ RefersToSymbol Jump (own_routine "stop")
+
+-- Moves a byte from `rdi` to `rax`, of `count` that are left.
+abbrev pub CopiesByte : (offset : ℤ) (count : Register) → Fragment
+CopiesByte offset count =
+    Is (Load R10 Bits8 (offset_from Rdi (pos 0)))
+    ▹ Is (Store Bits8 (offset_from Rax offset) R10)
+    ▹ Is (Alu Add Rdi (Imm (pos 1)))
+    ▹ Is (Alu Add Rax (Imm (pos 1)))
+    ▹ Is (Alu Sub count (Imm (pos 1)))
+
+abbrev pub CopiesBytes : (offset : ℤ) (count : Register) (next done : Label) → Fragment
+CopiesBytes offset count next done =
+    Binds next
+    ▹ Is (Alu Cmp count (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ CopiesByte offset count
+    ▹ RefersToLabel Jump next
+    ▹ Binds done
+
+abbrev pub KeepsReport : Fragment
+KeepsReport = WithLabel λ next. WithLabel λ done.
+    Writes [ 0xFA ]
+    ▹ RefersToSymbol (LoadAddress Rax) ending_symbol
+    ▹ Is (Mov Rcx (Imm (pos 1024)))
+    ▹ Is (Alu Cmp Rsi (Reg Rcx))
+    ▹ Is (Cmov Below Rcx Rsi)
+    ▹ Is (Store Bits64 (offset_from Rax (pos 0)) Rcx)
+    ▹ CopiesBytes (pos 8) Rcx next done
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Is Ret
+
+-- ## The start code
+
+abbrev pub AlignsStack : Fragment
+AlignsStack = Is (Alu And Rsp (Imm (negsuc 15)))
+
+abbrev pub TakesStack : (has_own_stack : Bool) → Fragment
+TakesStack true =
+    RefersToSymbol (LoadAddress Rax) own_stack_symbol
+    ▹ Is (Alu Add Rax (Reg R12))
+    ▹ Is (Mov Rsp (Reg Rax))
+    ▹ AlignsStack
+TakesStack false = AlignsStack
+
+abbrev pub PreparesProcessor : Fragment
+PreparesProcessor =
+    Is (Mov R13 (Reg Rcx))
+    ▹ Is (Mov R14 (Reg Rdx))
+    ▹ RefersToSymbol Call (own_routine "enable_vectors")
+    ▹ RefersToSymbol Call (own_routine "reset_floats")
+    ▹ Is (Mov Rcx (Reg R13))
+    ▹ Is (Mov Rdx (Reg R14))
+
+abbrev pub ClearsZeros : (zeros_start memory_end : ℤ) → Fragment
+ClearsZeros zeros_start memory_end = WithLabel λ next. WithLabel λ done.
+    LoadsMarker Rax Markers.LoadAddress
+    ▹ Is (Mov R10 (Mem (offset_from Rax zeros_start)))
+    ▹ Is (Mov R11 (Mem (offset_from Rax memory_end)))
+    ▹ Is (Alu Add R10 (Reg Rax))
+    ▹ Is (Alu Add R11 (Reg Rax))
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Binds next
+    ▹ Is (Alu Cmp R10 (Reg R11))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ Is (Store Bits64 (offset_from R10 (pos 0)) Rax)
+    ▹ Is (Alu Add R10 (Imm (pos 8)))
+    ▹ RefersToLabel Jump next
+    ▹ Binds done
+
+abbrev pub RecordsEntry : Fragment
+RecordsEntry =
+    LoadsSettings Rax
+    ▹ Is (Store Bits64 (offset_from Rax (pos 32)) Rdi)
+    ▹ Is (Store Bits64 (offset_from Rax (pos 40)) Rsi)
+    ▹ Is (Store Bits64 (offset_from Rax (pos 48)) Rdx)
+    ▹ Is (Store Bits64 (offset_from Rax (pos 56)) Rcx)
+    ▹ Is (Store Bits64 (offset_from Rax (pos 64)) R8)
+    ▹ Is (Store Bits64 (offset_from Rax (pos 72)) R9)
+    ▹ Is (Store Bits64 (offset_from Rax (pos 80)) Rbx)
+
+abbrev pub KeepsWords : Fragment
+KeepsWords =
+    RefersToSymbol (LoadAddress Rax) launch_symbol
+    ▹ Is (Store Bits64 (offset_from Rax (pos 0)) Rcx)
+    ▹ Is (Store Bits64 (offset_from Rax (pos 8)) Rdx)
+
+abbrev pub CopiesLaunch : (size : ℕ) → Fragment
+CopiesLaunch size = WithLabel λ next. WithLabel λ done.
+    Is (MovAbs Rax size)
+    ▹ Is (Alu Cmp Rsi (Reg Rax))
+    ▹ RefersToSymbol (JumpIf NotEqual) (own_routine "refuse_launch")
+    ▹ RefersToSymbol (LoadAddress Rax) launch_symbol
+    ▹ CopiesBytes (pos 0) Rsi next done
+
+abbrev pub TakesLaunch : Option Launch → Fragment
+TakesLaunch none = Nothing
+TakesLaunch (some (Launches.Copied size _)) = CopiesLaunch size
+TakesLaunch (some Launches.Words) = KeepsWords
+
+-- The register that the program's bytes of stack lie below.
+abbrev pub top_register : (has_own_stack : Bool) → Register
+top_register true = Rsp
+top_register false = Rbx
+
+abbrev pub FindsLimit : (top : Register) → Fragment
+FindsLimit top =
+    Is (Mov R13 (Reg top))
+    ▹ Is (Alu Sub R13 (Reg R12))
+    ▹ Is (Alu Add R13 (Imm (pos 15)))
+    ▹ Is (Alu And R13 (Imm (negsuc 15)))
+    ▹ AlignsStack
+
+abbrev pub RunsMain : (main : Symbol) (reserve : ℤ) (Fills : Fragment) → Fragment
+RunsMain main reserve Fills =
+    FillsInPointers
+    ▹ Is (Mov Rbx (Reg R13))
+    ▹ Is (Lea R15 (offset_from Rbx reserve))
+    ▹ Is (Mov Rbp (Imm (pos 0)))
+    ▹ Is (Mov R14 (Imm (pos 0)))
+    ▹ Fills
+    ▹ RefersToSymbol Call main
+    ▹ RefersToSymbol Jump (own_routine "returned")
+
+abbrev pub StartCode :
+    (has_own_stack : Bool) (launch : Option Launch) (zeros_start memory_end : ℤ) (main : Symbol)
+    (stack tables : ℕ) (reserve : ℤ) (Fills : Fragment)
+    → Fragment
+StartCode has_own_stack launch zeros_start memory_end main stack tables reserve Fills =
+    Writes [ 0xFC ]
+    ▹ Is (Mov Rbx (Reg Rsp))
+    ▹ Is (MovAbs R12 stack)
+    ▹ TakesStack has_own_stack
+    ▹ RefersToSymbol Call (own_routine "interrupts_off")
+    ▹ PreparesProcessor
+    ▹ ClearsZeros zeros_start memory_end
+    ▹ RecordsEntry
+    ▹ TakesLaunch launch
+    ▹ FindsLimit (top_register has_own_stack)
+    ▹ RecordsSettings tables
+    ▹ RunsMain main reserve Fills
+
+-- ## The object
+
+abbrev pub Has : Object → (name : String) → Fragment → Type 0
+Has object name fragment = Provides object (call_named (codes name)) fragment
+
+abbrev pub IsEnding : Definition → Type 0
+IsEnding it = (symbol_of it ≡ ending_symbol) × (it.contents ≡ Kinds.Zeroed 1040 16)
+
+abbrev pub IsOwnStack : (size : ℕ) → Definition → Type 0
+IsOwnStack size it =
+    (symbol_of it ≡ own_stack_symbol) × (it.contents ≡ Kinds.Zeroed (max size 4096) 4096)
+
+abbrev pub HasOwnStack : BareConfig → (size : ℕ) → List Definition → Type 0
+HasOwnStack config size definitions =
+    config.own_stack ≡ true → Any (IsOwnStack size) definitions
+
+-- Only a value that is copied can have another size than the program expects.
+abbrev pub HasRefusal : Option Launch → List Definition → Type 0
+HasRefusal launch definitions =
+    (size align : ℕ)
+    → launch ≡ some (Launches.Copied size align)
+    → Any (IsRoutineOf (call_named (codes "refuse_launch")) (StopsFor 3)) definitions
+
+pub record IsBareRuntime (config : BareConfig) (launch : Option Launch) (zeros_start memory_end : ℤ)
+    (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ) (object : Object) : Type 0 where
+  pub tables : ℕ
+  pub has_page : 4096 ≤ tables
+  pub ids : List ℕ
+  pub holes : List Hole
+  pub start : Provides object Start (
+      StartCode config.own_stack launch zeros_start memory_end main defaults.stack_size tables
+        (pos reserve)
+        (FillsTables ids holes))
+  pub overflow : Provides object Overflow (StopsFor 2)
+  pub panic : Provides object Panic (StopsFor 1)
+  pub report : Has object "report" KeepsReport
+  pub turns_off : Has object "interrupts_off" (Contains (plain interrupts_off))
+  pub enables : Has object "enable_vectors" (Contains (plain enable_vectors))
+  pub resets : Has object "reset_floats" (Contains (plain reset_floats))
+  pub stops : Has object "stop" (Contains (plain stop))
+  pub returns : Has object "returned" (Contains (plain returned))
+  pub refuses : HasRefusal launch object.definitions
+  pub ending : Any IsEnding object.definitions
+  pub settings : Any (IsSettings tables) object.definitions
+  pub input_bounds : Any IsInputBounds object.definitions
+  pub stack : HasOwnStack config defaults.stack_size object.definitions
+  pub stack_fits : defaults.stack_size < 2 ^ 32
+  pub reserve_fits : reserve < 2 ^ 31
+
+abbrev pub IsBareRuntimeWith :
+    (ids : List ℕ) (holes : List Hole) (config : BareConfig) (launch : Option Launch)
+    (zeros_start memory_end : ℤ) (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ)
+    → Object
+    → Type 0
+IsBareRuntimeWith ids holes config launch zeros_start memory_end main defaults reserve object =
+    (it : IsBareRuntime config launch zeros_start memory_end main defaults reserve object)
+    × (it.ids ≡ ids) × (it.holes ≡ holes)
