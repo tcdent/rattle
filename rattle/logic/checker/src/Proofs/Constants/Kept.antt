@@ -6,12 +6,15 @@ mod Kept {𝓁} where
 from Prim.Native.Nat use suc, zero, ℕ
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌
 from RattleAssertions.Shares use Share, half
-from RattleChecker.Proofs.Constants {𝓁} use ReadsAs
 from RattleChecker.Goals.Constants {𝓁} use ConstantReader
+from RattleChecker.Proofs.Constants {𝓁} use ReadsAs, copies_denoted, written_out
 from RattleDescriptions.Linking.Constant {𝓁} use IsOfVariant, Witnesses, aggregate_type
-from RattleLanguage.Syntax use Constant, Constants, aggregate_constant, next_constant, no_constants
-from RattleLanguage.Types use Concrete
-from RattleLanguage.Value use Pointer, Value, Values, aggregate, next_value
+from RattleLanguage.Options use repeat
+from RattleLanguage.Syntax use
+    Constant, Constants, aggregate_constant, function_constant, next_constant, no_constants,
+    repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use Concrete, array_of
+from RattleLanguage.Value use Pointer, Value, Values, aggregate, next_value, to_values
 from RattleOwnership.Atom {𝓁} use has_remainder, has_variant
 from RattleOwnership.Builtin {𝓁} use
     DataOf, HasBuiltins, concretes, data_type, fshared_fields, name_at, name_count, spread, trimmed,
@@ -25,6 +28,7 @@ from RattleOwnership.Place {𝓁} use points, remainder
 from RattleOwnership.References use variant
 from RattleOwnership.Setting {𝓁} use
     Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Slice {𝓁} use Array, element_names
 from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
 from RattleOwnership.Values use
     HasType, HasVariants, field_pointer, first_value, other_values, values_in
@@ -45,12 +49,15 @@ from RattleTypes.Builtin.Frozen {𝓁} use readable_for_good
 from RattleTypes.Builtin.Owned {𝓁} use is_variant, spread_typed, typed_values
 from RattleTypes.Observing use observed_always
 from RattleTypes.Rules.Ownership {𝓁} use pack_shared_elastic
+from RattleTypes.Slice {𝓁} use HasSlices
+from RattleTypes.Slice.Arrays {𝓁} use array_declared, array_variant, struct_frozen
+from RattleTypes.Slice.Elements {𝓁} use listed_length
 from RattleTyping.Holders.Data {𝓁} use Datatype, IsDeclared
 from native.Bool use ltb
 from native.List use length
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- What a loader may give
 
@@ -95,6 +102,41 @@ taken_data Invariant variants = record {
     | _ ↦ nil
   ];
 }
+
+abbrev pub each_taken : (count : ℕ) → Taken → List Taken
+each_taken zero _ = []
+each_taken (suc count) it = it ∷ each_taken count it
+
+-- Of an array: each element is taken, and a repeated one once.
+abbrev pub taken_array : (count : ℕ) → Taken → Taken
+taken_array count it = record {
+  Keeps = elim [
+    | aggregate_constant _ zero ks ↦ KeepFields (each_taken count it) ks
+    | repeat_constant _ n k ↦ (n ≡ count) × it.Keeps k
+    | _ ↦ ⊥
+  ];
+  read = elim [
+    | aggregate_constant _ zero ks ↦ listed (take_fields (each_taken count it) ks)
+    | repeat_constant _ _ k ↦ listed (repeat count (it.read k))
+    | _ ↦ nil
+  ];
+}
+
+take_as_many : (it : Taken) (count : ℕ) (ks : Constants)
+    → KeepFields (each_taken count it) ks
+    → length (take_fields (each_taken count it) ks) ≡ count
+take_as_many _ zero no_constants _ = refl
+take_as_many it (suc count) (next_constant _ ks) keeps = ap suc (take_as_many it count ks keeps.1)
+take_as_many _ zero (next_constant _ _) never = absurd never
+take_as_many _ (suc _) no_constants never = absurd never
+
+take_copies : (it : Taken) (count : ℕ) (k : Constant)
+    → it.Keeps k
+    → KeepFields (each_taken count it) (written_out count k)
+      × (take_fields (each_taken count it) (written_out count k) ≡ repeat count (it.read k))
+take_copies _ zero _ _ = (tt, refl)
+take_copies it (suc count) k keeps =
+    let rest = take_copies it count k keeps in ((keeps, rest.0), λ i. it.read k ∷ rest.1 i)
 
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
   -- Memory that holds such a constant can be shared at the type, at the model that it is read as.
@@ -242,3 +284,48 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
         update [ "valid", "shared" ] [ "shared" ] (declared.closes_shared [] m p is_place)
         finish [ "thread", "shared" ] itself
   kept_data _ _ _ _ _ _ _ _ _ _ _ never _ = absurd never
+
+  elements_kept : (T : Name) (it : Taken) (count : ℕ)
+      → KeptAs T it
+      → FieldsKeptAs (element_names T count) (each_taken count it)
+  unfolding element_names
+  elements_kept _ _ zero _ = tt
+  elements_kept T it (suc count) kept = (kept, elements_kept T it count kept)
+
+  -- Its elements, written out.
+  elements_of : (E : Witnesses) (it : Taken) (count : ℕ) (k : Constant) (v : Value)
+      → (taken_array count it).Keeps k
+      → IsValueIn E k v
+      → (ks : Constants) × KeepFields (each_taken count it) ks
+        × (IsOfVariant 0 v × AreValuesIn E ks (values_in v))
+        × (listed (take_fields (each_taken count it) ks) ≡ (taken_array count it).read k)
+  elements_of _ _ _ (aggregate_constant _ zero ks) _ keeps is_value = (ks, keeps, is_value, refl)
+  elements_of E it count (repeat_constant _ n k) _ keeps (w, repeats, is_value) =
+      let copies = take_copies it count k keeps.1 in
+      let ks = written_out count k in
+      (ks, copies.0,
+        subst (λ v. IsOfVariant 0 v × AreValuesIn E ks (values_in v)) repeats (refl,
+            subst (λ m. AreValuesIn E ks (to_values (repeat m w))) (sym keeps.0)
+              (copies_denoted count k w is_value)),
+        ap listed copies.1)
+  elements_of _ _ _ (aggregate_constant _ (suc _) _) _ never _ = absurd never
+  elements_of _ _ _ (scalar_constant _ _) _ never _ = absurd never
+  elements_of _ _ _ (function_constant _ _) _ never _ = absurd never
+  elements_of _ _ _ (table_constant _) _ never _ = absurd never
+  elements_of _ _ _ (static_constant _ _) _ never _ = absurd never
+
+  pub kept_array : (slices : HasSlices) (T : Name) (it : Taken) (count : ℕ)
+      → KeptAs T it
+      → KeptAs (Array T count) (taken_array count it)
+  kept_array slices T it count kept E k v t q p keeps is_value = by do
+    begin [ "both" ]
+    let c = array_of (concrete_of T) count
+    let ks = elements_of E it count k v keeps is_value
+    let ms = take_fields (each_taken count it) ks.0
+    update [ "both" ] [ "thread", "lent" ] (
+        variant_shared {E = E} c (array_variant T count) 0 (each_taken count it) ks.0 v
+          (array_declared T count) refl (elements_kept T it count kept) ks.1 ks.2 t q p)
+    update [ "lent" ] [ "shared" ] (
+        struct_frozen ⦃A = slices⦄ T count (listed ms) p
+          (listed_length ms (take_as_many it count ks.0 ks.1)))
+    finish [ "thread", "shared" ] (mono itself (along (λ m. shared (Array T count) [] m p) ks.3))
