@@ -8,9 +8,11 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from Rattle.metal_image.specs.Executable use labels_until, metal, sends_none
 from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_itself
 from Rattle.metal_image.specs.Lemmas.Onward use Below, Counts, Onward
-from Rattle.metal_image.specs.Lemmas.Rows use After, Between, Past, Row, told_by_both
+from Rattle.metal_image.specs.Lemmas.Rows use
+    After, BeginsWithOne, Between, Inside, Past, Row, told_by_both
 from Rattle.metal_image.specs.Lemmas.Running use
     Advances, Over, Stage, TellsAt, TellsBy, UnderWay, machine_steps
+from Rattle.metal_image.specs.Lemmas.Starting use under_way_not_stuck
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks
 from Rattle.metal_image.specs.Lemmas.Story use End, Goal, Story, Tells, Way, status_after, told_on
 from Rattle.metal_image.specs.Loaded use IsSupervisorState
@@ -30,6 +32,23 @@ from std.Bool use false, true
 from std.List use append-nil, append_assoc
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub before_or_from : (one two : ℕ) → (one < two) ⊎ (two ≤ one)
+before_or_from _ zero = inr omega
+before_or_from zero (suc _) = inl omega
+before_or_from (suc one) (suc two) = elim (before_or_from one two) [
+  | inl before ↦ inl (omega only before)
+  | inr from ↦ inr (omega only from)
+]
+
+now_or_later : (one two : ℕ) → one ≤ two → (one ≡ two) ⊎ (suc one ≤ two)
+now_or_later zero zero _ = inl refl
+now_or_later zero (suc _) _ = inr omega
+now_or_later (suc one) zero never = absurd (omega only never)
+now_or_later (suc one) (suc two) before = elim (now_or_later one two (omega only before)) [
+  | inl same ↦ inl (ap suc same)
+  | inr later ↦ inr (omega only later)
+]
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
@@ -57,7 +76,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         → Stretch (suc time) labels until
         → Stretch time (run.label time ∷ labels) until
 
-  joined : {one two three : ℕ} {before after : List (Label n)}
+  pub joined : {one two three : ℕ} {before after : List (Label n)}
       → Stretch one before two
       → Stretch two after three
       → Stretch one (before ++ after) three
@@ -91,27 +110,78 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         UnderWay cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
           aligned first Then seen told (run.state time)
 
+    -- At a time before that it is still under way.
+    pub record StillIn (told : Story) (from time : ℕ) : Type 0 where
+      pub labels : List (Label n)
+      pub stretch : Stretch from labels time
+      pub seen : Contents
+      pub left : Story
+      pub under_way : IsIn seen left time
+      pub showed : TellsBy labels told left
+
     -- It ends at some time from here on, with this told.
-    record Ends (told : Story) (from : ℕ) : Type 0 where
-      until : ℕ
-      labels : List (Label n)
-      stretch : Stretch from labels until
-      over :
+    pub record Ends (told : Story) (from : ℕ) : Type 0 where
+      pub until : ℕ
+      pub labels : List (Label n)
+      pub stretch : Stretch from labels until
+      pub over :
           Over cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
             first Then
             (run.state until)
-      showed : TellsBy labels told over.left
+      pub showed : TellsBy labels told over.left
+      pub takes_time : from < until
+      -- What is left to be told then is told by the end.
+      pub meanwhile : (time : ℕ)
+          → from ≤ time
+          → time < until
+          → (still : StillIn told from time) × (rest : List (Label n)) × Stretch time rest until
+            × TellsBy rest still.left over.left
 
-    sooner : {told left : Story} {time : ℕ}
+    abbrev just_begun :
+        {told : Story} {seen : Contents} {from : ℕ} → IsIn seen told from → StillIn told from from
+    just_begun way = record {
+      labels = [];
+      stretch = Stretch.stays;
+      seen = _;
+      left = _;
+      under_way = way;
+      showed = λ _. Tells.nothing refl;
+    }
+
+    sooner : {told left : Story} {seen : Contents} {time : ℕ}
+        → IsIn seen told time
         → TellsBy [ run.label time ] told left
         → Ends left (suc time)
         → Ends told time
-    sooner {time} showed later = record {
+    sooner {told} {time = time} way showed later = record {
       until = later.until;
       labels = run.label time ∷ later.labels;
       stretch = Stretch.on later.stretch;
       over = later.over;
       showed = told_by_both {one = [ run.label time ]} {two = later.labels} showed later.showed;
+      takes_time = let takes = later.takes_time in omega only takes;
+      meanwhile = λ at after before. elim (now_or_later time at after) [
+        | inl same ↦
+            subst
+              (λ at.
+                (still : StillIn told time at) × (rest : List (Label n)) × Stretch at rest
+                  later.until
+                × TellsBy rest still.left later.over.left)
+              same (just_begun way, run.label time ∷ later.labels, Stretch.on later.stretch,
+                told_by_both {one = [ run.label time ]} {two = later.labels} showed later.showed)
+        | inr past ↦
+            let (there, rest, onward, tells_rest) = later.meanwhile at past before in
+            (record {
+              labels = run.label time ∷ there.labels;
+              stretch = Stretch.on there.stretch;
+              seen = there.seen;
+              left = there.left;
+              under_way = there.under_way;
+              showed =
+                  told_by_both {one = [ run.label time ]} {two = there.labels} showed there.showed;
+            },
+              rest, onward, tells_rest)
+      ];
     }
 
     -- What it asks never leaves it stuck.
@@ -170,7 +240,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         elim (machine_steps cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
           apart aligned first Then keeps way (one_on time)) [
             | Advances.on now_seen left next shows_it _ moved ↦
-                sooner (alone shows_it) (elim moved [
+                sooner way (alone shows_it) (elim moved [
                   | Onward.waits uncounted still ↦ waits now_seen left next uncounted (still ∙ same)
                   | Onward.enters rest ready running ↦
                       goes left now_seen (suc time) next (inl (sym same ∙ ready, rest, running))
@@ -184,6 +254,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               stretch = Stretch.on Stretch.stays;
               over = over;
               showed = alone shows_it;
+              takes_time = omega;
+              meanwhile = λ at after before.
+                  let same : time ≡ at = omega only (after, before) in
+                  subst
+                    (λ at.
+                      (still : StillIn told time at) × (rest : List (Label n)) × Stretch at rest
+                        (suc time)
+                      × TellsBy rest still.left over.left)
+                    same
+                    (just_begun way, [ run.label time ], Stretch.on Stretch.stays, alone shows_it);
             }
           ]
       where
@@ -269,7 +349,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           ])
           way same
 
-    instruction_ends :
+    pub instruction_ends :
         (time : ℕ) {told : Story} {seen : Contents} → IsIn seen told time → Ends told time
     instruction_ends time way = elim way.stage [
       | Stage.begins ready _ _ ↦
@@ -283,6 +363,17 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     ]
 
   -- ## A row
+
+  -- At a time before that the run is still inside the row.
+  pub record StillInside (told : Story) (from time : ℕ) : Type 0 where
+    pub labels : List (Label n)
+    pub stretch : Stretch from labels time
+    pub inside :
+        Inside cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          told
+          (run.state from)
+          labels
+          (run.state time)
 
   -- At `until` the row is over, and all of the story is told.
   pub record Arrives (Aim : Goal) (told : Story) (from : ℕ) : Type 0 where
@@ -299,27 +390,36 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           way last final
           (run.state until)
     pub same_clock : last.tscAdjust ≡ (Table.get (run.state from).processors boot).regs.tscAdjust
+    pub is_after : from ≤ until
+    pub meanwhile : (time : ℕ) → from ≤ time → time < until → StillInside told from time
 
-  pub row_arrives : {Aim : Goal} {one : Regs} {seen : Contents} {told : Story}
-      → Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned Aim
-          one seen told
-      → (from : ℕ)
+  pub row_arrives :
+      {Aim : Goal} {one : Regs} {seen : Contents} {told : Story}
+      (row : Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+        aligned Aim one seen told)
+      (from : ℕ)
       → Between cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
           one seen
           (run.state from)
-      → Arrives Aim told from
-  row_arrives {one} {seen} (Row.ends reached) from stands = record {
-    until = from;
-    labels = [];
-    stretch = Stretch.stays;
-    showed = λ _. Tells.nothing refl;
-    way = Way.goes_on;
-    last = one;
-    final = seen;
-    ended = reached;
-    stands = stands;
-    same_clock = ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs);
-  }
+      → (it : Arrives Aim told from) × (BeginsWithOne cfg boot contents Code Own Data Entry
+            code_is_own data_is_own not_data apart aligned row
+          → from < it.until)
+  row_arrives {one} {seen} (Row.ends reached) from stands =
+      (record {
+        until = from;
+        labels = [];
+        stretch = Stretch.stays;
+        showed = λ _. Tells.nothing refl;
+        way = Way.goes_on;
+        last = one;
+        final = seen;
+        ended = reached;
+        stands = stands;
+        same_clock = ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs);
+        is_after = omega;
+        meanwhile = λ _ after before. absurd (omega only (after, before));
+      },
+        λ never. absurd never)
   row_arrives {Aim} {told} (Row.then {one} Then asks keeps rest halted) from stands =
       let is_supervisor =
         subst IsSupervisorState stands.same_regs stands.calm.setting.is_supervisor in
@@ -331,7 +431,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         others = stands.others;
       }) in
       by_way ends ends.over.way refl
-        λ last final left ended here. row_arrives (rest last final left ended) ends.until here
+        λ last final left ended here. (row_arrives (rest last final left ended) ends.until here).0
     where
       after_it : (ends : Ends one Then keeps told from) (which : Way)
           → ends.over.way ≡ which
@@ -346,6 +446,24 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         others = ends.over.others;
       }
 
+      in_the_first : {time : ℕ} → StillIn one Then keeps told from time → StillInside told from time
+      in_the_first there = record {
+        labels = there.labels;
+        stretch = there.stretch;
+        inside = record {
+          left = there.left;
+          showed = there.showed;
+          not_stuck = under_way_not_stuck _ there.under_way;
+          is_going = elim there.under_way.stage [
+            | Stage.begins ready _ _ ↦ inl ready
+            | Stage.runs rest running _ ↦ inr (rest, running)
+          ];
+          same_clock =
+              there.under_way.kept.same_clock
+              ∙ ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs);
+        };
+      }
+
       by_way : (ends : Ends one Then keeps told from) (which : Way)
           → ends.over.way ≡ which
           → ((last : Regs) (final : Contents) (left : Story)
@@ -354,13 +472,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                   aligned last final
                   (run.state ends.until)
               → Arrives Aim left ends.until)
-          → Arrives Aim told from
+          → (it : Arrives Aim told from) × (Unit {0} → from < it.until)
       by_way ends Way.halts same _ =
           let (reached, all_told, same_clock) =
             halted ends.over.last ends.over.final ends.over.left (
               subst (λ it. Then it ends.over.last ends.over.final ends.over.left) same
                 ends.over.ended) in
-          record {
+          (record {
             until = ends.until;
             labels = ends.labels;
             stretch = ends.stretch;
@@ -371,7 +489,10 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             ended = reached;
             stands = after_it ends Way.halts same;
             same_clock = same_clock ∙ ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs);
-          }
+            is_after = let takes = ends.takes_time in omega only takes;
+            meanwhile = λ time after before. in_the_first (ends.meanwhile time after before).0;
+          },
+            λ _. ends.takes_time)
       by_way ends Way.goes_on same goes =
           let ended =
             subst (λ it. Then it ends.over.last ends.over.final ends.over.left) same
@@ -379,7 +500,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           let later =
             goes ends.over.last ends.over.final ends.over.left ended
               (after_it ends Way.goes_on same) in
-          record {
+          let same_clock =
+            ap (λ (it : Regs). it.tscAdjust) ends.over.regs
+            ∙ (keeps ends.over.last ends.over.final ends.over.left ended).same_clock
+            ∙ ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs) in
+          (record {
             until = later.until;
             labels = ends.labels ++ later.labels;
             stretch = joined ends.stretch later.stretch;
@@ -389,12 +514,31 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
             final = later.final;
             ended = later.ended;
             stands = later.stands;
-            same_clock =
-                later.same_clock
-                ∙ ap (λ (it : Regs). it.tscAdjust) ends.over.regs
-                ∙ (keeps ends.over.last ends.over.final ends.over.left ended).same_clock
-                ∙ ap (λ (it : Regs). it.tscAdjust) (sym stands.same_regs);
-          }
+            same_clock = later.same_clock ∙ same_clock;
+            is_after =
+                let takes = ends.takes_time in
+                let more = later.is_after in omega only (takes, more);
+            meanwhile = λ time after before. elim (before_or_from time ends.until) [
+              | inl still ↦ in_the_first (ends.meanwhile time after still).0
+              | inr past ↦
+                  let there = later.meanwhile time past before in
+                  record {
+                    labels = ends.labels ++ there.labels;
+                    stretch = joined ends.stretch there.stretch;
+                    inside = record {
+                      left = there.inside.left;
+                      showed =
+                          told_by_both {one = ends.labels} {two = there.labels} ends.showed
+                            there.inside.showed;
+                      not_stuck = there.inside.not_stuck;
+                      is_going = there.inside.is_going;
+                      same_clock = there.inside.same_clock ∙ same_clock;
+                    };
+                  }
+            ];
+          },
+            λ _.
+              let takes = ends.takes_time in let more = later.is_after in omega only (takes, more))
 
   pub stretch_to : (gap from until : ℕ)
       → from + gap ≡ until
@@ -420,7 +564,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               (labels_until run.label later)
               (run.state later))
   gets_past row stands =
-      let arrives = row_arrives row 0 stands in
+      let (arrives, _) = row_arrives row 0 stands in
       (arrives.until,
         λ later after.
           let (more, rest) =

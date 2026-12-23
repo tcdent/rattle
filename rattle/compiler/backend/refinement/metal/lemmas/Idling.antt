@@ -8,7 +8,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.metal_image.specs.Executable use metal, sends_none
 from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, IsPast, image_runs
-from Rattle.metal_image.specs.Lemmas.Outcomes use IsHeldDown, is_at_rest
+from Rattle.metal_image.specs.Lemmas.Outcomes use IsHeldDown, is_at_rest, is_writing
 from Rattle.metal_image.specs.Lemmas.Parked use IsStopped, parked_accepts_nothing
 from Rattle.metal_image.specs.Lemmas.Quiet use accepts_nothing
 from Rattle.metal_image.specs.Lemmas.Rows use After, halt_lasts
@@ -314,6 +314,40 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       differs : (which : Fin n) → (which == boot) ≡ false → which ≢ boot
       differs which elsewhere same = absurd (cc (elsewhere, beq_of_eq which boot same))
 
+  held : {machine : X86Machine n}
+      → After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          Way.halts regs seen machine
+      → (which : Fin n) → IsHeldDown (Table.get machine.processors which)
+  held {machine} halted which =
+      by_cases (which == boot)
+        (λ here.
+          subst (λ it. IsHeldDown (Table.get machine.processors it))
+            (sym (eq_of_beq which boot here))
+            let quiet = halted.calm.undisturbed in
+              record {
+                stopped = IsStopped.halted halted.status;
+                is_held = λ _. (quiet.interrupts_are_off, quiet.no_nmi);
+                no_init = quiet.no_init;
+                not_started = λ waits. absurd (cc (waits, halted.status));
+                is_bare = halted.calm.setting.is_bare;
+                untimed = record {
+                  timer_is_silent = quiet.timer_is_silent;
+                  guest_timer_is_off = quiet.guest_timer_is_off;
+                  no_timer_signal = quiet.no_timer_signal;
+                };
+              })
+        λ elsewhere.
+          let parked =
+            halted.others which λ same. absurd (cc (elsewhere, beq_of_eq which boot same)) in
+          record {
+            stopped = parked.stopped;
+            is_held = parked.is_held;
+            no_init = parked.no_init;
+            not_started = λ _. parked.not_started;
+            is_bare = parked.is_bare;
+            untimed = parked.untimed;
+          }
+
   -- Once its last store has landed.
   pub counts_as_halted : {machine : X86Machine n}
       → After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
@@ -321,7 +355,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
       → Table.get machine.mem.buffer (Agent.processor boot) ≡ []
       → Machine-outcome machine ≡ Outcome.halted
   counts_as_halted {machine} halted written =
-      is_at_rest machine held
+      is_at_rest machine (held halted)
         (λ which.
           by_cases (Agent.processor which == Agent.processor boot)
             (λ here.
@@ -329,37 +363,15 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 (sym (eq_of_beq (Agent.processor which) (Agent.processor boot) here)) written)
             (halted.still.drained (Agent.processor which)))
         halted.still.no_signal halted.still.no_shootdown
-    where
-      held : (which : Fin n) → IsHeldDown (Table.get machine.processors which)
-      held which =
-          by_cases (which == boot)
-            (λ here.
-              subst (λ it. IsHeldDown (Table.get machine.processors it))
-                (sym (eq_of_beq which boot here))
-                let quiet = halted.calm.undisturbed in
-                  record {
-                    stopped = IsStopped.halted halted.status;
-                    is_held = λ _. (quiet.interrupts_are_off, quiet.no_nmi);
-                    no_init = quiet.no_init;
-                    not_started = λ waits. absurd (cc (waits, halted.status));
-                    is_bare = halted.calm.setting.is_bare;
-                    untimed = record {
-                      timer_is_silent = quiet.timer_is_silent;
-                      guest_timer_is_off = quiet.guest_timer_is_off;
-                      no_timer_signal = quiet.no_timer_signal;
-                    };
-                  })
-            λ elsewhere.
-              let parked =
-                halted.others which λ same. absurd (cc (elsewhere, beq_of_eq which boot same)) in
-              record {
-                stopped = parked.stopped;
-                is_held = parked.is_held;
-                no_init = parked.no_init;
-                not_started = λ _. parked.not_started;
-                is_bare = parked.is_bare;
-                untimed = parked.untimed;
-              }
+
+  -- Until then the machine still runs.
+  pub counts_as_running : {machine : X86Machine n}
+      → After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          Way.halts regs seen machine
+      → List.isEmpty (Table.get machine.mem.buffer (Agent.processor boot)) ≡ false
+      → Machine-outcome machine ≡ Outcome.running
+  counts_as_running {machine} halted waits =
+      is_writing machine boot (held halted) waits halted.still.no_signal halted.still.no_shootdown
 
   halted_stays : (machine after : X86Machine n) (label : Label n)
       → HasHalted machine

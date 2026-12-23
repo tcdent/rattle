@@ -311,3 +311,44 @@ is_at_rest {n} machine held drained no_signal no_shootdown =
       is_quiescent
     ∙ all_halted (λ i. Processor-outcome (Table.get machine.processors i))
         (λ i. has_stopped (held i)) (List.finRange n)
+
+some_not : {A : Type 0} (test : A → Bool) {item : A} (list : List A)
+    → item ∈ list
+    → test item ≡ false
+    → List.all list test ≡ false
+some_not _ [] never _ = elim never [ ]
+some_not _ (_ ∷ _) ◌∈◌.head is_not = rw is_not refl
+some_not test (first ∷ rest) (◌∈◌.tail later) is_not =
+    rw (some_not test rest later is_not) (and-false (test first))
+
+halted_but_running : {A : Type 0} (outcome : A → Outcome)
+    → ((i : A) → outcome i ≡ Outcome.halted)
+    → (list : List A) → together outcome Outcome.running list ≡ Outcome.running
+unfolding join
+halted_but_running _ _ [] = refl
+halted_but_running outcome each (first ∷ rest) =
+    rw (each first, halted_but_running outcome each rest) refl
+
+-- While a store waits, the machine runs.
+pub is_writing : {n : ℕ} (machine : X86Machine n) (which : Fin n)
+    → ((i : Fin n) → IsHeldDown (Table.get machine.processors i))
+    → List.isEmpty (Table.get machine.mem.buffer (Agent.processor which)) ≡ false
+    → machine.platform.inFlight ≡ []
+    → machine.platform.shootdowns ≡ []
+    → Machine-outcome machine ≡ Outcome.running
+unfolding Machine-outcome Machine-quiescent Memory.drained
+is_writing {n} machine which held waits no_signal no_shootdown =
+    let ignored : List.all (List.finRange n) (λ i.
+      Memory.drained machine.mem (Agent.processor i)
+      && Processor-ignoresTimer (Table.get machine.processors i))
+        ≡ false =
+      some_not _ (List.finRange n) (mem_finRange n which.val which.isLt) (rw waits refl) in
+    let isnt_quiescent : Machine-quiescent machine ≡ false =
+      rw (no_signal, no_shootdown, ignored) refl in
+    ap
+      (λ quiescent.
+        together (λ i. Processor-outcome (Table.get machine.processors i))
+          (if quiescent then Outcome.halted else Outcome.running) (List.finRange n))
+      isnt_quiescent
+    ∙ halted_but_running (λ i. Processor-outcome (Table.get machine.processors i))
+        (λ i. has_stopped (held i)) (List.finRange n)

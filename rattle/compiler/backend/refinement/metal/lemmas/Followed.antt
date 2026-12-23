@@ -20,8 +20,8 @@ from Rattle.metal_image.specs.Lemmas.Kept use Keeps
 from Rattle.metal_image.specs.Lemmas.Layout use
     only_code, only_data, only_own, permission_at, stays_inside
 from Rattle.metal_image.specs.Lemmas.Marked use
-    TellsOne, Under, all_of_it, clock_read, mark, port_read, same_mark, tells_read, tells_received,
-    tells_sent
+    TellsOne, Under, all_of_it, clock_read, mark, port_read, same_mark, shows_at_once, tells_read,
+    tells_received, tells_sent
 from Rattle.metal_image.specs.Lemmas.Reported use reports
 from Rattle.metal_image.specs.Lemmas.Reporting use IsReport
 from Rattle.metal_image.specs.Lemmas.Reports use
@@ -50,11 +50,11 @@ from RattleDenotation.Platform use Event
 use RattleFunction.Processor as Compiler
 from RattleGuarantees.Calls use is_of_report
 from RattleIntegers.Integer use pos, ℤ
-from RattleLanguage.Options use bind, without
+from RattleLanguage.Options use any, bind, without
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
 from RattleThreads.Machine use Host as Executable, Label, Process, Task, UserStep, by_user
-from RattleThreads.Runs use IsSound, ProcessSteps, stays, then_steps
+from RattleThreads.Runs use IsSound, ProcessSteps, is_advance_of, stays, then_steps
 from X86.Base.Address use Contents
 from X86.Base.Bits use Bits, Byte, ofNat, toNat
 use X86.Base.Lts
@@ -135,6 +135,15 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   abbrev pub IsOn : Followed → Type 0
   IsOn now = (now.ended ≡ none) × WasRefusedNone its_host now
 
+  -- An instruction or a service of its thread has been one of its steps.
+  abbrev pub Moves : Followed → List Event → Followed → Type 0
+  Moves now shown next =
+      (comes : Comes now shown next) × (any (is_advance_of 0) comes.labels ≡ true)
+
+  pub moves_come :
+      (one two : Followed) (shown : List Event) → Moves one shown two → Comes one shown two
+  moves_come _ _ _ moves = moves.0
+
   -- As `Observe` reads it from the registers of the halted machine.
   abbrev pub HasEnded : Followed → Regs → Type 0
   HasEnded now last =
@@ -186,7 +195,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           (not_data cfg boot image launch start loaded code_fits)
           (apart cfg boot image launch start loaded code_fits)
           (aligned cfg boot image launch start loaded code_fits) adjust Followed Place Comes IsOn
-          HasEnded place_is_on comes_nowhere comes_on
+          Moves moves_come HasEnded place_is_on comes_nowhere comes_on
 
     abbrev Next : Followed → Way → Regs → Contents → Type 0
     Next =
@@ -199,7 +208,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           (not_data cfg boot image launch start loaded code_fits)
           (apart cfg boot image launch start loaded code_fits)
           (aligned cfg boot image launch start loaded code_fits) adjust Followed Place Comes IsOn
-          HasEnded place_is_on comes_nowhere comes_on
+          Moves moves_come HasEnded place_is_on comes_nowhere comes_on
 
     mod _ {now : Followed} {regs : Regs} {seen : Contents} (place : Place now regs seen) where
       -- What it comes to stands as before, if what may not change hasn't.
@@ -285,13 +294,15 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         at_end : (way : Way) {last : Regs} {final : Contents} {left : Story} {shown : List Event}
             → Tells adjust left told shown
             → Then way last final left
-            → (way ≡ Way.goes_on) × (next : Followed) × Comes now shown next × Place next last final
+            → (way ≡ Way.goes_on) × (next : Followed) × Moves now shown next × Place next last final
+        unfolding comes_there
         at_end Way.goes_on {shown = shown} tells_it (answer, same, ended) =
             let (other, events, alike) =
               all_of_it tells (subst (λ it. Tells adjust it told shown) same tells_it) in
             (refl, ended.2.after,
-              comes_there shown (is_shown answer ∙ same_call answer other alike ∙ sym events)
-                ended.2,
+              (comes_there shown (is_shown answer ∙ same_call answer other alike ∙ sym events)
+                  ended.2,
+                ended.2.has_advanced),
               next_place ended.0.is_supervisor ended.1 ended.2)
         at_end Way.halts _ never = absurd never
 
@@ -306,6 +317,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         exchange_turn asks =
             Turn.shows_one Then told asks (λ _ _ _ ended. ended.2.0)
               (λ _ _ tells_it can. inside can.way tells_it can.ended can.is_part)
+              (λ _ _ left _ _ rest first second (_, same, _).
+                shows_at_once tells first (subst (λ it. Tells adjust it left rest) same second))
               λ way _ _ _ _ tells_it ended. at_end way tells_it ended
 
       -- ## An instruction, a message or an end
@@ -344,7 +357,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                 let nothing = (told_nothing tells_it).0 in
                 (now, subst (λ it. Comes now it now) (sym nothing) (comes_nowhere now),
                   place_is_on _ _ _ place))
-              at_end
+              (λ _ _ _ _ _ _ first _ _. inl (told_nothing first).0) at_end
           where
             still_sound : StaysSound its_host now
             still_sound labels later steps _ on =
@@ -360,11 +373,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                       × Reaches its_host now final now.trace (Task.ready (registers_of last.user)))
                     way last final left
                 → (way ≡ Way.goes_on)
-                  × (next : Followed) × Comes now shown next
+                  × (next : Followed) × Moves now shown next
                   × Place next last final
             at_end Way.goes_on last final _ shown tells_it ((keeps, same, there), _) = (refl,
                 there.after,
-                record {
+                (record {
                   labels = there.labels;
                   steps = there.steps;
                   shows =
@@ -373,6 +386,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                       ∙ ap (λ it. without is_of_report now.trace ++ it)
                           (sym (told_nothing tells_it).0);
                 },
+                  there.has_advanced),
                 next_place keeps.is_supervisor same there)
             at_end Way.halts _ _ _ _ _ never = absurd never.0
 
@@ -421,13 +435,14 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
                 (sound _ _ (steps_joined its_host place.steps enters) place.stands.goes_on) here is
                 far
                 λ last final is_supervisor same there. Row.ends (there.after,
-                  record {
+                  (record {
                     labels = there.labels;
                     steps = there.steps;
                     shows =
                         ap (without is_of_report) there.stands.same_trace
                         ∙ without_joined now.trace _;
                   },
+                    there.has_advanced),
                   next_place is_supervisor same there) in
             Turn.shows_none row begins
 
@@ -561,7 +576,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
           (not_data cfg boot image launch start loaded code_fits)
           (apart cfg boot image launch start loaded code_fits)
           (aligned cfg boot image launch start loaded code_fits) adjust Followed Place Comes IsOn
-          HasEnded place_is_on comes_nowhere comes_on clock first
+          Moves moves_come HasEnded place_is_on comes_nowhere comes_on clock first
 
     abbrev pub HasFollowed : List (MachineLabel n) → X86Machine n → Type 0
     HasFollowed = HasFollowedBy adjust
@@ -606,7 +621,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
             (not_data cfg boot image launch start loaded code_fits)
             (apart cfg boot image launch start loaded code_fits)
             (aligned cfg boot image launch start loaded code_fits) adjust Followed Place Comes IsOn
-            HasEnded place_is_on comes_nowhere comes_on
+            Moves moves_come HasEnded place_is_on comes_nowhere comes_on
             (λ _ _ _ here.
               its_turn here is_block has_code same_profile core same_model sound routines)
             place stands steps)
