@@ -1,0 +1,232 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a report does for the program, whichever program it is. The kernel's part begins at the
+-- routine's first instruction, so the routine has asked as soon as it is called, with what the
+-- registers held then. Once the kernel has answered, one instruction is left, the `ret`.
+--
+-- Open: no linked image is shown to have the routine by this record yet. It is to be
+-- rattle.codegen's.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Is
+from Rattle.assembler.specs.Encoding use encode, head, opcode_bytes, rex_prefix
+from Rattle.assembler.specs.Follows use HasCode, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use Rax, Rdi, Ret, Rsi, Rsp
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.metal_image.specs.Lemmas.Services use
+    Addresses, Asked, HasReported, Leaves, Resumes, asked_at, asks, service_at
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable
+from Rattle.runtime_theory.specs.Lemmas.Bridge use shows_itself
+from Rattle.runtime_theory.specs.Lemmas.Requests use
+    HasFrame, IsIntact, Returning, SameOn, in_frame, returns_last, same_word, saved_registers
+from Rattle.runtime_theory.specs.Lemmas.Runs use Site
+from Rattle.runtime_theory.specs.Lemmas.SystemCalls use AreHeld, one_more_shared
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, has_byte
+from RattleDenotation.Platform use Footprint
+from RattleFunction.Processor use Cpu, Image, Routine
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use i64, u64
+from RattleLanguage.Value use Value, int, ptr
+from RattleMetal.Calls use its_text, no_load, report
+from RattleThreads.Build use Build, IsRegion, Region
+from RattleThreads.Kernel use Transfer, finds_transfer
+use RattleThreads.Stubs
+from RattleThreads.Stubs use
+    AllShared, DoesCall, Knowledge, OnResult, ReturnsValue, has_run, transfer_of, with_built
+from X86.Base.Bits use ofNat, toNat
+from X86.State.Regs use Gpr-ofBits, Gpr-ofNumber
+from native.Bool use eqb
+from native.List use drop, get_or
+from std.Bool use Bool, cond, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ## The last instruction
+
+-- Where the kernel has the routine, and its `ret`.
+pub record KeepsReports (code : Image) (addresses : Addresses) (address : ℕ) : Type 0 where
+  pub asks : asked_at addresses code address ≡ some Asked.reports
+  pub ends : has_byte code (address + addresses.report_end) 0xC3 ≡ true
+  pub is_low : address + addresses.report_end + 1 < 2 ^ 47
+
+mod _ {code : Image} {address : ℕ} (is_ret : has_byte code address 0xC3 ≡ true)
+    (is_low : address + 1 < 2 ^ 47) where
+  -- That byte alone, as a program.
+  only_ret : Linked
+  only_ret = record {
+    text = λ place. cond (eqb place address) (some 0xC3) none;
+    address = λ _. address;
+    start = address;
+    end = address + 1;
+    has_symbol = λ _. omega;
+    in_user_space = is_low;
+  }
+
+  has_only_ret : HasCode code only_ret
+  unfolding only_ret
+  has_only_ret place n found = grind_qf only (found, is_ret)
+
+  ret_site : Site
+  unfolding only_ret
+  ret_site = record {
+    image = code;
+    at = record { image = only_ret; base = address; offset = λ _. 0; has_label = λ _. omega };
+    has_code = has_only_ret;
+  }
+
+  is_there : Is Ret ret_site.at address (address + 1)
+  unfolding ret_site only_ret encode head rex_prefix opcode_bytes
+  is_there = record {
+    has_text = record { in_user_space = is_low; byte = λ i inside. grind_qf only inside };
+    ends = refl;
+    in_range = tt;
+  }
+
+  returns_there : {scratch : ℕ → Bool} {start s : Core} {Result : ℕ → Type 0}
+      → HasFrame scratch start
+      → IsIntact start s
+      → Result (s.register Rax)
+      → Returning code scratch start Result address s
+  unfolding ret_site
+  returns_there frame intact has_result =
+      (returns_last {site = ret_site} frame intact has_result).from is_there
+
+-- ## The call
+
+mod _ {chip : Chip} {interface : Interface}
+    {build : Build
+      (processor_of (x86_chip (on_metal chip)) (abi_for (x86_chip (on_metal chip)) interface))}
+    (can : IsRunnable (x86_chip (on_metal chip)) interface build) (addresses : Addresses)
+    (serves : build.host.kernel.service_at ≡ service_at addresses build.host.image)
+    (resumes : build.host.kernel.Resumes ≡ Resumes addresses build.host.image) (region : Region)
+    (known : Knowledge build) (start : Cpu Registers) (is_region : IsRegion build region)
+    (values : List Value) where
+  from Rattle.runtime_theory.specs.Lemmas.Routines.Passed can region known start is_region use
+      IsCalledAs, first, gives_word, has_whole_frame, held, holds_operands
+
+  abbrev routine : Routine
+  routine = Routine.system_call "report"
+
+  abbrev scratch : ℕ → Bool
+  scratch = Stubs.scratch_of build region known routine values start
+
+  abbrev its_registers : Registers → Core
+  its_registers registers =
+      core_of (x86_chip (on_metal chip)) (record { registers = registers; bytes = λ _. 0 })
+
+  keeps : {end : ℕ} {before after : Registers}
+      → HasReported end before after
+      → ((its_registers after).register Rsp ≡ (its_registers before).register Rsp)
+        × (saved_registers (its_registers after) ≡ saved_registers (its_registers before))
+        × ((its_registers after).register Rax ≡ 0)
+  unfolding Gpr-ofNumber Gpr-ofBits X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+  keeps reported = (ap (λ held. toNat (get_or held 0 (ofNat 64 0))) reported.keeps_others,
+      ap (λ held. map toNat (drop 1 held)) reported.keeps_others, reported.answers_zero)
+
+  mod _ {address : ℕ} (keeps_reports : KeepsReports build.host.image addresses address)
+      (is_at : some address ≡ some (toNat start.registers.rip))
+      (called : IsCalledAs routine values) where
+    its_frame : HasFrame scratch first
+    its_frame = has_whole_frame "report" values called
+
+    abbrev its_code : Image
+    its_code = build.host.image
+
+    asks_there : asked_at addresses its_code (toNat start.registers.rip) ≡ some Asked.reports
+    asks_there = rw (← some-injective _ _ is_at) keeps_reports.asks
+
+    was_reported : {result : ℤ} {after : Registers}
+        → Resumes addresses its_code start.registers result after
+        → (result ≡ pos 0) × HasReported addresses.report_end start.registers after
+    was_reported {result} {after} (asked, is_asked, leaves) =
+        subst (λ it. Leaves addresses it start.registers result after)
+          (some-injective asked Asked.reports (sym is_asked ∙ asks_there)) leaves
+
+    comes_back : (after : Cpu Registers)
+        → HasReported addresses.report_end start.registers after.registers
+        → SameOn scratch start.bytes after.bytes
+        → Returning its_code scratch first
+            (λ it. it ≡ 0)
+            (toNat after.registers.rip)
+            (core_of (x86_chip (on_metal chip)) after)
+    comes_back after reported same_bytes =
+        let (same_rsp, same_saved, is_zero) = keeps reported in
+        let place : address + addresses.report_end ≡ toNat after.registers.rip =
+          omega only (some-injective _ _ is_at, reported.is_at_ret) in
+        let intact : IsIntact first (core_of (x86_chip (on_metal chip)) after) = (same_rsp,
+          same_saved, same_word start.bytes after.bytes same_bytes (in_frame its_frame _ omega)) in
+        subst
+          (λ pc.
+            Returning its_code scratch first (λ it. it ≡ 0) pc
+              (core_of (x86_chip (on_metal chip)) after))
+          place (returns_there keeps_reports.ends keeps_reports.is_low its_frame intact is_zero)
+
+    -- Once the kernel has answered.
+    returns_zero : (result : ℤ)
+        → OnResult build scratch result
+            (ReturnsValue build region known routine values start (int i64 result))
+            start
+    returns_zero result after resumed same_bytes =
+        let (is_zero, reported) =
+          was_reported {result = result} {after = after.registers}
+            (transport (λ i. resumes i start.registers result after.registers) resumed) in
+        gives_word "report" values result 0 _ _ (rw is_zero refl) omega (sym is_zero)
+          (comes_back after reported same_bytes) after.registers (shows_itself can.follows after)
+
+    -- What the registers say of the text, the row says too.
+    find : (bytes : ℕ → ℕ) → Option Transfer
+    find _ = some (record {
+      name = "report";
+      arguments = [ first.register Rsi ];
+      sent = [ range (first.register Rdi) (first.register Rsi) ];
+      unshown = 0;
+      filled = [];
+      lent = none;
+    })
+
+    is_served : build.host.kernel.service_at start.registers ≡ some (finds_transfer find)
+    unfolding service_at find Gpr-ofNumber Gpr-ofBits X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+    is_served =
+        ap (λ serve. serve start.registers) serves
+        ∙ ap (λ asked. bind asked λ it. asks it start.registers) asks_there
+
+    abbrev IsNamed : Footprint → Type 0
+    IsNamed footprint =
+        AllShared known.memory footprint.sent
+        × AllShared known.memory footprint.filled
+        × ((bytes : ℕ → ℕ)
+            → find bytes ≡ some (with_built [] (no_load, no_load) (transfer_of "report" footprint)))
+
+    is_named : (operands : List Value) (footprint : Footprint)
+        → AreHeld operands known.memory held
+        → its_text operands ≡ some footprint
+        → IsNamed footprint
+    unfolding find
+    is_named [ ptr text, int u64 (pos size) ] footprint holds found =
+        let (is_text, is_shared) = holds 0 (ptr text) omega refl in
+        let is_size = holds 1 (int u64 (pos size)) omega refl in
+        subst IsNamed (some-injective _ footprint found)
+          (one_more_shared known.memory _ [] is_shared λ _ _ never. cc only never,
+            λ _ _ never. cc only never, λ _. rw (is_text, is_size) refl)
+    is_named _ footprint _ never = absurd (none-ne-some footprint never)
+
+    pub asks_at_once : (operands : List Value)
+        → AreHeld operands known.memory held
+        → DoesCall build region known routine values start "report" operands report
+    asks_at_once operands holds = (λ _ never. cc only never,
+        λ header _ _. (λ _ never. cc only never,
+          λ listed footprint _ found.
+            let (sends, fills, names) = is_named operands footprint holds found in
+            inr (refl, sends, fills, none, λ _ never. cc only never, [], λ _. 0,
+              λ _ never. absurd (cc only never), find, λ bytes _ _ _ _. names bytes,
+              λ _ _ _ _. has_run (λ _ _. refl, (is_served, (λ _ never. absurd (cc only never), tt,
+                λ result _. returns_zero result))))))

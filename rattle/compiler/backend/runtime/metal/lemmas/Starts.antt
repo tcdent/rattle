@@ -16,6 +16,7 @@ from Rattle.assembler.types use
     Add, Alu, And, Call, Imm, LoadAddress, Mov, MovAbs, R12, R13, R14, Rax, Rbx, Rcx, Rdx, Reg,
     Relative, Rsp, instruction-Instruction as Instruction
 from Rattle.link.specs.Image use CanLinkFlat, HasImage, IsInImage, first_words
+from Rattle.link.specs.Link use definitions_of
 from Rattle.metal_image.specs.Lemmas.DefaultFloats use default_bytes
 from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
 from Rattle.metal_image.specs.Lemmas.FromLoader use
@@ -30,11 +31,11 @@ from Rattle.metal_runtime.specs.Lemmas.Routines use
     as_bytes, far_of, image, in_its_file, reaches, same_word
 from Rattle.object.specs.Code use little_endian
 from Rattle.object.specs.Contents use size_of
-from Rattle.object.specs.Object use Object
+from Rattle.object.specs.Object use Definition, Object
 from Rattle.object.types use Start, symbol-Symbol as Symbol, symbol-Symbol as Symbols
 from Rattle.parts.specs.Lay use little
 from Rattle.runtime.specs.Bare use
-    IsBareRuntime, PreparesProcessor, StartCode, Writes, enable_vectors, ending_symbol,
+    IsBareRuntime, IsOwnStack, PreparesProcessor, StartCode, Writes, enable_vectors, ending_symbol,
     interrupts_off, own_routine, own_stack_symbol, reset_floats
 from Rattle.runtime.specs.Routines use FillsTables
 from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch
@@ -466,15 +467,23 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
         })
 
   -- Its own stack is among the image's zeros, on a page of its own.
+  -- The image's own stack is an item of it.
+  pub own_stack_item :
+      config.own_stack ≡ true
+      → (own : Definition) × IsIn (definitions_of objects) own × IsOwnStack defaults.stack_size own
+  own_stack_item kind =
+      let (index, own, is_index, is_it, is_stack) = runtime.stack kind in
+      (own,
+        part_is_in (λ (object : Object). object.definitions) objects is_linked
+          (rw is_it at (index_is_in object.definitions index own is_index)),
+        is_stack)
+
   own_stack_lies :
       config.own_stack ≡ true
       → (it.zeros_start ≤ it.offset own_stack_symbol)
         × (it.offset own_stack_symbol + defaults.stack_size ≤ it.memory_size)
   own_stack_lies kind =
-      let (index, own, is_index, is_it, (has_symbol, is_zeroed)) = runtime.stack kind in
-      let is_item =
-        part_is_in (λ (object : Object). object.definitions) objects is_linked
-          (rw is_it at (index_is_in object.definitions index own is_index)) in
+      let (_, is_item, (has_symbol, is_zeroed)) = own_stack_item kind in
       let here =
         holds_of_one (IsInImage it.offset file it.zeros_start it.memory_size it.code_end)
           it.has_items is_item in
@@ -485,6 +494,7 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
       config.own_stack ≡ true
       → (places : Places) × (bottom : ℕ) × (far : ℤ) × (places.at ≡ start_at)
         × (it.zeros_start ≤ bottom)
+        × (bottom ≡ it.offset own_stack_symbol)
         × IsLinkedOwnStart (image can_link it 0) defaults.stack_size bottom far places
   own_start kind =
       let stack : ℕ = 0 in
@@ -510,7 +520,7 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
         calls_at can_link it stack its_place same_image object is_linked routines floats_are_aligned
           all.rest.rest.rest.rest in
       let lies = own_stack_lies kind in
-      (places_for calls, it.offset own_stack_symbol, far_of bottom.distance, refl, lies.0,
+      (places_for calls, it.offset own_stack_symbol, far_of bottom.distance, refl, lies.0, refl,
         record {
           is_first = refl;
           jumps = jumps_first stack;

@@ -1,0 +1,232 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the theorem about processes asks of the runtime, for a program with nothing under it. A
+-- panic and an overflow end the process where their routines begin. A call does what its row says if
+-- its routine is served, which is proved name by name: of a report here. A program may make served
+-- calls only.
+--
+-- Open: no linked image is shown to meet the premises yet. That is to be rattle.codegen's: the
+-- names from the link, and which calls the program makes from its text.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.metal_image.specs.Lemmas.EndingBytes use report_bytes
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use AreNamed, Routines, placed_at
+from Rattle.metal_image.specs.Lemmas.NoService use no_service
+from Rattle.metal_image.specs.Lemmas.Services use
+    Addresses, Asked, Resumes, asked_at, asks, has_bytes, service_at
+from Rattle.metal_image.specs.Loaded use Image, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Report use KeepsReports, asks_at_once
+from Rattle.parts.specs.Lay use little
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable
+use Rattle.runtime_theory.specs.Lemmas.Routines.Passed
+from Rattle.runtime_theory.specs.Lemmas.SystemCalls use same_front
+from Rattle.runtime_theory.specs.Lemmas.Vectored use bind_found
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, has_byte
+from RattleDenotation.Operations use Builtin
+from RattleFunction.Operations use IsRoutine
+use RattleFunction.Processor as Compiled
+from RattleFunction.Processor use Cpu, Processor, Routine
+from RattleInstances.Behavior use MayReach
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use bind
+from RattleLanguage.Value use Value
+from RattleMetal.Calls use report
+from RattleThreads.Build use Build, IsRegion, Region, setting_of, source_in
+from RattleThreads.Stubs use Does, DoesCall, DoesNamed, IsCalled, Knowledge, Stubs
+from X86.Base.Bits use Byte, ofNat, toNat
+from X86.Init use ◌#◌
+from X86.Std.BitVec use toNat_ofNat
+from native.List use get_elem?, take
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Where the routines are
+
+-- One of the bytes that the compiler's image has there.
+pub number_there : (code : Compiled.Image) (at : ℕ) (numbers : List ℕ) (index : ℕ) {byte : Byte}
+    → has_bytes code at numbers ≡ true
+    → get_elem? (map (ofNat 8) numbers) index ≡ some byte
+    → (n : ℕ) × (has_byte code (at + index) n ≡ true) × (ofNat 8 n ≡ byte)
+number_there _ _ [] _ _ never = absurd (none-ne-some _ never)
+number_there code at (first ∷ _) zero has found =
+    let same : at + 0 ≡ at = omega in (first, rw same (grind_qf only has), some-injective _ _ found)
+number_there code at (_ ∷ rest) (suc index) has found =
+    let (n, there, is_byte) = number_there code (at + 1) rest index (grind_qf only has) found in
+    let same : at + 1 + index ≡ at + suc index = omega in
+    (n, subst (λ place. has_byte code place n ≡ true) same there, is_byte)
+
+is_the_ret : (n : ℕ) → n < 256 → ofNat 8 n ≡ 0xC3 # 8 → n ≡ 0xC3
+is_the_ret n small same =
+    let is_n : toNat (ofNat 8 n) ≡ n = toNat_ofNat 8 n ∙ omega only small in
+    let is_ret : toNat (0xC3 # 8) ≡ 0xC3 = toNat_ofNat 8 0xC3 ∙ omega in
+    sym is_n ∙ ap toNat same ∙ is_ret
+
+last_of_report : (far : ℤ) → get_elem? (report_bytes far) 63 ≡ some (0xC3 # 8)
+unfolding little
+last_of_report _ = refl
+
+mod _ (image : Image) (launch : Launch) (block : ℕ) (code : Compiled.Image) (it : Routines)
+    (has_code : HasItsCode image launch block code) (named : AreNamed code launch.base it)
+    (are_bytes : (address n : ℕ) → code.bytes address ≡ some n → n < 256) where
+  abbrev addresses : Addresses
+  addresses = placed_at launch.base it
+
+  pub keeps_reports : KeepsReports code addresses (launch.base + it.report)
+  keeps_reports =
+      let has = named.holds_report in
+      let (n, there, is_ret) =
+        number_there code (launch.base + it.report) has.numbers 63 has.has_them
+          (ap (λ bytes. get_elem? bytes 63) has.are_these ∙ last_of_report it.report_to_block) in
+      let small : n < 256 = are_bytes (launch.base + it.report + 63) n (grind_qf only there) in
+      let ret_there : has_byte code (launch.base + it.report + 63) 0xC3 ≡ true =
+        subst (λ n. has_byte code (launch.base + it.report + 63) n ≡ true)
+          (is_the_ret n small is_ret) there in
+      record {
+        asks = named.reports;
+        ends = ret_there;
+        is_low =
+            let inside =
+              has_code.is_code (launch.base + it.report + 63) (grind_qf only ret_there) in
+            omega only (inside, has_code.is_low);
+      }
+
+  pub finds :
+      (code.entry (Routine.system_call "report") ≡ some (launch.base + it.report))
+      × (code.entry Routine.panic ≡ some (launch.base + it.panic))
+      × (code.entry Routine.overflow ≡ some (launch.base + it.overflow))
+  finds =
+      let (report_at, has_report, more) =
+        bind_found (code.entry (Routine.system_call "report")) _ named.are_these in
+      let (panic_at, has_panic, rest) = bind_found (code.entry Routine.panic) _ more in
+      let (overflow_at, has_overflow, same) = bind_found (code.entry Routine.overflow) _ rest in
+      let all = some-injective _ _ same in
+      (has_report ∙ ap (λ (its : Addresses). some its.report) all,
+        has_panic ∙ ap (λ (its : Addresses). some its.panic) all,
+        has_overflow ∙ ap (λ (its : Addresses). some its.overflow) all)
+
+-- ## The theorem's premise
+
+abbrev name_of : Builtin → String
+name_of (Builtin.system_call name _) = name
+name_of _ = ""
+
+mod _ {processor : Processor} (build : Build processor) where
+  -- Wherever a program calls this name's routine, that does what the name's row says. A backend may
+  -- leave out operands after the sixth.
+  abbrev pub IsServed : (name : String) → Type 0
+  IsServed name =
+      (region : Region) (known : Knowledge build) (start : Cpu processor.Registers)
+      → IsRegion build region
+      → (operands values : List Value) → take 6 values ≡ take 6 operands
+      → let routine = Routine.system_call name in
+        IsCalled build (setting_of build region) known routine values start
+        → DoesNamed build region known routine values start name operands
+
+  abbrev pub IsServedCall : Builtin → Type 0
+  IsServedCall o =
+      (name : String) × (operands : List Value) × (o ≡ Builtin.system_call name operands)
+      × IsServed name
+
+  -- The program makes no other request that has a routine.
+  abbrev pub CallsAreServed : Type 0
+  CallsAreServed =
+      (o : Builtin) (routine : Routine) (arguments : List Value)
+      → IsRoutine o routine arguments
+      → IsServedCall o ⊎ ¬ MayReach (source_in build) o
+
+  does_named : {name its_name : String} (operands values : List Value)
+      → its_name ≡ name
+      → IsServed name
+      → take 6 values ≡ take 6 operands
+      → (region : Region) (known : Knowledge build) (start : Cpu processor.Registers)
+      → IsRegion build region
+      → IsCalled build (setting_of build region) known (Routine.system_call its_name) values start
+      → DoesNamed build region known (Routine.system_call its_name) values start its_name operands
+  does_named operands values same served six region known start is_region =
+      subst⁻¹ IsServed same served region known start is_region operands values six
+
+  does_served : {o : Builtin} {routine : Routine} {arguments : List Value}
+      → IsRoutine o routine arguments
+      → IsServedCall o
+      → (region : Region) (known : Knowledge build) (start : Cpu processor.Registers)
+      → IsRegion build region
+      → IsCalled build (setting_of build region) known routine arguments start
+      → Does build region known routine arguments start o
+  does_served (IsRoutine.calls_system {operands}) (_, _, same, served) =
+      does_named operands operands (ap name_of same) served refl
+  does_served (IsRoutine.calls_system_with_six {operands}) (_, _, same, served) =
+      does_named operands (take 6 operands) (ap name_of same) served (same_front 6 operands)
+  does_served IsRoutine.maps (_, _, never, _) = absurd (cc only never)
+  does_served IsRoutine.unmaps (_, _, never, _) = absurd (cc only never)
+  does_served IsRoutine.remaps (_, _, never, _) = absurd (cc only never)
+  does_served IsRoutine.spawns (_, _, never, _) = absurd (cc only never)
+  does_served IsRoutine.waits (_, _, never, _) = absurd (cc only never)
+  does_served IsRoutine.wakes (_, _, never, _) = absurd (cc only never)
+
+mod _ (image : Image) (launch : Launch) (block : ℕ) (it : Routines) {chip : Chip}
+    {interface : Interface}
+    {build : Build
+      (processor_of (x86_chip (on_metal chip)) (abi_for (x86_chip (on_metal chip)) interface))}
+    (can : IsRunnable (x86_chip (on_metal chip)) interface build)
+    (has_code : HasItsCode image launch block build.host.image)
+    (named : AreNamed build.host.image launch.base it)
+    (serves : build.host.kernel.service_at ≡ service_at (placed_at launch.base it) build.host.image)
+    (resumes : build.host.kernel.Resumes ≡ Resumes
+        (placed_at launch.base it)
+        build.host.image) where
+  abbrev its_places : Addresses
+  its_places = placed_at launch.base it
+
+  -- Each routine begins at its `cli`, so the service does.
+  begins : {place : ℕ} {asked : Asked} (registers : Registers)
+      → asked_at its_places build.host.image place ≡ some asked
+      → some place ≡ some (toNat registers.rip)
+      → build.host.kernel.service_at registers ≡ asks asked registers
+  unfolding service_at
+  begins registers is_asked is_at =
+      ap (λ serve. serve registers) serves
+      ∙ ap (λ pc. bind (asked_at its_places build.host.image pc) λ it. asks it registers)
+          (sym (some-injective _ _ is_at))
+      ∙ ap (λ asked. bind asked λ it. asks it registers) is_asked
+
+  abbrev places :
+      (build.host.image.entry (Routine.system_call "report") ≡ some (launch.base + it.report))
+      × (build.host.image.entry Routine.panic ≡ some (launch.base + it.panic))
+      × (build.host.image.entry Routine.overflow ≡ some (launch.base + it.overflow))
+  places = finds image launch block build.host.image it has_code named can.has_bytes
+
+  pub serves_reports :
+      build.source.program.system_calls "report" ≡ some report → IsServed build "report"
+  serves_reports has_row region known start is_region operands values same called row found =
+      subst
+        (DoesCall build region known (Routine.system_call "report") values start "report" operands)
+        (some-injective report row (sym has_row ∙ found))
+        (asks_at_once can its_places serves resumes region known start is_region values
+          (keeps_reports image launch block build.host.image it has_code named can.has_bytes)
+          (sym places.0 ∙ called.0) called operands
+          (Passed.holds_operands can region known start is_region "report" operands values same
+            called))
+
+  pub has_stubs : CallsAreServed build → Stubs build
+  has_stubs are_served = record {
+    are_not_run = λ rights cpu may_run.
+        ap (λ serve. serve cpu.registers) serves
+        ∙ no_service its_places (on_metal chip) build.host.image rights cpu may_run;
+    do_overflow = λ registers is_at. begins registers named.overflows (sym places.2 ∙ is_at);
+    do_panic = λ registers is_at. begins registers named.panics (sym places.1 ∙ is_at);
+    do_routines = λ region known o routine arguments start is_region is_routine called.
+        elim (are_served o routine arguments is_routine) [
+          | inl served ↦
+              inl (does_served build is_routine served region known start is_region called)
+          | inr never ↦ inr never
+        ];
+  }
