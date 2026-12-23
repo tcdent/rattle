@@ -24,8 +24,9 @@ mod _ (image : Image) (launch : Launch) (block : ℕ) (code : Compiled.Image) wh
   pub record HasItsCode : Type 0 where
     pub is_code :
         (address : ℕ) → is_some (code_bytes code address) ≡ true → IsCode image launch address
-    -- The rules for compiled code keep 64 bytes from either end of the lower half.
-    pub is_inside : 64 ≤ launch.base × launch.base + image.code_end ≤ 2 ^ 47 - 64
+    -- The theorem about processes leaves out a page at either end of the lower half.
+    pub is_past_start : (address : ℕ) → is_some (code_bytes code address) ≡ true → 4096 ≤ address
+    pub is_low : launch.base + image.code_end ≤ 2 ^ 47 - 4096
 
   mod _ (has_code : HasItsCode) (is_block : IsBlock image launch block)
       (code_fits : image.code_end ≤ image.memory_size) (chip : Chip) (abi : Abi)
@@ -35,23 +36,26 @@ mod _ (image : Image) (launch : Launch) (block : ℕ) (code : Compiled.Image) wh
 
     may_run_only : (address : ℕ)
         → IsCode image launch address
+        → 4096 ≤ address
         → (is_loaded_at image launch block address ≡ true)
           × (is_writable_at image launch block address ≡ false)
-    may_run_only address is_code =
-        let inside = has_code.is_inside in
-        (grind_qf only (is_code.0, is_code.1, inside.0, inside.1, is_block.is_past_code),
-          grind_qf only (is_code.0, is_code.1, inside.0, inside.1))
+    may_run_only address is_code past =
+        let low = has_code.is_low in
+        (grind_qf only (is_code.0, is_code.1, past, low, is_block.is_past_code),
+          grind_qf only (is_code.0, is_code.1, past, low))
 
     are_valid : AreValid (own_pages its_host)
     are_valid = record {
       has_no_aliases = λ a b _ _ same. omega only same;
       in_user_space = λ address there.
-          let within : (64 ≤ address) × (address < 2 ^ 47 - 64) = grind_qf only there in
-          (within.0, omega only within.1);
+          let within : (4096 ≤ address) × (address < 2 ^ 47 - 4096) = grind_qf only there in
+          (omega only within.0, omega only within.1);
       writable_is_present = λ address may. grind_qf only may;
       none_is_spare = λ _ _. refl;
       image_is_constant = λ address there.
-          let (loaded, not_written) = may_run_only address (has_code.is_code address there) in
+          let (loaded, not_written) =
+            may_run_only address (has_code.is_code address there)
+              (has_code.is_past_start address there) in
           (rw loaded refl, rw not_written refl);
     }
 
