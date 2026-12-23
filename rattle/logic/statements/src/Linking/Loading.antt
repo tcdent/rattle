@@ -26,8 +26,10 @@ from RattleMachine.Statics use
 from RattleMemory.Memory use
     Block, Memory, allocate, has_address, holds_static, is_clear_of, is_outside, is_usable,
     new_block, pointer_into, set_aside, static
+from RattleMemory.Proofs.Usable use can_be_set_aside, leave_alone
 from RattleMemory.Result use
     Result, assume, done, impossible, require, required, undefined, ◌>>=◌ as and_then
+from RattleMemory.Usable use are_usable
 from RattleSep.State.Initial {𝓁} use initial_bytes
 from RattleSpecs.Loading {𝓁} use context_with, terms_in, terms_of
 from RattleStatements.Linking.Statics {𝓁} use
@@ -56,6 +58,17 @@ mod _ (D : Declarations) where
   have_room_from start (s ∷ others) =
       let r = addresses_from D start s in
       (ltb (end_of r) (address_space D.target) && has_room r s) && have_room_from (end_of r) others
+
+  -- Where these statics end, if each takes the first place that it fits.
+  abbrev pub packed_end : (start : ℕ) → List Static → ℕ
+  packed_end start [] = start
+  packed_end start (s ∷ others) = packed_end (end_of (addresses_from D start s)) others
+
+  -- These ranges can be set aside beside the packed statics. The link asks this only of a start that it
+  -- has to show, and not of each that a loader may make.
+  abbrev pub usable_fits : List Static → List Range → Bool
+  usable_fits items ranges =
+      are_usable D.target ranges && all (λ (r : Range). leb (packed_end 1 items) r.start) ranges
 
   abbrev pub have_room : List Static → Bool
   have_room = have_room_from 1
@@ -260,8 +273,10 @@ mod _ (P : Program) (placement : Placement P.declarations.target) where
         → ArePacked start items
         → have_room_from P.declarations start items ≡ true
         → IsBelow start m
-        → Possible (λ _. Unit {0}) (add_statics P placement contents items m)
-    all_fit _ [] _ _ _ _ = tt
+        → Possible
+            (IsBelow (packed_end P.declarations start items))
+            (add_statics P placement contents items m)
+    all_fit _ [] _ _ _ is_below = is_below
     all_fit start (s ∷ others) m are fit is_below =
         let r = addresses_from P.declarations start s in
         let it = first_fits P.declarations start s others fit in
@@ -270,7 +285,8 @@ mod _ (P : Program) (placement : Placement P.declarations.target) where
           → has_room P.declarations (range n r.size) s ≡ true
           → IsBelow n m
           → Possible (IsBelow (n + r.size)) (add_static P placement contents s m) in
-        possible_then (λ _. Unit {0}) (add_statics P placement contents others) (IsBelow (end_of r))
+        possible_then (IsBelow (packed_end P.declarations (end_of r) others))
+          (add_statics P placement contents others) (IsBelow (end_of r))
           (add_static P placement contents s m)
           (subst Fits (sym are.0) (one_fits s m r.size) (are.1, it.in_space) it.room
             λ other above. is_below other (omega only (above, starts_later P.declarations start s)))
@@ -323,16 +339,31 @@ mod _ (P : Program) (placement : Placement P.declarations.target) where
             ap (address id) (sym differs) ∙ is_at id (m + 1) λ i. found (differs i) (e i))
           (omega only still_positive))
 
--- Only for a program with no usable memory. With some, a start exists only if the ranges miss the
--- statics, which is for that platform's loader to show.
+above_all : (e : ℕ) (ranges : List Range) (m : Memory)
+    → IsBelow e m
+    → all (λ (r : Range). leb e r.start) ranges ≡ true
+    → leave_alone ranges m ≡ true
+above_all _ [] _ _ _ = refl
+above_all e (r ∷ rest) m is_below above =
+    let it = both_true (leb e r.start) (all (λ (o : Range). leb e o.start) rest) above in
+    let free = is_below r (grind_qf only it.0) in
+    λ i. free.0 i && free.1 i && above_all e rest m is_below it.1 i
+
+-- Nothing to claim fits anywhere.
+pub none_fits : (D : Declarations) (items : List Static) (ranges : List Range)
+    → ranges ≡ []
+    → usable_fits D items ranges ≡ true
+none_fits D items _ is_empty = ap (usable_fits D items) is_empty
+
 pub load_if_defined : (P : Program)
-    → P.usable ≡ []
+    → usable_fits P.declarations P.statics P.usable ≡ true
     → HaveOwnIds P.statics
     → have_room P.declarations P.statics ≡ true
     → ((placement : Placement P.declarations.target) → ¬ (initial_memory P placement ≡ undefined))
     → Loads P
-load_if_defined P none_usable ids room never_fails =
+load_if_defined P fits ids room never_fails =
     let a = packed P in
+    let last = packed_end P.declarations 1 P.statics in
     let are = are_packed P a 1 P.statics ids (λ _ _ _. refl) omega in
     let pass = λ (f : Static → Context → Layout → Option Bytes). add_statics P a f P.statics [] in
     let fit = λ (f : Static → Context → Layout → Option Bytes).
@@ -344,13 +375,16 @@ load_if_defined P none_usable ids room never_fails =
           | impossible ↦ λ _ h. absurd h
         ])
       refl
-      (possible_then (λ _. Unit {0}) (set_aside P.declarations.target P.usable) (λ _. Unit {0})
+      (possible_then (λ _. Unit {0}) (set_aside P.declarations.target P.usable) (IsBelow last)
         (initial_statics P a)
-        (possible_then (λ _. Unit {0}) (λ _. pass (initial_bytes P a)) (λ _. Unit {0})
+        (possible_then (IsBelow last) (λ _. pass (initial_bytes P a)) (IsBelow last)
           (pass (blank P a)) (fit (blank P a)) λ _ _. fit (initial_bytes P a))
-        λ memory _.
-          subst (λ ranges. Possible (λ _. Unit {0}) (set_aside P.declarations.target ranges memory))
-            (sym none_usable) tt)
+        λ memory is_below.
+          let it = both_true (are_usable P.declarations.target P.usable) _ fits in
+          let (_, is_done) =
+            can_be_set_aside P.declarations.target P.usable memory it.0
+              (above_all last P.usable memory is_below it.1) in
+          subst (Possible λ _. Unit {0}) (sym is_done) tt)
 
 -- The last premise is `λ _. refl`.
 pub all_load : (P : Program)
@@ -361,9 +395,11 @@ pub all_load : (P : Program)
 all_load P none_usable ids loads =
     let both = λ (a : Placement P.declarations.target).
       both_true (have_room P.declarations P.statics) (have_values P a P.statics) (loads a) in
-    load_if_defined P none_usable ids (both (packed P)).0 λ a.
-      placed_never_fails P a (all_laid_out P a 1 P.statics ids (both a).0)
-        λ addresses _ _. all_encode P a addresses P.statics ids (both a).1
+    load_if_defined P (none_fits P.declarations P.statics P.usable none_usable) ids
+      (both (packed P)).0
+      λ a.
+        placed_never_fails P a (all_laid_out P a 1 P.statics ids (both a).0)
+          λ addresses _ _. all_encode P a addresses P.statics ids (both a).1
 
 -- ---- A loader's statics come after the program's own
 

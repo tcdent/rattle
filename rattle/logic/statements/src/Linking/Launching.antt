@@ -15,6 +15,7 @@ from RattleDescriptions.Crate {𝓁} use
 from RattleDescriptions.Use {𝓁} use HasStaticName, Law, Use, a_law
 from RattleGuarantees.Guarantee use main_call
 from RattleGuarantees.Verified use Loader, LoadsAlone, StartsWith, loaded, with_statics
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Options use bind
 from RattleLanguage.Syntax use Function, Static
 from RattleLanguage.Target use Target
@@ -56,12 +57,18 @@ pub record Launch : Type (𝓁 + 2) where
   pub sharing : Sharing
   pub statics : List Static
   pub started : Model
+  -- The memory that the program may claim.
+  pub usable : List Range
 
 abbrev pub sharing_crate : Sharing → Crate
 sharing_crate it = crate (record no_exports { definitions = λ ⦃D⦄. items_at D it.definitions }) []
 
 abbrev pub launch_crate : Launch → Crate
 launch_crate it = record (sharing_crate it.sharing) { statics = it.statics }
+
+-- For a loader's launch, this is `loaded` by computation.
+abbrev pub launched : Launch → Program → Program
+launched it P = record (with_statics it.statics P) { usable = it.usable }
 
 -- ---- Loading
 
@@ -76,7 +83,7 @@ pub record LoadsWithInputs {Input : Type 0} (loader : Loader Input) (P : Program
   pub starts : (main : ℕ) → (input : Input) × StartsWith loader P main input
   pub given : (main : ℕ) (input : Input)
       → StartsWith loader P main input
-      → Loads (with_statics (loader.statics input) P)
+      → Loads (loaded loader P main input)
 
 -- ---- What the link needs to know of a loader
 
@@ -98,8 +105,6 @@ pub record KnownLoader : Type (𝓁 + 3) where
   -- program's own declarations.
   pub fits : Program → Bool
   pub laid_out_by : Program → Declarations
-  -- Until a loader with usable memory has its own rule for the start, none names any.
-  pub no_usable : (input : launcher.Input) → launcher.loader.usable input ≡ []
   pub loads : (P : Program)
       → P.usable ≡ []
       → HaveOwnIds P.statics
@@ -130,6 +135,7 @@ launch_of it input = record {
   sharing = it.sharing;
   statics = it.launcher.loader.statics input;
   started = it.launcher.model input;
+  usable = it.launcher.loader.usable input;
 }
 
 -- A program with no usable memory is as its loader leaves it, if that names none either.
@@ -142,7 +148,7 @@ as_loaded loader P main input none_here none_given =
 
 -- For checks that read no input.
 abbrev pub unlaunched : KnownLoader → Launch
-unlaunched it = record { sharing = it.sharing; statics = []; started = nil }
+unlaunched it = record { sharing = it.sharing; statics = []; started = nil; usable = [] }
 
 pub loads_alone : (P : Program)
     → P.usable ≡ []
@@ -175,7 +181,6 @@ no_loader = record {
   gives_no_body = λ ⦃R⦄ ⦃S⦄ _ _ _. tt;
   fits = λ _. true;
   laid_out_by = λ P. P.declarations;
-  no_usable = λ _. refl;
   loads = λ P none_usable ids _ each.
       let own = loads_alone P none_usable ids (each []) in
       let same =
@@ -192,7 +197,8 @@ no_loader = record {
                     (as_loaded adds_nothing P main tt none_usable refl)
                     (starts_somewhere (with_statics [] P) (main_call main) same);
             });
-        given = λ _ _ _. same;
+        given =
+            λ main input _. subst Loads (as_loaded adds_nothing P main input none_usable refl) same;
       };
   starts = λ _ _ _ _ _ _ _ _ _ _. entailed (second _);
   uses_hold = λ _ _ _ _ _. tt;
