@@ -20,7 +20,7 @@ pub use code::{RED_ZONE_BYTES, bound_floats};
 use foreign::{Crossing, Role};
 use layout::{ItemMap, Types};
 use limits::CompilationConfig;
-use mir::PackedDeclaration;
+use mir::{Generics, PackedDeclaration};
 use object::{Contents, Declaration, Definition, Object, Symbol, foreign_id};
 use plan::Plan;
 use std::collections::HashSet;
@@ -71,7 +71,7 @@ pub fn thread_end(objects: &[Object]) -> Option<ItemId> {
 /// Names a function that calls foreign code, if there is one.
 pub fn needs_image(objects: &[Object]) -> Option<Name> {
     for crossing in &crossings(objects) {
-        if !matches!(crossing.role(), Role::Entry | Role::ThreadEnd) {
+        if !matches!(crossing.role(), Role::Entry | Role::ThreadEnd | Role::Launched) {
             return Some(crossing.symbol().unwrap_or(crossing.name()).clone());
         }
     }
@@ -88,6 +88,40 @@ pub fn win64_call(objects: &[Object]) -> Option<Name> {
     None
 }
 
+/// The size and the alignment of the value that `main` takes from the program's loader, if it takes one.
+/// Its example has the same type.
+pub fn launched(objects: &[Object], main: ItemId) -> Option<(u64, u64)> {
+    let mut example = None;
+    for crossing in &crossings(objects) {
+        if crossing.function() == main {
+            example = crossing.example();
+        }
+    }
+    let example = Symbol::Static(example?);
+    for definition in definitions(objects) {
+        if definition.symbol() == example {
+            let contents = definition.contents();
+            return Some((contents.size() as u64, contents.align()));
+        }
+    }
+    None
+}
+
+/// The same, from the program's MIR.
+#[partial]
+pub fn launched_in(types: &mut Types<'_>, crossing: &Crossing) -> Option<(u64, u64)> {
+    let mir::Declaration::Static(example) = types.declaration(crossing.example()?)? else {
+        return None;
+    };
+    let generics = Generics {
+        parameter_count: 0,
+        terms: example.terms.clone(),
+    };
+    let environment = types.instantiate(&generics, &[]).ok()?;
+    let layout = classes::layout_of(types, environment.resolve(example.ty).ok()?)?;
+    Some((layout.size(), layout.align()))
+}
+
 /// Adds an object of adapters, and makes each `extern "C" fn` pointer point to code. With
 /// `keeps_above`, an adapter that calls foreign code keeps nothing below `rsp`.
 #[partial]
@@ -101,6 +135,9 @@ pub fn add(
 
     let (mut adapters, mut imports) = (Vec::new(), vec![enter()]);
     for crossing in &all {
+        if let Role::Launched = crossing.role() {
+            continue;
+        }
         adapters.push(define(&mut types, crossing, keeps_above)?);
         if let Some(name) = imported_name(crossing) {
             imports.push(Declaration::foreign(name.as_str()));
@@ -156,6 +193,7 @@ fn adapter(types: &mut Types<'_>, crossing: &Crossing, keeps_above: bool) -> Opt
         }
         Role::CallOfPointer | Role::Win64Call => code::call(&plan, None, keeps_above)?,
         Role::Entry | Role::ThreadEnd => code::entry(&plan, crossing.function())?,
+        Role::Launched => return None,
     };
 
     let name = foreign::adapter_name(crossing.name().as_str());
@@ -169,7 +207,11 @@ fn adapter_id(crossing: &Crossing) -> ItemId {
 fn imported_name(crossing: &Crossing) -> Option<&Name> {
     match crossing.role() {
         Role::Import | Role::ShimImport => crossing.symbol(),
-        Role::CallOfPointer | Role::Win64Call | Role::Entry | Role::ThreadEnd => None,
+        Role::CallOfPointer
+        | Role::Win64Call
+        | Role::Entry
+        | Role::ThreadEnd
+        | Role::Launched => None,
     }
 }
 

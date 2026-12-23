@@ -25,7 +25,7 @@ use crate::headers::returned::opaque_result;
 use crate::headers::signature::signature_parts;
 use crate::headers::sizes::check_unsized_method;
 use crate::headers::{asm_function, elision, finish, scope_in_owner};
-use crate::names::Namespace;
+use crate::names::{Namespace, Target};
 use crate::scope::{Bounds, Elision, Preset, Scope, impl_types_in, own_count};
 use crate::steps::derive::unwritten_impl;
 use crate::terms::{Arguments, TraitBound, add_item, add_items, function_type, intern, trait_of};
@@ -133,6 +133,7 @@ fn function_with<'a>(
         },
         types.bare_level(),
     );
+    let example = example_of(&mut scope, entry, written)?;
     let item = function_item(
         &scope,
         types,
@@ -141,6 +142,7 @@ fn function_with<'a>(
         whole,
         receiver,
         implementation,
+        example,
     )?;
     Ok((item, unwritten))
 }
@@ -153,6 +155,7 @@ fn function_item<'a>(
     whole: Ty,
     receiver: Option<Receiver>,
     implementation: Implementation,
+    example: Option<ItemId>,
 ) -> Outcome<Item>
     requires ready { IsReady scope.now types.now }
     requires has { Has types.now.table whole }
@@ -176,7 +179,8 @@ fn function_item<'a>(
         inline,
     )
     .with_const(entry.item.is_const())
-    .with_cold(attributes::is_cold(entry.item.attributes()));
+    .with_cold(attributes::is_cold(entry.item.attributes()))
+    .with_example(example);
     let plain = finish_function(definitions, entry, written, table, generics, signature)?;
     let item = with_defined(definitions, entry, Namespace::Values, plain)?;
 
@@ -399,6 +403,33 @@ fn check_example(definitions: &Definitions, entry: &Declared<'_>, written: Funct
         None if is_launched => Err((written.name().span(), Error::MissingExample)),
         _ => Ok(()),
     }
+}
+
+/// The item that a `main`'s example names. Type checking looks at what it is.
+fn example_of<'a>(
+    scope: &mut Scope<'a>,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+) -> Outcome<Option<ItemId>>
+    ensures { Stays scope.old scope.new }
+{
+    if !is_launched(scope.definitions(), entry, written) {
+        return Ok(None);
+    }
+    let Some(example) = attributes::find(entry.item.attributes(), "example") else {
+        return Ok(None);
+    };
+    if let Some(argument) = example.arguments().get(0)
+        && let syntax::ExprKind::Path(path) = argument.kind()
+        && path.qualifier().is_none()
+    {
+        let end = path.segments().len();
+        let (target, _) = scope.walk(path, end, Namespace::Values)?;
+        if let Target::Item(id) = target {
+            return Ok(Some(id));
+        }
+    }
+    Err((example.name().span(), Error::MalformedAttribute))
 }
 
 fn check_launch_value<'a>(

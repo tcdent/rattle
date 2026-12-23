@@ -189,6 +189,7 @@ def _errors_test_impl(ctx):
 
     step = "object --baseline" if ctx.attr.const_eval else "interface"
     words = ["$root/" + rattle.short_path, step, "--crate-name app", "--output /dev/null"]
+    words += ["--target " + ctx.attr.target] if ctx.attr.target else []
     words += [] if interfaces else ["--library-crates app"]
     words += ["--interface $root/" + interface.short_path for interface in interfaces]
     words += ["--codegen-interface $root/" + file.short_path for file in layouts]
@@ -206,6 +207,7 @@ _errors_test = rule(
         "const_eval": attr.bool(default = True),
         "deps": attr.label_list(providers = [CrateInfo]),
         "expected": attr.label(allow_single_file = True),
+        "target": attr.string(doc = "What the crate is compiled for, if it isn't the default."),
         "src": attr.label(allow_single_file = [".rs", ".rt"]),
         "_rattle": attr.label(default = "//bazel:rattle", executable = True, cfg = "target"),
     },

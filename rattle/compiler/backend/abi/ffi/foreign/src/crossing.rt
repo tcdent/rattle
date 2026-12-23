@@ -13,10 +13,11 @@ ghost { from RattleLemmas.Text use codes };
 
 use crate::c::{children_of, head_of};
 use base::{IdVec, ItemId, Name};
-use mir::PackedFunction;
+use mir::{Constant, Declaration, PackedDeclaration, PackedFunction};
 use types::{Head, Implementation, Item, ItemKind, Items, LangItem};
 
-/// A function that calls foreign code, or that foreign code can call.
+/// A function that calls foreign code, or that foreign code can call. A program's loader is such code
+/// for a `main` that takes its value.
 #[derive(Drop)]
 pub struct Crossing {
     function: ItemId,
@@ -25,6 +26,7 @@ pub struct Crossing {
     symbol: Option<Name>,
     header: PackedFunction,
     slices: IdVec<(), bool>,
+    example: Option<ItemId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,12 +43,18 @@ pub enum Role {
     /// An import of an `extern "win64"` block. It calls its first argument, an address, as
     /// Microsoft's convention for x86-64 says.
     Win64Call = 5,
+    /// A `main` that takes a value from its loader. It has no adapter, for the program's start code
+    /// calls it.
+    Launched = 6,
 }
 
 /// All that follows the function's id.
 type Rest = (
     (Name, u8),
-    (Option<Name>, (PackedFunction, IdVec<(), bool>)),
+    (
+        Option<Name>,
+        (PackedFunction, (IdVec<(), bool>, Option<ItemId>)),
+    ),
 );
 
 impl Crossing {
@@ -62,7 +70,7 @@ impl Crossing {
         ensures { result ≡ is_needed item.now }
     {
         matches!(item.lang(), Some(LangItem::DestroyLocals))
-            || matches!(item.kind(), ItemKind::Function(it) if it.is_foreign() || it.is_extern_c())
+            || matches!(item.kind(), ItemKind::Function(it) if it.is_foreign() || it.is_extern_c() || it.example().is_some())
     }
 
     pub fn new(items: &Items, item: &Item, header: PackedFunction) -> Option<Crossing>
@@ -83,6 +91,7 @@ impl Crossing {
             Implementation::Win64 => (Role::Win64Call, None),
             _ if function.is_extern_c() => (Role::Entry, function.export().map(|it| it.clone())),
             _ if matches!(item.lang(), Some(LangItem::DestroyLocals)) => (Role::ThreadEnd, None),
+            _ if function.example().is_some() => (Role::Launched, None),
             _ => return None,
         };
 
@@ -97,6 +106,7 @@ impl Crossing {
             symbol,
             header,
             slices,
+            example: function.example(),
         })
     }
 
@@ -117,8 +127,9 @@ impl Crossing {
             symbol,
             header,
             slices,
+            example,
         } = self;
-        let rest: Rest = ((name, role as u8), (symbol, (header, slices)));
+        let rest: Rest = ((name, role as u8), (symbol, (header, (slices, example))));
 
         let mut bytes = function.to_bits().to_le_bytes().to_vec();
         bytes.append(&mut encoding::to_bytes(&rest));
@@ -134,10 +145,23 @@ impl Crossing {
         }
     }
 
+    /// The crossing that a crate's constant holds, if it holds one.
+    #[total]
+    pub fn in_declaration(constant: ItemId, declaration: &PackedDeclaration) -> Option<Crossing> {
+        if let Declaration::Static(it) = declaration.get()
+            && let Constant::Aggregate(_, _, fields) = it.initial
+            && let Some(bytes) = fields.as_bytes()
+            && Crossing::is_in(constant, bytes)
+        {
+            return Crossing::from_bytes(bytes);
+        }
+        None
+    }
+
     #[total]
     pub fn from_bytes(bytes: &[u8]) -> Option<Crossing> {
         let (function, rest) = split(bytes)?;
-        let ((name, number), (symbol, (header, slices))) = encoding::from_bytes::<Rest>(rest).ok()?;
+        let ((name, number), (symbol, (header, (slices, example)))) = encoding::from_bytes::<Rest>(rest).ok()?;
 
         // An author's static can pass for a crossing, and a zero would end its entry in the image's table.
         if matches!(&symbol, Some(it) if it.as_str().as_bytes().contains(&0)) {
@@ -151,6 +175,7 @@ impl Crossing {
             3 => Role::Entry,
             4 => Role::ThreadEnd,
             5 => Role::Win64Call,
+            6 => Role::Launched,
             _ => return None,
         };
         Some(Crossing {
@@ -160,6 +185,7 @@ impl Crossing {
             symbol,
             header,
             slices,
+            example,
         })
     }
 
@@ -187,6 +213,12 @@ impl Crossing {
     #[total]
     pub fn header(&self) -> &PackedFunction {
         &self.header
+    }
+
+    /// The static that a `main` names as an example of what its loader gives it.
+    #[total]
+    pub fn example(&self) -> Option<ItemId> {
+        self.example
     }
 
     /// Foreign code has two parameters for such a one: its address and its length.

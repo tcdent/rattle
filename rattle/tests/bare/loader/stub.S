@@ -3,7 +3,7 @@
    A loader for QEMU's -kernel, which starts it in 32-bit protected mode as Multiboot says. It maps the
    first GiB, enters long mode, copies the image to 2 MiB over memory that it has dirtied, and jumps to
    the image's first byte with a stack that ends at 4 MiB and a number in rdi. With LAUNCH_SIZE, it passes
-   a value of 13 bytes instead, says that it has that size, and leaves DF and MXCSR as no program wants them. With INTERRUPTED,
+   a value of 13 bytes instead, or with LAUNCH_VALUE the file value.bin, says that it has that size, and leaves DF and MXCSR as no program wants them. With INTERRUPTED,
    an interrupt arrives after each of the image's instructions, and `taken` counts them. With CALLED, the
    stack ends that many bytes lower, as a call leaves it 8 lower. */
 .code32
@@ -129,7 +129,11 @@ gdt: .quad 0, 0x00af9a000000ffff, 0x00af92000000ffff
 gdtr: .word 23
       .long gdt
 rounds_up: .long 0x5f80
+#ifdef LAUNCH_VALUE
+value: .incbin "value.bin"
+#else
 value: .ascii "launch value!"
+#endif
 value_end:
 kernel: .incbin "image.bin"
 kernel_end:

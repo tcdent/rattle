@@ -259,11 +259,13 @@ fn link_bare(arguments: &Arguments<'_>, objects: Vec<Object>, pool: &Pool) -> Re
     }
     check_foreign_has_room(arguments, adapters::win64_call(&objects))?;
     let stack = arguments.stack()?;
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let copied = adapters::launched(&objects, main);
     let objects = adapters::add(objects, arguments.limits, stack.keeps_above()).map_err(
         |error| format!("error: {}", messages::adapter_error(&error)),
     )?;
     let needed = pruned(objects, boundary.roots(), pool);
-    let launch = launch_of(arguments, needed.iter().any(|it| reads_launch_value(it)))?;
+    let launch = launch_of(arguments, needed.iter().any(|it| reads_launch_value(it)), copied)?;
 
     let program = codegen::link_bare(
         needed,
@@ -281,8 +283,26 @@ fn link_bare(arguments: &Arguments<'_>, objects: Vec<Object>, pool: &Pool) -> Re
 }
 
 /// What the start code has to keep for the program, which reads it or doesn't. Only a caller that follows
-/// Microsoft's convention gives the two words, so a flat image has none.
-pub fn launch_of(arguments: &Arguments<'_>, is_read: bool) -> Result<Option<Launch>, String> {
+/// Microsoft's convention gives the two words, so a flat image has none. And only a flat image's loader
+/// gives a value. `copied` is such a one's size and alignment, if `main` takes it.
+pub fn launch_of(
+    arguments: &Arguments<'_>,
+    is_read: bool,
+    copied: Option<(u64, u64)>,
+) -> Result<Option<Launch>, String> {
+    if let Some((size, align)) = copied {
+        if arguments.format().file == File::Pe {
+            return Err(String::from(
+                "error: this program's `main` takes a value from its loader, so it can't be a PE image, whose loader passes two words; an `extern \"win64\"` `main` takes those",
+            ));
+        }
+        if align > MAX_LAUNCH_ALIGN {
+            return Err(String::from(
+                "error: what `main` takes from its loader is aligned to more than a page",
+            ));
+        }
+        return Ok(Some(Launch::Copied { size, align }));
+    }
     if !is_read {
         return Ok(None);
     }
@@ -293,6 +313,9 @@ pub fn launch_of(arguments: &Arguments<'_>, is_read: bool) -> Result<Option<Laun
     }
     Ok(Some(Launch::Words))
 }
+
+/// A page. No loader has to keep to more.
+const MAX_LAUNCH_ALIGN: u64 = 4096;
 
 fn reads_launch_value(object: &Object) -> bool {
     let value = Symbol::Static(ItemId::launch_value());
