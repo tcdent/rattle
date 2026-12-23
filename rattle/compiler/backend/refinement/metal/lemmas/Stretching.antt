@@ -1,0 +1,589 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A stretch of the compiler's code on the machine. Whoever shows that each of its instructions may
+-- run, and that wherever one leads the rest goes on, gets a row of instructions: on every run,
+-- that code does what the steps of `x86_processor` say. It is `Prepares` with no kernel under it,
+-- for the code between the system instructions of the start code and `main`.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Attempted use
+    IsOnMachine, Retired, StandsOn, asks_from, attempt_of, is_on_machine, same_place
+from Rattle.metal_image.specs.Lemmas.Buffered use unwritten
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_after, keeps_itself
+from Rattle.metal_image.specs.Lemmas.Layout use only_data, only_own, permission_at, stays_inside
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext, ReadsCode
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Goes, Story
+from Rattle.metal_image.specs.Lemmas.Walked use stays_in_ring_0
+use Rattle.metal_image.specs.Loaded as Metal
+from Rattle.metal_image.specs.Loaded use IsCode, IsLoaded, IsSupervisorState, Launch
+from Rattle.metal_image.specs.RingZero use IsRingZero, on_metal
+from Rattle.x86_processor.specs.Instruction use
+    Answers, Attempt, Chip, GetsTo, IsAllowed, IsAtSubset, IsGranted, IsSafe, MayRun, Progress,
+    Registers, Step, at_first, begins, chooses, continues, decode_code, fences, fetches, flushes,
+    grants, grants_write, is_code, left_by, loads, modifies, physical, picks, registers_of, retires,
+    saves, stores, translates
+from Rattle.x86_processor.specs.Lemmas.User.Executing use granted_lets_read
+from Rattle.x86_processor.specs.Subset use IsInSubset
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+from RattleLemmas.Memory use Permission, can_read, can_write
+from RattleLists.Cases use by_test
+from RattleThreads.Buffers use lets_read, lets_write
+from RattleThreads.Machine use code_bytes
+from RattleX86Decoding.Decoding use user_dialect
+from RattleX86Words.Proofs.Words use ofNat-toNat
+from X86.Base.Address use Contents, Contents-read, PAddr
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Config.Config use Config, CpuModel
+from X86.Decode.Decoder use decode
+from X86.Decode.Parser use Parser
+from X86.Isa use x86Isa
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Memory use RmwKind, StoreKind
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.Proofs.Bare use x86Isa_plain
+from X86.Proofs.Bytes use Loc-place_loc
+from X86.State.Regs use Regs
+from X86.State.Translation use AccessKind
+from X86.Std.BitVec use toNat_lt
+from X86.Std.Fin use Fin
+from X86.Std.List use List, ◌∈◌
+from X86.Syntax.Instr use Instr
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What a stretch is
+
+mod _ (chip : Chip) (image : Image) (is_readable is_writable : ℕ → Bool) where
+  -- With these rights an instruction reads and writes no more than the whole stretch may.
+  pub record AreWithin (rights : Rights) : Type 0 where
+    pub reads : (address : ℕ) → lets_read rights address ≡ true → is_readable address ≡ true
+    pub writes : (address : ℕ) → lets_write rights address ≡ true → is_writable address ≡ true
+
+  abbrev pub Changes : Rights → (old new : ℕ → ℕ) → Type 0
+  Changes rights old new =
+      (address : ℕ)
+      → (new address ≡ old address) ⊎ ((lets_write rights address ≡ true) × (new address < 256))
+
+  -- From here the code runs, one instruction after the other, until `Then` holds.
+  pub data Stretch (Then : Cpu Registers → Type 0) : Cpu Registers → Type 0 where
+    arrives : {cpu : Cpu Registers} → Then cpu → Stretch Then cpu
+    goes_on : {cpu : Cpu Registers}
+        → MayRun (on_metal chip) image (plain is_readable is_writable) cpu
+        → ((after : Cpu Registers)
+            → Step (on_metal chip) image (plain is_readable is_writable) cpu after
+            → Stretch Then after)
+        → Stretch Then cpu
+    -- The same under fewer rights, or with a locked access, as the table runtime needs.
+    goes_within : {cpu : Cpu Registers} (rights : Rights)
+        → AreWithin rights
+        → MayRun (on_metal chip) image rights cpu
+        → ((after : Cpu Registers)
+            → Step (on_metal chip) image rights cpu after
+            → Changes rights cpu.bytes after.bytes
+            → Stretch Then after)
+        → Stretch Then cpu
+
+-- ## What an attempt leaves alone
+
+mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt (on_metal chip) image rights cpu)
+    (in_place : (address : ℕ) → physical attempt.frame_of address ≡ address)
+    (safe : (now : Progress) → GetsTo attempt now → IsSafe attempt now) where
+  not_there : {places : List PAddr}
+      → IsGranted attempt AccessKind.write places
+      → (address : ℕ) → grants_write rights address ≡ false
+      → address ∈ places
+      → ⊥
+  not_there granted address is_shut listed =
+      let (other, same, may) = granted address listed in
+      let is_it : other ≡ address = sym (in_place other) ∙ same in
+      absurd (cc (is_shut, ap (grants_write rights) is_it, may))
+
+  answer_keeps :
+      {request : Req} {next : Req-Ans request → Prog Regs} {saved : Regs} {contents : Contents}
+      {answer : Req-Ans request} {new_saved : Regs} {new_contents : Contents}
+      → Answers attempt saved contents request answer new_saved new_contents
+      → IsAllowed attempt (Prog.ask request next)
+      → (address : ℕ) → grants_write rights address ≡ false
+      → Table.get new_contents address ≡ Table.get contents address
+  answer_keeps (stores {kind = StoreKind.nonTemporal}) never _ _ = absurd never
+  answer_keeps {contents = contents} (stores {kind = StoreKind.plain} {bytes = bytes}) granted
+        address is_shut =
+      unwritten contents bytes address (not_there granted address is_shut)
+  answer_keeps {contents = contents} (stores {kind = StoreKind.string} {bytes = bytes}) granted
+        address is_shut =
+      unwritten contents bytes address (not_there granted address is_shut)
+  answer_keeps {contents = contents} (modifies {who = RmwKind.lock} {loc = loc} {f = f}) granted
+        address is_shut =
+      unwritten contents _ address λ listed.
+        not_there granted address is_shut (
+          subst (λ all. address ∈ all) (Loc-place_loc loc (f (Contents-read contents _ loc)))
+            listed)
+  answer_keeps (modifies {who = RmwKind.implicit}) never _ _ = absurd never
+  answer_keeps (picks _) _ _ _ = refl
+  answer_keeps (chooses _) _ _ _ = refl
+  answer_keeps (translates _) _ _ _ = refl
+  answer_keeps fetches _ _ _ = refl
+  answer_keeps loads _ _ _ = refl
+  answer_keeps fences _ _ _ = refl
+  answer_keeps saves _ _ _ = refl
+  answer_keeps flushes _ _ _ = refl
+
+  -- No store that the rules allow goes to a place that the rights don't let it write.
+  pub keeps_others : {now : Progress}
+      → GetsTo attempt now
+      → (address : ℕ) → grants_write rights address ≡ false
+      → Table.get now.contents address ≡ Table.get attempt.contents address
+  keeps_others begins _ _ = refl
+  keeps_others (continues before answers) address is_shut =
+      answer_keeps answers (safe _ before).1 address is_shut ∙ keeps_others before address is_shut
+
+-- An instruction that may run does on the machine what the attempt at it does.
+asks_retired :
+    {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt (on_metal chip) image rights cpu) {Code Own Data : PAddr → Type 0}
+    {model : CpuModel} (told : Story)
+    → IsOnMachine attempt Code Own Data
+    → ((now : Progress) → GetsTo attempt now → IsSafe attempt now)
+    → chip.config.cfg.cpu attempt.core ≡ model
+    → Asks chip.config.cfg.profile attempt.start Code Own Data
+        (Goes told (Retired attempt))
+        attempt.start attempt.contents told
+        (x86Isa model attempt.start EntryPoint.instruction)
+asks_retired {chip} attempt {Code} {Own} {Data} told on_machine safe same_model =
+    let asks = asks_from attempt on_machine safe told _ _ _ _ begins in
+    let whole =
+      x86Isa_plain attempt.start on_machine.is_supervisor.runs_plainly
+        (chip.config.cfg.cpu attempt.core) in
+    subst
+      (λ it.
+        Asks chip.config.cfg.profile attempt.start Code Own Data (Goes told (Retired attempt))
+          attempt.start attempt.contents told (x86Isa it attempt.start EntryPoint.instruction))
+      same_model
+      (subst⁻¹
+        (Asks chip.config.cfg.profile attempt.start Code Own Data (Goes told (Retired attempt))
+          attempt.start attempt.contents told)
+        whole asks)
+
+-- ## A stretch as a row
+
+grants_are_lets :
+    (rights : Rights) (address : ℕ) → grants_write rights address ≡ lets_write rights address
+grants_are_lets (plain _ _) _ = refl
+grants_are_lets (atomic (reads _)) _ = refl
+grants_are_lets (atomic (writes _)) _ = refl
+grants_are_lets (atomic (updates _)) _ = refl
+
+safe_from : {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    → MayRun (on_metal chip) image rights cpu
+    → ((attempt : Attempt (on_metal chip) image rights cpu) (now : Progress)
+        → GetsTo attempt now
+        → IsSafe attempt now)
+      × IsAtSubset (on_metal chip) image (toNat cpu.registers.rip)
+unfolding MayRun
+safe_from {cpu = cpu} may =
+    (λ attempt now gets. may.1 cpu attempt now at_first gets, may.2 cpu at_first)
+
+mod _ (chip : Chip) (image : Image) (is_readable : ℕ → Bool) where
+  -- The machine's registers and memory are those of `cpu`, wherever the stretch may look.
+  pub record Carries (cpu : Cpu Registers) (regs : Regs) (seen : Contents) : Type 0 where
+    pub suits : IsRingZero chip.config regs
+    pub is_supervisor : IsSupervisorState regs
+    pub has_registers : registers_of regs.user ≡ cpu.registers
+    pub same_bytes : (address : ℕ)
+        → is_readable address ≡ true
+        → toNat (Table.get seen address) ≡ cpu.bytes address
+    pub has_image : (address n : ℕ)
+        → image.bytes address ≡ some n
+        → in_range image.code address ≡ true
+        → cpu.bytes address ≡ n
+
+mod _ (is_writable : ℕ → Bool) where
+  -- What has stayed since the stretch began.
+  pub record Since (one last : Regs) (seen final : Contents) : Type 0 where
+    pub keeps : Keeps one last
+    pub same_elsewhere :
+        (place : PAddr) → is_writable place ≡ false → Table.get final place ≡ Table.get seen place
+
+  since_after : {one between last : Regs} {seen seen_between final : Contents}
+      → Since one between seen seen_between
+      → Since between last seen_between final
+      → Since one last seen final
+  since_after before after = record {
+    keeps = keeps_after before.keeps after.keeps;
+    same_elsewhere =
+        λ place is_shut. after.same_elsewhere place is_shut ∙ before.same_elsewhere place is_shut;
+  }
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0) (chip : Chip) (image : Image)
+    (is_readable is_writable : ℕ → Bool)
+    (in_bounds : (address : ℕ) → is_readable address ≡ true → 64 ≤ address × address + 64 < 2 ^ 47)
+    (lets_run : (address : ℕ) → is_code image address ≡ true → Code address)
+    (lets_read : (address : ℕ) → is_readable address ≡ true → Own address)
+    (lets_write_to : (address : ℕ) → is_writable address ≡ true → Data address)
+    (code_is_fixed : (address : ℕ)
+      → is_code image address ≡ true
+      → (is_readable address ≡ true) × (is_writable address ≡ false))
+    (writable_is_readable : (address : ℕ) → is_writable address ≡ true → is_readable address ≡ true)
+    (same_profile : chip.config.cfg.profile ≡ cfg.profile) (is_plain : chip.uses_avx512 ≡ false)
+    (core : Fin (suc chip.config.lastCore))
+    (same_model : chip.config.cfg.cpu core ≡ cfg.cpu boot) where
+  is_code_there : (address n : ℕ)
+      → image.bytes address ≡ some n
+      → in_range image.code address ≡ true
+      → is_code image address ≡ true
+  is_code_there address n found inside = rw (found, inside) refl
+
+  mod _ {rights : Rights} (within : AreWithin chip image is_readable is_writable rights) where
+    writes_only : (address : ℕ) → grants_write rights address ≡ true → is_writable address ≡ true
+    writes_only address may = within.writes address (sym (grants_are_lets rights address) ∙ may)
+
+    reads_only : (address : ℕ)
+        → grants image rights AccessKind.read address ≡ true
+        → is_readable address ≡ true
+    reads_only address may =
+        by_test (grants_write rights address)
+          (λ writes_it. writable_is_readable address (writes_only address writes_it))
+          λ no_write.
+            by_test (is_code image address) (λ is_it. (code_is_fixed address is_it).0)
+              λ no_code.
+                within.reads address
+                  (granted_lets_read rights address (grind_qf only (may, no_write, no_code)))
+
+    stands_so : {cpu : Cpu Registers} {regs : Regs} {seen : Contents}
+        → Carries chip image is_readable cpu regs seen
+        → StandsOn chip image rights cpu regs seen
+    stands_so it = record {
+      suits = it.suits;
+      is_supervisor = it.is_supervisor;
+      has_registers = it.has_registers;
+      has_bytes = λ address may.
+          let readable = reads_only address may in
+          (it.same_bytes address readable, (in_bounds address readable).0,
+            (in_bounds address readable).1);
+      has_image = λ address n found inside. (it.has_image address n found inside,
+          by_test (grants_write rights address)
+            (λ writes_it. absurd (
+              cc ((code_is_fixed address (is_code_there address n found inside)).1,
+                writes_only address writes_it)))
+            λ no_write. no_write);
+    }
+
+    -- The instruction that is next is one that an image may run.
+    mod _ {cpu : Cpu Registers} {regs : Regs} {seen : Contents}
+        (it : Carries chip image is_readable cpu regs seen)
+        (may : MayRun (on_metal chip) image rights cpu) where
+      reads_there : {instruction : Instr} (parser : Parser Instr) (address : ℕ)
+          → decode_code image parser address ≡ some instruction
+          → ReadsCode Code seen instruction parser address
+      reads_there (Parser.ret _) _ found = some-injective _ _ found
+      reads_there {instruction} (Parser.next rest) address found =
+          by_byte (λ n. reads_there (rest (ofNat 8 n)) (suc address)) (code_bytes image address)
+            refl found
+        where
+          held_there : (inside : Bool) (held : Option ℕ) (n : ℕ)
+              → cond inside held none ≡ some n
+              → (held ≡ some n) × (inside ≡ true)
+          held_there true _ _ same = (same, refl)
+          held_there false _ _ never = absurd (cc never)
+
+          by_byte :
+              ((n : ℕ)
+                → decode_code image (rest (ofNat 8 n)) (suc address) ≡ some instruction
+                → ReadsCode Code seen instruction (rest (ofNat 8 n)) (suc address))
+              → (held : Option ℕ) → code_bytes image address ≡ held
+              → elim held [
+                | some n ↦ decode_code image (rest (ofNat 8 n)) (suc address)
+                | none ↦ none
+              ]
+                ≡ some instruction
+              → Code address
+                × ReadsCode Code seen instruction (rest (Table.get seen address)) (suc address)
+          by_byte _ none _ never = absurd (cc never)
+          by_byte further (some n) is_held later =
+              let (found, inside) =
+                held_there (in_range image.code address) (image.bytes address) n is_held in
+              let is_it = is_code_there address n found inside in
+              let same : Table.get seen address ≡ ofNat 8 n =
+                sym (ofNat-toNat (Table.get seen address))
+                ∙ ap (ofNat 8) (
+                    it.same_bytes address (code_is_fixed address is_it).0
+                    ∙ it.has_image address n found inside) in
+              (lets_run address is_it,
+                subst⁻¹ (λ byte. ReadsCode Code seen instruction (rest byte) (suc address)) same
+                  (further n later))
+      reads_there _ _ never = absurd (cc never)
+
+      is_next : IsNext (cfg.cpu boot) Code regs seen
+      is_next =
+          let (instruction, is_in, decodes) = (safe_from may).1 in
+          record {
+            instruction = instruction;
+            in_subset = inl (subst (λ uses. IsInSubset uses instruction) is_plain is_in);
+            reads = λ has_apx.
+                subst
+                  (λ model.
+                    ReadsCode Code seen instruction (decode (user_dialect model has_apx))
+                      (toNat regs.rip))
+                  same_model
+                  (subst⁻¹
+                    (λ (all : Registers).
+                      ReadsCode Code seen instruction
+                        (decode (user_dialect (chip.config.cfg.cpu core) has_apx)) (toNat all.rip))
+                    it.has_registers
+                    (reads_there (decode (user_dialect (chip.config.cfg.cpu core) has_apx)) _
+                      (decodes core has_apx)));
+          }
+
+      abbrev the_attempt : Attempt (on_metal chip) image rights cpu
+      the_attempt = attempt_of core (stands_so it)
+
+      does_it : (told : Story)
+          → Asks cfg.profile regs Code Own Data
+              (Goes told (Retired the_attempt))
+              regs seen told
+              (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+      does_it told =
+          let on_machine =
+            is_on_machine core (stands_so it) {Code = Code} {Own = Own} {Data = Data} lets_run
+              (λ address may. lets_read address (reads_only address may))
+              λ address may. lets_write_to address (writes_only address may) in
+          subst
+            (λ profile.
+              Asks profile regs Code Own Data (Goes told (Retired the_attempt)) regs seen told
+                (x86Isa (cfg.cpu boot) regs EntryPoint.instruction))
+            same_profile
+            (asks_retired the_attempt told on_machine ((safe_from may).0 the_attempt) same_model)
+
+      -- What it leaves is again carried, and it is a step of the program.
+      mod _ {last : Regs} {final : Contents} (retired : Retired the_attempt last final) where
+        abbrev after : Cpu Registers
+        after = left_by the_attempt last final
+
+        others_same : (address : ℕ)
+            → grants_write rights address ≡ false
+            → Table.get final address ≡ Table.get seen address
+        others_same address is_shut =
+            ap (λ (all : Contents). Table.get all address) (sym retired.same_contents)
+            ∙ keeps_others the_attempt (same_place core (stands_so it))
+                ((safe_from may).0 the_attempt) retired.gets_there address is_shut
+
+        is_step : Step (on_metal chip) image rights cpu after
+        is_step =
+            subst (λ all. Step (on_metal chip) image rights cpu (left_by the_attempt last all))
+              retired.same_contents
+              (retires the_attempt retired.now last at_first retired.gets_there retired.is_over)
+
+        still_shut :
+            (address : ℕ) → is_writable address ≡ false → grants_write rights address ≡ false
+        still_shut address is_shut =
+            by_test (grants_write rights address)
+              (λ writes_it. absurd (cc (writes_only address writes_it, is_shut)))
+              λ no_write. no_write
+
+        abbrev final_byte : ℕ → ℕ
+        final_byte address = toNat (Table.get final (physical (λ (page : ℕ). page) address))
+
+        was_written : (address : ℕ)
+            → grants_write rights address ≡ true
+            → after.bytes address ≡ final_byte address
+        was_written address writes_it =
+            ap (λ test. cond test (final_byte address) (cpu.bytes address)) writes_it
+
+        was_left : (address : ℕ)
+            → grants_write rights address ≡ false
+            → after.bytes address ≡ cpu.bytes address
+        was_left address no_write =
+            ap (λ test. cond test (final_byte address) (cpu.bytes address)) no_write
+
+        carries_on : Carries chip image is_readable after last final
+        carries_on =
+            let kept =
+              subst (IsAllowed the_attempt) retired.is_over
+                ((safe_from may).0 the_attempt retired.now retired.gets_there).1 in
+            record {
+              suits = stays_in_ring_0 kept it.suits;
+              is_supervisor = retired.keeps.is_supervisor;
+              has_registers = refl;
+              same_bytes = λ address readable.
+                  by_test (grants_write rights address)
+                    (λ writes_it.
+                      ap (λ at. toNat (Table.get final at))
+                        (sym (same_place core (stands_so it) address))
+                      ∙ sym (was_written address writes_it))
+                    λ no_write.
+                      ap toNat (others_same address no_write)
+                      ∙ it.same_bytes address readable
+                      ∙ sym (was_left address no_write);
+              has_image = λ address n found inside.
+                  let is_it = is_code_there address n found inside in
+                  let no_write = still_shut address (code_is_fixed address is_it).1 in
+                  was_left address no_write ∙ it.has_image address n found inside;
+            }
+
+        changes : Changes chip image is_readable is_writable rights cpu.bytes after.bytes
+        changes address =
+            by_test (grants_write rights address)
+              (λ writes_it. inr (sym (grants_are_lets rights address) ∙ writes_it,
+                subst⁻¹ (λ n. n < 256) (was_written address writes_it)
+                  (toNat_lt (Table.get final (physical (λ (page : ℕ). page) address)))))
+              λ no_write. inl (was_left address no_write)
+
+  whole_is_within : AreWithin chip image is_readable is_writable (plain is_readable is_writable)
+  whole_is_within = record { reads = λ _ may. may; writes = λ _ may. may }
+
+  mod _ {Then : Cpu Registers → Type 0} {Aim : Goal} {told : Story} {one : Regs} {first : Contents}
+      (further : (cpu : Cpu Registers) (last : Regs) (final : Contents)
+        → Then cpu
+        → Carries chip image is_readable cpu last final
+        → Since is_writable one last first final
+        → Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+            Aim last final told) where
+    abbrev RowFrom : Regs → Contents → Type 1
+    RowFrom regs seen =
+        Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned Aim
+          regs seen told
+
+    one_more : {rights : Rights} {cpu : Cpu Registers} {regs : Regs} {seen : Contents}
+        → AreWithin chip image is_readable is_writable rights
+        → Carries chip image is_readable cpu regs seen
+        → Since is_writable one regs first seen
+        → MayRun (on_metal chip) image rights cpu
+        → ((after : Cpu Registers) (last : Regs) (final : Contents)
+            → Step (on_metal chip) image rights cpu after
+            → Changes chip image is_readable is_writable rights cpu.bytes after.bytes
+            → Carries chip image is_readable after last final
+            → Since is_writable one last first final
+            → RowFrom last final)
+        → RowFrom regs seen
+    one_more within it since may rest =
+        Row.then _ (is_next within it may) (does_it within it may told)
+          (λ _ _ _ ended. ended.0.keeps)
+          (λ between seen_between left ended.
+            let retired = ended.0 in
+            subst⁻¹
+              (λ story.
+                Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+                  aligned Aim between seen_between story)
+              ended.1
+              (rest _ between seen_between (is_step within it may retired)
+                (changes within it may retired) (carries_on within it may retired)
+                (since_after is_writable since (record {
+                  keeps = retired.keeps;
+                  same_elsewhere = λ place is_shut.
+                      others_same within it may retired place
+                        (still_shut within it may retired place is_shut);
+                }))))
+          λ _ _ _ never. absurd never.0
+
+    -- The machine runs the stretch, and then whatever row goes on where it arrives.
+    pub row_of_stretch : {cpu : Cpu Registers} {regs : Regs} {seen : Contents}
+        → Stretch chip image is_readable is_writable Then cpu
+        → Carries chip image is_readable cpu regs seen
+        → Since is_writable one regs first seen
+        → RowFrom regs seen
+    row_of_stretch (arrives there) it since = further _ _ _ there it since
+    row_of_stretch (goes_on may rest) it since =
+        one_more whole_is_within it since may
+          λ after _ _ step _ carried since_then. row_of_stretch (rest after step) carried since_then
+    row_of_stretch (goes_within rights within may rest) it since =
+        one_more within it since may λ after _ _ step changed carried since_then.
+          row_of_stretch (rest after step changed) carried since_then
+
+-- ## In a loaded image
+
+-- The rights that a loaded image's code has.
+mod _ (image : Metal.Image) (launch : Launch) where
+  abbrev pub is_readable_at : ℕ → Bool
+  is_readable_at address = can_read (permission_at image launch address)
+
+  abbrev pub is_writable_at : ℕ → Bool
+  is_writable_at address = can_write (permission_at image launch address)
+
+  mod _ (chip : Chip) (code : Image) where
+    abbrev pub StretchOf : (Cpu Registers → Type 0) → Cpu Registers → Type 0
+    StretchOf = Stretch chip code is_readable_at is_writable_at
+
+    abbrev pub CarriesIt : Cpu Registers → Regs → Contents → Type 0
+    CarriesIt = Carries chip code is_readable_at
+
+  reads_what_it_writes :
+      (permission : Permission) → can_write permission ≡ true → can_read permission ≡ true
+  reads_what_it_writes Permission.writable _ = refl
+  reads_what_it_writes Permission.unmapped never = absurd (cc never)
+  reads_what_it_writes Permission.shared never = absurd (cc never)
+  reads_what_it_writes Permission.readable never = absurd (cc never)
+  reads_what_it_writes Permission.executable never = absurd (cc never)
+
+  is_fixed : {block : ℕ} {code : Image}
+      → HasItsCode image launch block code
+      → (address : ℕ) → is_code code address ≡ true
+      → IsCode image launch address
+        × (is_readable_at address ≡ true)
+        × (is_writable_at address ≡ false)
+  is_fixed {code} has_code address is_it =
+      let held : is_some (code_bytes code address) ≡ true = grind_qf only is_it in
+      let inside = has_code.is_code address held in
+      let past = has_code.is_past_start address held in
+      let low = has_code.is_low in
+      (inside, grind_qf only (inside.0, inside.1, past, low),
+        grind_qf only (inside.0, inside.1, past, low))
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Metal.Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (chip : Chip) (code : Image) {block : ℕ}
+    (has_code : HasItsCode image launch block code)
+    (same_profile : chip.config.cfg.profile ≡ cfg.profile) (is_plain : chip.uses_avx512 ≡ false)
+    (core : Fin (suc chip.config.lastCore))
+    (same_model : chip.config.cfg.cpu core ≡ cfg.cpu boot) where
+  -- The code runs from here to where the stretch arrives, and then in whatever way `further` says.
+  pub then_stretch :
+      {Then : Cpu Registers → Type 0} {Aim : Goal} {told : Story} {cpu : Cpu Registers}
+      {regs : Regs} {seen : Contents}
+      → StretchOf image launch chip code Then cpu
+      → CarriesIt image launch chip code cpu regs seen
+      → ((there : Cpu Registers) (last : Regs) (final : Contents)
+          → Then there
+          → CarriesIt image launch chip code there last final
+          → Since (is_writable_at image launch) regs last seen final
+          → Instructions cfg boot image launch start loaded code_fits Aim last final told)
+      → Instructions cfg boot image launch start loaded code_fits Aim regs seen told
+  then_stretch stretch it further =
+      row_of_stretch cfg boot start.mem.contents (Code cfg boot image launch start loaded code_fits)
+        (Own cfg boot image launch start loaded code_fits)
+        (Data cfg boot image launch start loaded code_fits)
+        (IsEntry cfg boot image launch start loaded code_fits)
+        (code_is_own cfg boot image launch start loaded code_fits)
+        (data_is_own cfg boot image launch start loaded code_fits)
+        (not_data cfg boot image launch start loaded code_fits)
+        (apart cfg boot image launch start loaded code_fits)
+        (aligned cfg boot image launch start loaded code_fits) chip code
+        (is_readable_at image launch) (is_writable_at image launch)
+        (λ address may. let it = stays_inside image launch address may in (it.0, omega only it.1))
+        (λ address is_it. (is_fixed image launch has_code address is_it).0)
+        (only_own image launch code_fits) (only_data image launch code_fits)
+        (λ address is_it. let it = is_fixed image launch has_code address is_it in (it.1, it.2))
+        (λ address may. reads_what_it_writes image launch (permission_at image launch address) may)
+        same_profile is_plain core same_model further stretch it
+        (record { keeps = keeps_itself it.is_supervisor; same_elsewhere = λ _ _. refl })

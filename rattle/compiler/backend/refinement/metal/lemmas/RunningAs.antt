@@ -1,0 +1,287 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- All parts together, for any image: it runs as its source, `RunsAs`, if its first instructions end
+-- where a process begins that follows the source. What the compiler, the link and the theorem about
+-- processes owe are the premises.
+
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from Rattle.metal_image.specs.Executable use AllowsApart, RunsAs, labels_until, metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Allowed use StartsUp, beside, is_allowed, starts_up
+from Rattle.metal_image.specs.Lemmas.Carried use StandsFor, allows_apart, shows_no_more
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, IsPast, image_runs
+from Rattle.metal_image.specs.Lemmas.Explained use
+    IsShownBy, is_explained, keeps_next, keeps_subset, looks_the_same, never_stuck, nothing_yet
+from Rattle.metal_image.specs.Lemmas.Followed use
+    Followed, HasFollowed, HasRoutines, Place, follows_it
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, metal_host
+from Rattle.metal_image.specs.Lemmas.KeepingCode use KeepsNext, run_keeps_code
+from Rattle.metal_image.specs.Lemmas.LongMode use runs_code64
+from Rattle.metal_image.specs.Lemmas.Rows use row_has_end, steps_to, trace_joined
+from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, first, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story, Way, status_after, told_nothing
+from Rattle.metal_image.specs.Lemmas.Walked use WasRefusedNone
+from Rattle.metal_image.specs.Loaded use Image, IsCode, IsLoaded, Launch
+from Rattle.metal_image.specs.Observe use observe, trace_of
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_image.specs.Subset use KeepsToSubset
+from Rattle.x86_processor.specs.Instruction use Chip
+from Rattle.x86_processor.specs.Processor use Abi, x86
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Behavior use HangingCalls
+use RattleFunction.Processor as Compiler
+from RattleGuarantees.Calls use is_of_report
+from RattleInstances.Behavior use Source
+from RattleLanguage.Options use without
+from RattleThreads.Machine use Host as Executable
+from RattleThreads.Runs use FollowsSource
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits
+use X86.Base.Lts
+from X86.Config.Config use Config
+from X86.Machine.Fair use Fair
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-NotStuck
+from X86.State.Regs use Regs
+from X86.State.Segment use codeSize
+from X86.Std.Fin use Fin
+from std.Bool use false
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (block : ℕ) (code : Compiler.Image)
+    (chip : Chip) (abi : Abi) (addresses : Addresses) (source : Source) where
+  abbrev its_host : Executable (x86 (on_metal chip) abi)
+  its_host = metal_host image launch block chip abi addresses code
+
+  -- A process begins with these registers and this memory, has shown nothing yet, and follows the
+  -- source.
+  pub record HandsOver (regs : Regs) (seen : Contents) : Type 0 where
+    pub process :
+        Followed cfg boot image launch start loaded code_fits block code chip abi addresses
+    pub place :
+        Place cfg boot image launch start loaded code_fits block code chip abi addresses
+          regs.tscAdjust process process regs seen
+    pub shows_nothing : without is_of_report process.trace ≡ []
+    pub follows : FollowsSource its_host source process
+
+  mod _
+      (row : Instructions cfg boot image launch start loaded code_fits
+        (Reaches HandsOver)
+        (first cfg boot image launch start loaded code_fits).regs
+        start.mem.contents Story.done)
+      (is_block : IsBlock image launch block) (has_code : HasItsCode image launch block code)
+      (same_profile : chip.config.cfg.profile ≡ cfg.profile) (is_plain : chip.uses_avx512 ≡ false)
+      (core : Fin (suc chip.config.lastCore)) (same_model : chip.config.cfg.cpu core ≡ cfg.cpu boot)
+      (routines : HasRoutines cfg boot image launch start loaded code_fits block code chip abi
+        addresses) where
+    -- Past the first instructions: the process, and that it is followed.
+    record IsBeyond (labels : List (Label n)) (now : X86Machine n) : Type 0 where
+      regs : Regs
+      seen : Contents
+      handed : HandsOver regs seen
+      after : List (Label n)
+      same_shown : (adjust : Bits 64) → trace_of adjust labels ≡ trace_of adjust after
+      is_followed :
+          HasFollowed cfg boot image launch start loaded code_fits block code chip abi addresses
+            regs.tscAdjust handed.process after now
+
+    goes_beyond : {labels : List (Label n)} {now : X86Machine n}
+        → IsPast cfg boot image launch start loaded code_fits
+            (Reaches HandsOver)
+            Story.done start labels now
+        → IsBeyond labels now
+    goes_beyond {labels} {now} past = by_way past.way refl
+      where
+        by_way : (way : Way) → past.way ≡ way → IsBeyond labels now
+        by_way Way.halts same =
+            absurd (subst (λ way. Reaches HandsOver way past.last past.final) same past.ended)
+        by_way Way.goes_on same =
+            let handed =
+              subst (λ way. Reaches HandsOver way past.last past.final) same past.ended in
+            record {
+              regs = past.last;
+              seen = past.final;
+              handed = handed;
+              after = past.after;
+              same_shown = λ adjust.
+                  ap (trace_of adjust) past.splits
+                  ∙ trace_joined adjust past.before past.after
+                  ∙ ap (λ it. it ++ trace_of adjust past.after)
+                      (told_nothing (past.showed adjust)).0;
+              is_followed =
+                  follows_it cfg boot image launch start loaded code_fits block code chip abi
+                    addresses past.last.tscAdjust handed.process is_block has_code same_profile
+                    is_plain core same_model
+                    (λ labels later steps goes_on.
+                      handed.follows.is_sound labels later steps goes_on 0)
+                    routines handed.place
+                    (record {
+                      calm = past.stands.calm;
+                      still = past.stands.still;
+                      same_regs = past.stands.same_regs;
+                      status = past.stands.status ∙ ap status_after same;
+                      others = past.stands.others;
+                    })
+                    past.goes_on;
+            }
+
+    is_never_stuck : {labels : List (Label n)} {now : X86Machine n}
+        → Lts.Steps (metal cfg sends_none) start labels now
+        → Machine-NotStuck now
+    is_never_stuck steps =
+        elim (image_runs cfg boot image launch start loaded code_fits row steps) [
+          | inl inside ↦ inside.not_stuck
+          | inr past ↦
+              let it = goes_beyond past in
+              never_stuck cfg boot image launch start loaded code_fits block code chip abi addresses
+                it.regs.tscAdjust it.handed.process it.is_followed
+        ]
+
+    stays_in_subset : {labels : List (Label n)} {now : X86Machine n}
+        → Lts.Steps (metal cfg sends_none) start labels now
+        → KeepsToSubset cfg now
+    stays_in_subset steps =
+        elim (image_runs cfg boot image launch start loaded code_fits row steps) [
+          | inl inside ↦ inside.keeps_subset (
+              ap codeSize inside.same_code
+              ∙ runs_code64 _ loaded.is_supervisor.is_long_mode loaded.has_possible_settings.cs)
+          | inr past ↦
+              let it = goes_beyond past in
+              keeps_subset cfg boot image launch start loaded code_fits block code chip abi
+                addresses it.regs.tscAdjust it.handed.process it.is_followed
+        ]
+
+    runs_its_code : {labels : List (Label n)} {now : X86Machine n}
+        → Lts.Steps (metal cfg sends_none) start labels now
+        → KeepsNext cfg (IsCode image launch) now
+    runs_its_code steps = elim (image_runs cfg boot image launch start loaded code_fits row steps) [
+      | inl inside ↦ inside.keeps_next
+      | inr past ↦
+          let it = goes_beyond past in
+          keeps_next cfg boot image launch start loaded code_fits block code chip abi addresses
+            it.regs.tscAdjust it.handed.process it.is_followed
+    ]
+
+    -- What a run shows at any time, some process shows that follows the source.
+    record IsShownSo (labels : List (Label n)) (now : X86Machine n) : Type 0 where
+      regs : Regs
+      seen : Contents
+      handed : HandsOver regs seen
+      is_shown :
+          IsShownBy cfg boot image launch start loaded code_fits block code chip abi addresses
+            regs.tscAdjust handed.process
+            (observe boot labels now)
+
+    shows_so : {labels : List (Label n)} {now : X86Machine n}
+        → Lts.Steps (metal cfg sends_none) start labels now
+        → IsShownSo labels now
+    shows_so {labels} {now} steps =
+        elim (image_runs cfg boot image launch start loaded code_fits row steps) [
+          | inl inside ↦
+              let an_end =
+                row_has_end cfg boot start.mem.contents
+                  (Code cfg boot image launch start loaded code_fits)
+                  (Own cfg boot image launch start loaded code_fits)
+                  (Data cfg boot image launch start loaded code_fits)
+                  (IsEntry cfg boot image launch start loaded code_fits)
+                  (code_is_own cfg boot image launch start loaded code_fits)
+                  (data_is_own cfg boot image launch start loaded code_fits)
+                  (not_data cfg boot image launch start loaded code_fits)
+                  (apart cfg boot image launch start loaded code_fits)
+                  (aligned cfg boot image launch start loaded code_fits) loaded.is_supervisor row in
+              before_it an_end.way an_end.last an_end.final an_end.ended
+                λ regs process goes_on none_yet refused_none.
+                  nothing_yet cfg boot image launch start loaded code_fits block code chip abi
+                    addresses regs.tscAdjust process {all = labels} goes_on none_yet refused_none
+                    (λ adjust. (told_nothing (inside.showed adjust)).0) inside.not_stuck
+                    inside.is_going
+          | inr past ↦
+              let it = goes_beyond past in
+              record {
+                regs = it.regs;
+                seen = it.seen;
+                handed = it.handed;
+                is_shown =
+                    looks_the_same cfg boot image launch start loaded code_fits block code chip abi
+                      addresses it.regs.tscAdjust it.handed.process {all = labels}
+                      it.handed.shows_nothing it.same_shown it.is_followed;
+              }
+        ]
+      where
+        before_it : (way : Way) (last : Regs) (final : Contents)
+            → Reaches HandsOver way last final
+            → ((regs : Regs)
+                  (process : Followed cfg boot image launch start loaded code_fits block code chip
+                    abi addresses)
+                → process.ended ≡ none
+                → without is_of_report process.trace ≡ []
+                → WasRefusedNone its_host process
+                → IsShownBy cfg boot image launch start loaded code_fits block code chip abi
+                    addresses regs.tscAdjust process
+                    (observe boot labels now))
+            → IsShownSo labels now
+        before_it Way.goes_on last final handed shown = record {
+          regs = last;
+          seen = final;
+          handed = handed;
+          is_shown =
+              shown last handed.process handed.place.stands.goes_on handed.shows_nothing
+                handed.place.stands.refused_none;
+        }
+        before_it Way.halts _ _ never _ = absurd never
+
+    pub runs_as : {old : Given.Source}
+        → StandsFor source old
+        → (may_hang : HangingCalls)
+        → RunsAs old cfg boot (IsCode image launch) sends_none may_hang start
+    runs_as {old} stands may_hang = record {
+      is_defined = λ now reached. is_never_stuck (steps_to reached).1;
+      keeps_to_subset = λ now reached. stays_in_subset (steps_to reached).1;
+      keeps_code = λ _ _ steps. run_keeps_code (λ _ _ so_far. runs_its_code so_far) steps;
+      is_explained = λ labels now steps.
+          let it = shows_so steps in
+          shows_no_more stands (
+            is_explained cfg boot image launch start loaded code_fits block code chip abi addresses
+              it.regs.tscAdjust it.handed.process it.handed.follows it.is_shown);
+      is_allowed = λ run begins fair.
+          let up = starts_up cfg boot image launch start loaded code_fits run begins fair row in
+          by_way run fair up up.way refl;
+    }
+      where
+        by_way : (run : Lts.Run (metal cfg sends_none))
+            → Fair run.state run.label
+            → (up : StartsUp cfg boot image launch start loaded code_fits (Reaches HandsOver) run)
+              (way : Way)
+            → up.way ≡ way
+            → AllowsApart old may_hang
+                λ time. observe boot (labels_until run.label time) (run.state time)
+        by_way _ _ up Way.halts same =
+            absurd (subst (λ way. Reaches HandsOver way up.last up.final) same up.ended)
+        by_way run fair up Way.goes_on same =
+            let handed = subst (λ way. Reaches HandsOver way up.last up.final) same up.ended in
+            let its_run =
+              beside cfg boot image launch start loaded code_fits block code chip abi addresses
+                up.last.tscAdjust handed.process run up.origin is_block has_code same_profile
+                is_plain core same_model
+                (λ labels later steps goes_on. handed.follows.is_sound labels later steps goes_on 0)
+                routines fair handed.place
+                (record {
+                  calm = up.stands.calm;
+                  still = up.stands.still;
+                  same_regs = up.stands.same_regs;
+                  status = up.stands.status ∙ ap status_after same;
+                  others = up.stands.others;
+                })
+                (up.silent up.last.tscAdjust) up.goes in
+            allows_apart stands (
+              is_allowed cfg boot image launch start loaded code_fits block code chip abi addresses
+                up.last.tscAdjust handed.process {run = run} its_run may_hang handed.shows_nothing
+                handed.follows)

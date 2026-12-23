@@ -1,0 +1,81 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What ring 0 asks of an attempt's registers: what the lemmas on the x86 model get from it, and that
+-- it follows from what a loader leaves and the start code does.
+
+from Rattle.metal_image.specs.Lemmas.Started use HasStarted, it_is_program_state
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.metal_image.specs.RingZero use IsRingZero, in_ring_0
+from Rattle.x86_processor.specs.Internal.Laws use Laws
+from RattleX86Execution.User use IsProgramState
+from X86.State.Mode use Regs-inUserMode
+from X86.State.Regs use Regs
+from X86.State.Translation use Privilege
+use X86.Std.BitVec
+from X86User.Machine.UserConfig use UserConfig
+from std.Bool use and-false, false, true
+from std.Logic use inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub ring_zero_is_usual : {config : UserConfig} (r : Regs)
+    → IsRingZero config r
+    → IsProgramState (Privilege.supervisor r.systemFlags.ac) r
+unfolding Regs-inUserMode BitVec.toNat BitVec.ofNat
+ring_zero_is_usual r it =
+    let not_user : Regs-inUserMode r ≡ false = rw it.is_in_ring_0 in
+    record {
+      is_long_mode = it.is_long_mode;
+      has_privilege = rw not_user;
+      no_address_split = inr it.no_extensions.1;
+      no_single_step = it.has_no_traps.0;
+      no_alignment_check = rw (not_user, and-false);
+      copies_forward = it.copies_forward;
+      no_breakpoints = it.has_no_traps.1;
+      no_pending_trap = it.has_no_traps.2;
+      no_interrupt_shadow = it.has_no_traps.3;
+      no_pointer_masking = it.no_extensions.0;
+      no_virtual_interrupts = rw (not_user, and-false);
+      no_shadow_stack = it.no_extensions.2;
+      no_branch_tracking = it.no_extensions.3;
+      has_default_floats = it.has_default_floats;
+      no_emulation = it.sse.1;
+      no_task_switch = it.sse.2;
+      has_sse = it.sse.0;
+    }
+
+abbrev pub ring_0_laws : Laws in_ring_0
+ring_0_laws = record {
+  privilege = λ r. Privilege.supervisor r.systemFlags.ac;
+  is_usual = λ r suits. ring_zero_is_usual r suits.0;
+  has_its_registers = λ suits. (suits.0.xcr0, suits.0.osxsave);
+  is_own_access = λ _ _ same. same;
+}
+
+-- The host says what the start code turned on.
+pub record Describes (config : UserConfig) (now : Regs) : Type 0 where
+  pub osxsave : config.osxsave ≡ true
+  pub xcr0 : config.xcr0 ≡ now.xcr0
+
+pub it_follows : {config : UserConfig} {loaded now : Regs}
+    → IsSupervisorState loaded
+    → HasStarted loaded now
+    → Describes config now
+    → in_ring_0.Suits config now false
+it_follows {now} is started says =
+    let state = (it_is_program_state is started).0 in
+    let avx = (it_is_program_state is started).1 in
+    (record {
+      is_long_mode = state.is_long_mode;
+      is_in_ring_0 = ap (λ system. system.cpl) started.system ∙ is.in_ring_0;
+      copies_forward = state.copies_forward;
+      has_no_traps = (state.no_single_step, state.no_breakpoints, state.no_pending_trap,
+          state.no_interrupt_shadow);
+      has_default_floats = state.has_default_floats;
+      sse = (state.has_sse, state.no_emulation, state.no_task_switch);
+      osxsave = avx.xsave ∙ sym says.osxsave;
+      xcr0 = sym says.xcr0;
+      no_extensions = (state.no_pointer_masking,
+          ap (λ system. system.cr4.lass) started.system ∙ is.no_address_split,
+          state.no_shadow_stack, state.no_branch_tracking);
+    },
+      refl)

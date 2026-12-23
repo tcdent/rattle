@@ -1,0 +1,671 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process on Metal's host, followed for ever. The image is the one of `LoopingForEver`: its start
+-- code ends with a jump to itself. The process begins at that jump, with the registers that the start
+-- code left on that run. It is sound for ever, so at every step of every run, however long, what
+-- `Observe` shows of the machine is what some state of the process looks like.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.metal_example.specs.Lemmas.LoopingForEver use loops, stays_there
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.StartingOnItsOwn use
+    IsReady, at_first, code_fits, every_run_starts_up, image, is_loaded, launch, row, start
+from Rattle.metal_example.specs.Lemmas.StayingPut use
+    IsQuiet, all_are_sound, asks_only, begins_quiet, first_is_not_stuck, only_code, quiet_for_ever,
+    quiet_is_sound, unchanged_for_ever
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Executable use KeepsCode, metal, sends_none
+from Rattle.metal_image.specs.Lemmas.AskedThere use bytes_of, has_its_bytes, is_at_its
+from Rattle.metal_image.specs.Lemmas.Compiled use IsInside, IsPast, image_runs
+from Rattle.metal_image.specs.Lemmas.Explained use
+    IsShownBy, keeps_next, keeps_subset, looks_the_same, never_stuck, nothing_yet
+from Rattle.metal_image.specs.Lemmas.Followed use
+    HasFollowed, HasRoutines, Place, StandsWith, follows_it
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, is_loaded_at, metal_host
+from Rattle.metal_image.specs.Lemmas.KeepingCode use KeepsNext, run_keeps_code
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.LongMode use runs_code64
+from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
+from Rattle.metal_image.specs.Lemmas.RingZero use it_follows, ring_0_laws
+from Rattle.metal_image.specs.Lemmas.Rows use After, HasEnd, row_has_end, steps_to, trace_joined
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, Asked, asked_at, has_bytes
+from Rattle.metal_image.specs.Lemmas.Started use with_vectors
+from Rattle.metal_image.specs.Lemmas.Starting use
+    Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
+from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story, Way, status_after, told_nothing
+from Rattle.metal_image.specs.Loaded use IsCode, IsSupervisorState
+from Rattle.metal_image.specs.Observe use observe, trace_of
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_image.specs.Subset use KeepsToSubset
+from Rattle.parts.specs.Lay use lay_head
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Chip, MayRun, Registers, Step, registers_of
+from Rattle.x86_processor.specs.Lemmas.Execute use
+    HasInst, core_of, executes, runs_baseline, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Processor use Cpu, Image
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use Holds
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use
+    Host as Executable, Label as ProcessLabel, Process, Task, absent, code_bytes
+from RattleThreads.Runs use AsksOnly, IsSound, ProcessSteps, is_stuck, stays
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Config.Feature as Feature
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Lts-Defined, Machine-NotStuck
+use X86.Proofs.Unfold
+from X86.State.Regs use Regs
+from X86.State.Segment use codeSize
+from X86.Std.BitVec use toNat_lt
+from X86.Std.List use ◌∈◌
+from X86User.Machine.UserConfig use Supports, UserConfig
+from native.Bool use eqb
+from native.List use get_elem?, get_or
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the process has
+
+abbrev pub byte_of : Option (Bits 8) → Option ℕ
+byte_of (some byte) = some (toNat byte)
+byte_of none = none
+
+abbrev pub code : Image
+code = record {
+  bytes = λ address. byte_of (get_elem? image.file (address - 0x1_2000));
+  code = range 0x1_2000 0xB0;
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+-- It has none of the kernel's routines, and no code at address 0.
+abbrev pub addresses : Addresses
+addresses = record { report = 0; report_end = 0; panic = 0; overflow = 0 }
+
+-- Where a link could put it: past the code, and in the image's memory.
+abbrev pub block : ℕ
+block = 0x1_2400
+
+abbrev settings : UserConfig
+settings = record Zen.settings { xcr0 = (with_vectors at_first.system).xcr0 }
+
+pub is_baseline : Supports settings [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
+unfolding Zen.all
+is_baseline _ = refl
+
+abbrev pub chip : Chip
+chip = record {
+  config = settings;
+  has_baseline = is_baseline;
+  uses_avx512 = false;
+  has_avx512 = λ never. absurd (false≢true never);
+}
+
+loaded_there : (address : ℕ)
+    → is_some (code_bytes code address) ≡ true
+    → is_loaded_at image launch block address ≡ true
+loaded_there address may =
+    let there : (0x1_2000 ≤ address) × (address < 0x1_20B0) = grind_qf only may in
+    grind_qf only (there.0, there.1)
+
+pub is_block : IsBlock image launch block
+is_block = record { is_past_code = omega; is_in_image = omega; is_inside = (omega, omega) }
+
+pub has_code : HasItsCode image launch block code
+has_code = record {
+  is_code = λ address there. grind_qf only there;
+  is_past_start = λ address there. grind_qf only there;
+  is_low = omega;
+}
+
+-- ## The jump
+
+its_bytes : (index : ℕ)
+    → index < 2
+    → (code.bytes (0x1_2050 + index) ≡ some (get_or [ 0xEB, 0xFE ] index 0))
+      × (in_range code.code (0x1_2050 + index) ≡ true)
+      × (get_or [ 0xEB, 0xFE ] index 0 < 256)
+unfolding X86.Proofs.Unfold.all
+its_bytes zero _ = (refl, refl, omega)
+its_bytes (suc zero) _ = (refl, refl, omega)
+its_bytes (suc (suc _)) never = absurd (omega only never)
+
+has_loop : HasInst (on_metal chip) code 0x1_2050 loops 0x1_2052
+unfolding lay_head
+has_loop = record {
+  bytes = [ 0xEB, 0xFE ];
+  in_image = its_bytes;
+  ends = (refl, omega);
+  encodes = ((encodes loops omega tt).0, record { fit = omega; real = tt });
+  can_run = runs_baseline (on_metal chip) loops refl refl;
+  is_simple = refl;
+}
+
+asks_nothing : asked_at addresses code 0x1_2050 ≡ none
+unfolding X86.Proofs.Unfold.all
+asks_nothing = refl
+
+-- No code is at address 0, so there is no routine to show.
+no_routine : {A : Type 0} (pc : ℕ) (it : Asked)
+    → pc ≡ 0
+    → has_bytes code 0 (bytes_of it) ≡ false
+    → asked_at addresses code pc ≡ some it
+    → A
+no_routine _ it is_at has_none asked =
+    let has =
+      subst (λ at. has_bytes code at (bytes_of it) ≡ true) is_at
+        (has_its_bytes addresses code _ asked) in
+    absurd (cc (has_none, has))
+
+pub needs_none : (abi : Abi)
+    → HasRoutines cfg boot image launch start is_loaded code_fits block code chip abi addresses
+needs_none _ = record {
+  has_report =
+      λ {pc} asked _. no_routine pc Asked.reports (is_at_its addresses code _ asked) refl asked;
+  has_panic =
+      λ {pc} asked _. no_routine pc Asked.panics (is_at_its addresses code _ asked) refl asked;
+  has_overflow =
+      λ {pc} asked _. no_routine pc Asked.overflows (is_at_its addresses code _ asked) refl asked;
+}
+
+-- ## The process at the jump
+
+of_byte : (it : Option (Bits 8)) (byte : ℕ)
+    → byte_of it ≡ some byte
+    → (held : Bits 8) × (it ≡ some held) × (toNat held ≡ byte)
+of_byte (some held) _ found = (held, refl, cc found)
+of_byte none _ never = absurd (cc never)
+
+mod _ (abi : Abi) {regs : Regs} {seen : Contents} (ready : IsReady regs seen)
+    (is_supervisor : IsSupervisorState regs) (is_off : regs.systemFlags.ie ≡ false) where
+  abbrev pub its_host : Executable (x86 (on_metal chip) abi)
+  its_host = metal_host image launch block chip abi addresses code
+
+  abbrev ram : ℕ → ℕ
+  ram address = toNat (Table.get seen address)
+
+  abbrev tasks : ℕ → Task (x86 (on_metal chip) abi)
+  tasks zero = Task.ready (registers_of regs.user)
+  tasks (suc _) = absent
+
+  abbrev pub first : Process (x86 (on_metal chip) abi)
+  first = record {
+    tasks = tasks;
+    task_count = 1;
+    memory = record { ram = ram; buffers = λ _. [] };
+    mapped = λ _. false;
+    leaving = λ _. false;
+    stable = λ _ _. false;
+    trace = [];
+    ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+    is_set_up = true;
+    has_stack = true;
+    main_stack = range 0 0;
+    ended = none;
+  }
+
+  elsewhere : (other : ℕ) → eqb other 0 ≡ false → tasks other ≡ absent
+  elsewhere zero never = absurd (cc never)
+  elsewhere (suc _) _ = refl
+
+  -- The start code left the image as it was loaded.
+  pub holds : Holds ram (code_bytes code)
+  holds address byte found =
+      let there : (0x1_2000 ≤ address) × (address < 0x1_20B0) = grind_qf only found in
+      let is_byte : byte_of (get_elem? image.file (address - 0x1_2000)) ≡ some byte =
+        grind_qf only found in
+      let (held, in_file, same) = of_byte _ byte is_byte in
+      let at : 0x1_2000 + (address - 0x1_2000) ≡ address = omega only there.0 in
+      ap toNat (
+        ready.5 address (omega only there.1)
+        ∙ ap (Table.get start.mem.contents) (sym at)
+        ∙ is_loaded.holds_file (address - 0x1_2000) held in_file)
+      ∙ same
+
+  is_byte : (address : ℕ) → ram address < 256
+  is_byte address = toNat_lt (Table.get seen address)
+
+  IsThere : Registers → Type 0
+  IsThere it = toNat it.rip ≡ 0x1_2050
+
+  runs_there : (it : Registers)
+      → IsThere it
+      → MayRun
+          (on_metal chip)
+          code
+          (only_code chip abi addresses image launch block code ram is_byte holds loaded_there)
+          (record { registers = it; bytes = ram })
+        × ((new : Cpu Registers)
+            → Step
+                (on_metal chip)
+                code
+                (only_code chip abi addresses image launch block code ram is_byte holds
+                  loaded_there)
+                (record { registers = it; bytes = ram })
+                new
+            → IsThere new.registers)
+  unfolding IsThere
+  runs_there it there =
+      let own : Cpu Registers = record { registers = it; bytes = ram } in
+      let (may_run, leads) =
+        executes ring_0_laws
+          (only_code chip abi addresses image launch block code ram is_byte holds loaded_there)
+          has_loop
+          (subst (λ at. Shows (on_metal chip) view (core_of own) at own) there
+            (shows_its_core (on_metal chip) own))
+          tt (stays_there _) in
+      (may_run, λ new step. (leads new step).rip)
+
+  abbrev Quiet : Process (x86 (on_metal chip) abi) → Type 0
+  Quiet =
+      IsQuiet chip abi addresses image launch block code ram is_byte holds loaded_there IsThere
+        λ it there. (runs_there it there).0
+
+  starts_quiet : Quiet first
+  unfolding IsThere
+  starts_quiet =
+      begins_quiet chip abi addresses image launch block code ram is_byte holds loaded_there IsThere
+        (λ it there. (runs_there it there).0) (registers_of regs.user) ready.0 refl elsewhere
+        (λ _. refl) λ _. refl
+
+  quiet_later : {labels : List ProcessLabel} {later : Process (x86 (on_metal chip) abi)}
+      → ProcessSteps its_host first labels later
+      → Quiet later
+  quiet_later =
+      quiet_for_ever chip abi addresses image launch block code ram is_byte holds loaded_there
+        IsThere (λ it there. (runs_there it there).0)
+        (λ it last bytes there step. (runs_there it there).1 _ step) starts_quiet
+
+  -- Whatever steps it makes, it goes on and shows nothing, and each of its threads is sound.
+  pub all_sound : {labels : List ProcessLabel} {later : Process (x86 (on_metal chip) abi)}
+      → ProcessSteps its_host first labels later
+      → (id : ℕ) → IsSound its_host later id
+  all_sound steps id =
+      all_are_sound chip abi addresses image launch block code ram is_byte holds loaded_there
+        IsThere (λ it there. (runs_there it there).0) id (quiet_later steps)
+
+  pub shows_none : {labels : List ProcessLabel} {later : Process (x86 (on_metal chip) abi)}
+      → ProcessSteps its_host first labels later
+      → (later.ended ≡ none) × (later.trace ≡ []) × (later.ledger ≡ first.ledger)
+  shows_none steps =
+      let it =
+        unchanged_for_ever chip abi addresses image launch block code ram is_byte holds loaded_there
+          IsThere (λ it there. (runs_there it there).0)
+          (λ it last bytes there step. (runs_there it there).1 _ step) starts_quiet steps in
+      (it.same_end, it.same_trace, it.same_ledger)
+
+  pub asks_none : {labels : List ProcessLabel} {later : Process (x86 (on_metal chip) abi)}
+      → ProcessSteps its_host first labels later
+      → (id : ℕ) (Asked : Service → Type 0) → AsksOnly Asked (later.tasks id)
+  asks_none steps id Asked =
+      asks_only chip abi addresses image launch block code ram is_byte holds loaded_there IsThere
+        (λ it there. (runs_there it there).0) id Asked (quiet_later steps)
+
+  pub not_stuck : {labels : List ProcessLabel} {later : Process (x86 (on_metal chip) abi)}
+      → ProcessSteps its_host first labels later
+      → is_stuck (later.tasks 0) ≡ false
+  not_stuck steps =
+      first_is_not_stuck chip abi addresses image launch block code ram is_byte holds loaded_there
+        IsThere (λ it there. (runs_there it there).0) (quiet_later steps)
+
+  pub starts_there :
+      Place cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust first first regs seen
+  unfolding Table.get Table.const
+  starts_there = record {
+    labels = [];
+    steps = stays;
+    stands = record {
+      is_task = refl;
+      no_others = elsewhere;
+      none_waits = refl;
+      no_other_waits = λ _ _. refl;
+      none_mapped = λ _. refl;
+      goes_on = refl;
+      same_trace = refl;
+      refused_none = (λ _. refl, refl);
+      agrees = λ address _.
+          let there : address / 4096 * 4096 + address % 4096 ≡ address = omega in
+          ap (λ at. toNat (Table.get seen at)) there;
+      has_image = holds;
+    };
+    in_ring_zero =
+        (it_follows is_loaded.is_supervisor ready.6
+          (record { osxsave = refl; xcr0 = ap (λ it. it.xcr0) (sym ready.6.system) })).0;
+    is_supervisor = is_supervisor;
+    interrupts_are_off = is_off;
+    has_clock = refl;
+    is_64_bit =
+        ap codeSize ready.6.same_code
+        ∙ runs_code64 _ is_loaded.is_supervisor.is_long_mode is_loaded.has_possible_settings.cs;
+  }
+
+  -- From there on, however long the run is.
+  pub follows_for_ever : {between now : X86Machine 1} {labels : List (Label 1)}
+      → StandsWith cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          regs.tscAdjust first regs seen between
+      → Lts.Steps (metal cfg sends_none) between labels now
+      → HasFollowed cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          regs.tscAdjust first labels now
+  follows_for_ever stands steps =
+      follows_it cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust first is_block has_code refl refl boot refl
+        (λ _ _ steps _.
+          quiet_is_sound chip abi addresses image launch block code ram is_byte holds loaded_there
+            IsThere (λ it there. (runs_there it there).0) (quiet_later steps))
+        (needs_none abi) starts_there stands steps
+
+-- ## From the first byte of the image
+
+-- Past the start code: the state it left, and a process that is followed from there.
+pub record IsFollowed (abi : Abi) (labels : List (Label 1)) (now : X86Machine 1) : Type 0 where
+  pub before : List (Label 1)
+  pub after : List (Label 1)
+  pub splits : labels ≡ before ++ after
+  pub shows_nothing : (adjust : Bits 64) → trace_of adjust before ≡ []
+  pub regs : Regs
+  pub seen : Contents
+  pub ready : IsReady regs seen
+  pub is_supervisor : IsSupervisorState regs
+  pub is_off : regs.systemFlags.ie ≡ false
+  pub follows :
+      HasFollowed cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust
+        (first abi ready is_supervisor is_off)
+        after now
+  -- What `Observe` shows of the whole run, a state of the process looks like.
+  pub is_shown :
+      IsShownBy cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust
+        (first abi ready is_supervisor is_off)
+        (observe boot labels now)
+
+pub every_run_is_followed : (abi : Abi) {now : X86Machine 1} {labels : List (Label 1)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → IsInside cfg boot image launch start is_loaded code_fits Story.done labels now
+      ⊎ IsFollowed abi labels now
+every_run_is_followed abi steps = elim (every_run_starts_up steps) [
+  | inl inside ↦ inl inside
+  | inr past ↦ inr (
+      by_way past.way past.ended past.stands past.goes_on past.splits
+        λ adjust. (told_nothing (past.showed adjust)).0)
+]
+  where
+    by_way :
+        {last : Regs} {final : Contents} {between now : X86Machine 1}
+        {before after labels : List (Label 1)} (way : Way)
+        → Reaches IsReady way last final
+        → After cfg boot start.mem.contents
+            (Code cfg boot image launch start is_loaded code_fits)
+            (Own cfg boot image launch start is_loaded code_fits)
+            (Data cfg boot image launch start is_loaded code_fits)
+            (IsEntry cfg boot image launch start is_loaded code_fits)
+            (code_is_own cfg boot image launch start is_loaded code_fits)
+            (data_is_own cfg boot image launch start is_loaded code_fits)
+            (not_data cfg boot image launch start is_loaded code_fits)
+            (apart cfg boot image launch start is_loaded code_fits)
+            (aligned cfg boot image launch start is_loaded code_fits)
+            way last final between
+        → Lts.Steps (metal cfg sends_none) between after now
+        → labels ≡ before ++ after
+        → ((adjust : Bits 64) → trace_of adjust before ≡ [])
+        → IsFollowed abi labels now
+    by_way {last} {final} {before = before} {after = after} {labels = labels} Way.goes_on ready
+          stands steps splits nothing =
+        let is_supervisor =
+          subst IsSupervisorState stands.same_regs stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (it : Regs). it.systemFlags.ie) (sym stands.same_regs)
+          ∙ stands.calm.undisturbed.interrupts_are_off in
+        let follows = follows_for_ever abi ready is_supervisor is_off stands steps in
+        record {
+          before = _;
+          after = _;
+          splits = splits;
+          shows_nothing = nothing;
+          regs = last;
+          seen = final;
+          ready = ready;
+          is_supervisor = is_supervisor;
+          is_off = is_off;
+          follows = follows;
+          is_shown =
+              looks_the_same cfg boot image launch start is_loaded code_fits block code chip abi
+                addresses last.tscAdjust (first abi ready is_supervisor is_off) {all = labels} refl
+                (λ adjust.
+                  ap (trace_of adjust) splits
+                  ∙ trace_joined adjust before after
+                  ∙ ap (λ it. it ++ trace_of adjust after) (nothing adjust))
+                follows;
+        }
+    by_way Way.halts never _ _ _ _ = absurd never
+
+-- On no run does the machine get to where the model has nothing to say. This is `RunsAs.is_defined`
+-- of the image. The process may be any that the theorem is given, so its `Abi` doesn't matter.
+pub is_defined : Abi → Lts-Defined (metal cfg sends_none) start
+unfolding Table.get Table.const
+is_defined abi now reached =
+    let (_, steps) = steps_to reached in
+    elim (image_runs cfg boot image launch start is_loaded code_fits row steps) [
+      | inl inside ↦ inside.not_stuck
+      | inr past ↦ by_way past past.way refl
+    ]
+  where
+    by_way :
+        {now : X86Machine 1} {labels : List (Label 1)}
+        (past : IsPast cfg boot image launch start is_loaded code_fits
+          (Reaches IsReady)
+          Story.done start labels now)
+        (way : Way)
+        → past.way ≡ way
+        → Machine-NotStuck now
+    by_way past Way.halts same =
+        absurd (subst (λ way. Reaches IsReady way past.last past.final) same past.ended)
+    by_way past Way.goes_on same =
+        let ready = subst (λ way. Reaches IsReady way past.last past.final) same past.ended in
+        let is_supervisor =
+          subst IsSupervisorState past.stands.same_regs past.stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (at : Regs). at.systemFlags.ie) (sym past.stands.same_regs)
+          ∙ past.stands.calm.undisturbed.interrupts_are_off in
+        never_stuck cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          past.last.tscAdjust (first abi ready is_supervisor is_off)
+          (follows_for_ever abi ready is_supervisor is_off
+            (record {
+              calm = past.stands.calm;
+              still = past.stands.still;
+              same_regs = past.stands.same_regs;
+              status = past.stands.status ∙ ap status_after same;
+              others = past.stands.others;
+            })
+            past.goes_on)
+
+-- And no step of any run runs anything but the image's code, or writes to that: `RunsAs.keeps_code`.
+pub keeps_code :
+    Abi
+    → (labels : List (Label 1)) (now : X86Machine 1)
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → (label : Label 1) → label ∈ labels
+    → KeepsCode (IsCode image launch) label
+unfolding Table.get Table.const
+keeps_code abi _ _ steps =
+    run_keeps_code
+      (λ _ _ steps. elim (image_runs cfg boot image launch start is_loaded code_fits row steps) [
+        | inl inside ↦ inside.keeps_next
+        | inr past ↦ by_way past past.way refl
+      ])
+      steps
+  where
+    by_way :
+        {now : X86Machine 1} {labels : List (Label 1)}
+        (past : IsPast cfg boot image launch start is_loaded code_fits
+          (Reaches IsReady)
+          Story.done start labels now)
+        (way : Way)
+        → past.way ≡ way
+        → KeepsNext cfg (IsCode image launch) now
+    by_way past Way.halts same =
+        absurd (subst (λ way. Reaches IsReady way past.last past.final) same past.ended)
+    by_way past Way.goes_on same =
+        let ready = subst (λ way. Reaches IsReady way past.last past.final) same past.ended in
+        let is_supervisor =
+          subst IsSupervisorState past.stands.same_regs past.stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (at : Regs). at.systemFlags.ie) (sym past.stands.same_regs)
+          ∙ past.stands.calm.undisturbed.interrupts_are_off in
+        keeps_next cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          past.last.tscAdjust (first abi ready is_supervisor is_off)
+          (follows_for_ever abi ready is_supervisor is_off
+            (record {
+              calm = past.stands.calm;
+              still = past.stands.still;
+              same_regs = past.stands.same_regs;
+              status = past.stands.status ∙ ap status_after same;
+              others = past.stands.others;
+            })
+            past.goes_on)
+
+-- Wherever a run gets to, what a processor is about to run is one of the instructions that an image
+-- may run: `RunsAs.keeps_to_subset`.
+pub keeps_to_subset :
+    Abi
+    → (now : X86Machine 1) → Lts.Reachable (metal cfg sends_none) start now
+    → KeepsToSubset cfg now
+unfolding Table.get Table.const
+keeps_to_subset abi _ reached =
+    let (_, steps) = steps_to reached in
+    elim (image_runs cfg boot image launch start is_loaded code_fits row steps) [
+      | inl inside ↦ inside.keeps_subset (
+          ap codeSize inside.same_code
+          ∙ runs_code64 _ is_loaded.is_supervisor.is_long_mode is_loaded.has_possible_settings.cs)
+      | inr past ↦ by_way past past.way refl
+    ]
+  where
+    by_way :
+        {now : X86Machine 1} {labels : List (Label 1)}
+        (past : IsPast cfg boot image launch start is_loaded code_fits
+          (Reaches IsReady)
+          Story.done start labels now)
+        (way : Way)
+        → past.way ≡ way
+        → KeepsToSubset cfg now
+    by_way past Way.halts same =
+        absurd (subst (λ way. Reaches IsReady way past.last past.final) same past.ended)
+    by_way past Way.goes_on same =
+        let ready = subst (λ way. Reaches IsReady way past.last past.final) same past.ended in
+        let is_supervisor =
+          subst IsSupervisorState past.stands.same_regs past.stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (at : Regs). at.systemFlags.ie) (sym past.stands.same_regs)
+          ∙ past.stands.calm.undisturbed.interrupts_are_off in
+        keeps_subset cfg boot image launch start is_loaded code_fits block code chip abi addresses
+          past.last.tscAdjust (first abi ready is_supervisor is_off)
+          (follows_for_ever abi ready is_supervisor is_off
+            (record {
+              calm = past.stands.calm;
+              still = past.stands.still;
+              same_regs = past.stands.same_regs;
+              status = past.stands.status ∙ ap status_after same;
+              others = past.stands.others;
+            })
+            past.goes_on)
+
+-- ## Any run, from the first byte on
+
+-- What `Observe` shows of the run, a state of the process looks like.
+pub record IsShown (abi : Abi) (labels : List (Label 1)) (now : X86Machine 1) : Type 0 where
+  pub regs : Regs
+  pub seen : Contents
+  pub ready : IsReady regs seen
+  pub is_supervisor : IsSupervisorState regs
+  pub is_off : regs.systemFlags.ie ≡ false
+  pub is_shown :
+      IsShownBy cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust
+        (first abi ready is_supervisor is_off)
+        (observe boot labels now)
+
+-- Inside the start code nothing shows yet. The process is then one that could begin where that code
+-- ends, though a run that isn't fair may never get there.
+pub every_run_is_shown : (abi : Abi) {now : X86Machine 1} {labels : List (Label 1)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → IsShown abi labels now
+unfolding Table.get Table.const
+every_run_is_shown abi {now} {labels} steps = elim (every_run_is_followed abi steps) [
+  | inl inside ↦
+      before_it
+        (row_has_end cfg boot start.mem.contents
+          (Code cfg boot image launch start is_loaded code_fits)
+          (Own cfg boot image launch start is_loaded code_fits)
+          (Data cfg boot image launch start is_loaded code_fits)
+          (IsEntry cfg boot image launch start is_loaded code_fits)
+          (code_is_own cfg boot image launch start is_loaded code_fits)
+          (data_is_own cfg boot image launch start is_loaded code_fits)
+          (not_data cfg boot image launch start is_loaded code_fits)
+          (apart cfg boot image launch start is_loaded code_fits)
+          (aligned cfg boot image launch start is_loaded code_fits) is_loaded.is_supervisor row)
+        (λ adjust. (told_nothing (inside.showed adjust)).0) inside.not_stuck inside.is_going
+  | inr it ↦ record {
+    regs = it.regs;
+    seen = it.seen;
+    ready = it.ready;
+    is_supervisor = it.is_supervisor;
+    is_off = it.is_off;
+    is_shown = it.is_shown;
+  }
+]
+  where
+    before_it :
+        (it : HasEnd cfg boot start.mem.contents
+          (Code cfg boot image launch start is_loaded code_fits)
+          (Own cfg boot image launch start is_loaded code_fits)
+          (Data cfg boot image launch start is_loaded code_fits)
+          (IsEntry cfg boot image launch start is_loaded code_fits)
+          (code_is_own cfg boot image launch start is_loaded code_fits)
+          (data_is_own cfg boot image launch start is_loaded code_fits)
+          (not_data cfg boot image launch start is_loaded code_fits)
+          (apart cfg boot image launch start is_loaded code_fits)
+          (aligned cfg boot image launch start is_loaded code_fits)
+          (Reaches IsReady)
+          at_first)
+        → ((adjust : Bits 64) → trace_of adjust labels ≡ [])
+        → Machine-NotStuck now
+        → IsGoing (Table.get now.processors boot).status
+        → IsShown abi labels now
+    before_it it nothing not_stuck is_going = by_way it.way it.ended it.keeps
+      where
+        by_way : (way : Way)
+            → Reaches IsReady way it.last it.final
+            → (way ≡ Way.goes_on → Keeps at_first it.last)
+            → IsShown abi labels now
+        by_way Way.halts never _ = absurd never
+        by_way Way.goes_on ready keeps =
+            let kept = keeps refl in
+            let is_off = kept.same_flag ∙ is_loaded.is_quiet.interrupts_are_off in
+            record {
+              regs = it.last;
+              seen = it.final;
+              ready = ready;
+              is_supervisor = kept.is_supervisor;
+              is_off = is_off;
+              is_shown =
+                  nothing_yet cfg boot image launch start is_loaded code_fits block code chip abi
+                    addresses it.last.tscAdjust (first abi ready kept.is_supervisor is_off)
+                    {all = labels} refl refl (λ _. refl, refl) nothing not_stuck is_going;
+            }

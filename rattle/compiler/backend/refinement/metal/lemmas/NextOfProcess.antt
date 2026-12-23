@@ -1,0 +1,101 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a followed process is about to run is one of the instructions that an image may run. The
+-- compiler's part says so of the image as it has it, and that is what the processor sees.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.metal_image.specs.Lemmas.AskedThere use code_there
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext, ReadsCode
+from Rattle.metal_image.specs.Lemmas.Walked use IsHeld, Stands, StaysSound, TaskOf
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use
+    Chip, IsAtSubset, MayRun, Registers, at_first, decode_code, registers_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from Rattle.x86_processor.specs.Subset use IsInSubset
+from RattleDenotation.Platform use Event
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleThreads.Buffers use assigned
+from RattleThreads.Machine use
+    Host as Executable, Process, Task, UserStep, by_user, code_bytes, with_task
+from RattleThreads.Runs use stays, then_steps
+from RattleX86Decoding.Decoding use user_dialect
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Decode.Decoder use decode
+from X86.Decode.Parser use Parser
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+from X86.Syntax.Instr use Instr
+from std.Bool use false
+from std.List use List, []
+from std.Logic use inl
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, subst⁻¹, sym, ◌≡◌
+
+mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi))
+    {Code Own Data : PAddr → Type 0} (is_held : IsHeld host Code Own Data) {seen : Contents}
+    {trace : List Event} {now : Process (x86 (on_metal chip) abi)} where
+  mod _ {task : TaskOf host} (stands : Stands host seen trace now task) where
+    reads_there : {it : Instr} (parser : Parser Instr) (address : ℕ)
+        → decode_code host.image parser address ≡ some it
+        → ReadsCode Code seen it parser address
+    reads_there (Parser.ret _) _ found = some-injective _ _ found
+    reads_there {it} (Parser.next rest) address found =
+        by_byte (λ n. reads_there (rest (ofNat 8 n)) (suc address)) (code_bytes host.image address)
+          refl found
+      where
+        by_byte :
+            ((n : ℕ)
+              → decode_code host.image (rest (ofNat 8 n)) (suc address) ≡ some it
+              → ReadsCode Code seen it (rest (ofNat 8 n)) (suc address))
+            → (held : Option ℕ) → code_bytes host.image address ≡ held
+            → elim held [
+              | some n ↦ decode_code host.image (rest (ofNat 8 n)) (suc address)
+              | none ↦ none
+            ]
+              ≡ some it
+            → Code address × ReadsCode Code seen it (rest (Table.get seen address)) (suc address)
+        by_byte _ none _ never = absurd (cc never)
+        by_byte further (some n) is_held_there later =
+            let (is_code, same) = code_there host is_held stands address n is_held_there in
+            (is_code,
+              subst⁻¹ (λ byte. ReadsCode Code seen it (rest byte) (suc address)) same
+                (further n later))
+    reads_there _ _ never = absurd (cc never)
+
+  may_run_there : {image : Image} {rights : Rights} {cpu : Cpu Registers}
+      → MayRun (on_metal chip) image rights cpu
+      → IsAtSubset (on_metal chip) image (toNat cpu.registers.rip)
+  unfolding MayRun
+  may_run_there {cpu = cpu} may = may.2 cpu at_first
+
+  pub process_is_next : {regs : Regs} {model : CpuModel}
+      → Stands host seen trace now (Task.ready (registers_of regs.user))
+      → chip.uses_avx512 ≡ false
+      → (core : Fin (suc chip.config.lastCore)) → chip.config.cfg.cpu core ≡ model
+      → host.kernel.service_at (registers_of regs.user) ≡ none
+      → StaysSound host now
+      → IsNext model Code regs seen
+  process_is_next {regs} stands is_plain core same_model no_service sound =
+      let start = registers_of regs.user in
+      let begun : Process (x86 (on_metal chip) abi) =
+        record (with_task now 0 (Task.executing start [])) {
+          stable = assigned now.stable 0 now.mapped;
+        } in
+      let steps =
+        then_steps 0 stands.goes_on (by_user stands.is_task (UserStep.begins no_service)) stays in
+      let (rights, bytes, alone, _, _, _, _) =
+        (sound _ begun steps refl stands.goes_on).instruction start [] refl in
+      let (it, is_in, decodes) = may_run_there alone.may_run in
+      record {
+        instruction = it;
+        in_subset = inl (subst (λ uses. IsInSubset uses it) is_plain is_in);
+        reads = λ has_apx.
+            subst
+              (λ cpu. ReadsCode Code seen it (decode (user_dialect cpu has_apx)) (toNat regs.rip))
+              same_model
+              (reads_there stands (decode (user_dialect (chip.config.cfg.cpu core) has_apx)) _
+                (decodes core has_apx));
+      }

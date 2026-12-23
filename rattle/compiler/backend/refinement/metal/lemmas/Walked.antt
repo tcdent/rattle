@@ -1,0 +1,960 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One instruction of a process, on Metal's machine and in the process at once. The machine asks for
+-- one thing after another, and what it is given is what the process has. Each access is an action
+-- of the process, whose store lands at once. So when the machine is done, the process has done the
+-- same, and both stand in the same place again.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_fixed
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_weaken
+from Rattle.metal_image.specs.Lemmas.Story use Goes, Story, Way
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.metal_image.specs.RingZero use IsRingZero, on_metal
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, Chip, IsAllowed, IsGranted, IsSafe, MayRun, Registers, Retries, after_fault, at_first,
+    continues, control_state, is_access, is_code, registers_of, saves
+from Rattle.x86_processor.specs.Lemmas.Attempt use control_is_kernel
+from Rattle.x86_processor.specs.Lemmas.User.Alone use
+    Effect, IsReading, action_is_granted, chose, fenced, flushed, got_code, granted_has_right,
+    granted_place, loaded, nothing, persisted, picked, stored, translated, updated
+from Rattle.x86_processor.specs.Lemmas.User.Executing use
+    HasStablePages, access_is_permitted, alone_has_rights, attempt_is_safe, goes_on, has_stepped,
+    is_tame_after, may_retire, permitted_reads, starts_executing, was_alone
+from Rattle.x86_processor.specs.Lemmas.User.Matches use
+    AreValid, IsPatchFor, Pages, has_right, place_of
+from Rattle.x86_processor.specs.Lemmas.User.Memory use
+    patch_for, patch_for_is_right, patch_has_bytes, patch_is_held, patch_is_written
+from Rattle.x86_processor.specs.Lemmas.User.Thread use InAttempt, IsExecuting, pages_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleDenotation.Platform use Event
+from RattleFunction.Processor use Cpu, Rights
+from RattleLanguage.Options use any, is_some
+from RattleThreads.Buffers use
+    Action, CanAct, Holds, IsPlain, Log, Patch, assigned, lets_read, loads, locks, no_patch,
+    patched, replayed, seen_by, stores, through, written_by
+from RattleThreads.Machine use
+    Host as Executable, Label, MayBeAlone, Process, ProcessStep, Task, UserStep, absent, by_user,
+    code_bytes, flushes, landing, other_step, with_action, with_task
+from RattleThreads.Runs use IsSound, ProcessSteps, is_advance_of, stays, then_steps
+from X86.Base.Address use
+    Bytes, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place, PAddr
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Policy-admits
+from X86.Cycle use instructionCycle
+from X86.Isa use x86Isa
+from X86.Machine.Memory use Fence, RmwKind, StoreKind
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.Proofs.Bare use x86Isa_plain
+from X86.Proofs.Basics use map_congr_left
+from X86.Proofs.Bytes use Contents-holds_place, Loc-place_loc
+use X86.Sem.Sem
+from X86.State.Interrupt use Exception
+from X86.State.Mode use
+    Regs-cetControl, Regs-in8086Mode, Regs-inRealMode, Regs-inUserMode, Regs-inV86Mode, Regs-mode,
+    Regs-mutesBreakpoints, Regs-shadowActive, Regs-shadowEnabled, Regs-tracking, Regs-trapPending
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, Access-isUser, AccessKind, Privilege, TlbOp, Translation
+from X86.Std.BitVec use ext
+from X86.Std.Fin use Fin
+use X86.Std.List
+from X86.Std.List use ◌∈◌
+from X86User.Machine.UserConfig use UserConfig
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+its_value : (it : Option ℕ) → is_some it ≡ true → (byte : ℕ) × (it ≡ some byte)
+its_value (some byte) _ = (byte, refl)
+its_value none never = absurd (cc never)
+
+goes_weaken : {One Other : Regs → Contents → Type 0} (told : Story)
+    → ((last : Regs) (final : Contents) → One last final → Other last final)
+    → (way : Way) (last : Regs) (final : Contents) (left : Story)
+    → Goes told One way last final left
+    → Goes told Other way last final left
+goes_weaken _ goes Way.goes_on last final _ (it, same) = (goes last final it, same)
+goes_weaken _ _ Way.halts _ _ _ never = absurd never.0
+
+or_false : (it : Bool) → it || false ≡ it
+or_false true = refl
+or_false false = refl
+
+any_joined : {A : Type 0} (test : A → Bool) (one two : List A)
+    → any test (one ++ two) ≡ any test one || any test two
+any_joined _ [] _ = refl
+any_joined test (item ∷ one) two =
+    ap (λ it. test item || it) (any_joined test one two)
+    ∙ regroup (test item) (any test one) (any test two)
+  where
+    regroup : (a b c : Bool) → a || (b || c) ≡ (a || b) || c
+    regroup true _ _ = refl
+    regroup false _ _ = refl
+
+has_retired_or_not : (tree : Prog Regs)
+    → ((last : Regs) × (tree ≡ Prog.ret last)) ⊎ ((last : Regs) → tree ≢ Prog.ret last)
+has_retired_or_not (Prog.ret last) = inl (last, refl)
+has_retired_or_not _ = inr λ _ never. cc never
+
+mod _ {config : UserConfig} {regs : Regs} where
+  unfolding Regs-mode Regs-trapPending Regs-tracking Regs-cetControl Regs-in8086Mode Regs-inRealMode
+      Regs-inV86Mode Regs-inUserMode Regs-mutesBreakpoints Regs-shadowActive Regs-shadowEnabled
+      control_state
+
+  to_control : IsRingZero config regs → IsRingZero config (control_state regs)
+  to_control it = assumption
+
+  of_control : IsRingZero config (control_state regs) → IsRingZero config regs
+  of_control it = assumption
+
+-- With the same control registers, the next instruction is in ring 0 as this one was.
+pub stays_in_ring_0 : {config : UserConfig} {one last : Regs}
+    → control_state last ≡ control_state one
+    → IsRingZero config one
+    → IsRingZero config last
+stays_in_ring_0 {config} same it = of_control (subst (IsRingZero config) (sym same) (to_control it))
+
+mod _ {chip : Chip} {abi : Abi} (host : Executable (x86 (on_metal chip) abi)) where
+  abbrev pub Processes : Type 0
+  Processes = Process (x86 (on_metal chip) abi)
+
+  abbrev pub TaskOf : Type 0
+  TaskOf = Task (x86 (on_metal chip) abi)
+
+  -- Each address is its own place, and nothing is ever mapped.
+  abbrev pub own_pages : Pages
+  own_pages = pages_of (on_metal chip) abi host (λ page. page) (λ _. false) λ _. false
+
+  -- It was refused no pages and no thread, since it asks for none.
+  abbrev pub WasRefusedNone : Processes → Type 0
+  WasRefusedNone now =
+      ((has_size : ℕ → Bool) → now.ledger.refused_maps has_size ≡ 0)
+      × (now.ledger.refused_threads ≡ 0)
+
+  -- The process, with this task and trace. Memory is as the machine's program sees it, and no store
+  -- waits.
+  pub record Stands (seen : Contents) (trace : List Event) (now : Processes) (task : TaskOf)
+      : Type 0 where
+    pub is_task : now.tasks 0 ≡ task
+    pub no_others : (other : ℕ) → eqb other 0 ≡ false → now.tasks other ≡ absent
+    pub none_waits : now.memory.buffers 0 ≡ []
+    pub no_other_waits : (other : ℕ) → eqb other 0 ≡ false → now.memory.buffers other ≡ []
+    pub none_mapped : (address : ℕ) → now.mapped address ≡ false
+    pub goes_on : now.ended ≡ none
+    pub same_trace : now.trace ≡ trace
+    pub refused_none : WasRefusedNone now
+    pub agrees : (address : ℕ)
+        → own_pages.is_present address ≡ true
+        → toNat (Table.get seen (place_of own_pages address)) ≡ now.memory.ram address
+    pub has_image : Holds now.memory.ram (code_bytes host.image)
+
+  -- Some steps later.
+  pub record Later (now : Processes) (is_over : Bool) (seen : Contents) (trace : List Event)
+      (task : TaskOf) : Type 0 where
+    pub labels : List Label
+    pub after : Processes
+    pub steps : ProcessSteps host now labels after
+    pub has_advanced : any (is_advance_of 0) labels ≡ is_over
+    pub stands : Stands seen trace after task
+    pub same_stable : (address : ℕ) → after.stable 0 address ≡ now.stable 0 address
+
+  -- The same of a later state, for whom only that matters.
+  pub record Reaches (now : Processes) (seen : Contents) (trace : List Event) (task : TaskOf)
+      : Type 0 where
+    pub labels : List Label
+    pub after : Processes
+    pub steps : ProcessSteps host now labels after
+    pub has_advanced : any (is_advance_of 0) labels ≡ true
+    pub stands : Stands seen trace after task
+
+  pub steps_joined : {now next last : Processes} {one two : List Label}
+      → ProcessSteps host now one next
+      → ProcessSteps host next two last
+      → ProcessSteps host now (one ++ two) last
+  steps_joined stays later = later
+  steps_joined (then_steps id goes_on step rest) later =
+      then_steps id goes_on step (steps_joined rest later)
+
+  unwritten : (patch : Patch) (old : ℕ → ℕ) (address : ℕ)
+      → (is_some (patch address) ≡ true → ⊥)
+      → patched patch old address ≡ old address
+  unwritten patch old address missed =
+      elim (patch address)
+          as (λ it. (is_some it ≡ true → ⊥) → patched (λ _. it) old address ≡ old address) [
+            | some n ↦ λ never. absurd (never refl)
+            | none ↦ λ _. refl
+          ]
+        missed
+
+  pub others_stay : {now : Processes} (task : TaskOf)
+      → ((other : ℕ) → eqb other 0 ≡ false → now.tasks other ≡ absent)
+      → (other : ℕ) → eqb other 0 ≡ false
+      → assigned now.tasks 0 task other ≡ absent
+  others_stay task same other elsewhere = rw elsewhere (same other elsewhere)
+
+  -- An action, and the store that it makes lands.
+  pub acts_once :
+      {seen new_seen : Contents} {trace : List Event} {now : Processes} {old task : TaskOf}
+      {label : Label} (action : Action)
+      → Stands seen trace now old
+      → CanAct now.memory 0 action
+      → ((address : ℕ)
+          → own_pages.is_present address ≡ true
+          → toNat (Table.get new_seen (place_of own_pages address))
+            ≡ patched (written_by action) now.memory.ram address)
+      → Holds (patched (written_by action) now.memory.ram) (code_bytes host.image)
+      → ProcessStep host now 0 label (with_task (with_action now 0 action) 0 task)
+      → Later now (is_advance_of 0 label) new_seen trace task
+  acts_once {now} {task} {label} (loads _) stands _ agrees has_image step = record {
+    labels = [ label ];
+    after = _;
+    steps = then_steps 0 stands.goes_on step stays;
+    has_advanced = or_false _;
+    stands = record {
+      is_task = refl;
+      no_others = others_stay {now = now} task stands.no_others;
+      none_waits = stands.none_waits;
+      no_other_waits = stands.no_other_waits;
+      none_mapped = stands.none_mapped;
+      goes_on = stands.goes_on;
+      same_trace = stands.same_trace;
+      refused_none = stands.refused_none;
+      agrees = agrees;
+      has_image = has_image;
+    };
+    same_stable = λ _. refl;
+  }
+  acts_once {now} {task} {label} (locks _ _) stands _ agrees has_image step = record {
+    labels = [ label ];
+    after = _;
+    steps = then_steps 0 stands.goes_on step stays;
+    has_advanced = or_false _;
+    stands = record {
+      is_task = refl;
+      no_others = others_stay {now = now} task stands.no_others;
+      none_waits = stands.none_waits;
+      no_other_waits = stands.no_other_waits;
+      none_mapped = stands.none_mapped;
+      goes_on = stands.goes_on;
+      same_trace = stands.same_trace;
+      refused_none = stands.refused_none;
+      agrees = agrees;
+      has_image = has_image;
+    };
+    same_stable = λ _. refl;
+  }
+  acts_once {now} {task} {label} (stores it) stands _ agrees has_image step = record {
+    labels = [ label, landing 0 ];
+    after = _;
+    steps = then_steps 0 stands.goes_on step (
+        then_steps 0 stands.goes_on
+          (flushes it [] (ap (λ waiting. waiting ++ [ it ]) stands.none_waits)) stays);
+    has_advanced = or_false _;
+    stands = record {
+      is_task = refl;
+      no_others = others_stay {now = now} task stands.no_others;
+      none_waits = refl;
+      no_other_waits = λ other elsewhere. rw elsewhere (stands.no_other_waits other elsewhere);
+      none_mapped = stands.none_mapped;
+      goes_on = stands.goes_on;
+      same_trace = stands.same_trace;
+      refused_none = stands.refused_none;
+      agrees = agrees;
+      has_image = has_image;
+    };
+    same_stable = λ _. refl;
+  }
+
+  -- ## The walk down what an instruction asks
+
+  -- The process is sound for as long as this instruction lasts.
+  abbrev pub StaysSound : Processes → Type 0
+  StaysSound now =
+      (labels : List Label) (later : Processes)
+      → ProcessSteps host now labels later
+      → any (is_advance_of 0) labels ≡ false
+      → later.ended ≡ none
+      → IsSound host later 0
+
+  -- In ring 0 nothing is paged out, so no attempt ends in a fault.
+  no_fault :
+      (fault : Exception) {rights : Rights} {last : Cpu Registers}
+      (attempt : Attempt (on_metal chip) host.image rights last)
+      → IsAllowed attempt (Prog.exit (Exit.raise fault))
+      → ⊥
+  no_fault (Exception.pageFault _ _ _) attempt allowed = cc (attempt.is_ordinary.1, allowed.1)
+  no_fault _ _ never = never
+
+  never_retried : {rights : Rights} {cpu last : Cpu Registers}
+      → MayRun (on_metal chip) host.image rights cpu
+      → Retries (on_metal chip) host.image rights cpu last
+      → last ≡ cpu
+  unfolding MayRun
+  never_retried _ at_first = refl
+  never_retried may_run (after_fault {fault} attempt now earlier gets faulted) =
+      let safe = (may_run.1 _ attempt now earlier gets).1 in
+      absurd (no_fault fault attempt (subst (IsAllowed attempt) faulted safe))
+
+  mod _ (valid : AreValid own_pages) (start : Registers) (first : Regs) (stable : ℕ → Bool)
+      (none_stable : (address : ℕ) → stable address ≡ false) where
+    abbrev held :
+        HasStablePages (on_metal chip) abi host (λ page. page) (λ _. false) (λ _. false) stable
+    held = record {
+      are_valid = valid;
+      are_mapped = λ address is_stable. absurd (cc (none_stable address, is_stable));
+    }
+
+    abbrev Alone : Log → Rights → (ℕ → ℕ) → Type 0
+    Alone = MayBeAlone host stable start
+
+    -- With any rights and bytes with which it could be alone, it has got this far.
+    abbrev pub Each : Log → Regs → Prog Regs → Type 0
+    Each log saved tree =
+        (rights : Rights) (bytes : ℕ → ℕ)
+        → Alone log rights bytes
+        → IsExecuting (on_metal chip) host.image (λ page. page) rights start bytes log saved false
+            tree
+
+    mod _ {Code Own Data : PAddr → Type 0}
+        (may_fetch : (address : ℕ) → is_code host.image address ≡ true → Code address)
+        (may_load : (address : ℕ) → own_pages.is_present address ≡ true → Own address)
+        (may_store : (address : ℕ) → own_pages.is_writable address ≡ true → Data address)
+        (is_supervisor : IsSupervisorState first) (told : Story) (begun : Processes)
+        (sound : StaysSound begun) (trace : List Event) where
+      -- The machine is done with the instruction, and so is the process.
+      pub record Finished (last : Regs) (final : Contents) : Type 0 where
+        pub keeps : Keeps first last
+        pub same_control : control_state last ≡ control_state first
+        pub later : Later begun true final trace (Task.ready (registers_of last.user))
+
+      abbrev AsksOf : Regs → Contents → Prog Regs → Type 0
+      AsksOf saved contents =
+          Asks chip.config.cfg.profile first Code Own Data (Goes told Finished) saved contents told
+
+      -- So far: the process has made these actions, and the registers that are saved are fit.
+      pub record SoFar (log : Log) (saved : Regs) (contents : Contents) (tree : Prog Regs)
+          : Type 0 where
+        pub doing : Later begun false contents trace (Task.executing start log)
+        pub keeps_stable : (address : ℕ) → doing.after.stable 0 address ≡ stable address
+        pub each : Each log saved tree
+        pub fit : control_state saved ≡ control_state first
+
+      keeps_of : {last : Regs} → control_state last ≡ control_state first → Keeps first last
+      keeps_of {last} same =
+          keeps_fixed is_supervisor (sym (control_is_kernel last) ∙ same ∙ control_is_kernel first)
+
+      abbrev Eff : Regs → (request : Req) → Req-Ans request → Regs → Action → Type 0
+      Eff saved request answer new_saved action =
+          Effect (on_metal chip) own_pages false saved request answer new_saved action
+
+      -- The process could be running it alone.
+      record Witness (log : Log) (now : Processes) : Type 0 where
+        rights : Rights
+        bytes : ℕ → ℕ
+        alone : Alone log rights bytes
+        same : (address : ℕ)
+            → lets_read rights address ≡ true
+            → replayed log bytes address ≡ seen_by now.memory 0 address
+
+      mod _ {log : Log} {saved : Regs} {contents : Contents} {tree : Prog Regs}
+          (so : SoFar log saved contents tree) where
+        abbrev now : Processes
+        now = so.doing.after
+
+        abbrev stands : Stands contents trace now (Task.executing start log)
+        stands = so.doing.stands
+
+        stays_stable : now.stable 0 ≡ stable
+        stays_stable = fun_ext so.keeps_stable
+
+        witness : Witness log now
+        witness =
+            let (rights, bytes, alone, _, _, same, _) =
+              (sound so.doing.labels now so.doing.steps so.doing.has_advanced
+                  stands.goes_on).instruction
+                start log stands.is_task in
+            record {
+              rights = rights;
+              bytes = bytes;
+              alone = subst (λ it. MayBeAlone host it start log rights bytes) stays_stable alone;
+              same = same;
+            }
+
+        abbrev under_way :
+            IsExecuting
+              (on_metal chip)
+              host.image
+              (λ page. page)
+              witness.rights start witness.bytes log saved false tree
+        under_way = so.each witness.rights witness.bytes witness.alone
+
+        is_safe : IsSafe under_way.inside.attempt (record {
+          rest = tree;
+          saved = saved;
+          contents = under_way.inside.contents;
+          has_accessed = under_way.has_accessed;
+        })
+        is_safe = attempt_is_safe held witness.alone under_way.retries under_way.inside
+
+        its_place : {Has : PAddr → Type 0} (kind : AccessKind) {places : List PAddr}
+            → ((address : ℕ) → has_right own_pages kind address ≡ true → Has address)
+            → IsGranted under_way.inside.attempt kind places
+            → (place : PAddr) → place ∈ places
+            → Has place
+        its_place {Has} kind lets granted place listed =
+            let fits = alone_has_rights held witness.alone in
+            let (address, same, may) =
+              granted_place valid fits under_way.inside kind _ granted place listed in
+            let there : place_of own_pages address ≡ address = omega in
+            subst Has (sym there ∙ same) (lets address (granted_has_right fits kind address may))
+
+      -- ## What is done
+
+      quietly :
+          {log : Log} {saved new_saved : Regs} {contents : Contents} {request : Req}
+          {next : Req-Ans request → Prog Regs} (answer : Req-Ans request)
+          → SoFar log saved contents (Prog.ask request next)
+          → is_access request ≡ false
+          → Eff saved request answer new_saved nothing
+          → control_state new_saved ≡ control_state first
+          → SoFar log new_saved contents (next answer)
+      quietly _ so silent effect fit = record {
+        doing = so.doing;
+        keeps_stable = so.keeps_stable;
+        fit = fit;
+        each = λ rights bytes alone.
+            let old = so.each rights bytes alone in
+            record {
+              last = old.last;
+              retries = old.retries;
+              has_accessed = _;
+              inside = goes_on held alone old effect λ _ _ never. cc never;
+              tame = old.tame;
+              is_plain =
+                  λ accessed. old.is_plain (ap (◌|| old.has_accessed) (sym silent) ∙ accessed);
+            };
+      }
+
+      later_yet :
+          {contents final : Contents} {task then : TaskOf} {is_over : Bool}
+          (doing : Later begun false contents trace task)
+          → Later doing.after is_over final trace then
+          → Later begun is_over final trace then
+      later_yet doing more = record {
+        labels = doing.labels ++ more.labels;
+        after = more.after;
+        steps = steps_joined doing.steps more.steps;
+        has_advanced =
+            any_joined (is_advance_of 0) doing.labels more.labels
+            ∙ rw (doing.has_advanced, more.has_advanced) refl;
+        stands = more.stands;
+        same_stable = λ address. more.same_stable address ∙ doing.same_stable address;
+      }
+
+      can_do_nothing : (now : Processes) → CanAct now.memory 0 nothing
+      can_do_nothing now = record {
+        finds = λ _ _ never. absurd (cc never);
+        writes_bytes = λ _ _ never. absurd (cc never);
+        is_drained = λ never. absurd never;
+      }
+
+      ends_quietly : {log : Log} {saved r : Regs} {contents : Contents}
+          → SoFar log saved contents (Prog.ret r)
+          → Finished r contents
+      ends_quietly {r} so =
+          let safe = is_safe so in
+          record {
+            keeps = keeps_of (safe.1 ∙ sym safe.0 ∙ so.fit);
+            same_control = safe.1 ∙ sym safe.0 ∙ so.fit;
+            later = later_yet so.doing (
+                acts_once nothing (stands so) (can_do_nothing (now so)) (stands so).agrees
+                  (stands so).has_image
+                  (by_user (stands so).is_task (
+                    UserStep.retires nothing _ (can_do_nothing (now so)) λ rights bytes given.
+                      let alone =
+                        subst (λ it. MayBeAlone host it _ _ rights bytes) (stays_stable so) given in
+                      let old = so.each rights bytes alone in
+                      (may_retire held alone old,
+                        λ _.
+                          has_stepped held alone old.retries old.inside
+                            λ address. (old.tame address).1))));
+          }
+
+      -- After an access: the instruction has retired with it, or goes on.
+      record Retired (tree : Prog Regs) (final : Contents) : Type 0 where
+        last : Regs
+        is_over : tree ≡ Prog.ret last
+        finished : Finished last final
+
+      loudly :
+          {log : Log} {saved : Regs} {contents new_contents : Contents} {request : Req}
+          {next : Req-Ans request → Prog Regs} (answer : Req-Ans request) (action : Action)
+          (so : SoFar log saved contents (Prog.ask request next))
+          → is_access request ≡ true
+          → Eff saved request answer saved action
+          → CanAct (now so).memory 0 action
+          → ((address : ℕ)
+              → own_pages.is_present address ≡ true
+              → toNat (Table.get new_contents (place_of own_pages address))
+                ≡ patched (written_by action) (now so).memory.ram address)
+          → Retired (next answer) new_contents
+            ⊎ SoFar (action ∷ log) saved new_contents (next answer)
+      loudly {log} {saved} {contents} {new_contents} {request} {next} answer action so accesses
+            effect can agrees =
+          let wit = witness so in
+          let old = under_way so in
+          let fits = alone_has_rights held wit.alone in
+          let within =
+            action_is_granted valid fits old.inside _ next answer saved action effect
+              (is_safe so).1 in
+          let has_image : Holds (patched (written_by action) (now so).memory.ram)
+              (code_bytes host.image) =
+            λ address byte found.
+              let constant = valid.image_is_constant address (ap is_some found) in
+              unwritten (written_by action) (now so).memory.ram address (λ written.
+                absurd (cc (constant.1, fits.to_write address (within.1 address written))))
+              ∙ (stands so).has_image address byte found in
+          let permits = λ (rights : Rights) (bytes : ℕ → ℕ) (alone : Alone log rights bytes).
+            access_is_permitted held alone (so.each rights bytes alone) effect accesses in
+          let given_alone =
+            λ (rights : Rights) (bytes : ℕ → ℕ)
+                (given : MayBeAlone host ((now so).stable 0) start log rights bytes).
+              subst (λ it. MayBeAlone host it start log rights bytes) (stays_stable so) given in
+          elim (has_retired_or_not (next answer)) [
+            | inl (last, over) ↦
+                let reads = permitted_reads _ _ (permits _ _ wit.alone).0 in
+                let ended = goes_on held wit.alone old effect λ address byte found.
+                  wit.same address (reads address (ap is_some found))
+                  ∙ can.finds address byte found in
+                let safe = attempt_is_safe held wit.alone old.retries ended in
+                let kept = subst (IsAllowed ended.attempt) over safe.1 in
+                inl (record {
+                  last = last;
+                  is_over = over;
+                  finished = record {
+                    keeps = keeps_of (kept ∙ sym safe.0 ∙ so.fit);
+                    same_control = kept ∙ sym safe.0 ∙ so.fit;
+                    later = later_yet so.doing (
+                        acts_once action (stands so) can agrees has_image (
+                          by_user (stands so).is_task (
+                            UserStep.retires action _ can λ rights bytes given.
+                              let alone = given_alone rights bytes given in
+                              let one = so.each rights bytes alone in
+                              ((permits rights bytes alone).0,
+                                λ replays.
+                                  let inside =
+                                    subst
+                                      (λ tree.
+                                        InAttempt (on_metal chip) host.image (λ page. page) rights
+                                          one.last (replayed (action ∷ log) bytes) saved false tree
+                                          (is_access request || one.has_accessed))
+                                      over (goes_on held alone one effect replays.0) in
+                                  has_stepped held alone one.retries inside λ address.
+                                    (is_tame_after held alone one effect can.writes_bytes
+                                      address).1))));
+                  };
+                })
+            | inr goes_further ↦
+                let is_plain : (rights : Rights) (bytes : ℕ → ℕ)
+                    → Alone log rights bytes
+                    → IsPlain rights =
+                  λ rights bytes alone. elim ((permits rights bytes alone).1) [
+                    | inl it ↦ it
+                    | inr (last, over) ↦ absurd (goes_further last over)
+                  ] in
+                let doing =
+                  acts_once {task = Task.executing start (action ∷ log)} action (stands so) can
+                    agrees has_image
+                    (by_user (stands so).is_task (
+                      UserStep.acts action can λ rights bytes given.
+                        let alone = given_alone rights bytes given in
+                        (is_plain rights bytes alone, (permits rights bytes alone).0))) in
+                inr (record {
+                  doing = later_yet so.doing doing;
+                  keeps_stable = λ address.
+                      (later_yet so.doing doing).same_stable address
+                      ∙ sym (so.doing.same_stable address)
+                      ∙ so.keeps_stable address;
+                  fit = so.fit;
+                  each = λ rights bytes later.
+                      let alone = was_alone later in
+                      let one = so.each rights bytes alone in
+                      record {
+                        last = one.last;
+                        retries = one.retries;
+                        has_accessed = _;
+                        inside = goes_on held alone one effect later.replays.0;
+                        tame = is_tame_after held alone one effect can.writes_bytes;
+                        is_plain = λ _. is_plain rights bytes alone;
+                      };
+                })
+          ]
+
+      -- ## What a request finds
+
+      mod _ {log : Log} {saved : Regs} {contents : Contents} {request : Req}
+          {next : Req-Ans request → Prog Regs}
+          (so : SoFar log saved contents (Prog.ask request next)) where
+        sees_ram : seen_by (now so).memory 0 ≡ (now so).memory.ram
+        sees_ram = ap (λ waiting. through waiting (now so).memory.ram) (stands so).none_waits
+
+        placed : (kind : AccessKind) {places : List PAddr}
+            → ((address : ℕ)
+                → has_right own_pages kind address ≡ true
+                → own_pages.is_present address ≡ true)
+            → IsGranted (under_way so).inside.attempt kind places
+            → (place : PAddr) → place ∈ places
+            → (address : ℕ) × (place_of own_pages address ≡ place)
+              × (own_pages.is_present address ≡ true)
+        placed kind present granted place listed =
+            let fits = alone_has_rights held (witness so).alone in
+            let (address, same, may) =
+              granted_place valid fits (under_way so).inside kind _ granted place listed in
+            (address, same, present address (granted_has_right fits kind address may))
+
+        value_placed : (kind : AccessKind) (places : Loc) (value : Loc-Value places)
+            → ((address : ℕ)
+                → has_right own_pages kind address ≡ true
+                → own_pages.is_present address ≡ true)
+            → IsGranted (under_way so).inside.attempt kind places
+            → IsPatchFor own_pages
+                (Loc-place places value)
+                (patch_for own_pages (Loc-place places value))
+        value_placed kind places value present granted = patch_for_is_right valid _ λ place listed.
+            placed kind present granted place
+              (subst (λ all. place ∈ all) (Loc-place_loc places value) listed)
+
+        abbrev value_at : (places : Loc) → Loc-Value places
+        value_at places = Contents-read contents (8 * List.length places) places
+
+        -- What memory holds is what the process sees.
+        found_there : (places : Loc)
+            → IsPatchFor own_pages
+                (Loc-place places (value_at places))
+                (patch_for own_pages (Loc-place places (value_at places)))
+            → IsReading
+                (on_metal chip)
+                own_pages places
+                (value_at places)
+                (patch_for own_pages (Loc-place places (value_at places)))
+              × Holds
+                  (seen_by (now so).memory 0)
+                  (patch_for own_pages (Loc-place places (value_at places)))
+        found_there places is_patch =
+            let value = value_at places in
+            let holds =
+              patch_is_held valid _ _ is_patch contents
+                ((Contents-holds_place contents places refl value).1 refl) in
+            (record { seen = contents; is_read = refl; is_patch = is_patch; holds = holds },
+              λ address byte found.
+                ap (λ it. it address) sees_ram
+                ∙ sym ((stands so).agrees address (is_patch.is_present address (ap is_some found)))
+                ∙ holds address byte found)
+
+        writes : (bytes : Bytes) (patch : Patch)
+            → IsPatchFor own_pages bytes patch
+            → (address : ℕ) → own_pages.is_present address ≡ true
+            → toNat (Table.get (Contents-write contents bytes) (place_of own_pages address))
+              ≡ patched patch (now so).memory.ram address
+        writes bytes patch is_patch address present =
+            patch_is_written valid bytes patch is_patch contents (now so).memory.ram address present
+              ((stands so).agrees address present)
+
+        writable_present : (address : ℕ)
+            → has_right own_pages AccessKind.write address ≡ true
+            → own_pages.is_present address ≡ true
+        writable_present address = valid.writable_is_present address
+
+        -- Wherever the image's code is, memory holds the same.
+        same_code : (places : Loc)
+            → IsGranted (under_way so).inside.attempt AccessKind.execute places
+            → (other : Contents)
+            → Holds
+                (λ address. toNat (Table.get other (place_of own_pages address)))
+                (code_bytes host.image)
+            → List.map (Table.get contents) places ≡ List.map (Table.get other) places
+        same_code places granted other holds =
+            map_congr_left (Table.get contents) (Table.get other) places λ place listed.
+              let fits = alone_has_rights held (witness so).alone in
+              let (address, same, may) =
+                granted_place valid fits (under_way so).inside AccessKind.execute _ granted place
+                  listed in
+              let (byte, found) = its_byte address may in
+              let here =
+                (stands so).agrees address (valid.image_is_constant address (ap is_some found)).0
+                ∙ (stands so).has_image address byte found in
+              subst (λ at. Table.get contents at ≡ Table.get other at) same
+                (ext _ _ (here ∙ sym (holds address byte found)))
+          where
+            its_byte : (address : ℕ)
+                → is_code host.image address ≡ true
+                → (byte : ℕ) × (code_bytes host.image address ≡ some byte)
+            its_byte address may =
+                let there : is_some (code_bytes host.image address) ≡ true = grind_qf only may in
+                its_value (code_bytes host.image address) there
+
+      retire_or : {log : Log} {saved : Regs} {contents : Contents} {tree : Prog Regs}
+          → Retired tree contents ⊎ SoFar log saved contents tree
+          → (SoFar log saved contents tree → AsksOf saved contents tree)
+          → AsksOf saved contents tree
+      retire_or (inl over) _ =
+          subst (AsksOf _ _) (sym over.is_over) (Asks.returns (over.finished, refl))
+      retire_or (inr so) goes_on = goes_on so
+
+      -- What an instruction saves early is fit too.
+      may_persist :
+          {log : Log} {saved : Regs} {contents : Contents} {change : Regs → Regs}
+          {next : Req-Ans (Req.persist change) → Prog Regs}
+          → SoFar log saved contents (Prog.ask (Req.persist change) next)
+          → control_state (change saved) ≡ control_state saved
+      unfolding MayRun
+      may_persist so =
+          let old = under_way so in
+          ((witness so).alone.may_run.1 _ old.inside.attempt _ old.retries
+            (continues old.inside.gets saves)).0
+          ∙ sym (is_safe so).0
+
+      can_store : (now : Processes) {bytes : Bytes} {patch : Patch} {is_unordered : Bool}
+          → IsPatchFor own_pages bytes patch
+          → CanAct now.memory 0 (stores (record { patch = patch; is_unordered = is_unordered }))
+      can_store now is_patch = record {
+        finds = λ _ _ never. absurd (cc never);
+        writes_bytes = patch_has_bytes valid _ _ is_patch;
+        is_drained = λ never. absurd never;
+      }
+
+      is_there : (kind : AccessKind) (address : ℕ)
+          → has_right own_pages kind address ≡ true
+          → own_pages.is_present address ≡ true
+      is_there AccessKind.read _ may = may
+      is_there AccessKind.write address may = valid.writable_is_present address may
+      is_there AccessKind.execute address may =
+          (valid.image_is_constant address (grind_qf only may)).0
+      is_there _ _ never = absurd (cc never)
+
+      not_a_user : {access : Access} {ac : Bool}
+          → access.privilege ≡ Privilege.supervisor ac
+          → Access-isUser access ≡ false
+      unfolding Access-isUser
+      not_a_user same = rw same refl
+
+      -- ## All of it
+
+      pub walk : (tree : Prog Regs) {log : Log} {saved : Regs} {contents : Contents}
+          → SoFar log saved contents tree
+          → AsksOf saved contents tree
+      walk (Prog.ret last) so = Asks.returns (ends_quietly so, refl)
+      walk (Prog.exit (Exit.raise (Exception.pageFault _ _ _))) so =
+          absurd (cc ((under_way so).inside.paging, (is_safe so).1.1))
+      walk (Prog.exit _) so = absurd (is_safe so).1
+      walk (Prog.ask (Req.any bound) next) so =
+          Asks.picks bound
+            λ number within. walk (next number) (quietly _ so refl (picked within) so.fit)
+      walk (Prog.ask (Req.choice which) next) so = Asks.chooses which λ taken admits.
+          walk (next taken) (
+            quietly _ so refl
+              (chose λ yes.
+                subst (λ it. Policy-admits (chip.config.cfg.profile which) it ≡ true) yes admits)
+              so.fit)
+      walk (Prog.ask (Req.translate address access) next) so = elim (is_safe so).1 [
+        | inl (is_own, is_plain, (_, may)) ↦
+            let fits = alone_has_rights held (witness so).alone in
+            let right = granted_has_right fits access.kind (toNat address) may in
+            let there : place_of own_pages (toNat address) ≡ toNat address = omega in
+            Asks.translates (may_load (toNat address) (is_there access.kind (toNat address) right))
+              (not_a_user is_own) is_plain
+              (walk (next (Translation.ok (toNat address)))
+                (quietly _ so refl (translated (λ _. sym there) λ never. never) so.fit))
+        | inr never ↦ absurd never
+      ]
+      walk (Prog.ask (Req.fetch places) next) so =
+          let granted = (is_safe so).1 in
+          Asks.fetches (its_place so AccessKind.execute may_fetch granted) (
+            walk (next _) (
+              quietly _ so refl
+                (got_code λ other holds. ap some (same_code so places granted other holds)) so.fit))
+      walk (Prog.ask (Req.load places) next) {saved} {contents} so =
+          let granted = (is_safe so).1 in
+          let is_patch =
+            value_placed so AccessKind.read places (value_at so places) (λ _ it. it) granted in
+          let (reading, holds) = found_there so places is_patch in
+          Asks.loads (its_place so AccessKind.read may_load granted) (
+            retire_or
+              (loudly _ (loads _) so refl (loaded reading)
+                (record {
+                  finds = holds;
+                  writes_bytes = λ _ _ never. absurd (cc never);
+                  is_drained = λ never. absurd never;
+                })
+                (stands so).agrees)
+              (walk (next _)))
+      walk (Prog.ask (Req.store StoreKind.nonTemporal _) _) so = absurd (is_safe so).1
+      walk (Prog.ask (Req.store StoreKind.plain bytes) next) so =
+          let granted = (is_safe so).1 in
+          let is_patch =
+            patch_for_is_right valid bytes
+              (placed so AccessKind.write (writable_present so) granted) in
+          Asks.stores tt (its_place so AccessKind.write may_store granted) (
+            retire_or
+              (loudly tt (stores _) so refl (stored is_patch) (can_store (now so) is_patch)
+                (writes so bytes _ is_patch))
+              (walk (next tt)))
+      walk (Prog.ask (Req.store StoreKind.string bytes) next) so =
+          let granted = (is_safe so).1 in
+          let is_patch =
+            patch_for_is_right valid bytes
+              (placed so AccessKind.write (writable_present so) granted) in
+          Asks.stores tt (its_place so AccessKind.write may_store granted) (
+            retire_or
+              (loudly tt (stores _) so refl (stored is_patch) (can_store (now so) is_patch)
+                (writes so bytes _ is_patch))
+              (walk (next tt)))
+      walk (Prog.ask (Req.rmw RmwKind.lock places change) next) so =
+          let granted = (is_safe so).1 in
+          let old_patch =
+            value_placed so AccessKind.write places (value_at so places) (writable_present so)
+              granted in
+          let new_patch =
+            value_placed so AccessKind.write places (change (value_at so places))
+              (writable_present so) granted in
+          let (reading, holds) = found_there so places old_patch in
+          Asks.swaps
+            (λ place listed.
+              (its_place so AccessKind.write
+                  (λ address may. may_load address (valid.writable_is_present address may)) granted
+                  place listed,
+                its_place so AccessKind.write may_store granted place listed))
+            (retire_or
+              (loudly _ (locks _ _) so refl (updated reading new_patch)
+                (record {
+                  finds = holds;
+                  writes_bytes = patch_has_bytes valid _ _ new_patch;
+                  is_drained = λ _. (stands so).none_waits;
+                })
+                (writes so _ _ new_patch))
+              (walk (next _)))
+      walk (Prog.ask (Req.fence (Fence.buffered which)) next) so = Asks.fences _ (
+          retire_or
+            (loudly tt (stores (record { patch = no_patch; is_unordered = false })) so refl fenced
+              (record {
+                finds = λ _ _ never. absurd (cc never);
+                writes_bytes = λ _ _ never. absurd (cc never);
+                is_drained = λ never. absurd never;
+              })
+              (stands so).agrees)
+            (walk (next tt)))
+      walk (Prog.ask (Req.fence Fence.drain) next) so = Asks.fences _ (
+          retire_or (loudly tt nothing so refl fenced (can_do_nothing (now so)) (stands so).agrees)
+            (walk (next tt)))
+      walk (Prog.ask (Req.fence Fence.lfence) next) so = Asks.fences _ (
+          retire_or (loudly tt nothing so refl fenced (can_do_nothing (now so)) (stands so).agrees)
+            (walk (next tt)))
+      walk (Prog.ask (Req.fence Fence.discardPrefetch) next) so = Asks.fences _ (
+          retire_or (loudly tt nothing so refl fenced (can_do_nothing (now so)) (stands so).agrees)
+            (walk (next tt)))
+      walk (Prog.ask (Req.fence Fence.discardRewritten) next) so = Asks.fences _ (
+          retire_or (loudly tt nothing so refl fenced (can_do_nothing (now so)) (stands so).agrees)
+            (walk (next tt)))
+      walk (Prog.ask (Req.persist change) next) so =
+          let fit = may_persist so ∙ so.fit in
+          Asks.persists (keeps_of fit) (walk (next tt) (quietly _ so refl persisted fit))
+      walk (Prog.ask (Req.changeTlb TlbOp.dropFailedWalks) next) so =
+          Asks.drops (walk (next tt) (quietly _ so refl flushed so.fit))
+      walk (Prog.ask (Req.changeTlb _) _) so = absurd (cc (is_safe so).1)
+      walk (Prog.ask _ _) so = absurd (is_safe so).1
+
+  -- ## One instruction
+
+  -- What a process and the machine have in common wherever its next instruction may be.
+  pub record IsHeld (Code Own Data : PAddr → Type 0) : Type 0 where
+    pub valid : AreValid own_pages
+    pub may_fetch : (address : ℕ) → is_code host.image address ≡ true → Code address
+    pub may_load : (address : ℕ) → own_pages.is_present address ≡ true → Own address
+    pub may_store : (address : ℕ) → own_pages.is_writable address ≡ true → Data address
+
+  -- A process that is ready stands where the machine does. The machine runs its next instruction,
+  -- and asks for nothing that the process doesn't have. When it is done, the process has done the
+  -- same in some steps, is ready again and stands where the machine does.
+  pub walks :
+      {Code Own Data : PAddr → Type 0} {model : CpuModel} {regs : Regs} {seen : Contents}
+      {trace : List Event} {now : Processes} (told : Story)
+      → IsHeld Code Own Data
+      → (core : Fin (suc chip.config.lastCore)) → chip.config.cfg.cpu core ≡ model
+      → IsRingZero chip.config regs
+      → IsSupervisorState regs
+      → Stands seen trace now (Task.ready (registers_of regs.user))
+      → host.kernel.service_at (registers_of regs.user) ≡ none
+      → StaysSound now
+      → Asks chip.config.cfg.profile regs Code Own Data
+          (Goes told λ last final.
+            Keeps regs last
+            × (control_state last ≡ control_state regs)
+            × Reaches now final trace (Task.ready (registers_of last.user)))
+          regs seen told
+          (x86Isa model regs EntryPoint.instruction)
+  walks {Code} {Own} {Data} {model} {regs} {seen} {trace} {now} told is_held core same_model suits
+        is_supervisor begin no_service sound =
+      let start = registers_of regs.user in
+      let begun : Processes = record (with_task now 0 (Task.executing start [])) {
+        stable = assigned now.stable 0 now.mapped;
+      } in
+      let begins : ProcessStep host now 0 other_step begun =
+        by_user begin.is_task (UserStep.begins no_service) in
+      let stands : Stands seen trace begun (Task.executing start []) = record {
+        is_task = refl;
+        no_others = others_stay {now = now} (Task.executing start []) begin.no_others;
+        none_waits = begin.none_waits;
+        no_other_waits = begin.no_other_waits;
+        none_mapped = begin.none_mapped;
+        goes_on = begin.goes_on;
+        same_trace = begin.same_trace;
+        refused_none = begin.refused_none;
+        agrees = begin.agrees;
+        has_image = begin.has_image;
+      } in
+      let still_sound : StaysSound begun = λ labels later steps not_yet.
+        sound _ later (then_steps 0 begin.goes_on begins steps) not_yet in
+      let holds = held is_held.valid start regs now.mapped begin.none_mapped in
+      let asks =
+        walk is_held.valid start regs now.mapped begin.none_mapped is_held.may_fetch
+          is_held.may_load is_held.may_store is_supervisor told begun still_sound trace
+          (Sem.run instructionCycle (chip.config.cfg.cpu core) regs)
+          (record {
+            doing = record {
+              labels = [];
+              after = begun;
+              steps = stays;
+              has_advanced = refl;
+              stands = stands;
+              same_stable = λ _. refl;
+            };
+            keeps_stable = λ _. refl;
+            each = λ rights bytes alone.
+                starts_executing holds alone core regs false (suits, refl) (λ same. same) at_first
+                  λ address. (alone.has_bytes address, λ _. refl);
+            fit = refl;
+          }) in
+      let whole = x86Isa_plain regs is_supervisor.runs_plainly (chip.config.cfg.cpu core) in
+      subst
+        (λ it.
+          Asks chip.config.cfg.profile regs Code Own Data _ regs seen told
+            (x86Isa it regs EntryPoint.instruction))
+        same_model
+        (subst⁻¹ (Asks chip.config.cfg.profile regs Code Own Data _ regs seen told) whole (
+          asks_weaken
+            (goes_weaken told λ last final finished. (finished.keeps, finished.same_control,
+              record {
+                labels = other_step ∷ finished.later.labels;
+                after = finished.later.after;
+                steps = then_steps 0 begin.goes_on begins finished.later.steps;
+                has_advanced = finished.later.has_advanced;
+                stands = finished.later.stands;
+              }))
+            asks))

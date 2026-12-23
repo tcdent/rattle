@@ -7,9 +7,11 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.o3_interface.specs.Compiled use IsVersion3
 from Rattle.o3_witness.specs.Witness use IsLive
 from Rattle.x86_processor.specs.Instruction use
-    Attempt, GetsTo, Host, IsAllowed, IsOrdinary, IsSafe, MayRun, Progress, Registers, Translates,
-    at_first, begins, chooses, continues, control_state, fences, fetches, flushes, grants,
-    grants_write, loads, modifies, physical, picks, retires, saves, stores, translates
+    Attempt, Chip, GetsTo, Host, IsAllowed, IsOrdinary, IsSafe, MayRun, Progress, Registers,
+    Translates, at_first, begins, chooses, continues, control_state, fences, fetches, flushes,
+    grants, grants_write, loads, modifies, physical, picks, retires, saves, stores, translates
+from Rattle.x86_processor.specs.Lemmas.UserMode use user_mode_laws
+from Rattle.x86_processor.specs.UserMode use process_on
 from RattleFunction.Processor use Cpu, Image, Rights, plain
 from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
 from X86.Base.Address use Contents
@@ -51,17 +53,21 @@ pub has_baseline :
 unfolding Unfold.all plainVendor plainModel plainLeaves plainCpu plainHost
 has_baseline _ = refl
 
-unfoldable pub plain_machine : Host
-plain_machine = record {
+unfoldable pub plain_chip : Chip
+plain_chip = record {
   config = (plainHost 0 manual).config;
   has_baseline = has_baseline;
   uses_avx512 = false;
   has_avx512 = λ never. absurd (false≢true never);
 }
 
+abbrev pub plain_machine : Host
+plain_machine = process_on plain_chip
+
 pub is_version_3 : IsVersion3 plain_machine
-unfolding Unfold.all plain_machine plainVendor plainModel plainLeaves plainCpu plainHost
-is_version_3 = record { has_features = λ _. refl; enables_avx = refl }
+unfolding Unfold.all plain_chip plainVendor plainModel plainLeaves plainCpu plainHost
+is_version_3 =
+    record { has_features = λ _. refl; enables_avx = refl; keeps_laws = user_mode_laws }
 
 -- ## An attempt
 
@@ -130,16 +136,16 @@ pub record CanAttempt (image : Image) (rights : Rights) (cpu : Cpu Registers) : 
       → (cpu.bytes address ≡ n) × (grants_write rights address ≡ false)
 
 -- Each page is present, at its own address.
-abbrev pub unpaged : (host : Host) {image : Image} {rights : Rights} {cpu : Cpu Registers}
+abbrev pub unpaged : (chip : Chip) {image : Image} {rights : Rights} {cpu : Cpu Registers}
     → CanAttempt image rights cpu
-    → Attempt host image rights cpu
-unpaged host {cpu} can = record {
-  core = Fin.first host.config.lastCore;
-  start = on_host host cpu.registers;
+    → Attempt (process_on chip) image rights cpu
+unpaged chip {cpu} can = record {
+  core = Fin.first chip.config.lastCore;
+  start = on_host (process_on chip) cpu.registers;
   has_registers = refl;
   resumes = λ _. refl;
   is_ordinary =
-      (is_ordinary cpu.registers can.copies_forward, UserConfig-userMode host.config 0, refl);
+      (is_ordinary cpu.registers can.copies_forward, UserConfig-userMode chip.config 0, refl);
   may_page = false;
   frame_of = λ page. page;
   contents = contents_of cpu.bytes;
@@ -163,8 +169,9 @@ unfolding inBreakpointGate idtBase
 gate_is_high _ inside = grind_qf only inside
 
 pub translates_beside_gate :
-    {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
-    (attempt : Attempt host image rights cpu) (address : Bits 64) (access : PageAccess) (found : ℕ)
+    {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt (process_on chip) image rights cpu) (address : Bits 64)
+    (access : PageAccess) (found : ℕ)
     → found ≡ physical attempt.frame_of (toNat address)
     → Translates attempt address access (beside_gate address access found)
 unfolding readsBreakpointGate
@@ -194,8 +201,8 @@ under_way rest saved contents has_accessed = record {
   has_accessed = has_accessed;
 }
 
-mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
-    (attempt : Attempt host image rights cpu) (is_present : attempt.may_page ≡ false)
+mod _ {chip : Chip} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt (process_on chip) image rights cpu) (is_present : attempt.may_page ≡ false)
     (is_safe : (now : Progress) → GetsTo attempt now → IsSafe attempt now) where
   abbrev Ends : Type 0
   Ends = (now : Progress) × (last : Regs) × GetsTo attempt now × (now.rest ≡ Prog.ret last)
@@ -236,16 +243,16 @@ mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
   can_end : Ends
   can_end = ends _ _ _ _ begins (is_safe _ begins).1
 
-pub is_live : (machine : Host) → IsLive machine
+pub is_live : (chip : Chip) → IsLive (process_on chip)
 unfolding MayRun control_state
-is_live machine image readable writable cpu are_mapped has_code runnable may_run =
+is_live chip image readable writable cpu are_mapped has_code runnable may_run =
     let can : CanAttempt image (plain readable writable) cpu = record {
       copies_forward = runnable.copies_forward;
       has_bytes = runnable.has_bytes;
       is_mapped = λ address granted. grind_qf only (granted, are_mapped address, has_code address);
       has_image = runnable.has_image;
     } in
-    let attempt = unpaged machine can in
+    let attempt = unpaged chip can in
     let is_safe = λ (now : Progress). may_run.1 cpu attempt now at_first in
     let (now, last, gets, is_done) = can_end attempt refl is_safe in
     let kept = subst (IsAllowed attempt) is_done (is_safe now gets).1 in

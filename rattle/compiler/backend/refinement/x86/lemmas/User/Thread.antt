@@ -5,12 +5,13 @@
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 from Rattle.x86_processor.specs.Instruction use
-    Attempt, GetsTo, Host, IsOrdinary, MayResume, ReadsGate, Registers, Retries, grants,
-    grants_write, has_byte, is_kernel_entry, physical, registers_of, registers_with
+    Attempt, Chip, GetsTo, Host, IsOrdinary, MayResume, Registers, Retries, grants, grants_write,
+    has_byte, is_kernel_entry, physical, registers_of, registers_with
 from Rattle.x86_processor.specs.Lemmas.Fetching use IsFetching, code_read
 from Rattle.x86_processor.specs.Lemmas.Text use IsTrapFault, trap_byte
 from Rattle.x86_processor.specs.Lemmas.User.Matches use HasPages, MemoryMatches, Pages
 from Rattle.x86_processor.specs.Processor use Abi, x86
+from Rattle.x86_processor.specs.UserMode use ReadsGate, process_on
 from RattleFunction.Processor use Cpu, Image, Rights, plain
 from RattleLanguage.Options use any
 from RattleMemory.Memory use ThreadId
@@ -101,9 +102,10 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
     is_spare = is_spare;
   }
 
+mod _ (machine : Chip) (abi : Abi) (host : Executable (x86 (process_on machine) abi)) where
   -- The task needs this address, so it stays mapped while the kernel pages it in.
   pub data Needs (stable : ℕ → Bool) (kind : AccessKind) (address : ℕ)
-      : Task (x86 machine abi) → Type 0 where
+      : Task (x86 (process_on machine) abi) → Type 0 where
     for_entry : {registers : Registers}
         → grants host.image code_only kind address ≡ true
         → Needs stable kind address (Task.ready registers)
@@ -115,7 +117,7 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
 
   mod _ (frame_of : ℕ → ℕ) (mapped stable : ℕ → Bool) where
     -- The thread is about to attempt an instruction, perhaps not for the first time.
-    pub data IsBetween (u : UserRegs) : Task (x86 machine abi) → Type 0 where
+    pub data IsBetween (u : UserRegs) : Task (x86 (process_on machine) abi) → Type 0 where
       before_instruction : {resumes : Bool}
           → IsOrdinary u
           → MayResume resumes u
@@ -126,7 +128,9 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
           → ((address : ℕ) → stable address ≡ true → mapped address ≡ true)
           → ((rights : Rights) (bytes : ℕ → ℕ)
               → MayBeAlone host stable start log rights bytes
-              → Retries machine host.image rights
+              → Retries
+                  (process_on machine)
+                  host.image rights
                   (record { registers = start; bytes = bytes })
                   (record { registers = registers_with resumes u; bytes = replayed log bytes })
                 × IsTame rights log bytes)
@@ -134,21 +138,24 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
 
     -- The last index says whether the task has already retired the instruction.
     pub data IsRunning (saved : Regs) (delayed : Bool)
-        : Prog Regs → Task (x86 machine abi) → Bool → Type 0 where
+        : Prog Regs → Task (x86 (process_on machine) abi) → Bool → Type 0 where
       in_instruction : {rest : Prog Regs} {start : Registers} {log : Log}
           → ((address : ℕ) → stable address ≡ true → mapped address ≡ true)
           → ((rights : Rights) (bytes : ℕ → ℕ) (may_page : Bool)
               → MayBeAlone host stable start log rights bytes
               → (delayed ≡ true → may_page ≡ true)
-              → IsExecuting machine host.image frame_of rights start bytes log saved may_page rest)
+              → IsExecuting
+                  (process_on machine)
+                  host.image frame_of rights start bytes log saved may_page rest)
           → IsRunning saved delayed rest (Task.executing start log) false
       in_entry : {rest : Prog Regs} {has_fenced : Bool} (cpu : Cpu Registers) (service : Service)
           → host.kernel.service_at cpu.registers ≡ some service
           → is_kernel_entry host.image (toNat cpu.registers.rip) ≡ true
           → ((may_page : Bool)
               → (delayed ≡ true → may_page ≡ true)
-              → InAttempt machine host.image frame_of code_only cpu cpu.bytes saved may_page rest
-                  has_fenced)
+              → InAttempt
+                  (process_on machine)
+                  host.image frame_of code_only cpu cpu.bytes saved may_page rest has_fenced)
           → IsRunning saved delayed rest (Task.ready cpu.registers) false
       after_last_access : {r : Regs}
           → IsOrdinary r.user
@@ -158,13 +165,13 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
 
     mod _ {I : Interface} {κ : Type 0} where
       pub data InUserMode
-          : Thread I κ → Task (x86 machine abi) → (has_retired : Bool) → Type 0 where
-        is_between : {u : UserRegs} {task : Task (x86 machine abi)}
+          : Thread I κ → Task (x86 (process_on machine) abi) → (has_retired : Bool) → Type 0 where
+        is_between : {u : UserRegs} {task : Task (x86 (process_on machine) abi)}
             → IsBetween u task
             → InUserMode (Thread.ready u) task false
         is_running :
             {saved : Regs} {delayed has_retired : Bool} {rest : Prog Regs}
-            {task : Task (x86 machine abi)}
+            {task : Task (x86 (process_on machine) abi)}
             → IsRunning saved delayed rest task has_retired
             → InUserMode (Thread.running saved delayed rest) task has_retired
         -- It has called code that the kernel emulates.
@@ -179,11 +186,13 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
                 false
 
     -- Why the thread has just entered the kernel with these registers.
-    pub data Enters (u : UserRegs) : KernelEntry → Task (x86 machine abi) → Type 0 where
-      by_interrupt :
-          {task : Task (x86 machine abi)} → IsBetween u task → Enters u KernelEntry.interrupt task
+    pub data Enters (u : UserRegs)
+        : KernelEntry → Task (x86 (process_on machine) abi) → Type 0 where
+      by_interrupt : {task : Task (x86 (process_on machine) abi)}
+          → IsBetween u task
+          → Enters u KernelEntry.interrupt task
       by_page_fault :
-          {task : Task (x86 machine abi)} {address : Bits 64} {access : PageAccess}
+          {task : Task (x86 (process_on machine) abi)} {address : Bits 64} {access : PageAccess}
           {cause : PageFaultCause}
           → IsBetween u task
           → Needs stable access.kind (toNat address) task
@@ -214,9 +223,10 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
               (Task.in_kernel (registers_with resumes u) (found_in seen service) Phase.entered)
 
   -- Task `id` takes some steps in user mode, which leave all else alone.
-  pub record Advances (id : ThreadId) (now : Process (x86 machine abi)) (labels : List Label)
-      (task : Task (x86 machine abi)) (stable : ℕ → Bool) (memory : Buffered) : Type 0 where
-    pub tasks : ThreadId → Task (x86 machine abi)
+  pub record Advances (id : ThreadId) (now : Process (x86 (process_on machine) abi))
+      (labels : List Label) (task : Task (x86 (process_on machine) abi)) (stable : ℕ → Bool)
+      (memory : Buffered) : Type 0 where
+    pub tasks : ThreadId → Task (x86 (process_on machine) abi)
     pub all_stable : ThreadId → ℕ → Bool
     pub steps :
         ProcessSteps host now labels
@@ -233,16 +243,22 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
   -- All that a step in user mode relies on. `real` is this thread's view of the model.
   pub record IsTied {I : Interface} {κ : Type 0} (K : Kernel I κ) (real : UserMachine I κ)
       (frame_of : ℕ → ℕ) (is_spare : ℕ → Bool) (seat : ℕ → Option ThreadId)
-      (now : Process (x86 machine abi)) (slot : ℕ) (id : ThreadId) : Type 0 where
+      (now : Process (x86 (process_on machine) abi)) (slot : ℕ) (id : ThreadId) : Type 0 where
     pub is_running : now.ended ≡ none
     pub seated : seat slot ≡ some id
-    pub has_pages : HasPages (K.space real.kernel) (pages_of frame_of is_spare now.mapped)
-    pub matches : MemoryMatches (pages_of frame_of is_spare now.mapped) seat real.mem now.memory
+    pub has_pages :
+        HasPages
+          (K.space real.kernel)
+          (pages_of (process_on machine) abi host frame_of is_spare now.mapped)
+    pub matches :
+        MemoryMatches
+          (pages_of (process_on machine) abi host frame_of is_spare now.mapped)
+          seat real.mem now.memory
     pub hides_gate : (address : Bits 64) (access : PageAccess)
         → ReadsGate address access
         → (Table.get (K.space real.kernel) (toNat address / 4096) ≡ none)
           × (K.unpromised real.kernel access.kind address ≡ Unpromised.emulated)
-    pub stays_sound : (labels : List Label) (later : Process (x86 machine abi))
+    pub stays_sound : (labels : List Label) (later : Process (x86 (process_on machine) abi))
         → ProcessSteps host now labels later
         → later.ended ≡ none
         → IsSound host later id
@@ -259,9 +275,9 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
           × (K.unpromised real.kernel AccessKind.execute registers.rip ≡ Unpromised.emulated)
 
   mod _ {I : Interface} {κ : Type 0} (K : Kernel I κ) (frame_of : ℕ → ℕ) (is_spare : ℕ → Bool)
-      (seat : ℕ → Option ThreadId) (now : Process (x86 machine abi)) (slot : ℕ)
+      (seat : ℕ → Option ThreadId) (now : Process (x86 (process_on machine) abi)) (slot : ℕ)
       (id : ThreadId) where
-    pub data Becomes (stable : ℕ → Bool) (task : Task (x86 machine abi))
+    pub data Becomes (stable : ℕ → Bool) (task : Task (x86 (process_on machine) abi))
         : Thread I κ → (has_retired : Bool) → Type 0 where
       stays_in_user_mode : {thread : Thread I κ} {has_retired : Bool}
           → InUserMode frame_of now.mapped stable thread task has_retired
@@ -274,12 +290,15 @@ mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
     pub record Follows (had_retired : Bool) (activity : Activity) (thread : Thread I κ)
         (new_memory : Memory ℕ) : Type 0 where
       pub labels : List Label
-      pub task : Task (x86 machine abi)
+      pub task : Task (x86 (process_on machine) abi)
       pub stable : ℕ → Bool
       pub memory : Buffered
       pub has_retired : Bool
       pub advances : Advances id now labels task stable memory
-      pub matches : MemoryMatches (pages_of frame_of is_spare now.mapped) seat new_memory memory
+      pub matches :
+          MemoryMatches
+            (pages_of (process_on machine) abi host frame_of is_spare now.mapped)
+            seat new_memory memory
       pub becomes : Becomes stable task thread has_retired
       -- For fairness: between any two commits, the task advances.
       pub on_retiring : has_retired ≡ true → any (is_advance_of id) labels ≡ true

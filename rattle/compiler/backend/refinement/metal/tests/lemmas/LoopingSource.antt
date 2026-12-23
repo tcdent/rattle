@@ -1,0 +1,210 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that goes on for ever: `main` calls itself. It is written as a tree, as foreign code is,
+-- and shows nothing. It is safe, since all that can end it is that the stack runs out. And one run of
+-- it is fair and never ends, so an image that shows nothing and never ends does what it may do.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleBehavior.Behavior use
+    Explains, IsSafe, Shows, Snapshot, Source, StartsIn, Status, has_aborted, is_running, running
+from RattleDenotation.Operations use Call, Invocation, Op, call, for_frame, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use AbortKind, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use IsFair, MayHang, Run, missed_writes, mover
+from RattleMachine.History use empty_history
+use RattleMachine.Machine as Machine
+from RattleMachine.Machine use
+    State, Step, StepBy, Steps, aborted, exhausts, first_step, halted, halts, moves, no_steps,
+    pauses, schedules, wakes_up
+from RattleMachine.Thread use Caller, Thread, at_node, calls, reserves
+from RattleMachine.World use World
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use Tree, node, pure
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some, some-injective
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- ## The program
+
+abbrev pub main : Invocation
+main = call (record { id = 0; generic_args = [] }) [] (scalar (Ty.int u8))
+
+abbrev pub body : Tree (Op ⊕ Call) Value
+body = node (op (inr main) pure)
+
+abbrev pub program : Program
+program = record {
+  declarations = record {
+    target = x86_64_metal;
+    limits = record { max_type_depth = 0 };
+    types = λ _. none;
+    impls = λ _. none;
+    thread_locals = λ _. none;
+    any_trait = 0;
+  };
+  functions = λ _. none;
+  statics = [];
+  system_calls = metal_calls;
+  foreign = λ _ _ _. body;
+  usable = [];
+}
+
+abbrev pub source : Source
+source = record {
+  program = program;
+  main = main;
+  config = record {
+    stack_size = 2 ^ 16;
+    thread_overhead = 0;
+    table_space = 2 ^ 16;
+    uses_avx512 = false;
+    inputs = none;
+  };
+}
+
+-- ## Where it can be
+
+-- It is about to call itself, or that call is about to take its frame. The callers pile up.
+abbrev pub thread_at : (about_to_call : Bool) → List Caller → Thread
+thread_at true callers = at_node (op (inr main) pure) callers
+thread_at false callers = at_node (op (inl (reserve for_frame)) λ _. body) callers
+
+abbrev pub world : World
+world = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+
+abbrev pub state_at : Bool → List Caller → State
+state_at about_to_call callers = Machine.running [ thread_at about_to_call callers ] world
+
+abbrev callers_after : Bool → List Caller → List Caller
+callers_after true callers = pure ∷ callers
+callers_after false callers = callers
+
+abbrev other : Bool → Bool
+other true = false
+other false = true
+
+-- A step of the one thread, that passes over no write.
+abbrev Moves : State → State → Type 0
+Moves before after =
+    (step : Step program before after) × (thread : Thread) × (mover step ≡ some (0, thread))
+    × (missed_writes step ≡ [])
+
+goes_on : (about_to_call : Bool) (callers : List Caller)
+    → Moves
+        (state_at about_to_call callers)
+        (state_at (other about_to_call) (callers_after about_to_call callers))
+goes_on true callers =
+    subst
+      (λ top.
+        Moves (state_at true callers) (Machine.running [ at_node top (pure ∷ callers) ] world))
+      (root-node (op (inl (reserve for_frame)) λ _. body))
+      (schedules _ _ 0 _ refl refl (moves (calls main pure callers)), _, refl, refl)
+goes_on false callers =
+    subst (λ top. Moves (state_at false callers) (Machine.running [ at_node top callers ] world))
+      (root-node (op (inr main) pure))
+      (schedules _ _ 0 _ refl refl (moves (reserves for_frame (λ _. body) callers)), _, refl, refl)
+
+-- ## The run that never ends
+
+abbrev place : ℕ → Bool × List Caller
+place zero = (true, [])
+place (suc time) = let before = place time in (other before.0, callers_after before.0 before.1)
+
+pub run : Run program
+run = record {
+  state = λ time. state_at (place time).0 (place time).1;
+  step = λ time. (goes_on (place time).0 (place time).1).0;
+}
+
+pub starts : StartsIn source (run.state 0)
+unfolding run
+starts =
+    (record {
+      of_static = λ _. 0;
+      of_nans = λ _. 0;
+      of_function = λ _ _. (0, omega);
+      of_table = λ _ _. (0, omega);
+    },
+      refl)
+
+pub is_fair : (may_hang : MayHang) → IsFair may_hang run
+unfolding run
+is_fair may_hang = record {
+  to_threads = elim [
+    | zero ↦
+        λ now. (now, omega, λ _. let step = goes_on (place now).0 (place now).1 in (step.1, step.2))
+    | suc id ↦ λ now. (now, omega, λ never. absurd (cc never))
+  ];
+  to_writes =
+      λ now. (0, λ time _. let step = goes_on (place time).0 (place time).1 in rw step.3 refl);
+}
+
+pub shows_nothing : (time : ℕ) (seen : Snapshot)
+    → seen.status ≡ running
+    → seen.trace ≡ []
+    → ((resource : _) → seen.ledger.asked resource ≡ 0)
+    → Explains source run time seen
+unfolding run
+shows_nothing time seen still_runs nothing none_asked =
+    (subst (λ status. Shows (run.state time) status seen.trace) (sym still_runs)
+        (subst (Shows (run.state time) running) (sym nothing) is_running),
+      λ resource. let same = none_asked resource in omega only same, λ _. omega, λ _. omega)
+
+-- ## It is safe
+
+data IsThere : State → Type 0 where
+  is_at : (about_to_call : Bool) (callers : List Caller) → IsThere (state_at about_to_call callers)
+  gave_up : {kind : AbortKind} {trace : _} → IsThere (halted (aborted kind) trace)
+
+one_step : (about_to_call : Bool) (callers : List Caller) {after : State}
+    → StepBy program
+        [ thread_at about_to_call callers ]
+        world 0
+        (thread_at about_to_call callers)
+        after
+    → IsThere after
+one_step true callers (moves (calls _ _ _)) =
+    subst (λ top. IsThere (Machine.running [ at_node top (pure ∷ callers) ] world))
+      (sym (root-node (op (inl (reserve for_frame)) λ _. body))) (is_at false (pure ∷ callers))
+one_step true _ (halts _ _ never) = absurd (cc never)
+one_step true _ (exhausts _ never) = absurd (cc never)
+one_step false callers (moves (reserves _ _ _)) =
+    subst (λ top. IsThere (Machine.running [ at_node top callers ] world))
+      (sym (root-node (op (inr main) pure))) (is_at true callers)
+one_step false _ (halts _ _ never) = absurd (cc never)
+one_step false _ (exhausts _ _) = gave_up
+
+stays_there : {before after : State} → IsThere before → Step program before after → IsThere after
+stays_there (is_at about_to_call callers) (schedules _ _ zero _ is_it _ step) =
+    one_step about_to_call callers (
+      subst (λ thread. StepBy program [ thread_at about_to_call callers ] world 0 thread _)
+        (sym (some-injective _ _ is_it)) step)
+stays_there (is_at _ _) (schedules _ _ (suc _) _ never _ _) = absurd (cc never)
+stays_there (is_at _ _) (wakes_up _ _ _ never) = absurd (cc never)
+stays_there there (pauses _) = there
+
+stays : {before after : State} → IsThere before → Steps program before after → IsThere after
+stays there (no_steps _) = there
+stays there (first_step step rest) = stays (stays_there there step) rest
+
+-- However it ends, that is an end that an image can show.
+abbrev EndsWell : State → Type 0
+EndsWell (halted outcome trace) =
+    ∥ ((status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown) ∥₁
+EndsWell (Machine.running _ _) = Unit
+
+ends_well : {state : State} → IsThere state → EndsWell state
+ends_well (is_at _ _) = tt
+ends_well gave_up = ∣ (_, _, has_aborted) ∣₁
+
+pub is_safe : IsSafe source
+is_safe outcome trace (first, (_, begins), steps) =
+    ends_well (stays (subst IsThere (some-injective _ _ begins) (is_at true [])) steps)

@@ -1,0 +1,332 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A port or the clock, for a process and for the machine at once. The machine's one instruction shows
+-- the request with its reply, and the process's request and reply are the same. Both go on after it
+-- in the same place.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.metal_image.specs.Lemmas.AskedThere use bytes_of, bytes_there, has_its_bytes
+from Rattle.metal_image.specs.Lemmas.Fetching use IsCode as HasBytesAt
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.NextInstruction use IsNext, next_by_bytes
+from Rattle.metal_image.specs.Lemmas.Requests use answered_once, transfer_of
+from Rattle.metal_image.specs.Lemmas.Served use Serves, in_is_served, out_is_served, rdtsc_is_served
+from Rattle.metal_image.specs.Lemmas.Services use
+    Addresses, Asked, asked_at, asks, port_of, service_at
+from Rattle.metal_image.specs.Lemmas.Special use
+    IsAlignedIn, in_bytes, in_decodes, out_bytes, out_decodes, port_in_dx, rdtsc_decodes
+from Rattle.metal_image.specs.Lemmas.SpecialCores use Answered
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_weaken
+from Rattle.metal_image.specs.Lemmas.Story use End, Story, Way
+from Rattle.metal_image.specs.Lemmas.Walked use IsHeld, Reaches, Stands
+from Rattle.metal_image.specs.Loaded use Image, IsSupervisorState, Launch
+from Rattle.metal_image.specs.Observe use call, in_name, out_name
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use Chip, control_state, registers_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleDenotation.Platform use Event, SystemCall, SystemRequest
+use RattleFunction.Processor as Compiled
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Value use fits-from_bits
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits, from_bits
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleMetal.Calls use
+    metal_calls, port_in16, port_in32, port_in8, port_out16, port_out32, port_out8, read_tsc
+from RattleThreads.Kernel use finds_transfer
+from RattleThreads.Machine use Host as Executable, Process, Task
+from RattleX86Words.Proofs.Words use zext-eq-ofNat
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits, ofNat, toNat
+from X86.Base.Size use Size32Down, Size32Down-size, bits
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Config.Profile use Profile
+use X86.Insn.General.PortInstr as Ports
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Request use Port
+use X86.State.Regs
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.Std.BitVec use add, toNat_lt
+from std.Bool use false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Metal's rows
+
+abbrev in_row : (width : Size32Down) → (row : SystemCall) × (metal_calls (in_name width) ≡ some row)
+in_row Size32Down.b8 = (port_in8, refl)
+in_row Size32Down.b16 = (port_in16, refl)
+in_row Size32Down.b32 = (port_in32, refl)
+
+in_allows :
+    (width : Size32Down) (answer : Bits (bits (Size32Down-size width))) (shown : List Event)
+    (request : SystemRequest)
+    → (in_row width).0.allows shown
+        (record { request = request; received = []; result = pos (toNat answer) })
+      ≡ true
+in_allows Size32Down.b8 answer _ _ = ltb_of_lt _ _ (toNat_lt answer)
+in_allows Size32Down.b16 answer _ _ = ltb_of_lt _ _ (toNat_lt answer)
+in_allows Size32Down.b32 answer _ _ = ltb_of_lt _ _ (toNat_lt answer)
+
+in_fits : (width : Size32Down) (answer : Bits (bits (Size32Down-size width)))
+    → fits i64 (pos (toNat answer)) ≡ true
+in_fits Size32Down.b8 answer = let small = toNat_lt answer in grind_qf only small
+in_fits Size32Down.b16 answer = let small = toNat_lt answer in grind_qf only small
+in_fits Size32Down.b32 answer = let small = toNat_lt answer in grind_qf only small
+
+abbrev out_row :
+    (width : Size32Down) → (row : SystemCall) × (metal_calls (out_name width) ≡ some row)
+out_row Size32Down.b8 = (port_out8, refl)
+out_row Size32Down.b16 = (port_out16, refl)
+out_row Size32Down.b32 = (port_out32, refl)
+
+out_allows : (width : Size32Down) {shown : List Event} {request : SystemRequest}
+    → (out_row width).0.allows shown (record { request = request; received = []; result = pos 0 })
+      ≡ true
+out_allows Size32Down.b8 = refl
+out_allows Size32Down.b16 = refl
+out_allows Size32Down.b32 = refl
+
+-- A word is a signed number of 64 bits.
+word_fits : (word : Bits 64) → fits i64 (from_bits i64 (toNat word)) ≡ true
+word_fits word = fits-from_bits i64 (toNat word) (toNat_lt word)
+
+mod _ (image : Image) (launch : Launch) (block : ℕ) (code : Compiled.Image) (chip : Chip)
+    (abi : Abi) (addresses : Addresses) where
+  abbrev its_host : Executable (x86 (on_metal chip) abi)
+  its_host = metal_host image launch block chip abi addresses code
+
+  -- After it, for the answer that showed.
+  abbrev pub Exchanged :
+      {A : Type 0} (regs : Regs) (trace : List Event) (now : Process (x86 (on_metal chip) abi))
+      (later : A → Story) (name : String) (arguments : List ℕ) (result : A → ℤ)
+      → End
+  Exchanged regs trace now later name arguments result = Answered later λ answer last final.
+      Keeps regs last
+      × (control_state last ≡ control_state regs)
+      × Reaches its_host now final (trace ++ call name arguments (result answer))
+          (Task.ready (registers_of last.user))
+
+  mod _ {Code Own Data : PAddr → Type 0} (is_held : IsHeld its_host Code Own Data)
+      (is_low : (address : PAddr) → Code address → address + 1 < 2 ^ 47)
+      (code_is_own : (address : PAddr) → Code address → Own address) (cpu : CpuModel)
+      {profile : Profile} {regs : Regs} (is_supervisor : IsSupervisorState regs) {seen : Contents}
+      {trace : List Event} {now : Process (x86 (on_metal chip) abi)}
+      (stands : Stands its_host seen trace now (Task.ready (registers_of regs.user))) where
+    abbrev AsksThis : End → Story → Type 0
+    AsksThis Then told =
+        Asks profile regs Code Own Data Then regs seen told (x86Isa cpu regs EntryPoint.instruction)
+
+    same_port :
+        (width : Size32Down) → port_of width (registers_of regs.user) ≡ port_in_dx width regs
+    same_port width = λ i. record {
+      number = sym (zext-eq-ofNat 16 (Table.get regs.gpr Gpr.rdx)) i;
+      width = width;
+    }
+
+    -- The low part of `rax`.
+    abbrev value_out : (width : Size32Down) → Bits (bits (Size32Down-size width))
+    value_out width = Bits.zext _ (Table.get regs.gpr Gpr.rax)
+
+    out_here : (width : Size32Down)
+        → HasBytesAt Code seen (toNat regs.rip) (map (ofNat 8) (bytes_of (Asked.writes_port width)))
+        → HasBytesAt Code seen (toNat regs.rip) (out_bytes width)
+    out_here Size32Down.b8 has = has
+    out_here Size32Down.b16 has = has
+    out_here Size32Down.b32 has = has
+
+    in_here : (width : Size32Down)
+        → HasBytesAt Code seen (toNat regs.rip) (map (ofNat 8) (bytes_of (Asked.reads_port width)))
+        → HasBytesAt Code seen (toNat regs.rip) (in_bytes width)
+    in_here Size32Down.b8 has = has
+    in_here Size32Down.b16 has = has
+    in_here Size32Down.b32 has = has
+
+    asks_in_service : (width : Size32Down)
+        → asked_at addresses code (toNat regs.rip) ≡ some (Asked.reads_port width)
+        → IsAlignedIn width regs
+        → service_at addresses code (registers_of regs.user)
+          ≡ some (
+              finds_transfer
+                λ _. some (transfer_of (in_name width) [ toNat (port_in_dx width regs).number ] []))
+    unfolding service_at
+    asks_in_service width asked is_aligned =
+        ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked
+        ∙ ap
+            (λ (port : Port).
+              only_if (Ports.Port-aligned port)
+                (finds_transfer λ _. some (transfer_of (in_name width) [ toNat port.number ] [])))
+            (same_port width)
+        ∙ rw is_aligned refl
+
+    -- A port that is no multiple of the width is no service, but an instruction as any other.
+    pub reads_none : (width : Size32Down)
+        → asked_at addresses code (toNat regs.rip) ≡ some (Asked.reads_port width)
+        → Ports.Port-aligned (port_in_dx width regs) ≡ false
+        → service_at addresses code (registers_of regs.user) ≡ none
+    unfolding service_at
+    reads_none width asked not_aligned =
+        ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked
+        ∙ ap
+            (λ (port : Port).
+              only_if (Ports.Port-aligned port)
+                (finds_transfer λ _. some (transfer_of (in_name width) [ toNat port.number ] [])))
+            (same_port width)
+        ∙ rw not_aligned refl
+
+    pub writes_none : (width : Size32Down)
+        → asked_at addresses code (toNat regs.rip) ≡ some (Asked.writes_port width)
+        → Ports.Port-aligned (port_in_dx width regs) ≡ false
+        → service_at addresses code (registers_of regs.user) ≡ none
+    unfolding service_at
+    writes_none width asked not_aligned =
+        ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked
+        ∙ ap
+            (λ (port : Port). only_if (Ports.Port-aligned port) (
+              finds_transfer λ _. some (
+                transfer_of (out_name width) [ toNat port.number,
+                    toNat
+                      (ofNat (bits (Size32Down-size width)) (toNat (Table.get regs.gpr Gpr.rax))) ]
+                  [])))
+            (same_port width)
+        ∙ rw not_aligned refl
+
+    asks_out_service : (width : Size32Down)
+        → asked_at addresses code (toNat regs.rip) ≡ some (Asked.writes_port width)
+        → IsAlignedIn width regs
+        → service_at addresses code (registers_of regs.user)
+          ≡ some (
+              finds_transfer λ _. some (
+                transfer_of
+                  (out_name width)
+                  [ toNat (port_in_dx width regs).number, toNat (value_out width) ]
+                  []))
+    unfolding service_at
+    asks_out_service width asked is_aligned =
+        ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked
+        ∙ ap
+            (λ (port : Port). only_if (Ports.Port-aligned port) (
+              finds_transfer λ _. some (
+                transfer_of (out_name width) [ toNat port.number,
+                    toNat
+                      (ofNat (bits (Size32Down-size width)) (toNat (Table.get regs.gpr Gpr.rax))) ]
+                  [])))
+            (same_port width)
+        ∙ ap
+            (λ value. only_if (Ports.Port-aligned (port_in_dx width regs)) (
+              finds_transfer λ _. some (
+                transfer_of (out_name width) [ toNat (port_in_dx width regs).number, toNat value ]
+                  [])))
+            (sym (zext-eq-ofNat (bits (Size32Down-size width)) (Table.get regs.gpr Gpr.rax)))
+        ∙ rw is_aligned refl
+
+    asks_clock_service :
+        asked_at addresses code (toNat regs.rip) ≡ some Asked.reads_clock
+        → service_at addresses code (registers_of regs.user)
+          ≡ some (finds_transfer λ _. some (transfer_of "read_tsc" [] []))
+    unfolding service_at
+    asks_clock_service asked = ap (λ it. bind it λ one. asks one (registers_of regs.user)) asked
+
+    -- What the instruction leaves is what the process goes on with.
+    follows :
+        {A : Type 0} {it : Asked} (later : A → Story) (name : String) (arguments : List ℕ)
+        (result : A → ℤ) (row : (row : SystemCall) × (metal_calls name ≡ some row))
+        → ((answer : A) (shown : List Event) (request : SystemRequest)
+            → row.0.allows shown
+                (record { request = request; received = []; result = result answer })
+              ≡ true)
+        → ((answer : A) → fits i64 (result answer) ≡ true)
+        → service_at addresses code (registers_of regs.user)
+          ≡ some (finds_transfer λ _. some (transfer_of name arguments []))
+        → asked_at addresses code (toNat regs.rip) ≡ some it
+        → (way : Way) (last : Regs) (final : Contents) (left : Story)
+        → Answered later (Serves addresses it regs seen result) way last final left
+        → Exchanged regs trace now later name arguments result way last final left
+    follows later name arguments result row allows fitting asks asked Way.goes_on last final left
+          (answer, same, (keeps, unchanged, leaves, control)) =
+        (answer, same, (keeps, control,
+          answered_once its_host name arguments [] (result answer) row.0 stands asks row.1
+            (allows answer) (fitting answer) (_, asked, leaves)
+            λ address _. ap (λ (it : Contents). toNat (Table.get it _)) unchanged))
+    follows _ _ _ _ _ _ _ _ _ Way.halts _ _ _ never = absurd never
+
+    code_here : {it : Asked}
+        → asked_at addresses code (toNat regs.rip) ≡ some it
+        → HasBytesAt Code seen (toNat regs.rip) (map (ofNat 8) (bytes_of it))
+    code_here asked =
+        bytes_there its_host is_held stands _ (toNat regs.rip)
+          (has_its_bytes addresses code (toNat regs.rip) asked)
+
+    -- So the processor is about to run it.
+    pub in_is_next : (width : Size32Down)
+        → asked_at addresses code (toNat regs.rip) ≡ some (Asked.reads_port width)
+        → IsNext cpu Code regs seen
+    in_is_next width asked =
+        next_by_bytes (inr refl) (in_decodes cpu width) (in_here width (code_here asked))
+
+    pub out_is_next : (width : Size32Down)
+        → asked_at addresses code (toNat regs.rip) ≡ some (Asked.writes_port width)
+        → IsNext cpu Code regs seen
+    out_is_next width asked =
+        next_by_bytes (inr refl) (out_decodes cpu width) (out_here width (code_here asked))
+
+    pub clock_is_next :
+        asked_at addresses code (toNat regs.rip) ≡ some Asked.reads_clock
+        → IsNext cpu Code regs seen
+    clock_is_next asked = next_by_bytes (inr refl) (rdtsc_decodes cpu) (code_here asked)
+
+    pub reads_port : (width : Size32Down) {later : Bits (bits (Size32Down-size width)) → Story}
+        → asked_at addresses code (toNat regs.rip) ≡ some (Asked.reads_port width)
+        → IsAlignedIn width regs
+        → AsksThis
+            (Exchanged regs trace now later
+              (in_name width)
+              [ toNat (port_in_dx width regs).number ]
+              λ answer. pos (toNat answer))
+            (Story.receives (port_in_dx width regs) later)
+    reads_port width {later} asked is_aligned =
+        asks_weaken
+          (follows later _ _ _ (in_row width)
+            (λ answer shown request. in_allows width answer shown request)
+            (λ answer. in_fits width answer) (asks_in_service width asked is_aligned) asked)
+          (in_is_served addresses is_low code_is_own cpu is_supervisor width is_aligned
+            (in_here width (code_here asked)))
+
+    pub writes_port : (width : Size32Down) {told : Story}
+        → asked_at addresses code (toNat regs.rip) ≡ some (Asked.writes_port width)
+        → IsAlignedIn width regs
+        → AsksThis
+            (Exchanged regs trace now
+              (λ (_ : Unit {0}). told)
+              (out_name width)
+              [ toNat (port_in_dx width regs).number, toNat (value_out width) ]
+              λ _. pos 0)
+            (Story.sends (port_in_dx width regs) (value_out width) told)
+    writes_port width {told} asked is_aligned =
+        asks_weaken
+          (follows (λ _. told) _ _ _ (out_row width) (λ _ _ _. out_allows width) (λ _. refl)
+            (asks_out_service width asked is_aligned) asked)
+          (out_is_served addresses is_low code_is_own cpu is_supervisor width is_aligned
+            (out_here width (code_here asked)))
+
+    -- The answer is the clock of this processor, as `Observe` shows it.
+    pub reads_clock : {later : ℕ → Story}
+        → asked_at addresses code (toNat regs.rip) ≡ some Asked.reads_clock
+        → AsksThis
+            (Exchanged regs trace now later "read_tsc" []
+              λ time. from_bits i64 (toNat (add (ofNat 64 time) regs.tscAdjust)))
+            (Story.reads_clock later)
+    unfolding Regs.timeStamp
+    reads_clock {later} asked =
+        asks_weaken
+          (follows later _ _ _ (read_tsc, refl) (λ _ _ _. refl) (λ _. word_fits _)
+            (asks_clock_service asked) asked)
+          (rdtsc_is_served addresses is_low code_is_own cpu is_supervisor (code_here asked))

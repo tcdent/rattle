@@ -36,12 +36,11 @@ use X86.State.Mxcsr
 from X86.State.Regs use Gpr, KReg, Regs, UserRegs, VReg
 use X86.State.Segment
 from X86.State.Segment use CodeSize
-from X86.State.Translation use
-    Access as PageAccess, Access-isShadow, Access-isUser, AccessKind, TlbOp, Translation
+from X86.State.Translation use Access as PageAccess, Access-isShadow, AccessKind, TlbOp, Translation
 use X86.Std.List
 from X86.Syntax.Instr use Instr
-from X86User.Machine.Entry use NothingPending, nullDataSegments, readsBreakpointGate
-from X86User.Machine.UserConfig use Supports, UserConfig, UserMode
+from X86User.Machine.Entry use nullDataSegments
+from X86User.Machine.UserConfig use Supports, UserConfig
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
@@ -108,14 +107,31 @@ control_state r = record r {
   };
 }
 
+-- ## Platforms
+
+-- How a platform runs a program, as far as one instruction can tell. Each platform gives its own.
+pub record Execution : Type 1 where
+  -- The registers that an attempt begins with, and whether anything may be paged out then.
+  pub Suits : UserConfig → Regs → (may_page : Bool) → Type 0
+  -- The look-ups that count as the program's own.
+  pub IsOwnAccess : Regs → PageAccess → Type 0
+  -- The look-ups at which something under the program takes over. They never give an address.
+  pub TakesOver : Bits 64 → PageAccess → Type 0
+
 -- ## Processors
 
--- The processors and Linux's settings for them. Every x86-64 processor has these features.
-pub record Host : Type 0 where
+-- The processors and the system's settings for them. Every x86-64 processor has these features.
+pub record Chip : Type 0 where
   pub config : UserConfig
   pub has_baseline : Supports config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
   pub uses_avx512 : Bool  -- whether the program may
   pub has_avx512 : uses_avx512 ≡ true → HasAvx512 config
+
+-- And the platform that runs the program on them.
+pub record Host : Type 1 where
+  pub toChip : Chip
+  pub open toChip use *
+  pub execution : Execution
 
 -- ## Memory
 
@@ -145,11 +161,6 @@ physical frame_of address = frame_of (address / 4096) * 4096 + address % 4096
 
 -- ## Instructions
 
--- `int3` reads the table of interrupts. That always faults, and Linux emulates the rest.
-abbrev pub ReadsGate : Bits 64 → PageAccess → Type 0
-ReadsGate address access =
-    (readsBreakpointGate address access ≡ true) × (access.kind ≡ AccessKind.read)
-
 -- An instruction under way.
 pub record Progress : Type 0 where
   pub rest : Prog Regs
@@ -171,9 +182,8 @@ mod _ (host : Host) (image : Image) (rights : Rights) where
     pub start : Regs
     pub has_registers : registers_with cpu.registers.resumes start.user ≡ cpu.registers
     pub resumes : MayResume cpu.registers.resumes start.user
-    pub is_ordinary :
-        IsOrdinary start.user × UserMode host.config start.system × NothingPending start.hidden
     pub may_page : Bool  -- whether anything is paged out
+    pub is_ordinary : host.execution.Suits host.config start may_page
     pub frame_of : (page : ℕ) → ℕ
     pub contents : Contents
     pub has_bytes : (address : ℕ)
@@ -198,7 +208,7 @@ mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
   Translates address access (Translation.ok found) =
       (grants image rights access.kind (Bits.toNat address) ≡ true
         → found ≡ physical attempt.frame_of (Bits.toNat address))
-      × ¬ ReadsGate address access
+      × ¬ host.execution.TakesOver address access
   Translates address access (Translation.pageFault _) =
       grants image rights access.kind (Bits.toNat address) ≡ true → attempt.may_page ≡ true
   Translates _ _ Translation.unmodelled = ⊥
@@ -274,11 +284,11 @@ mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
   IsAllowed (Prog.exit (Exit.raise (Exception.pageFault address access _))) =
       (grants image rights access.kind (Bits.toNat address) ≡ true) × (attempt.may_page ≡ true)
   IsAllowed (Prog.ask (Req.translate address access) _) =
-      ((Access-isUser access ≡ true)
+      (host.execution.IsOwnAccess attempt.start access
         × (Access-isShadow access ≡ false)
         × ((canonical attempt.start address ≡ true)
             × (grants image rights access.kind (Bits.toNat address) ≡ true)))
-      ⊎ ReadsGate address access
+      ⊎ host.execution.TakesOver address access
   IsAllowed (Prog.ask (Req.fetch loc) _) = IsGranted AccessKind.execute loc
   IsAllowed (Prog.ask (Req.load loc) _) = IsGranted AccessKind.read loc
   IsAllowed (Prog.ask (Req.store StoreKind.nonTemporal _) _) = ⊥

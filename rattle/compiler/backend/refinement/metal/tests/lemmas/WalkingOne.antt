@@ -1,0 +1,154 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first instruction of `Whole`, by a process and by the machine at once. The process is as the
+-- start code leaves one, and is sound for as long as the instruction lasts. So all that `Walked`
+-- assumes is met.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.metal_example.specs.Lemmas.AskingToReport use is_block
+from Rattle.metal_example.specs.Lemmas.InRingZero use
+    gives_it, has_first, has_its_byte, here, host, is_at, is_no_service, suits_here
+from Rattle.metal_example.specs.Lemmas.OnMachine use core, is_supervisor
+from Rattle.metal_example.specs.Lemmas.OneImage use contents
+from Rattle.metal_example.specs.Lemmas.StayingPut use begins_quiet, only_code, stays_sound
+from Rattle.metal_example.specs.Lemmas.Whole use byte_at, image, launch
+from Rattle.metal_example.specs.Lemmas.WholeCode use addresses, code
+from Rattle.metal_example.specs.Lemmas.WholeRuns use block, code_fits
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode, is_held
+from Rattle.metal_image.specs.Lemmas.Hosted use is_loaded_at, metal_host
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps
+from Rattle.metal_image.specs.Lemmas.RingZero use ring_0_laws
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use Goes, Story
+from Rattle.metal_image.specs.Lemmas.Walked use Reaches, Stands, StaysSound, walks
+from Rattle.metal_image.specs.Loaded use IsCode, IsOwn
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use MayRun, Registers, control_state, registers_of
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of, executes, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use Holds
+from RattleThreads.Machine use Host as Executable, Process, Task, absent, code_bytes
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+from X86.Std.BitVec use toNat_lt
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use []
+from std.Option use none
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+mod _ (abi : Abi) where
+  abbrev pub its_host : Executable (x86 host abi)
+  its_host = metal_host image launch block host.toChip abi addresses code
+
+  abbrev pub start : Registers
+  start = registers_of here.user
+
+  abbrev pub tasks : ℕ → Task (x86 host abi)
+  tasks zero = Task.ready start
+  tasks (suc _) = absent
+
+  abbrev pub now : Process (x86 host abi)
+  now = record {
+    tasks = tasks;
+    task_count = 1;
+    memory = record { ram = byte_at; buffers = λ _. [] };
+    mapped = λ _. false;
+    leaving = λ _. false;
+    stable = λ _ _. false;
+    trace = [];
+    ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+    is_set_up = true;
+    has_stack = true;
+    main_stack = range 0 0;
+    ended = none;
+  }
+
+  elsewhere_absent : (other : ℕ) → eqb other 0 ≡ false → tasks other ≡ absent
+  elsewhere_absent zero never = absurd (cc never)
+  elsewhere_absent (suc _) _ = refl
+
+  pub stands : Stands its_host contents [] now (Task.ready start)
+  stands = record {
+    is_task = refl;
+    no_others = λ other elsewhere. elsewhere_absent other elsewhere;
+    none_waits = refl;
+    no_other_waits = λ _ _. refl;
+    none_mapped = λ _. refl;
+    goes_on = refl;
+    same_trace = refl;
+    refused_none = (λ _. refl, refl);
+    agrees = λ address _.
+        let there : address / 4096 * 4096 + address % 4096 ≡ address = omega in
+        ap (λ at. toNat (Table.get contents at)) there ∙ has_its_byte address;
+    has_image = λ address byte found. grind_qf only found;
+  }
+
+  pub has_code : HasItsCode image launch block code
+  has_code = record {
+    is_code = λ address there. grind_qf only there;
+    is_past_start = λ address there. grind_qf only there;
+    is_low = omega;
+  }
+
+  -- ## While the instruction lasts
+
+  loaded_there : (address : ℕ)
+      → is_some (code_bytes code address) ≡ true
+      → is_loaded_at image launch block address ≡ true
+  loaded_there address may =
+      let there : (0xE000 ≤ address) × (address < 0xE120) = grind_qf only may in
+      grind_qf only (there.0, there.1)
+
+  is_byte : (address : ℕ) → byte_at address < 256
+  is_byte address =
+      let small = toNat_lt (Table.get contents address) in
+      let same = has_its_byte address in omega only (small, same)
+
+  holds : Holds byte_at (code_bytes code)
+  holds address byte found = grind_qf only found
+
+  may_run_there : (at : Registers)
+      → at ≡ start
+      → MayRun host code
+          (only_code host.toChip abi addresses image launch block code byte_at is_byte holds
+            loaded_there)
+          (record { registers = at; bytes = byte_at })
+  may_run_there at same =
+      subst⁻¹ (λ it. MayRun host code _ (record { registers = it; bytes = byte_at })) same
+        (executes ring_0_laws _ has_first
+          (subst
+            (λ at.
+              Shows host view (core_of (record { registers = start; bytes = byte_at })) at
+                (record { registers = start; bytes = byte_at }))
+            is_at (shows_its_core host _))
+          tt (gives_it _)).0
+
+  is_sound : StaysSound its_host now
+  is_sound =
+      stays_sound host.toChip abi addresses image launch block code byte_at is_byte holds
+        loaded_there (λ at. at ≡ start) may_run_there
+        (begins_quiet host.toChip abi addresses image launch block code byte_at is_byte holds
+          loaded_there (λ at. at ≡ start) may_run_there start refl refl elsewhere_absent (λ _. refl)
+          λ _. refl)
+
+  pub runs_both :
+      Asks host.config.cfg.profile here
+        (IsCode image launch)
+        (IsOwn image launch)
+        (λ address. IsOwn image launch address × (IsCode image launch address → ⊥))
+        (Goes Story.done λ last final.
+          Keeps here last
+          × (control_state last ≡ control_state here)
+          × Reaches its_host now final [] (Task.ready (registers_of last.user)))
+        here contents Story.done
+        (x86Isa (host.config.cfg.cpu core) here EntryPoint.instruction)
+  runs_both =
+      walks its_host Story.done
+        (is_held image launch block code has_code is_block code_fits host.toChip abi addresses) core
+        refl suits_here.0 is_supervisor stands is_no_service is_sound

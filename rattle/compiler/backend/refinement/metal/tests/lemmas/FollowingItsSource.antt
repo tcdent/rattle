@@ -1,0 +1,240 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process on Metal's host that follows its source by the theorem about compiled programs, with
+-- all that it asks of the compiler, the link and the first state. The image is `Whole`, and the
+-- program is `LoopingSource`, which calls itself for ever. As in Linux's `Tiny`, the program
+-- overflows its stack at once, which MIR allows: `main` is where the image has its `_overflow`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.metal_example.specs.Lemmas.InRingZero use host
+use Rattle.metal_example.specs.Lemmas.LoopingSource
+from Rattle.metal_example.specs.Lemmas.OneImage use boot
+from Rattle.metal_example.specs.Lemmas.Whole use byte_at, image, launch, start
+use Rattle.metal_example.specs.Lemmas.WholeCode
+from Rattle.metal_example.specs.Lemmas.WholeCode use addresses
+from Rattle.metal_image.specs.Lemmas.Handing use process_at
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.ItsCalls use rows_ignore_trace
+from Rattle.metal_image.specs.Lemmas.NoService use no_service
+from Rattle.metal_image.specs.Lemmas.Services use service_at
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, registers_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use overflowed
+from RattleBehavior.Budget use bytes_for
+from RattleDenotation.Operations use Builtin, for_frame, reserve
+from RattleDenotation.Platform use calls_in
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use Implements
+from RattleFunction.Operations use IsRoutine, calls_system, maps, spawns, unmaps, waits, wakes
+from RattleFunction.Processor use Image, Processor, Routine
+from RattleFunction.Simulation use State, aborts
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Proofs.ToMir use was_safe
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use at_node
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Kernel use ends_process
+from RattleThreads.Machine use Process
+from RattleThreads.Proofs.Prepared use IsReadyToRun, it_follows_source
+from RattleThreads.Runs use FollowsSource
+from RattleThreads.Stubs use has_run
+from RattleThreads.Theorem use IsLinked
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Std.BitVec use toNat_ofNat
+from native.Bool use eqb
+from std.Bool use cond, false
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev chip : Chip
+chip = host.toChip
+
+abbrev entry : Routine → Option ℕ
+entry (Routine.function _ _ _) = some 0xE108
+entry Routine.overflow = some 0xE108
+entry _ = none
+
+abbrev code : Image
+code = record WholeCode.code { entry = entry }
+
+-- No function is called but `main`, which gets nothing and never returns.
+abbrev abi : Abi
+abi = record {
+  Tables = Unit {0};
+  Passes = λ _ _ _ _ _ _ _. Unit;
+  Returns = λ _ _ _ _ _ _ _. ⊥;
+  frame_top = λ _ _ _ _. 0;
+  is_lent = λ _ _ _ _ _. false;
+  cache = λ _ _. record {
+    empty = tt;
+    bytes = λ _ _. 0;
+    Update = λ _ _ _. ⊥;
+    is_fixed = λ _ _. false;
+    Describes = λ _ _. Unit;
+    stays_fixed = λ _ _ _ _ never. absurd never;
+    stays_described = λ _ _ _ _ never. absurd never;
+  };
+}
+
+abbrev processor : Processor
+processor = x86 (on_metal chip) abi
+
+-- The region of the main thread is the loader's stack, a page. All of it is for thread locals.
+abbrev build : Build processor
+build = record {
+  source = LoopingSource.source;
+  host = metal_host image launch 0xF000 chip abi addresses code;
+  region_size = λ asked. cond (eqb (bytes_for asked) 0) (2 ^ 47) 4096;
+  least_region_size = 4096;
+  locals_size = 4096;
+  locals_align = 4096;
+  thread_pointer_offset = 0;
+  slots = 0xE800;
+}
+
+abbrev main_region : Region
+main_region = record { stack = range 0x2000 0; locals = 0x2000; first_local = 0x2000 }
+
+-- ## What the compiler and the link owe
+
+overflows : (registers : Registers)
+    → toNat registers.rip ≡ 0xE108
+    → service_at addresses code registers ≡ some (ends_process overflowed)
+unfolding service_at
+overflows registers is_at = rw is_at refl
+
+no_entry : {o : Builtin} {routine : Routine} {arguments : List Value}
+    → IsRoutine o routine arguments
+    → none ≡ entry routine
+no_entry maps = refl
+no_entry unmaps = refl
+no_entry IsRoutine.remaps = refl
+no_entry spawns = refl
+no_entry waits = refl
+no_entry wakes = refl
+no_entry calls_system = refl
+no_entry IsRoutine.calls_system_with_six = refl
+
+implements : (region : Region) (f : ℕ) → Implements processor (setting_of build region) f
+implements _ f site start _ entered = record {
+  Invariant = λ now. start ≡ now;
+  at_start = refl;
+  is_kept = λ now same.
+      aborts
+        (subst (λ (it : State processor). some 0xE108 ≡ some (toNat it.cpu.registers.rip)) same
+          entered.is_call.is_at)
+        (inr (inl (
+            ap (λ (it : State processor). runs_out it.thread) (sym same)
+            ∙ ap runs_out entered.has_entered
+            ∙ ap (λ top. runs_out (at_node top site.callers))
+                (root-node (op (inl (reserve for_frame)) λ _. LoopingSource.body)))));
+}
+
+pub is_linked : IsLinked build
+is_linked = record {
+  implements = λ region _. implements region;
+  stubs = record {
+    are_not_run = λ rights cpu may. no_service addresses (on_metal chip) code rights cpu may;
+    do_overflow = λ registers found. overflows registers (sym (some-injective _ _ found));
+    do_panic = λ _ never. absurd (none-ne-some _ never);
+    do_routines =
+        λ _ _ _ _ _ _ _ is_routine called. absurd (none-ne-some _ (no_entry is_routine ∙ called.0));
+  };
+  is_laid_out = record {
+    has_locals = omega;
+    has_align = omega;
+    locals_fit = λ _ _ _ _ never. absurd (none-ne-some _ never);
+    locals_are_apart = λ _ _ _ _ _ _ _ _ never. absurd (none-ne-some _ never);
+    is_in_user_space = λ a h. grind_qf only h;
+    writable_is_loaded = λ a h. grind_qf only h;
+    image_is_loaded = λ a h. grind_qf only h;
+    cache_is_loaded = λ a h. grind_qf only h;
+    slots_are_loaded = λ a h. grind_qf only h;
+  };
+  region_fits = λ _. (grind_qf, grind_qf, λ is_huge. grind_qf only is_huge);
+  is_x86 = refl;
+  has_no_usable = refl;
+  same_calls = λ _. refl;
+  ignores_refusals =
+      λ name row trace it found. rows_ignore_trace name row trace (calls_in trace) it found;
+}
+
+-- ## Where the process begins
+
+top_is : toNat launch.stack_top ≡ 0x3000
+unfolding X86.Proofs.Unfold.all
+top_is = refl
+
+-- The file, and zeros.
+abbrev ram : ℕ → ℕ
+ram address = cond (in_range (range 0xE000 288) address) (byte_at address) 0
+
+is_byte : (address : ℕ) → ram address < 256
+is_byte address = grind_qf
+
+abbrev first : Process processor
+first = process_at chip abi (record {
+  registers = record (registers_of (Table.get start.processors boot).regs.user) {
+    rip = ofNat 64 0xE108;
+  };
+  bytes = ram;
+})
+
+is_at_overflow : toNat (ofNat 64 0xE108) ≡ 0xE108
+is_at_overflow = let small : 0xE108 % 2 ^ 64 ≡ 0xE108 = omega in toNat_ofNat 64 0xE108 ∙ small
+
+pub is_ready : IsReadyToRun build first
+is_ready = record {
+  registers = _;
+  is_new = record {
+    one_task = refl;
+    no_others = λ _. refl;
+    no_other_stores = λ _. refl;
+    no_trace = refl;
+    is_running = refl;
+    asks_nothing = λ _. refl;
+  };
+  is_ready = refl;
+  no_stores = refl;
+  nothing_mapped = λ _. refl;
+  is_set_up = (refl, refl, refl);
+  main_region = main_region;
+  placement = LoopingSource.starts.0;
+  statics = [];
+  is_initial = refl;
+  is_prepared = (_, no_updates,
+      record {
+        has_bytes = is_byte;
+        has_image = λ a n found. grind_qf only found;
+        has_cache = λ a h. grind_qf only h;
+        has_statics = λ _ block _ never. absurd (none-ne-some block never);
+        statics_agree = λ _ block _ never. absurd (none-ne-some block never);
+        statics_are_loaded = λ _ block _ never. absurd (none-ne-some block never);
+        is_region = record {
+          has_stack = omega;
+          has_room = omega;
+          has_locals = omega;
+          has_first_local = omega;
+          are_apart = omega;
+        };
+        main_has_region = λ a h. (grind_qf only (h, top_is), grind_qf only h);
+        slots_are_empty = λ a h. (grind_qf only h, grind_qf only h);
+        main_locals_are_zero = λ a h. grind_qf only h;
+      },
+      λ _ _ _ _ _ _.
+        has_run
+          (λ _ _. refl, (0, ((ap some (sym is_at_overflow), tt), λ _ _ _ never. absurd never))));
+}
+
+pub follows : FollowsSource build.host (plain_source LoopingSource.source) first
+follows =
+    it_follows_source build first is_linked is_ready
+      (was_safe LoopingSource.source LoopingSource.is_safe)
