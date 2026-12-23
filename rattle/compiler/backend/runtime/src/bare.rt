@@ -20,8 +20,11 @@
 //! routine's name, and [`library/bare`](../../../../library/bare) has one for most. So each use of a
 //! routine has a contract, which a verdict takes as an axiom. A routine follows C's convention.
 
+ghost { from Rattle.assembler.specs.Assembler use Appends, Fragment, Meets };
 ghost { from Rattle.assembler.specs.Labels use SettlesWithin };
-ghost { from Rattle.runtime.specs.Routines use AreFew };
+ghost { use Rattle.runtime.specs.Bare as spec };
+ghost { from Rattle.runtime.specs.Object use IsRoutineOf, call_named as call_named_ };
+ghost { from Rattle.runtime.specs.Routines use AreFew, FillsTables };
 
 use crate::thread;
 use crate::{Calls, Fills, RuntimeConfig, at, inputs};
@@ -305,7 +308,9 @@ impl Launch {
 
 /// The read-only static that the program sees that value in, which no crate defines. A pass takes what
 /// it knows of a static's first value from its definition, so a crate that had one would be wrong.
-pub fn launch_symbol() -> Symbol {
+pub fn launch_symbol() -> Symbol
+    ensures { result ≡ spec.launch_symbol }
+{
     Symbol::Static(ItemId::from_bits(LAUNCH_VALUE))
 }
 
@@ -345,6 +350,10 @@ pub fn object(
     requires fits { reserve < 2 ^ 31 }
     requires size { defaults.stack_size < 2 ^ 32 }
     requires few { AreFew fills.now.ids fills.now.holes }
+    ensures {
+        spec.IsBareRuntimeWith fills.now.ids fills.now.holes config launch zeros_start memory_end
+          main.symbol defaults reserve result
+    }
 {
     let tables = crate::table_bytes(defaults.table_space());
     let start = start(
@@ -374,19 +383,33 @@ pub fn object(
         crate::settings(tables),
         inputs::bounds(),
     ];
-    if config.own_stack {
-        let declaration = Declaration::new(own_stack_symbol(), Name::new("_stack"), Vec::new());
-        let block = Contents::Zeroed(defaults.stack_size().max(4096), 4096);
-        definitions.push(Definition::new(declaration, block));
-    }
+    definitions.append(&mut stack_if_own(config, defaults.stack_size()));
+    definitions.append(&mut refusal_if_copied(launch));
+
     let mut imports = crate::imports(main, fills);
-    if let Some(launch) = launch {
+    if launch.is_some() {
         imports.push(launch_declaration());
-        if let Launch::Copied { .. } = launch {
-            definitions.push(own(REFUSE_LAUNCH, stop_for(WRONG_LAUNCH)));
-        }
     }
     Object::new(definitions, imports)
+}
+
+fn stack_if_own(config: BareConfig, size: u64) -> Vec<Definition>
+    ensures { spec.HasOwnStack config size result }
+{
+    if !config.own_stack {
+        return Vec::new();
+    }
+    let declaration = Declaration::new(own_stack_symbol(), Name::new("_stack"), Vec::new());
+    vec![Definition::new(declaration, Contents::Zeroed(size.max(4096), 4096))]
+}
+
+fn refusal_if_copied(launch: Option<Launch>) -> Vec<Definition>
+    ensures { spec.HasRefusal launch result }
+{
+    match launch {
+        Some(Launch::Copied { .. }) => vec![own(REFUSE_LAUNCH, stop_for(WRONG_LAUNCH))],
+        _ => Vec::new(),
+    }
 }
 
 /// The block that keeps why the program ended, for a debugger, or for a program that runs next. The
@@ -395,11 +418,15 @@ pub fn object(
 /// another size, so that `main` never ran. That number is 0 while the program runs, and stays so if
 /// `main` returns or the program halts. The start code clears the block, so an image that starts
 /// again loses it.
-pub fn ending_symbol() -> Symbol {
+pub fn ending_symbol() -> Symbol
+    ensures { result ≡ spec.ending_symbol }
+{
     Symbol::Static(foreign_id("_ending"))
 }
 
-fn ending() -> Definition {
+fn ending() -> Definition
+    ensures { spec.IsEnding result }
+{
     let declaration = Declaration::new(ending_symbol(), Name::new("_ending"), Vec::new());
     Definition::new(declaration, Contents::Zeroed(ENDING_BYTES, 16))
 }
@@ -411,7 +438,9 @@ fn ending() -> Definition {
 /// own code may write only its stack. So it calls nothing, and its size is fixed. The `cli` marks that
 /// step, and changes nothing, since interrupts are off. The text is copied by plain instructions, which
 /// the proof has rules for, and not by a string instruction, which may stop after any byte.
-fn report() -> Code {
+fn report() -> Code
+    ensures { Meets result spec.KeepsReport }
+{
     let mut asm = Assembler::new();
     let done = asm.new_label();
     let to_done = done.label();
@@ -443,7 +472,9 @@ fn report() -> Code {
 ///
 /// The proof takes all of it for the end of the program, and tells which end by the first two instructions.
 /// So those are these bytes: `cli`, which changes nothing, and `mov eax, reason`.
-fn stop_for(reason: u8) -> Code {
+fn stop_for(reason: u8) -> Code
+    ensures { Meets result (spec.StopsFor reason) }
+{
     let mut asm = Assembler::new();
     asm.append(&Code::new(vec![0xfa, 0xb8, reason, 0, 0, 0], Vec::new()));
     asm.refer(LoadAddress(Rdx), ending_symbol());
@@ -452,7 +483,9 @@ fn stop_for(reason: u8) -> Code {
     asm.finish_short()
 }
 
-fn own_stack_symbol() -> Symbol {
+fn own_stack_symbol() -> Symbol
+    ensures { result ≡ spec.own_stack_symbol }
+{
     Symbol::Static(foreign_id("_own_stack"))
 }
 
@@ -507,12 +540,21 @@ pub fn routine_names() -> Vec<String> {
     names
 }
 
-fn own_symbol(name: &str) -> Symbol {
+fn own_symbol(name: &str) -> Symbol
+    ensures { result ≡ spec.routine_symbol name.now }
+{
     Symbol::Runtime(Runtime::SystemCall(ItemId::root(name)))
 }
 
 /// A routine that the start code or `core` calls.
-fn own(name: &str, code: Code) -> Definition {
+fn own<level l>(name: &str, code: Code) -> Definition
+where
+    l >= 1,
+    logic l
+    ensures {
+        (fragment : Fragment) → Meets code fragment → IsRoutineOf (call_named_ name.now) fragment result
+    }
+{
     let declaration = Declaration::new(
         own_symbol(name),
         Name::new(&format!("_{name}")),
@@ -534,7 +576,9 @@ fn enter() -> Definition {
     Definition::new(declaration, Contents::Code(plain(&HALT)))
 }
 
-fn plain(bytes: &[u8]) -> Code {
+fn plain(bytes: &[u8]) -> Code
+    ensures { result ≡ spec.plain bytes.now }
+{
     Code::new(bytes.to_vec(), Vec::new())
 }
 
@@ -551,43 +595,80 @@ fn start(
     launch: Option<Launch>,
 ) -> Code
     requires few { AreFew fills.now.ids fills.now.holes }
+    ensures {
+        Meets result (
+          spec.StartCode own_stack launch zeros_start memory_end main stack tables reserve
+            (FillsTables fills.now.ids fills.now.holes))
+    }
 {
     let mut asm = Assembler::new();
     count_up(&mut asm);
     asm.emit(Mov(LOADER_STACK, Reg(Rsp)));
     asm.emit(MovAbs(R12, stack as u64));
-    // The calls below store words, so the stack is aligned before them: no loader promises that. The
-    // register is the one that the program's bytes of stack lie below.
-    let top = if own_stack {
-        // Interrupts are still off, as the loader left them. The calls write this stack, and have
-        // returned before the zeros are cleared, which the stack is among.
-        take_own_stack(&mut asm);
-        Rsp
-    } else {
-        asm.emit(Alu(And, Rsp, Imm(-16)));
-        LOADER_STACK
-    };
+    take_stack(&mut asm, own_stack);
 
     // The loader's registers are safe from this call, which only pushes its return address.
     asm.refer(Call, own_symbol(INTERRUPTS_OFF));
     prepare_processor(&mut asm);
     clear_zeros(&mut asm, zeros_start, memory_end);
     record_entry(&mut asm);
+    take_launch(&mut asm, launch);
+    find_limit(&mut asm, if own_stack { Rsp } else { LOADER_STACK });
+    thread::record_settings(&mut asm, tables);
+    run_main(&mut asm, main, reserve, fills);
+    asm.finish_short()
+}
+
+/// The start code's calls store words, so this aligns the stack before them: no loader promises that. It may
+/// change `rax`.
+fn take_stack(asm: &mut Assembler, own_stack: bool)
+    ensures appends { Appends asm.old asm.new (spec.TakesStack own_stack) }
+    ensures settles { SettlesWithin asm.old asm.new 64 }
+{
+    if own_stack {
+        // Interrupts are still off, as the loader left them. The calls write this stack, and have
+        // returned before the zeros are cleared, which the stack is among.
+        take_own_stack(asm);
+    } else {
+        asm.emit(Alu(And, Rsp, Imm(-16)));
+    }
+}
+
+fn take_launch(asm: &mut Assembler, launch: Option<Launch>)
+    ensures appends { Appends asm.old asm.new (spec.TakesLaunch launch) }
+    ensures settles { SettlesWithin asm.old asm.new 256 }
+{
     match launch {
-        Some(Launch::Copied { size, .. }) => copy_launch(&mut asm, size),
-        Some(Launch::Words) => keep_words(&mut asm),
+        Some(Launch::Copied { size, .. }) => copy_launch(asm, size),
+        Some(Launch::Words) => keep_words(asm),
         None => {}
     }
+}
 
-    // The loader has promised this many bytes below its own stack pointer, which may be no multiple of 16.
-    // So the limit counts from that one, and rounds up.
+/// Leaves the stack's lowest address in `r13`. The program's bytes of stack lie below `top`.
+///
+/// The loader has promised this many bytes below its own stack pointer, which may be no multiple of 16.
+/// So the limit counts from that one, and rounds up.
+fn find_limit(asm: &mut Assembler, top: Register)
+    ensures appends { Appends asm.old asm.new (spec.FindsLimit top) }
+    ensures settles { SettlesWithin asm.old asm.new 128 }
+{
     asm.emit(Mov(R13, Reg(top)));
     asm.emit(Alu(Sub, R13, Reg(R12)));
     asm.emit(Alu(Add, R13, Imm(15)));
     asm.emit(Alu(And, R13, Imm(-16)));
     asm.emit(Alu(And, Rsp, Imm(-16)));
-    thread::record_settings(&mut asm, tables);
-    thread::fill_in_pointers(&mut asm);
+}
+
+fn run_main(asm: &mut Assembler, main: Symbol, reserve: i32, fills: &Fills)
+    requires few { AreFew fills.now.ids fills.now.holes }
+    ensures appends {
+        Appends asm.old asm.new
+          (spec.RunsMain main reserve (FillsTables fills.now.ids fills.now.holes))
+    }
+    ensures settles { SettlesWithin asm.old asm.new (2 ^ 30 + 2048) }
+{
+    thread::fill_in_pointers(asm);
 
     // `r15` is the stack's limit, a 0 in `rbp` ends a backtrace, and with a 0 in `r14` the one
     // thread uses the image's own copy of the thread locals.
@@ -595,15 +676,15 @@ fn start(
     asm.emit(Lea(R15, at(Rbx, reserve)));
     asm.emit(Mov(Rbp, Imm(0)));
     asm.emit(Mov(R14, Imm(0)));
-    fills.make_tables(&mut asm);
+    fills.make_tables(asm);
 
     asm.refer(Call, main);
     asm.refer(Jump, own_symbol(RETURN));
-    asm.finish_short()
 }
 
 /// `cld`, so that the runtime's string instructions count up.
 fn count_up(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new (spec.Writes [ 0xfc ]) }
     ensures settles { SettlesWithin asm.old asm.new 16 }
 {
     asm.append(&Code::new(vec![0xfc], Vec::new()));
@@ -613,6 +694,7 @@ fn count_up(asm: &mut Assembler)
 /// after this runs in the same state. It keeps the loader's `rcx` and `rdx`, and changes `rax`, `r13`
 /// and `r14`.
 fn prepare_processor(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.PreparesProcessor }
     ensures settles { SettlesWithin asm.old asm.new 128 }
 {
     asm.emit(Mov(R13, Reg(Rcx)));
@@ -628,6 +710,7 @@ const LOADER_STACK: Register = Rbx;
 
 /// Points `rsp` at the end of the image's own stack, whose size `r12` has. It changes `rax`.
 fn take_own_stack(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new (spec.TakesStack true) }
     ensures settles { SettlesWithin asm.old asm.new 64 }
 {
     asm.refer(LoadAddress(Rax), own_stack_symbol());
@@ -638,6 +721,7 @@ fn take_own_stack(asm: &mut Assembler)
 
 /// Puts `rcx` and `rdx` in the program's static, after the zeros are cleared. It changes `rax`.
 fn keep_words(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.KeepsWords }
     ensures settles { SettlesWithin asm.old asm.new 64 }
 {
     asm.refer(LoadAddress(Rax), launch_symbol());
@@ -649,6 +733,7 @@ fn keep_words(asm: &mut Assembler)
 /// program. The loader's memory may be any that the program claims later, so this comes before `main`,
 /// and after the zeros are cleared, which the static is among. It changes `rax`, `r10`, `rdi` and `rsi`.
 fn copy_launch(asm: &mut Assembler, size: u64)
+    ensures appends { Appends asm.old asm.new (spec.CopiesLaunch size) }
     ensures settles { SettlesWithin asm.old asm.new 256 }
 {
     let done = asm.new_label();
@@ -674,6 +759,7 @@ fn copy_launch(asm: &mut Assembler, size: u64)
 /// The file ends where the zeros start, so the memory after it holds whatever was there. This keeps
 /// the six registers that carry arguments, and `rsp`.
 fn clear_zeros(asm: &mut Assembler, zeros_start: i32, memory_end: i32)
+    ensures appends { Appends asm.old asm.new (spec.ClearsZeros zeros_start memory_end) }
     ensures settles { SettlesWithin asm.old asm.new 256 }
 {
     let done = asm.new_label();
@@ -697,6 +783,7 @@ fn clear_zeros(asm: &mut Assembler, zeros_start: i32, memory_end: i32)
 }
 
 fn record_entry(asm: &mut Assembler)
+    ensures appends { Appends asm.old asm.new spec.RecordsEntry }
     ensures settles { SettlesWithin asm.old asm.new 256 }
 {
     thread::load_settings(asm, Rax);
