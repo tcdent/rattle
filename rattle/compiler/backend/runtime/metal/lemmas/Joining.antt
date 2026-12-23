@@ -10,6 +10,7 @@
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Follows use core_of
 from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.types use R12
 from Rattle.assembler_theory.specs.Chip use x86_chip
 from Rattle.metal_image.specs.Executable use IsHost
 from Rattle.metal_image.specs.Lemmas.EachLaunch use
@@ -28,7 +29,7 @@ from Rattle.metal_runtime.specs.Lemmas.AtLaunch use IsPlacedAt, words_to_clear
 from Rattle.metal_runtime.specs.Lemmas.Calling use ReturnsDirectly
 from Rattle.metal_runtime.specs.Lemmas.GetsThere use gets_there_on_its_own, gets_there_on_loaders
 from Rattle.metal_runtime.specs.Lemmas.Reaching use Reaches
-from Rattle.metal_runtime.specs.Lemmas.Standing use stack_from
+from Rattle.metal_runtime.specs.Lemmas.Standing use on_its_own_stack, on_loaders_stack, stack_from
 from Rattle.object.types use symbol-Symbol as Symbol
 use Rattle.runtime.specs.Bare
 from Rattle.runtime.specs.Routines use FillsTables
@@ -175,6 +176,9 @@ mod _ (image : Image) (launch : Launch) (starts : StartCode image) where
     pub follows : {last : Regs} {final : Contents} (chip : Chip)
         → IsHosts chip
         → AgreesWith linked.file (λ address. toNat (Table.get final address))
+        -- The start code leaves the stack's size there for the runtime.
+        → (core_of (x86_chip (on_metal chip)) (seen_by last final)).register R12
+          ≡ stack_size_of starts
         → (there : Cpu Registers) → AtMain linked chip last final there
         → FollowsSource
             (metal_host image launch
@@ -219,6 +223,19 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   still_agrees (on_its_own _ _ _ _ _) past left address from until =
       ap toNat (left.same_rest address λ stack. absurd (omega only (past, stack.0, until)))
       ∙ loaded_agrees address from until
+
+-- Either start code leaves its stack's size in `r12`.
+sizes_stack :
+    {image : Image} {launch : Launch} (chip : Chip) (starts : StartCode image) {one last : Regs}
+    {seen final : Contents}
+    → stack_size_of starts < 2 ^ 32
+    → Leaves starts launch one last seen final
+    → (core_of (x86_chip (on_metal chip)) (seen_by last final)).register R12 ≡ stack_size_of starts
+sizes_stack {image} chip (on_loaders _ _) {one} {last} {final} fits left =
+    ap (λ words. get_or words 7 0)
+      (on_loaders_stack chip image.stack_size one last final fits left.same_gpr)
+sizes_stack chip (on_its_own size _ _ _ _) {one} {last} {final} fits left =
+    ap (λ words. get_or words 7 0) (on_its_own_stack chip size one last final fits _ left.same_gpr)
 
 -- Each kind of start code gets there by its own theorem.
 pub gets_to_main :
@@ -277,5 +294,6 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
         gets_to_main cfg boot image launch start loaded starts linked chip its last final left
           (agrees_after left);
     follows = λ {last} {final} chip its _ left there is_there.
-        program.follows {last = last} {final = final} chip its (agrees_after left) there is_there;
+        program.follows {last = last} {final = final} chip its (agrees_after left)
+          (sizes_stack chip starts linked.has_room.1 left) there is_there;
   }
