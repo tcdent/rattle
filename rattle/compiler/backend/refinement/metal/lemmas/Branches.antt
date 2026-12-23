@@ -6,8 +6,9 @@ from Prim.Native.Nat use min, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.metal_image.specs.Lemmas.Controls use bind_assoc, untrapped
 from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
 from Rattle.metal_image.specs.Lemmas.Fetching use
-    LeadsTo, LeadsTo-Yields, LeadsTo-bind, LeadsTo-lift, TreeLeadsTo-bind, TreeLeadsTo-then,
-    TreeLeadsTo-translate, Yields-linearAddress, Yields-linearAligned, arrives
+    LeadsTo, LeadsTo-Yields, LeadsTo-bind, LeadsTo-lift, MayAccess, TreeLeadsTo-bind,
+    TreeLeadsTo-then, TreeLeadsTo-translate, Yields-linearAddress, Yields-linearAligned, arrives,
+    may_read, may_write
 from Rattle.metal_image.specs.Lemmas.Kept use keeps_fixed
 from Rattle.metal_image.specs.Lemmas.Stepping use Asks, asks_of_tree
 from Rattle.metal_image.specs.Lemmas.Story use End, Story
@@ -157,14 +158,14 @@ mod _ {context : Sem.Env} {regs : Regs} (is : IsSupervisorState regs) where
 abbrev pub stored_at : (at word : Bits 64) → Bytes
 stored_at at word = Loc-place (slot_of at) (word >>> 0)
 
-mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.Env} {regs : Regs}
-    (is : IsSupervisorState regs) where
+mod _ {IsFetched IsOwn IsData : PAddr → Type 0} {memory : Contents} {context : Sem.Env}
+    {regs : Regs} (is : IsSupervisorState regs) where
   -- It lies in one page and one cache line, so it is translated once.
   LeadsTo-locate : (at : Bits 64) (kind : AccessKind)
       → Access-isShadow (supervisor_access regs kind) ≡ false
       → IsSlot at
-      → IsOwn (toNat at)
-      → LeadsTo IsFetched IsOwn memory context
+      → MayAccess IsFetched IsOwn IsData kind (toNat at)
+      → LeadsTo IsFetched IsOwn IsData memory context
           (Access.locate Seg.ss at 8 kind)
           regs
           (pure (slot_of at))
@@ -196,7 +197,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   LeadsTo-loads : (at : Bits 64)
       → IsSlot at
       → IsOwn (toNat at)
-      → LeadsTo IsFetched IsOwn memory context
+      → LeadsTo IsFetched IsOwn IsData memory context
           (loads_slot at)
           regs
           (do found ← Sem.ask (Req.load (slot_of at)); pure ((0 # 64) ||| Bits.zext 64 found <<< 0))
@@ -205,7 +206,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
       Physical.loadPieces Physical.loadPiece Prog.mapM ◌>>=◌ pure Sem.cpu Sem.lift Sem.ask Prog.bind
       Prog.request Access-isShadow
   LeadsTo-loads at slot is_own =
-      LeadsTo-bind (LeadsTo-locate at AccessKind.read refl slot is_own)
+      LeadsTo-bind (LeadsTo-locate at AccessKind.read refl slot (may_read is_own))
         (record { out = arrives (rw (never_tears context.cpu at slot) refl) })
 
   pop_is :
@@ -222,7 +223,8 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   LeadsTo-stores : (at word : Bits 64)
       → IsSlot at
       → IsOwn (toNat at)
-      → LeadsTo IsFetched IsOwn memory context
+      → IsData (toNat at)
+      → LeadsTo IsFetched IsOwn IsData memory context
           (stores_slot at word)
           regs
           (Sem.ask (Req.store StoreKind.plain (stored_at at word)))
@@ -230,8 +232,8 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   unfolding Access.store Access.storeAs Physical.store Physical.split Physical.tears
       Physical.storePieces Physical.storePiece Physical.mayRepeat Prog.forM Prog.pure ◌>>=◌ pure
       Sem.cpu Sem.lift Sem.ask Prog.bind Prog.request Access-isShadow
-  LeadsTo-stores at word slot is_own =
-      LeadsTo-bind (LeadsTo-locate at AccessKind.write refl slot is_own)
+  LeadsTo-stores at word slot is_own is_data =
+      LeadsTo-bind (LeadsTo-locate at AccessKind.write refl slot (may_write is_own is_data))
         (record { out = arrives (rw (never_tears context.cpu at slot) refl) })
 
   push_is : (word : Bits 64)
@@ -243,8 +245,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
   unfolding Stack.pushValue Stack.stackSlot ◌>>=◌ Prog.bind
   push_is word = simp (offset_is is, bind_assoc)
 
-  mod _ {IsData : PAddr → Type 0} {profile : Profile} {one : Regs} {Then : End} {saved : Regs}
-      {told : Story} where
+  mod _ {profile : Profile} {one : Regs} {Then : End} {saved : Regs} {told : Story} where
     abbrev AsksWith : Contents → Prog Regs → Type 0
     AsksWith seen = Asks profile one IsFetched IsOwn IsData Then saved seen told
 
@@ -284,7 +285,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
           → ((place : PAddr) → place ∈ Bytes-loc (stored_at top word) → IsData place)
           → AsksWith (Contents-write memory (stored_at top word)) (rest (tt, with_stack regs top))
           → AsksWith memory (Prog.bind (Stack.pushValue word context regs) rest)
-    unfolding ◌>>=◌ pure Sem.lift Sem.ask Prog.bind Prog.request
+    unfolding ◌>>=◌ pure Sem.lift Sem.ask Prog.bind Prog.request Bytes-loc Loc-place
     pushes word rest slot is_own are_data goes =
         let top = Table.get regs.gpr Gpr.rsp + BitVec.neg (8 # 64) in
         let after = λ (stored : Unit {0} × Regs).
@@ -298,7 +299,7 @@ mod _ {IsFetched IsOwn : PAddr → Type 0} {memory : Contents} {context : Sem.En
                 (λ tree.
                   AsksWith (Contents-write memory (stored_at top word)) (Prog.bind tree rest))
                 (moves_stack is (BitVec.neg (8 # 64))) goes))
-            (TreeLeadsTo-then after (LeadsTo-stores top word slot is_own).out))
+            (TreeLeadsTo-then after (LeadsTo-stores top word slot is_own (are_data _ head)).out))
 
 -- ## A return
 
