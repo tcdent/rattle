@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The law that a type's crate exports for its impl of `Launch`: memory with a value that a loader may give can be
+//! shared at the type. No proof by hand is asked for, since the logic has a rule for each part of such a type.
+
+use crate::generated::generators_part;
+use crate::headers::Headers;
+use antt::{Module, Term};
+use base::Name;
+use codegen::Unit;
+use goals::{Library, Plan, Use, in_any_setting, linking, of_shapes};
+use quote::quote_id;
+use statements::{
+    LaunchPart, Named, launch_parts, launched_invariant, launched_name_in, launched_type, list, logic,
+    of_launch_laws, part_name,
+};
+use types::{DataRef, ItemRef};
+
+/// How many uses come before those of the fields' own laws: what the type owns, its layout, and the slices.
+const BEFORE_LAWS: usize = 5;
+
+#[derive(Drop)]
+pub struct Launched<'a> {
+    marker: ItemRef<'a>,
+    ty: DataRef<'a>,
+    depth: usize,
+}
+
+impl<'a> Launched<'a> {
+    /// Of its goal and its theorem.
+    #[never_panics]
+    pub fn name(&self) -> String {
+        part_name(self.marker.path(), "kept")
+    }
+
+    #[never_panics]
+    fn uses_name(&self) -> String {
+        part_name(self.marker.path(), "kept-uses")
+    }
+
+    #[never_panics]
+    fn parts(&self) -> Vec<Vec<LaunchPart<'a>>> {
+        launch_parts(self.ty).unwrap_or(Vec::new())
+    }
+}
+
+#[never_panics]
+pub fn all_in<'a>(plan: &Plan<'a>, mir: &Unit) -> Vec<Launched<'a>> {
+    let mut all = Vec::new();
+    for it in mir.declarations() {
+        all.extend(launched(plan, it.id()));
+    }
+    all
+}
+
+/// `id` is the type's. The impl has no MIR, so its law goes with the type.
+#[never_panics]
+fn launched<'a>(plan: &Plan<'a>, id: base::ItemId) -> Option<Launched<'a>> {
+    let marker = plan.launch_impl_of(id)?;
+    let ty = launched_type(marker)?;
+    let depth = depth_of(&launch_parts(ty)?);
+    Some(Launched { marker, ty, depth })
+}
+
+/// The same, each before those that its law rests on: the link lets a law assume only the ones after it.
+#[never_panics]
+pub fn in_order<'a>(plan: &Plan<'a>, mir: &Unit) -> Vec<Launched<'a>> {
+    let mut by_depth = std::collections::BTreeMap::<usize, Vec<Launched<'a>>>::new();
+    for it in all_in(plan, mir) {
+        let mut same = by_depth.remove(&it.depth).unwrap_or(Vec::new());
+        let depth = it.depth;
+        same.push(it);
+        by_depth.insert(depth, same);
+    }
+    let mut all = Vec::new();
+    while let Some((_, mut deepest)) = by_depth.pop_last() {
+        all.append(&mut deepest);
+    }
+    all
+}
+
+/// How many such types are inside one another here.
+#[never_panics]
+fn depth_of(parts: &[Vec<LaunchPart<'_>>]) -> usize {
+    let mut deepest = 0usize;
+    for fields in parts {
+        for part in fields {
+            deepest = deepest.max(depth_in(part));
+        }
+    }
+    deepest
+}
+
+#[never_panics]
+fn depth_in(part: &LaunchPart<'_>) -> usize {
+    match part {
+        LaunchPart::Scalar => 0,
+        LaunchPart::Array(element, _) => depth_in(element),
+        LaunchPart::Named(ty, _) => match launch_parts(*ty) {
+            Some(parts) => depth_of(&parts).saturating_add(1),
+            None => 1,
+        },
+    }
+}
+
+/// The laws of other crates' types that the fields here have, which the crate imports.
+#[never_panics]
+pub fn imported(plan: &Plan<'_>, mir: &Unit) -> goals::Uses {
+    let mut uses = Vec::new();
+    for it in &all_in(plan, mir) {
+        for marker in laws_of(it) {
+            if !plan.is_own(marker.id()) {
+                uses.push((Use::Launch(marker.id()), use_of(marker)));
+            }
+        }
+    }
+    uses
+}
+
+/// The law, as another crate or type assumes it.
+#[never_panics]
+pub fn use_of(marker: ItemRef<'_>) -> Term {
+    quote::cite("RattleDescriptions", "Use", "a_law")
+        .apply(quote_id(marker.id()))
+        .apply(statements::Library::Contracts.cite(marker, "launch_kept"))
+}
+
+/// Those of the fields' own types, in the order in which the proof counts them.
+#[never_panics]
+fn laws_of<'a>(it: &Launched<'a>) -> Vec<ItemRef<'a>> {
+    let mut laws = Vec::<ItemRef<'a>>::new();
+    for parts in &it.parts() {
+        for part in parts {
+            if let Some(marker) = named_in(part)
+                && !laws.iter().any(|other| other.id() == marker.id())
+            {
+                laws.push(marker);
+            }
+        }
+    }
+    laws
+}
+
+#[never_panics]
+fn named_in<'a>(part: &LaunchPart<'a>) -> Option<ItemRef<'a>> {
+    match part {
+        LaunchPart::Scalar => None,
+        LaunchPart::Array(element, _) => named_in(element),
+        LaunchPart::Named(_, marker) => Some(*marker),
+    }
+}
+
+#[never_panics]
+pub fn state_goals(plan: &Plan<'_>, mir: &Unit, headers: &Headers, goals: &mut Module) {
+    for it in &all_in(plan, mir) {
+        let location = headers.locations.get(&it.marker.id()).copied();
+        let (mut owned, mut layout) = (Vec::new(), Vec::new());
+        for (which, term) in plan.uses_of(it.ty.id(), goals::Reach::Partial) {
+            if matches!(which, Use::Ownership(id) if id == it.ty.id()) {
+                owned.push(term);
+            } else if matches!(which, Use::Layout(id) if id == it.ty.id()) {
+                layout.push(term);
+            }
+        }
+        owned.append(&mut layout);
+        for name in ["has_arrays", "has_ref_slices", "has_mut_slices"] {
+            let builtins = base::ItemPath::root("RattleDescriptions").child("Linking");
+            owned.push(Term::global(&builtins.child("Builtins"), name));
+        }
+        for marker in laws_of(it) {
+            owned.push(use_of(marker));
+        }
+
+        goals.define(&it.uses_name(), linking("Uses"), list(owned), location);
+        let goal = logic("LawGoal")
+            .apply(Library::Goals.cite(plan.krate(), &it.uses_name()))
+            .apply(statements::Library::Contracts.cite(it.marker, "launch_kept"));
+        let sort = in_any_setting(Term::UniverseAboveLevel(1));
+        goals.define(&it.name(), sort, goal, location);
+    }
+}
+
+#[never_panics]
+pub fn prove(plan: &Plan<'_>, mir: &Unit, headers: &Headers, theorems: &mut Module) {
+    for it in &all_in(plan, mir) {
+        let Some(proof) = proof_of(plan, it) else {
+            continue;
+        };
+        let location = headers.locations.get(&it.marker.id()).copied();
+        let goal = in_any_setting(Library::Goals.cite(plan.krate(), &it.name()));
+        theorems.define_opaque(&it.name(), goal, proof, location.map(generators_part));
+    }
+}
+
+#[never_panics]
+fn proof_of(plan: &Plan<'_>, it: &Launched<'_>) -> Option<Term> {
+    let declared = plan.declared(it.ty.id())?;
+    let has_invariant = plan.has_ghost_fields(it.ty.id());
+    let (mut taken, mut each) = (Vec::new(), Vec::new());
+    let laws = laws_of(it);
+    for parts in &it.parts() {
+        let mut fields = Vec::new();
+        for part in parts {
+            fields.push(kept(part, &laws)?);
+        }
+        taken.push(list(parts.iter().map(|part| part.taken()).collect()));
+        each.push(nested(fields));
+    }
+
+    let valid = if has_invariant {
+        Named::new().with("lower", variable("holds")).into_record()
+    } else {
+        unit()
+    };
+    let valid = Term::lambda("model", Term::lambda("holds", Term::lambda("ends", valid)));
+
+    let mut layouts = of_launch_laws("layouts_by");
+    for name in ["runtime", "markers", "callees"] {
+        layouts = layouts.apply(variable(name));
+    }
+    let layouts = layouts
+        .apply(Library::Goals.cite(plan.krate(), &it.uses_name()))
+        .apply(variable("hold"));
+
+    let ty = statements::Library::Contracts.cite(it.ty.item(), "type").apply(declared.mir());
+    let proof = of_launch_laws("kept_type")
+        .apply(layouts)
+        .apply(ty)
+        .apply(launched_name_in(it.ty, of_shapes("the_declarations")))
+        .apply(held(0))
+        .apply(linking("refl"))
+        .apply(launched_invariant(it.ty, has_invariant)?)
+        .apply(valid)
+        .apply(list(taken))
+        .apply(nested(each));
+
+    let mut proof = Term::lambda(
+        "builtins",
+        Term::LetInstance(Box::new(variable("builtins")), Box::new(proof)),
+    );
+    for name in ["hold", "callees", "markers", "runtime"] {
+        proof = Term::lambda(name, proof);
+    }
+    Some(proof)
+}
+
+/// The logic's `KeptAs` of a field.
+#[never_panics]
+fn kept(part: &LaunchPart<'_>, laws: &[ItemRef<'_>]) -> Option<Term> {
+    match part {
+        LaunchPart::Scalar => Some(of_launch_laws("kept_scalar")),
+        LaunchPart::Array(element, _) => {
+            let slices = of_launch_laws("slices_held")
+                .apply(held(2))
+                .apply(held(3))
+                .apply(held(4));
+            Some(
+                of_launch_laws("kept_elements")
+                    .apply(slices)
+                    .apply(kept(element, laws)?),
+            )
+        }
+        LaunchPart::Named(_, marker) => {
+            let position = laws.iter().position(|other| other.id() == marker.id())?;
+            Some(held(BEFORE_LAWS.saturating_add(position)).apply(variable("builtins")))
+        }
+    }
+}
+
+/// What the use at this position means.
+#[never_panics]
+fn held(position: usize) -> Term {
+    let mut rest = variable("hold");
+    for _ in 0..position {
+        rest = Term::project(rest, "1");
+    }
+    Term::project(rest, "0")
+}
+
+#[never_panics]
+fn nested(mut parts: Vec<Term>) -> Term {
+    let mut whole = unit();
+    while let Some(part) = parts.pop() {
+        whole = Term::Pair(Box::new(part), Box::new(whole));
+    }
+    whole
+}
+
+#[never_panics]
+fn unit() -> Term {
+    Named::new().into_record()
+}
+
+#[never_panics]
+fn variable(name: &str) -> Term {
+    Term::Variable(Name::new(name))
+}
+
+/// The logic's `ProvedLaw`, but for its proof.
+#[never_panics]
+pub fn law_fields(plan: &Plan<'_>, it: &Launched<'_>) -> Named {
+    Named::new()
+        .with("id", quote_id(it.marker.id()))
+        .with(
+            "law",
+            statements::Library::Contracts.cite(it.marker, "launch_kept"),
+        )
+        .with("uses", Library::Goals.cite(plan.krate(), &it.uses_name()))
+}
+
+/// What a type's crate exports for its impl, if it has such a one. The link looks for that by the impl's id.
+#[never_panics]
+pub fn exported(plan: &Plan<'_>, id: base::ItemId) -> Option<(base::ItemId, Term)> {
+    let marker = launched(plan, id)?.marker;
+    Some((marker.id(), list(vec![use_of(marker)])))
+}
+
+// ---- The example of a `main` that takes such a value
+
+/// Of its goal and its theorem: that the example keeps the invariants of its type.
+const EXAMPLE_KEEPS: &str = "main-example-keeps";
+
+/// The invariants alone, since the rest of what a loader may give computes.
+#[never_panics]
+pub fn state_example(plan: &Plan<'_>, headers: &Headers, goals: &mut Module) {
+    if let Some((terms, example, main)) = example_of(plan) {
+        let owed = Term::project(terms.taken, "Owes").apply(example);
+        let location = headers.locations.get(&main).copied();
+        goals.define(EXAMPLE_KEEPS, Term::Universe(0), owed, location);
+    }
+}
+
+#[never_panics]
+pub fn prove_example(plan: &Plan<'_>, headers: &Headers, theorems: &mut Module) {
+    let Some((_, _, main)) = example_of(plan) else {
+        return;
+    };
+    let (krate, location) = (plan.krate(), headers.locations.get(&main).copied());
+    let proof = Term::OrElse(
+        Box::new(Library::Proofs.cite(krate, EXAMPLE_KEEPS)),
+        Box::new(crate::generated::tactics::default_tactic(krate, EXAMPLE_KEEPS)),
+    );
+    let goal = Library::Goals.cite(krate, EXAMPLE_KEEPS);
+    theorems.define_opaque(EXAMPLE_KEEPS, goal, proof, location);
+}
+
+/// What the verdict gives to the loader, to show that the program can start.
+pub const EXAMPLE: &str = "main-example";
+
+/// Its type, and the example with the proof that a loader may give it. All but the invariants computes.
+#[never_panics]
+pub fn given_example(plan: &Plan<'_>) -> Option<(Term, Term)> {
+    let (terms, example, _) = example_of(plan)?;
+    let keeps = Term::Pair(
+        Box::new(linking("refl")),
+        Box::new(Library::Theorems.cite(plan.krate(), EXAMPLE_KEEPS)),
+    );
+    let given = quote::cite("RattleGenerated", "Source", "GivenLaunch").apply(terms.launched);
+    Some((given, Term::Pair(Box::new(example), Box::new(keeps))))
+}
+
+#[never_panics]
+fn example_of(plan: &Plan<'_>) -> Option<(goals::LaunchTerms, Term, base::ItemId)> {
+    Some((plan.launch_terms()?, plan.launch_example()?, plan.launched_main()?.id()))
+}

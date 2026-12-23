@@ -57,7 +57,7 @@ A debugger can read why a halted program stopped. The first page says where the 
 |---|---|
 | 0 | The length of a panic's message, as a `u64` |
 | 8 | The message, in 1,024 bytes, which is the most that `core` sends |
-| 1,032 | As a `u32`: 1 for a panic, 2 if the program ran out of something, such as stack, and otherwise 0 |
+| 1,032 | As a `u32`: 1 for a panic, 2 if the program ran out of something, such as stack, 3 if its loader passed [a value](#a-value-from-the-loader) of another size, and otherwise 0 |
 
 `rax` holds a 1 or a 2 then too. If `main` returned or the program halted itself, the block and `rax` have a 0, and `rdx` has the status, from 0 to 255.
 
@@ -70,6 +70,37 @@ A frame that doesn't fit below the stack's limit ends the program, so the size m
 ## Interrupts
 
 Compiled code keeps nothing below `rsp`, so an interrupt that arrives on the program's stack overwrites nothing of the program's. But the link leaves no room for one, which could run past the stack's limit. So interrupts are off while a program runs, and no routine turns them on. A program that turns them on by other means has to give every vector a stack of its own first, by a nonzero index into the interrupt stack table in each gate of its IDT.
+
+## A value from the loader
+
+What starts a flat image can hand it one value, such as a description of the machine. Its type is a library's:
+
+```rattle
+#[repr(C)]
+#[derive(Launch)]
+pub struct Machine {
+    pages: u64,
+    ghost has_some: { 0 < pages },
+}
+
+pub static SMALLEST: Machine = Machine { pages: 1 };
+```
+
+`main` takes a reference to it, and names an example:
+
+```rattle
+use machine::{Machine, SMALLEST};
+
+#[example(SMALLEST)]
+fn main(machine: &'static Machine) -> u8 { .. }
+```
+
+- **The loader passes the value's address in `rdi` and its size in `rsi`.** The start code copies it into the image before `main` runs. If the size isn't the type's, the program ends before `main`, with a 3 at byte 1,032 of [the block](#why-it-ended).
+- **The type has `#[derive(Launch)]`,** and so does each type in its fields, but for integers, `bool` and arrays. No impl can be written by hand. A type with a pointer or a reference can't have it, since the value comes from another image.
+- **A program with a verdict has that type from another crate.** The type's own crate proves how it is read, and `main`'s crate can assume that only of others.
+- **The loader has to keep the type's layout and its invariants.** Nothing checks the invariants when the program starts. The program and its proofs rely on them.
+- **The example shows that the program can start at all.** It is a static of the type, and the program never sees it.
+- **A PE image has no such value,** so the link refuses this `main` there.
 
 ## A PE image
 

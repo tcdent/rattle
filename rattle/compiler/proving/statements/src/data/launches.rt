@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Impls of `Launch`. Each gets `launch`, which says what a loader may give of the type and how that is
+//! read, and `launch_kept`, the law that memory with such a value can be shared at the type. Its crate proves
+//! that, from the type's definition and its fields' laws.
+//!
+//! Only the type's own crate can make them, for no other sees its private fields and its invariant. The
+//! crates above cite them by the impl, whether they have a field of the type or a `main` that takes it.
+
+use crate::names::{Library, Named, list, logic, quote_id};
+use crate::stating::{Stated, Written};
+use crate::{Error, Feature};
+use antt::Term;
+use base::ItemPath;
+use quote::cite;
+use types::{DataRef, Head, HeadRef, ItemRef, KindRef, LangItem, ProofView, Scalar, TypeRef};
+
+/// If this is a derived impl of `Launch`, its type. Only core has others, for scalars and arrays.
+pub fn launched_type<'a>(item: ItemRef<'a>) -> Option<DataRef<'a>> {
+    let KindRef::Impl(it) = &item.kind() else {
+        return None;
+    };
+    if it.trait_of()?.item().lang() != Some(LangItem::Launch) {
+        return None;
+    }
+    match it.self_ty().head_ref() {
+        HeadRef::Named(ty) => Some(ty),
+        _ => None,
+    }
+}
+
+/// What a loader may give of a type, by its impl's crate.
+pub(crate) fn taken(ty: TypeRef<'_>) -> Option<Term> {
+    let HeadRef::Named(wanted) = ty.head_ref() else {
+        return None;
+    };
+    for item in wanted.item().items().all() {
+        if matches!(launched_type(item), Some(it) if it.id() == wanted.id()) {
+            return Some(Library::Contracts.cite(item, "launch"));
+        }
+    }
+    None
+}
+
+/// A type that no term of an item stands for, as a loader's value has it. One with arguments has no such
+/// form.
+pub(crate) fn closed_type(ty: TypeRef<'_>) -> Option<Term> {
+    match ty.head_ref() {
+        HeadRef::Named(it) if ty.children().len() == 0 => {
+            Some(cite("RattleLanguage", "Syntax", "named").apply(quote_id(it.id())))
+        }
+        _ => None,
+    }
+}
+
+/// Each with its type.
+#[derive(Drop)]
+struct Launched {
+    launch: (Term, Term),
+    kept: (Term, Term),
+}
+
+/// Call this once every type is stated.
+pub(crate) fn state_launch(written: &Written<'_>, stated: &mut Stated) {
+    let Some(ty) = launched_type(written.item) else {
+        return;
+    };
+    if stated.errors.iter().any(|error| error.0 == ty.id()) {
+        return;
+    }
+
+    let itself = Library::Contracts.cite(written.item, "launch");
+    let has_invariant = written.summaries.of_type(ty.id()).is_some();
+    let Some(Launched { launch, kept }) = launched(ty, itself, has_invariant) else {
+        let error = Error::Unsupported(Feature::LaunchType);
+        stated
+            .errors
+            .push((written.item.id(), written.location(), error));
+        return;
+    };
+    for (part, (stated_as, term)) in [("launch", launch), ("launch_kept", kept)] {
+        written.define(stated, Library::Contracts, part, Named::new(), stated_as, term);
+    }
+}
+
+/// What a field holds.
+#[derive(Drop)]
+pub enum LaunchPart<'a> {
+    /// An integer or a `bool`.
+    Scalar,
+    Array(Box<LaunchPart<'a>>, u64),
+    /// Another such type, with its impl.
+    Named(DataRef<'a>, ItemRef<'a>),
+}
+
+impl<'a> LaunchPart<'a> {
+    fn of(ty: TypeRef<'a>) -> Option<Self> {
+        match ty.head_ref() {
+            HeadRef::Plain(Head::Scalar(Scalar::Int(_) | Scalar::Bool)) => Some(LaunchPart::Scalar),
+            HeadRef::Plain(Head::Array) => {
+                let mut children = ty.children();
+                let element = LaunchPart::of(children.next()?)?;
+                let Head::Number(length) = children.next()?.head() else {
+                    return None;
+                };
+                Some(LaunchPart::Array(Box::new(element), length))
+            }
+            HeadRef::Named(data) => {
+                for item in data.item().items().all() {
+                    if matches!(launched_type(item), Some(it) if it.id() == data.id()) {
+                        return Some(LaunchPart::Named(data, item));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The logic's `Taken`.
+    pub fn taken(&self) -> Term {
+        match self {
+            LaunchPart::Scalar => {
+                let readers = ItemPath::root("RattleChecker").child("Goals").child("Constants");
+                of_kept("taken_by").apply(Term::global(&readers, "scalar_reader"))
+            }
+            LaunchPart::Array(element, length) => of_kept("taken_array")
+                .apply(Term::Number(*length))
+                .apply(element.taken()),
+            LaunchPart::Named(_, marker) => Library::Contracts.cite(*marker, "launch"),
+        }
+    }
+}
+
+/// Those of each variant's fields. It is `None` for a type that the logic has no rule for yet.
+pub fn launch_parts<'a>(ty: DataRef<'a>) -> Option<Vec<Vec<LaunchPart<'a>>>> {
+    if !ty.item().generics().parameters().is_empty() || ty.get().proof_view() == ProofView::Custom {
+        return None;
+    }
+    let mut variants = Vec::new();
+    for (_, fields) in &ty.variants() {
+        let mut parts = Vec::new();
+        for field in fields {
+            parts.push(LaunchPart::of(*field)?);
+        }
+        variants.push(parts);
+    }
+    Some(variants)
+}
+
+/// An item of the logic's module about what a loader may give.
+pub fn of_kept(name: &str) -> Term {
+    in_constants("Kept", name)
+}
+
+/// An item of its module about the law that a type's crate exports.
+pub fn of_launch_laws(name: &str) -> Term {
+    in_constants("LaunchLaws", name)
+}
+
+fn in_constants(module: &str, name: &str) -> Term {
+    let constants = ItemPath::root("RattleChecker").child("Proofs").child("Constants");
+    Term::global(&constants.child(module), name)
+}
+
+/// `λ D. T`, the type's name.
+pub fn launched_name(ty: DataRef<'_>) -> Term {
+    Term::lambda("D", launched_name_in(ty, Term::Local(0)))
+}
+
+/// The same, in a program with these declarations.
+pub fn launched_name_in(ty: DataRef<'_>, declarations: Term) -> Term {
+    let source = Library::Contracts.cite(ty.item(), "source").apply(declarations);
+    Term::project(source, "name")
+}
+
+/// `λ model. ..`, the invariant as its author wrote it, which may stand under other binders. Only a struct shows the fields that it is about.
+pub fn launched_invariant(ty: DataRef<'_>, has_invariant: bool) -> Option<Term> {
+    if !has_invariant {
+        return Some(Term::lambda("_", logic("⊤")));
+    }
+    let is_struct = matches!(ty.item().kind(), KindRef::Type(it) if it.get().variants().len() == 1);
+    if !is_struct || ty.get().proof_view() == ProofView::Custom {
+        return None;
+    }
+    let read = Library::Contracts
+        .cite(ty.item(), "read")
+        .apply(cite("RattleGenerated", "Linking", "no_declarations"))
+        .apply(logic("no_ends"))
+        .apply(Term::Innermost(0));
+    let claim = Library::Contracts.cite(ty.item(), "invariant-as-written");
+    Some(Term::lambda("model", claim.apply(read)))
+}
+
+/// Only its own fields' terms are in it, and those are cited.
+fn launched(ty: DataRef<'_>, itself: Term, has_invariant: bool) -> Option<Launched> {
+    let mut variants = Vec::new();
+    for parts in launch_parts(ty)? {
+        variants.push(list(parts.iter().map(|it| it.taken()).collect()));
+    }
+    let taken = of_kept("taken_data")
+        .apply(launched_invariant(ty, has_invariant)?)
+        .apply(list(variants));
+    let law = of_launch_laws("IsKept").apply(launched_name(ty)).apply(itself);
+    Some(Launched {
+        launch: (of_kept("Taken"), taken),
+        kept: (cite("RattleDescriptions", "Use", "Law"), law),
+    })
+}

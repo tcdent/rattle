@@ -15,6 +15,7 @@ pub(crate) mod stubs;
 mod tables;
 
 use crate::code::own_declaration;
+use crate::constants::launches;
 use crate::instances::{Leveled, Own};
 use crate::layers::Divided;
 use crate::layouts::typing::{Defined, typed};
@@ -35,6 +36,7 @@ use quote::{quote_id, quote_index};
 use schemes::{at_shown, each_instance};
 use statements::{Named, list, logic, name_of, part_name};
 use std::collections::{BTreeMap, BTreeSet};
+pub use rules::has_launched_main;
 pub use tables::table;
 use types::Item;
 
@@ -196,6 +198,14 @@ pub fn layer_theorem(
         let meanings = list(meanings.into_iter().map(|it| it.1).collect());
         ids = goals::instances("ids_with").apply(meanings).apply(ids);
     }
+    // Only a loader has the static that `main` takes a value from, and the crate of such a `main` has its type,
+    // by a definition and its rule. No item here may have its id, as `launch_id_is_of_no_item` says.
+    let has_launched = rules::has_launched_main(plan, mir);
+    if has_launched {
+        let ty = plan.for_any(&held, list_type(linking("ℕ")));
+        generated.define("other_ids", ty, ids, None);
+        ids = logic("cons").apply(quote_id(ItemId::launch_value())).apply(own("other_ids"));
+    }
     generated.define(
         "ids",
         plan.for_any(&held, list_type(linking("ℕ"))),
@@ -210,12 +220,27 @@ pub fn layer_theorem(
     }
 
     // An item with a built-in type's id would make the theorem empty.
-    let are_free = quote::cite("RattleGenerated", "Guards", "NoneIsReserved").apply(own("ids"));
+    let are_free = quote::cite("RattleGenerated", "Guards", "NoneIsReserved")
+        .apply(own(if has_launched { "other_ids" } else { "ids" }));
     by_refl(
         &mut generated,
         "no_id_is_reserved",
         plan.for_any(&held, are_free),
     );
+
+    if has_launched {
+        if let Some((given, example)) = launches::given_example(plan) {
+            generated.define(launches::EXAMPLE, given, example, None);
+        }
+        let is_of_no_item = quote::cite("RattleGenerated", "Guards", "IsOfNoItem")
+            .apply(quote_id(ItemId::launch_value()))
+            .apply(own("contents"));
+        by_refl(
+            &mut generated,
+            "launch_id_is_of_no_item",
+            plan.for_any(&held, is_of_no_item),
+        );
+    }
 
     rules::define_proofs(plan, mir, &mut generated);
     let batches = Batches {
@@ -307,7 +332,12 @@ fn check_shared(generated: &mut Module, statement: Term) {
 
 #[never_panics]
 fn provided(plan: &Plan<'_>, mir: &Unit, instances: &Own) -> Term {
-    let declared = plan.uses_term(declared_uses(plan, mir), own_groups(plan, mir));
+    let mut declared = plan.uses_term(declared_uses(plan, mir), own_groups(plan, mir));
+    if rules::has_launched_main(plan, mir)
+        && let Some(launched) = plan.of_launched("launch_type_use")
+    {
+        declared = linking("joined").apply(list(vec![declared, list(vec![launched])]));
+    }
     with_meanings(mir, instances, "uses_of", declared)
 }
 
@@ -470,6 +500,13 @@ fn imports(
     uses.sort_by_key(|(it, _)| plan.items().find(it.id()).map(|item| item.krate()));
     let mut groups = plan.groups(&uses);
     groups.extend(others.into_iter());
+    for (group, term) in &mut groups {
+        if *group == Group::Launched
+            && let Some(imports) = plan.launch_imports()
+        {
+            *term = imports;
+        }
+    }
     uses.retain(|(it, _)| layer.imports(plan, it.id()));
     groups.retain(|(it, _)| it.item().is_none_or(|id| layer.imports(plan, id)));
 
@@ -525,6 +562,14 @@ fn export_table(
     for it in selected.mir.declarations() {
         let uses = facts::exported_by(plan, it.id());
         lists.insert(it.id(), with_own_groups(plan, uses));
+        if let Some((marker, law)) = launches::exported(plan, it.id()) {
+            lists.insert(marker, law);
+        }
+    }
+    if rules::has_launched_main(plan, &selected.mir)
+        && let Some(law) = plan.of_launched("launch_law_use")
+    {
+        lists.insert(ItemId::launch_value(), list(vec![law]));
     }
 
     for it in &selected.functions {

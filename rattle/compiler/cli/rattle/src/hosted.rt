@@ -14,6 +14,7 @@ use cli::arguments::Arguments;
 use cli::steps::{image_error, link_error};
 use cli::{disk, messages};
 use codegen::{Unit, Unlinked};
+use foreign::Crossing;
 use hosted::{Boundary, Image};
 use layout::{ItemMap, Types};
 use mir::{AllStatements, FunctionRef, Statement};
@@ -110,6 +111,7 @@ fn bare_image(
     let launch = cli::steps::launch_of(
         arguments,
         verdict.crates().iter().any(|it| is_entered(it, verdict.main())),
+        launched_in(verdict),
     )?;
     // The proved build links for Linux first, whose runtime lacks this machine's calls.
     let calls = runtime::bare_calls(&codegen::system_calls_in(verdict.crates()));
@@ -180,15 +182,50 @@ pub fn is_entered(unit: &Unit, main: ItemId) -> bool {
     false
 }
 
+/// Whether the program's `main` takes a value from its loader. Its crate says so, beside its example.
 #[never_panics]
-fn adapters_of(verdict: &ConditionalVerdict, keeps_above: bool) -> Result<Vec<Definition>, String> {
+pub fn is_given(unit: &Unit, main: ItemId) -> bool {
+    example_in(unit, main).is_some()
+}
+
+/// The size and the alignment of the value that `main` takes from the program's loader, if it takes one.
+#[never_panics]
+fn launched_in(verdict: &ConditionalVerdict) -> Option<(u64, u64)> {
+    'crates: for unit in verdict.crates() {
+        if let Some(crossing) = example_in(unit, verdict.main()) {
+            let items = items_of(verdict);
+            return adapters::launched_in(&mut Types::new(&items), &crossing);
+        }
+    }
+    None
+}
+
+/// What `main`'s crate says of it, if `main` takes such a value.
+#[never_panics]
+fn example_in(unit: &Unit, main: ItemId) -> Option<Crossing> {
+    let constant = Crossing::constant_of(main);
+    'declarations: for it in unit.declarations() {
+        if it.id() == constant {
+            return Crossing::in_declaration(constant, it.item()).filter(|it| it.example().is_some());
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn items_of(verdict: &ConditionalVerdict) -> ItemMap {
     let mut items = ItemMap::new(verdict.limits());
     'crates: for unit in verdict.crates() {
         'declarations: for it in unit.declarations() {
             items.insert(it.id(), &it.item().get());
         }
     }
+    items
+}
 
+#[never_panics]
+fn adapters_of(verdict: &ConditionalVerdict, keeps_above: bool) -> Result<Vec<Definition>, String> {
+    let items = items_of(verdict);
     let (mut types, mut all) = (Types::new(&items), Vec::new());
     'imports: for import in verdict.imports() {
         match adapters::define(&mut types, import.crossing(), keeps_above) {
