@@ -7,22 +7,31 @@
 from Prim.Native.Nat use ℕ
 from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
 from Rattle.metal_image.specs.Lemmas.Parked use IsStopped
+from Rattle.metal_image.specs.Lemmas.Quiet use IsUntimed
 use X86.Base.Table
 from X86.Init use Bool, false, true, if◌then◌else◌, ◌&&◌, ◌||◌
-from X86.Machine.Accept use Regs-takes
+from X86.Machine.Accept use Accepted, Regs-diverts, Regs-takes, Regs-takesInterrupts
+use X86.Machine.Guest.Arrival as Arrivals
 from X86.Machine.Guest.Arrival use Arrival
+from X86.Machine.Guest.Route use Regs-interruptFlag
 from X86.Machine.Machine use X86Machine
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent
 from X86.Machine.Outcome use
-    Machine-NotStuck, Machine-outcome, Machine-quiescent, Outcome, Processor-initOrDivertedReady,
-    Processor-interruptReady, Processor-nmiOrInitReady, Processor-outcome, join
-from X86.Machine.Processor use EntryPoint, Processor, Status
-from X86.Machine.Prog use Exit, Prog, Unmodelled
+    Machine-NotStuck, Machine-outcome, Machine-quiescent, Outcome, Processor-ignoresTimer,
+    Processor-initOrDivertedReady, Processor-interruptReady, Processor-nmiOrInitReady,
+    Processor-outcome, join
+from X86.Machine.Processor use EntryPoint, Processor, Status, Status-accepts
+from X86.Machine.Prog use Exit, Prog, Stop, Unmodelled
+from X86.Proofs.Bare use diverts_bare, interruptFlag_off
 from X86.Proofs.Basics use mem_finRange
 from X86.State.Regs use Regs
+use X86.State.Virt
 from X86.Std.Fin use Fin
 use X86.Std.List
 from X86.Std.List use ◌∈◌
-from X86.Std.Option use isSome
+from X86.Std.Option use isSome, none
+from std.Bool use and-false
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -176,3 +185,129 @@ mod _ {n : ℕ} (machine : X86Machine n) where
   has_halted stopped =
       all_quiet outcome_at _ (or_not (Machine-quiescent machine))
         (λ i. at_rest (Table.get machine.processors i) (stopped i)) (List.finRange n)
+
+-- ## At rest
+
+-- What keeps a stopped processor from being woken, and its timers from asking for anything.
+pub record IsHeldDown (processor : Processor) : Type 0 where
+  pub stopped : IsStopped processor.status
+  pub is_held :
+      processor.status ≡ Status.stopped Stop.halted
+      → (processor.regs.systemFlags.ie ≡ false) × (processor.apic.nmiPending ≡ false)
+  pub no_init : processor.apic.initPending ≡ false
+  pub not_started :
+      processor.status ≡ Status.stopped Stop.waitForSipi → processor.apic.sipiVector ≡ none
+  pub is_bare : processor.regs.virt ≡ Virt.initial
+  pub untimed : IsUntimed processor.apic
+
+none_of : {A : Type 0} (test : A → Bool)
+    → ((item : A) → test item ≡ false)
+    → (list : List A) → List.any list test ≡ false
+none_of _ _ [] = refl
+none_of test never (first ∷ rest) = rw (never first, none_of test never rest) refl
+
+each_of : {A : Type 0} (test : A → Bool)
+    → ((item : A) → test item ≡ true)
+    → (list : List A) → List.all list test ≡ true
+each_of _ _ [] = refl
+each_of test always (first ∷ rest) = rw (always first, each_of test always rest) refl
+
+off_either : (one two : Bool) → one ≡ false → two ≡ false → one || two ≡ false
+off_either _ _ first second = rw (first, second) refl
+
+off_with : (one two : Bool) → two ≡ false → one && two ≡ false
+off_with one _ off = rw off (and-false one)
+
+if_off : (test : Bool)
+    → test ≡ false
+    → (if test then Outcome.running else Outcome.halted) ≡ Outcome.halted
+if_off _ off = rw off refl
+
+mod _ {processor : Processor} (held : IsHeldDown processor) where
+  no_arrival :
+      List.any Arrivals.all (λ x.
+        Status-accepts processor.status (Accepted.diverted x)
+        && Regs-diverts processor.regs processor.apic x)
+      ≡ false
+  unfolding Virt.isBare Virt.initial
+  no_arrival =
+      none_of _
+        (λ which.
+          rw (diverts_bare processor.regs (rw held.is_bare) processor.apic which) (and-false _))
+        Arrivals.all
+
+  no_init_ready : Processor-initOrDivertedReady processor ≡ false
+  unfolding Processor-initOrDivertedReady
+  no_init_ready = off_either _ _ (off_with _ _ held.no_init) no_arrival
+
+  takes_none : processor.regs.systemFlags.ie ≡ false → Processor-interruptReady processor ≡ false
+  unfolding Processor-interruptReady Regs-takesInterrupts
+  takes_none off =
+      let flag_is_off : Regs-interruptFlag processor.regs ≡ false =
+        interruptFlag_off processor.regs held.is_bare ∙ off in
+      rw flag_is_off refl
+
+  has_stopped : Processor-outcome processor ≡ Outcome.halted
+  unfolding Processor-outcome Processor-nmiOrInitReady
+  has_stopped = elim held.stopped [
+    | IsStopped.halted same ↦
+        let (off, no_nmi) = held.is_held same in
+        let is : Processor-outcome processor ≡ (
+            if Processor-nmiOrInitReady processor || Processor-interruptReady processor
+            then Outcome.running
+            else Outcome.halted) =
+          rw same refl in
+        is
+        ∙ if_off _
+            (off_either _ _ (off_either _ _ (off_with _ _ no_nmi) no_init_ready) (takes_none off))
+    | IsStopped.unstarted same ↦
+        let is : Processor-outcome processor ≡ (
+            if Processor-initOrDivertedReady processor
+              || (Regs-takes processor.regs processor.apic Arrival.sipi
+                  && isSome processor.apic.sipiVector)
+            then Outcome.running
+            else Outcome.halted) =
+          rw same refl in
+        is
+        ∙ if_off _ (
+            off_either _ _ no_init_ready
+              (off_with _ _ (ap (λ it. isSome it) (held.not_started same))))
+  ]
+
+  asks_no_more : Processor-ignoresTimer processor ≡ true
+  unfolding Processor-ignoresTimer
+  asks_no_more =
+      rw (held.untimed.timer_is_silent, held.untimed.no_timer_signal,
+          held.untimed.guest_timer_is_off)
+        refl
+
+all_halted : {A : Type 0} (outcome : A → Outcome)
+    → ((i : A) → outcome i ≡ Outcome.halted)
+    → (list : List A) → together outcome Outcome.halted list ≡ Outcome.halted
+unfolding join
+all_halted _ _ [] = refl
+all_halted outcome each (first ∷ rest) = rw (each first, all_halted outcome each rest) refl
+
+-- Once every processor is held down and no store or signal is under way, the machine has halted.
+pub is_at_rest : {n : ℕ} (machine : X86Machine n)
+    → ((i : Fin n) → IsHeldDown (Table.get machine.processors i))
+    → ((i : Fin n) → Table.get machine.mem.buffer (Agent.processor i) ≡ [])
+    → machine.platform.inFlight ≡ []
+    → machine.platform.shootdowns ≡ []
+    → Machine-outcome machine ≡ Outcome.halted
+unfolding Machine-outcome Machine-quiescent Memory.drained
+is_at_rest {n} machine held drained no_signal no_shootdown =
+    let ignored : List.all (List.finRange n) (λ i.
+      Memory.drained machine.mem (Agent.processor i)
+      && Processor-ignoresTimer (Table.get machine.processors i))
+        ≡ true =
+      each_of _ (λ i. rw (drained i, asks_no_more (held i)) refl) (List.finRange n) in
+    let is_quiescent : Machine-quiescent machine ≡ true =
+      rw (no_signal, no_shootdown, ignored) refl in
+    ap
+      (λ quiescent.
+        together (λ i. Processor-outcome (Table.get machine.processors i))
+          (if quiescent then Outcome.halted else Outcome.running) (List.finRange n))
+      is_quiescent
+    ∙ all_halted (λ i. Processor-outcome (Table.get machine.processors i))
+        (λ i. has_stopped (held i)) (List.finRange n)
