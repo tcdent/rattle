@@ -35,6 +35,8 @@ The image is position independent, and fills in its own pointers.
 
 **Nothing that it gives the program lies in the first page of memory, or in the last one below 2^47**: not the image, the stack, [a value](#a-value-from-the-loader) or [usable memory](#memory-for-the-program-to-claim). Compiled code uses neither page.
 
+**What the processor reads has to be what is in memory**, of the image, a value and usable memory alike. It may have fetched or read some of that early, before the loader's last write. One serializing instruction after that write drops all of it, whichever memory it was: `cpuid`, or a write of `CR4` that changes `PGE`, which drops the cached translations too. The routine [`jump`](#routines) ends with that write, so a loader that leaves by it has nothing more to do.
+
 | Offset | In the first page |
 |---|---|
 | 0 | A jump to the start code |

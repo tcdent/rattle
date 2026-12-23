@@ -26,9 +26,10 @@ from X86.Base.Address use PAddr
 use X86.Base.Bits
 use X86.Base.Table
 from X86.Config.Config use Config
-from X86.Init use some, ◌#◌
+from X86.Init use none, some, ◌#◌
 from X86.Machine.Machine use X86Machine
 from X86.Machine.Outcome use Machine-outcome, Outcome
+from X86.Machine.PageEntry use PageEntry
 from X86.Machine.Processor use Processor, Status
 from X86.Machine.Prog use Stop
 from X86.State.Mode use Mode, Regs-mode
@@ -151,6 +152,40 @@ mir_takes_them :
     (are_usable x86_64_metal low_usable.usable ≡ true)
     × (are_usable x86_64_metal high_usable.usable ≡ true)
 mir_takes_them = (refl, refl)
+
+-- ## Usable memory that was read early
+
+-- The processor read a byte of the page at 0x8000, and memory has had another value there since. `entry`,
+-- `first` and `last` say which entry of the page tables it watched, which doesn't matter.
+abbrev with_stale : PAddr → (first last : PageEntry) → Processor
+with_stale entry first last = record processor {
+  readAhead = some (record {
+    entry = entry;
+    first = first;
+    last = last;
+    marked = [];
+    reads = [
+      record {
+        walks = none;
+        la = 0x8000 # 64;
+        user = false;
+        claimed = false;
+        code = false;
+        bytes = [ (0x8000, 0xAA # 8) ];
+      },
+    ];
+  });
+}
+
+-- The first load of that page, once it is claimed, could give the old value.
+pub refuses_stale_usable : (entry : PAddr) (first last : PageEntry)
+    → IsLoaded cfg boot image launch
+        (record start { processors = Table.const (with_stale entry first last) })
+    → ⊥
+unfolding Zen.all
+refuses_stale_usable _ _ _ it =
+    let same = it.usable_reads.reads _ head _ head (range 0x8000 0x1000, head, refl) in
+    absurd (cc same)
 
 -- ## Interrupts that stand requested
 
