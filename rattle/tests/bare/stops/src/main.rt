@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! An application for UEFI that ends firmware's services, as a boot program does, and then stops the
-//! other processors. It writes the answer to the first serial port. The test looks at the processors.
+//! An application for UEFI that ends firmware's services, as a boot program does, starts its processor's
+//! timer, as some firmware leaves it, and then stops the other processors. It writes the answer to the
+//! first serial port. The test looks at the processors and at the timer.
 
 #![targets("x86_64-metal")]
 
@@ -17,6 +18,18 @@ const GET_MEMORY_MAP: usize = 56;
 const EXIT_BOOT_SERVICES: usize = 232;
 
 const MAP_BYTES: usize = 32768;
+
+/// Where a processor finds its interrupt controller until it is in x2APIC mode, and offsets there.
+const CONTROLLER: usize = 0xfee0_0000;
+
+const SPURIOUS: usize = 0xf0;
+
+const TIMER_ENTRY: usize = 0x320;
+
+const TIMER_COUNT: usize = 0x380;
+
+/// Again and again, with the vector 0x40, and not masked.
+const RUNNING: u32 = 0x2_0040;
 
 unsafe extern "win64" {
     /// Assumed: `function` is firmware's `GetMemoryMap`, which writes only these five.
@@ -37,6 +50,17 @@ unsafe extern "win64" {
 
 unsafe fn word_at(address: usize) -> usize {
     unsafe { *(address as *const usize) }
+}
+
+/// An entry can't be unmasked until the controller is on, which bit 8 of that register says. Interrupts
+/// are off, so none arrives.
+fn start_timer() {
+    let set = |offset: usize, value: u32| {
+        unsafe { *((CONTROLLER + offset) as *mut u32) = value }
+    };
+    set(SPURIOUS, 0x1ff);
+    set(TIMER_ENTRY, RUNNING);
+    set(TIMER_COUNT, 1 << 20);
 }
 
 fn put(text: &[u8]) {
@@ -72,11 +96,13 @@ fn main() -> u8 {
         }
     }
 
+    start_timer();
+    let answer = launch::stop_others();
     put(b"stop_others answers ");
-    put(if launch::stop_others() == 1 {
-        b"1\n"
-    } else {
-        b"0\n"
+    put(match answer {
+        0 => b"0\n",
+        1 => b"1\n",
+        _ => b"2\n",
     });
     metal::halt(0)
 }
