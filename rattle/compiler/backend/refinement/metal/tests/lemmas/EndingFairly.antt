@@ -16,7 +16,8 @@ from Rattle.metal_image.specs.Lemmas.AskedThere use bytes_of, has_its_bytes, is_
 from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, IsPast, image_runs
 from Rattle.metal_image.specs.Lemmas.DefaultFloats use default_bytes
 from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
-from Rattle.metal_image.specs.Lemmas.Explained use LooksAs, keeps_next, keeps_subset, never_stuck
+from Rattle.metal_image.specs.Lemmas.Explained use
+    IsShownBy, LooksAs, keeps_next, keeps_subset, looks_the_same, never_stuck, nothing_yet
 from Rattle.metal_image.specs.Lemmas.Followed use
     HasFollowed, HasRoutines, Place, StandsWith, follows_it
 from Rattle.metal_image.specs.Lemmas.FromLoader use IsLinkedOwnStart, image_starts_own
@@ -24,19 +25,21 @@ from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
 from Rattle.metal_image.specs.Lemmas.Hosted use IsBlock, is_loaded_at, metal_host
 from Rattle.metal_image.specs.Lemmas.Idling use halted_run_is_fair
 from Rattle.metal_image.specs.Lemmas.KeepingCode use KeepsNext, run_keeps_code
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps
 from Rattle.metal_image.specs.Lemmas.LongMode use runs_code64
 from Rattle.metal_image.specs.Lemmas.Moves use size_bytes
 from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
 from Rattle.metal_image.specs.Lemmas.OwnStart use own_started
 from Rattle.metal_image.specs.Lemmas.Preparing use Places
 from Rattle.metal_image.specs.Lemmas.RingZero use it_follows
-from Rattle.metal_image.specs.Lemmas.Rows use After, Row, steps_to
+from Rattle.metal_image.specs.Lemmas.Rows use
+    After, HasEnd, Row, row_has_end, steps_to, trace_joined
 from Rattle.metal_image.specs.Lemmas.Services use
     Addresses, Asked, asked_at, asks, has_bytes, service_at
 from Rattle.metal_image.specs.Lemmas.Started use HasStarted, it_is_program_state, with_vectors
 from Rattle.metal_image.specs.Lemmas.Starting use
     Code, Data, IsEntry, Own, aligned, apart, code_is_own, data_is_own, not_data
-from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story, Way, status_after
+from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story, Way, status_after, told_nothing
 from Rattle.metal_image.specs.Lemmas.Timeline use Going
 from Rattle.metal_image.specs.Lemmas.TurnsOn use turning_on
 from Rattle.metal_image.specs.Lemmas.Walked use others_stay
@@ -974,3 +977,123 @@ keeps_to_subset abi _ reached =
               others = past.stands.others;
             })
             past.goes_on)
+
+-- ## Any run, from the first byte on
+
+-- What `Observe` shows of the run, a state of the process looks like.
+pub record IsShown (abi : Abi) (labels : List (Label 1)) (now : X86Machine 1) : Type 0 where
+  pub regs : Regs
+  pub seen : Contents
+  pub ready : IsReady regs seen
+  pub is_supervisor : IsSupervisorState regs
+  pub is_off : regs.systemFlags.ie ≡ false
+  pub is_shown :
+      IsShownBy cfg boot image launch start is_loaded code_fits block code chip abi addresses
+        regs.tscAdjust
+        (first abi ready is_supervisor is_off)
+        (observe boot labels now)
+
+-- Inside the start code nothing shows yet. The process is then one that could begin where that code
+-- ends, though a run that isn't fair may never get there.
+pub every_run_is_shown : (abi : Abi) {now : X86Machine 1} {labels : List (Label 1)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → IsShown abi labels now
+unfolding Table.get Table.const
+every_run_is_shown abi {now} {labels} steps =
+    elim (image_runs cfg boot image launch start is_loaded code_fits row steps) [
+      | inl inside ↦
+          before_it
+            (row_has_end cfg boot start.mem.contents
+              (Code cfg boot image launch start is_loaded code_fits)
+              (Own cfg boot image launch start is_loaded code_fits)
+              (Data cfg boot image launch start is_loaded code_fits)
+              (IsEntry cfg boot image launch start is_loaded code_fits)
+              (code_is_own cfg boot image launch start is_loaded code_fits)
+              (data_is_own cfg boot image launch start is_loaded code_fits)
+              (not_data cfg boot image launch start is_loaded code_fits)
+              (apart cfg boot image launch start is_loaded code_fits)
+              (aligned cfg boot image launch start is_loaded code_fits) is_loaded.is_supervisor row)
+            (λ adjust. (told_nothing (inside.showed adjust)).0) inside.not_stuck inside.is_going
+      | inr past ↦ past_it past past.way refl
+    ]
+  where
+    past_it :
+        (past : IsPast cfg boot image launch start is_loaded code_fits
+          (Reaches IsReady)
+          Story.done start labels now)
+        (way : Way)
+        → past.way ≡ way
+        → IsShown abi labels now
+    past_it past Way.halts same =
+        absurd (subst (λ way. Reaches IsReady way past.last past.final) same past.ended)
+    past_it past Way.goes_on same =
+        let ready = subst (λ way. Reaches IsReady way past.last past.final) same past.ended in
+        let is_supervisor =
+          subst IsSupervisorState past.stands.same_regs past.stands.calm.setting.is_supervisor in
+        let is_off =
+          ap (λ (at : Regs). at.systemFlags.ie) (sym past.stands.same_regs)
+          ∙ past.stands.calm.undisturbed.interrupts_are_off in
+        record {
+          regs = past.last;
+          seen = past.final;
+          ready = ready;
+          is_supervisor = is_supervisor;
+          is_off = is_off;
+          is_shown =
+              looks_the_same cfg boot image launch start is_loaded code_fits block code chip abi
+                addresses past.last.tscAdjust (first abi ready is_supervisor is_off) {all = labels}
+                refl
+                (λ adjust.
+                  ap (trace_of adjust) past.splits
+                  ∙ trace_joined adjust past.before past.after
+                  ∙ ap (λ it. it ++ trace_of adjust past.after)
+                      (told_nothing (past.showed adjust)).0)
+                (follows_here abi ready is_supervisor is_off
+                  (record {
+                    calm = past.stands.calm;
+                    still = past.stands.still;
+                    same_regs = past.stands.same_regs;
+                    status = past.stands.status ∙ ap status_after same;
+                    others = past.stands.others;
+                  })
+                  past.goes_on);
+        }
+
+    before_it :
+        (it : HasEnd cfg boot start.mem.contents
+          (Code cfg boot image launch start is_loaded code_fits)
+          (Own cfg boot image launch start is_loaded code_fits)
+          (Data cfg boot image launch start is_loaded code_fits)
+          (IsEntry cfg boot image launch start is_loaded code_fits)
+          (code_is_own cfg boot image launch start is_loaded code_fits)
+          (data_is_own cfg boot image launch start is_loaded code_fits)
+          (not_data cfg boot image launch start is_loaded code_fits)
+          (apart cfg boot image launch start is_loaded code_fits)
+          (aligned cfg boot image launch start is_loaded code_fits)
+          (Reaches IsReady)
+          at_first)
+        → ((adjust : Bits 64) → trace_of adjust labels ≡ [])
+        → Machine-NotStuck now
+        → IsGoing (Table.get now.processors boot).status
+        → IsShown abi labels now
+    before_it it nothing not_stuck is_going = by_way it.way it.ended it.keeps
+      where
+        by_way : (way : Way)
+            → Reaches IsReady way it.last it.final
+            → (way ≡ Way.goes_on → Keeps at_first it.last)
+            → IsShown abi labels now
+        by_way Way.halts never _ = absurd never
+        by_way Way.goes_on ready keeps =
+            let kept = keeps refl in
+            let is_off = kept.same_flag ∙ is_loaded.is_quiet.interrupts_are_off in
+            record {
+              regs = it.last;
+              seen = it.final;
+              ready = ready;
+              is_supervisor = kept.is_supervisor;
+              is_off = is_off;
+              is_shown =
+                  nothing_yet cfg boot image launch start is_loaded code_fits block code chip abi
+                    addresses it.last.tscAdjust (first abi ready kept.is_supervisor is_off)
+                    {all = labels} refl refl (λ _. refl, refl) nothing not_stuck is_going;
+            }
