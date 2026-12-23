@@ -1,0 +1,333 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A whole run, turn by turn. Something is followed that the machine carries out: at a place where
+-- both stand, it says what the machine does until the next one. Then on any run, however long, it has
+-- come somewhere from where it began, and has shown just what the machine has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.metal_image.specs.Executable use metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Kept use Keeps, keeps_itself
+from Rattle.metal_image.specs.Lemmas.Marked use CanEnd, can_end
+from Rattle.metal_image.specs.Lemmas.Onward use IsGoing
+from Rattle.metal_image.specs.Lemmas.Rows use
+    After, Between, Row, halt_lasts, row_moves_on, trace_joined
+from Rattle.metal_image.specs.Lemmas.Running use Stage, UnderWay, follows
+from Rattle.metal_image.specs.Lemmas.Starting use under_way_not_stuck
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use
+    End, Goal, Story, Tells, Way, status_after, told_nothing
+from Rattle.metal_image.specs.Loaded use IsSupervisorState
+from Rattle.metal_image.specs.Observe use trace_of
+from RattleDenotation.Platform use Event
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Isa use x86Isa
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.Machine.Outcome use Machine-NotStuck
+from X86.Machine.Processor use EntryPoint
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+length_joined : {A : Type 0} (one two : List A) → length two ≤ length (one ++ two)
+length_joined [] _ = omega
+length_joined (_ ∷ one) two = let less = length_joined one two in omega only less
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
+    (Code Own Data Entry : PAddr → Type 0) (code_is_own : (place : PAddr) → Code place → Own place)
+    (data_is_own : (place : PAddr) → Data place → Own place)
+    (not_data : (place : PAddr) → Code place → Data place → ⊥)
+    (apart : (place : PAddr)
+      → Own place
+      → (start : PAddr) → Entry start
+      → (place < start) ⊎ (start + 8 ≤ place))
+    (aligned : (start : PAddr) → Entry start → start % 8 ≡ 0) (adjust : Bits 64)
+    -- What is followed: where it stands with the machine, how it comes from one state to another
+    -- while these events show, and how it has ended when the machine halts with these registers.
+    (State : Type 0) (Place : State → Regs → Contents → Type 0)
+    (Comes : State → List Event → State → Type 0) (HasEnded : State → Regs → Type 0)
+    (stays : (now : State) → Comes now [] now)
+    (goes_on : (one two three : State) (before after : List Event)
+      → Comes one before two
+      → Comes two after three
+      → Comes one (before ++ after) three) where
+  -- Where a turn that shows nothing leads.
+  abbrev pub NextPlace : State → Goal
+  NextPlace now Way.goes_on last final = (next : State) × Comes now [] next × Place next last final
+  NextPlace now Way.halts last _ = (next : State) × Comes now [] next × HasEnded next last
+
+  -- One instruction, which may show something, or several that show nothing.
+  pub data Turn (now : State) (regs : Regs) (seen : Contents) : Type 1 where
+    shows_one : (Then : End) (told : Story)
+        → Asks cfg.profile regs Code Own Data Then regs seen told
+            (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+        → ((last : Regs) (final : Contents) (left : Story)
+            → Then Way.goes_on last final left
+            → Keeps regs last)
+        -- Wherever it has got to, what is followed has shown the same.
+        → ((left : Story) (shown : List Event)
+            → Tells adjust left told shown
+            → CanEnd Then left
+            → (next : State) × Comes now shown next)
+        → ((way : Way) (last : Regs) (final : Contents) (left : Story) (shown : List Event)
+            → Tells adjust left told shown
+            → Then way last final left
+            → (way ≡ Way.goes_on) × (next : State) × Comes now shown next × Place next last final)
+        → Turn now regs seen
+    shows_none : (Then : End)
+        → Asks cfg.profile regs Code Own Data Then regs seen Story.done
+            (x86Isa (cfg.cpu boot) regs EntryPoint.instruction)
+        → ((last : Regs) (final : Contents) (left : Story)
+            → Then Way.goes_on last final left
+            → Keeps regs last)
+        → ((last : Regs) (final : Contents) (left : Story)
+            → Then Way.goes_on last final left
+            → Row cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+                aligned
+                (NextPlace now)
+                last final left)
+        → ((last : Regs) (final : Contents) (left : Story)
+            → Then Way.halts last final left
+            → NextPlace now Way.halts last final × (left ≡ Story.done))
+        → Turn now regs seen
+
+  -- ## Any run
+
+  -- The machine goes on, and what is followed has come this far with it.
+  pub record IsSomewhere (now : State) (labels : List (Label n)) (machine : X86Machine n)
+      : Type 0 where
+    pub next : State
+    pub comes : Comes now (trace_of adjust labels) next
+    pub not_stuck : Machine-NotStuck machine
+    pub is_going : IsGoing (Table.get machine.processors boot).status
+
+  -- The machine has halted, and what is followed has ended.
+  pub record IsDone (now : State) (labels : List (Label n)) (machine : X86Machine n) : Type 0 where
+    pub next : State
+    pub comes : Comes now (trace_of adjust labels) next
+    pub last : Regs
+    pub final : Contents
+    pub has_ended : HasEnded next last
+    pub stands :
+        After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+          Way.halts last final machine
+
+  abbrev pub Result : State → List (Label n) → X86Machine n → Type 0
+  Result now labels machine = IsSomewhere now labels machine ⊎ IsDone now labels machine
+
+  abbrev Middle : Regs → Contents → X86Machine n → Type 0
+  Middle =
+      Between cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart aligned
+
+  -- What came before is put in front.
+  after_that : (now next : State) {before after labels : List (Label n)} {machine : X86Machine n}
+      → labels ≡ before ++ after
+      → Comes now (trace_of adjust before) next
+      → Result next after machine
+      → Result now labels machine
+  after_that now next {before} {after} {labels} splits comes result =
+      let whole : trace_of adjust labels ≡ trace_of adjust before ++ trace_of adjust after =
+        ap (trace_of adjust) splits ∙ trace_joined adjust before after in
+      let further = λ (last : State) (later : Comes next (trace_of adjust after) last).
+        subst (λ shown. Comes now shown last) (sym whole)
+          (goes_on now next last (trace_of adjust before) (trace_of adjust after) comes later) in
+      elim result [
+        | inl it ↦ inl (record {
+          next = it.next;
+          comes = further it.next it.comes;
+          not_stuck = it.not_stuck;
+          is_going = it.is_going;
+        })
+        | inr it ↦ inr (record {
+          next = it.next;
+          comes = further it.next it.comes;
+          last = it.last;
+          final = it.final;
+          has_ended = it.has_ended;
+          stands = it.stands;
+        })
+      ]
+
+  shorter : {A : Type 0} (before after all : List A)
+      → all ≡ before ++ after
+      → (before ≡ [] → ⊥)
+      → length after < length all
+  shorter [] _ _ _ never = absurd (never refl)
+  shorter (_ ∷ before) after _ same _ =
+      let counted = ap length same in
+      let grows = length_joined before after in omega only (counted, grows)
+
+  still_going : (one : Regs) (Then : End) {seen : Contents} {left : Story} {machine : X86Machine n}
+      → UnderWay cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned one Then seen left machine
+      → CanEnd Then left × IsGoing (Table.get machine.processors boot).status
+  still_going _ _ way = elim way.stage [
+    | Stage.begins ready _ asks ↦ (can_end asks, inl ready)
+    | Stage.runs rest running asks ↦ (can_end asks, inr (rest, running))
+  ]
+
+  under_way : {one : Regs} (Then : End) {seen : Contents} {told : Story} {machine : X86Machine n}
+      → Middle one seen machine
+      → Asks cfg.profile one Code Own Data Then one seen told
+          (x86Isa (cfg.cpu boot) one EntryPoint.instruction)
+      → UnderWay cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned one Then seen told machine
+  under_way {one} _ stands asks =
+      let is_supervisor =
+        subst IsSupervisorState stands.same_regs stands.calm.setting.is_supervisor in
+      record {
+        calm = stands.calm;
+        still = stands.still;
+        kept = subst (Keeps one) (sym stands.same_regs) (keeps_itself is_supervisor);
+        stage = Stage.begins stands.status stands.same_regs asks;
+        others = stands.others;
+      }
+
+  mod _
+      (turn : (now : State) (regs : Regs) (seen : Contents)
+        → Place now regs seen
+        → Turn now regs seen) where
+    -- What is left after a turn has fewer steps.
+    abbrev ForShorter : List (Label n) → X86Machine n → Type 0
+    ForShorter labels machine =
+        (next : State) (last : Regs) (final : Contents) (between : X86Machine n)
+        (after : List (Label n))
+        → length after < length labels
+        → Place next last final
+        → Middle last final between
+        → Lts.Steps (metal cfg sends_none) between after machine
+        → Result next after machine
+
+    next_turn :
+        {now next : State} {last : Regs} {final : Contents} {between machine : X86Machine n}
+        {before after labels : List (Label n)}
+        → ForShorter labels machine
+        → labels ≡ before ++ after
+        → (before ≡ [] → ⊥)
+        → Comes now (trace_of adjust before) next
+        → Place next last final
+        → Middle last final between
+        → Lts.Steps (metal cfg sends_none) between after machine
+        → Result now labels machine
+    next_turn {now} {next} {before = before} {after = after} {labels = labels} later splits moved
+          comes place stands steps =
+        after_that now next splits comes
+          (later next _ _ _ after (shorter before after labels splits moved) place stands steps)
+
+    one_turn :
+        {now : State} {regs : Regs} {seen : Contents} {start machine : X86Machine n}
+        {labels : List (Label n)}
+        → ForShorter labels machine
+        → Turn now regs seen
+        → Middle regs seen start
+        → Lts.Steps (metal cfg sends_none) start labels machine
+        → Result now labels machine
+    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter
+          (Turn.shows_one Then told asks keeps inside at_end) stands steps =
+        elim (follows cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+          aligned regs Then keeps (under_way Then stands asks) steps) [
+            | inl stays_in ↦
+                let (can, going) = still_going regs Then stays_in.under_way in
+                let (next, comes) =
+                  inside stays_in.left (trace_of adjust labels) (stays_in.showed adjust) can in
+                inl (record {
+                  next = next;
+                  comes = comes;
+                  not_stuck = under_way_not_stuck machine stays_in.under_way;
+                  is_going = going;
+                })
+            | inr passes ↦
+                let over = passes.over in
+                let (goes, next, comes, place) =
+                  at_end over.way over.last over.final over.left (trace_of adjust passes.before)
+                    (passes.showed adjust) over.ended in
+                next_turn for_shorter passes.splits passes.moved comes place
+                  (record {
+                    calm = over.calm;
+                    still = over.still;
+                    same_regs = over.regs;
+                    status = over.status ∙ ap status_after goes;
+                    others = over.others;
+                  })
+                  passes.goes_on
+          ]
+    one_turn {now} {regs} {seen} {start} {machine} {labels} for_shorter
+          (Turn.shows_none Then asks keeps rest halted) stands steps =
+        elim (row_moves_on cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+          apart aligned (Row.then Then asks keeps rest halted) stands steps) [
+            | inl inside ↦ inl (record {
+              next = now;
+              comes =
+                  subst (λ shown. Comes now shown now) (sym (told_nothing (inside.showed adjust)).0)
+                    (stays now);
+              not_stuck = inside.not_stuck;
+              is_going = inside.is_going;
+            })
+            | inr (past, moved) ↦
+                let nothing = (told_nothing (past.showed adjust)).0 in
+                by_way past.way past.ended past.stands past.goes_on past.splits moved nothing
+          ]
+      where
+        by_way :
+            {last : Regs} {final : Contents} {between : X86Machine n}
+            {before after : List (Label n)} (way : Way)
+            → NextPlace now way last final
+            → After cfg boot contents Code Own Data Entry code_is_own data_is_own not_data apart
+                aligned way last final between
+            → Lts.Steps (metal cfg sends_none) between after machine
+            → labels ≡ before ++ after
+            → (before ≡ [] → ⊥)
+            → trace_of adjust before ≡ []
+            → Result now labels machine
+        by_way Way.goes_on (next, comes, place) there later splits moved nothing =
+            next_turn for_shorter splits moved
+              (subst (λ shown. Comes now shown next) (sym nothing) comes) place there later
+        by_way {last} {final} {before = before} {after = after} Way.halts (next, comes, ended) there
+              later splits _ nothing =
+            let (lasts, silent) =
+              halt_lasts cfg boot contents Code Own Data Entry code_is_own data_is_own not_data
+                apart aligned there later in
+            after_that now next {before = before} {after = after} splits
+              (subst (λ shown. Comes now shown next) (sym nothing) comes)
+              (inr (record {
+                next = next;
+                comes = subst (λ shown. Comes next shown next) (sym (silent adjust)) (stays next);
+                last = last;
+                final = final;
+                has_ended = ended;
+                stands = lasts;
+              }))
+
+    within :
+        (most : ℕ) {now : State} {regs : Regs} {seen : Contents} {start machine : X86Machine n}
+        {labels : List (Label n)}
+        → length labels ≤ most
+        → Place now regs seen
+        → Middle regs seen start
+        → Lts.Steps (metal cfg sends_none) start labels machine
+        → Result now labels machine
+    within zero small place stands steps =
+        one_turn (λ _ _ _ _ _ less. absurd (omega only (small, less))) (turn _ _ _ place) stands
+          steps
+    within (suc most) small place stands steps =
+        one_turn
+          (λ next last final between after less place stands steps.
+            within most (omega only (small, less)) place stands steps)
+          (turn _ _ _ place) stands steps
+
+    -- On any run, at any of its states.
+    pub any_run :
+        {now : State} {regs : Regs} {seen : Contents} {start machine : X86Machine n}
+        {labels : List (Label n)}
+        → Place now regs seen
+        → Middle regs seen start
+        → Lts.Steps (metal cfg sends_none) start labels machine
+        → Result now labels machine
+    any_run {labels} place stands steps = within (length labels) omega place stands steps
