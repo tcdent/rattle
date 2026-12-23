@@ -34,14 +34,22 @@ from Rattle.x86_processor.specs.Instruction use Chip, Registers, has_byte
 from Rattle.x86_processor.specs.Processor use Abi
 from RattleBehavior.Behavior use exited
 from RattleDenotation.Operations use call
+from RattleFunction.Cache use Updates
 from RattleFunction.Processor use Cpu, Image, Processor, Rights
 from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Behavior use as_loaded
+from RattleInstances.Program use initial_memory
 from RattleLanguage.Bytes use Range, in_range, range
 from RattleLanguage.Syntax use FunctionId, Ty, u8
 from RattleLanguage.Types use scalar
-from RattleThreads.Build use Build, Region
+from RattleMachine.Statics use Placement
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleThreads.Build use Build, Region, source_in
 from RattleThreads.Kernel use ends_process
+from RattleThreads.Loaded use IsLoaded
 from RattleThreads.Machine use ready
+from RattleThreads.Proofs.Prepared use IsReadyToRun
 from RattleThreads.Proofs.Steps.Invariant use IsSetUp
 from RattleThreads.Start use IsNew
 from RattleThreads.Stubs use
@@ -68,6 +76,27 @@ region_of it locals = record {
   first_local = it.locals;
 }
 
+-- ## The process there
+
+-- It is new, and nothing of it is mapped, stored or asked for.
+pub stands_new : (chip : Chip) (abi : Abi) (cpu : Cpu Registers)
+    → let first = process_at chip abi cpu in
+      IsNew first
+      × (first.tasks 0 ≡ ready cpu.registers)
+      × (first.memory.buffers 0 ≡ [])
+      × ((address : ℕ) → first.mapped address ≡ false)
+      × IsSetUp first
+stands_new _ _ _ =
+    (record {
+      one_task = refl;
+      no_others = λ _. refl;
+      no_other_stores = λ _. refl;
+      no_trace = refl;
+      is_running = refl;
+      asks_nothing = λ _. refl;
+    },
+      refl, refl, λ _. refl, (refl, refl, refl))
+
 -- ## Once `main` has returned
 
 shows_more :
@@ -76,7 +105,7 @@ shows_more :
     → RunsTo build rights One cpu
     → ((last : Cpu processor.Registers) → One last → Other last)
     → RunsTo build rights Other cpu
-shows_more (has_run done) more = has_run (more _ done)
+shows_more (has_run holds) more = has_run (more _ holds)
 shows_more (knows_image next) more = knows_image λ has. shows_more (next has) more
 shows_more (runs_one may next) more = runs_one may λ after step. shows_more (next after step) more
 
@@ -158,8 +187,8 @@ mod _ {chip : Chip} {interface : Interface}
               (asks_to_end chip addresses build.host.image place (omega only has_end.in_user_space)
                 has_seven is_no_routine {abi = its_abi} build scratch refl (λ now i. serves i now)
                 code (shows_last.is_at ∙ is_there) in_rax readable writable may_write may_read)
-              λ _ (same, done).
-                (λ address outside. same address outside ∙ unchanged (changes address), done))
+              λ _ (same, shown).
+                (λ address outside. same address outside ∙ unchanged (changes address), shown))
           registers shows
 
   -- `main` was called on this stack, so the main thread begins there as the source says.
@@ -210,6 +239,36 @@ mod _ {chip : Chip} {interface : Interface}
                 here))
             ends_it)
 
+    -- With memory as the program begins with it, the process is ready to run.
+    pub is_ready :
+        {own used : Range} {began : Began} {cpu : Cpu Registers}
+        (placement : Placement (source_in build).program.declarations.target) (statics : Memory)
+        (tables : interface.Tables)
+        → Reaches chip build.host.image linked entry stack own used began cpu
+        → initial_memory (as_loaded (source_in build).config (source_in build).program) placement
+          ≡ done statics
+        → Updates interface.cache (λ _. true) interface.cache.empty tables
+        → IsLoaded build main_region statics tables cpu.bytes
+        → known ≡ record { memory = statics; tables = tables }
+        → IsReadyToRun build (process_at chip its_abi cpu)
+    is_ready {cpu} placement statics tables reached is_initial were_built loaded is_known =
+        let (is_new, is_task, no_stores, nothing_mapped, is_set_up) = stands_new chip its_abi cpu in
+        record {
+          registers = cpu.registers;
+          is_new = is_new;
+          is_ready = is_task;
+          no_stores = no_stores;
+          nothing_mapped = nothing_mapped;
+          is_set_up = is_set_up;
+          main_region = main_region;
+          placement = placement;
+          statics = statics;
+          is_initial = is_initial;
+          is_prepared = (tables, were_built, loaded,
+              subst (λ known. Begins build 0 main_region known build.source.main cpu) is_known
+                (main_begins reached));
+        }
+
 -- ## The ending is none of the routines that the link names
 
 is_same_byte : (n m : ℕ) → n < 256 → m < 256 → ofNat 8 n ≡ ofNat 8 m → n ≡ m
@@ -256,24 +315,3 @@ mod _ (code : Image) (are_bytes : (address n : ℕ) → code.bytes address ≡ s
   unfolding little
   ends_apart named = (apart 0x48 omega refl named.holds_report refl,
       apart 0xB8 omega refl named.holds_panic refl, apart 0xB8 omega refl named.holds_overflow refl)
-
--- ## The process there
-
--- It is new, and nothing of it is mapped, stored or asked for.
-pub stands_new : (chip : Chip) (abi : Abi) (cpu : Cpu Registers)
-    → let first = process_at chip abi cpu in
-      IsNew first
-      × (first.tasks 0 ≡ ready cpu.registers)
-      × (first.memory.buffers 0 ≡ [])
-      × ((address : ℕ) → first.mapped address ≡ false)
-      × IsSetUp first
-stands_new _ _ _ =
-    (record {
-      one_task = refl;
-      no_others = λ _. refl;
-      no_other_stores = λ _. refl;
-      no_trace = refl;
-      is_running = refl;
-      asks_nothing = λ _. refl;
-    },
-      refl, refl, λ _. refl, (refl, refl, refl))
