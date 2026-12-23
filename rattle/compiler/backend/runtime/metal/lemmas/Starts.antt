@@ -1,0 +1,547 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The system instructions of the start code, in the file of a flat image. `IsLinkedStart` and
+-- `IsLinkedOwnStart` follow from `HasImage` and the contract of the runtime's object.
+--
+-- Open: no linked image is shown to have both yet. It is to be rattle.codegen's.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment, Is, Placement, RefersToSymbol, ◌▹◌
+from Rattle.assembler.specs.Encoding use
+    constant, direct, encode, head, immediate, opcode_bytes, relative_opcode, rex_prefix
+from Rattle.assembler.specs.Lemmas.Symbols use is_direct, length-Relative
+use Rattle.assembler.specs.Loaded as Assembled
+from Rattle.assembler.specs.Loaded use HasText
+from Rattle.assembler.types use
+    Add, Alu, And, Call, Imm, LoadAddress, Mov, MovAbs, R12, R13, R14, Rax, Rbx, Rcx, Rdx, Reg,
+    Relative, Rsp, instruction-Instruction as Instruction
+from Rattle.link.specs.Image use CanLinkFlat, HasImage, IsInImage, first_words
+from Rattle.metal_image.specs.Lemmas.DefaultFloats use default_bytes
+from Rattle.metal_image.specs.Lemmas.EndingBytes use distance_bytes
+from Rattle.metal_image.specs.Lemmas.FromLoader use
+    HasInFile, IsLinkedCalls, IsLinkedOwnStart, IsLinkedStart
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use Reaches
+from Rattle.metal_image.specs.Lemmas.Moves use size_bytes
+from Rattle.metal_image.specs.Lemmas.Preparing use Places
+from Rattle.metal_image.specs.Lemmas.Routines use in_front, split_code
+from Rattle.metal_image.specs.Lemmas.TurnsOn use turning_on
+from Rattle.metal_image.specs.Loaded use Image
+from Rattle.metal_runtime.specs.Lemmas.Routines use
+    as_bytes, far_of, image, in_its_file, reaches, same_word
+from Rattle.object.specs.Code use little_endian
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use Start, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.parts.specs.Lay use little
+from Rattle.runtime.specs.Bare use
+    IsBareRuntime, PreparesProcessor, StartCode, Writes, enable_vectors, ending_symbol,
+    interrupts_off, own_routine, own_stack_symbol, reset_floats
+from Rattle.runtime.specs.Routines use FillsTables
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch
+from Rattle.runtime_theory.specs.Lemmas.Flat.Found use HasBareRoutines, found, has_bare_routines
+from Rattle.runtime_theory.specs.Lemmas.Flat.Loaded use in_file, is_small
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, holds_of_one, index_is_in, part_is_in
+from RattleBehavior.Budget use RuntimeConfig
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Widths use w32
+from X86.Base.Bits use Byte
+from X86.Init use List, [], ◌#◌, ◌++◌, ◌∷◌
+from X86.State.Regs use eqGpr
+use X86.Std.List as X
+from native.Bool use leb, ltb
+from native.List use get_elem?, get_or, length, replicate
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) (stack_size : ℕ) (at : Placement)
+    (same_image : at.image ≡ in_file can_link it) where
+  -- An instruction's own bytes.
+  has_instruction : {i : Instruction} {from to : ℕ}
+      → Is i at from to
+      → HasInFile (image can_link it stack_size) from (as_bytes (encode i))
+  has_instruction {i} {from} is =
+      in_its_file can_link it stack_size (encode i)
+        (subst (λ image. HasText image.text from (encode i)) same_image is.has_text)
+
+  -- What refers to a symbol by a distance from its end: the opcode, and four bytes.
+  record Refers (opcode : List Byte) (size from place : ℕ) : Type 0 where
+    distance : ℕ
+    has_bytes :
+        HasInFile (image can_link it stack_size) from (opcode ++ distance_bytes (far_of distance))
+    leads : Reaches (from + size) (far_of distance) place
+
+  small_at : at.image.end < at.image.start + 2 ^ 31
+  small_at = subst⁻¹ (λ image. image.end < image.start + 2 ^ 31) same_image (is_small can_link it)
+
+  call_is : (distance : ℕ)
+      → distance < 2 ^ 32
+      → as_bytes (encode (Relative Call distance)) ≡ 0xE8 # 8 ∷ distance_bytes (far_of distance)
+  unfolding encode relative_opcode head rex_prefix opcode_bytes little_endian little
+  call_is distance small = rw (same_word distance small) refl
+
+  address_is : (distance : ℕ)
+      → distance < 2 ^ 32
+      → as_bytes (encode (Relative (LoadAddress Rax) distance))
+        ≡ 0x48 # 8 ∷ 0x8D # 8 ∷ 0x05 # 8 ∷ distance_bytes (far_of distance)
+  unfolding encode relative_opcode head rex_prefix opcode_bytes little_endian little
+  address_is distance small = rw (same_word distance small) refl
+
+  call_size : (distance : ℕ) → length (encode (Relative Call distance)) ≡ 5
+  unfolding relative_opcode head rex_prefix opcode_bytes
+  call_size distance = length-Relative Call distance
+
+  address_size : (distance : ℕ) → length (encode (Relative (LoadAddress Rax) distance)) ≡ 7
+  unfolding relative_opcode head rex_prefix opcode_bytes
+  address_size distance = length-Relative (LoadAddress Rax) distance
+
+  is_call : {symbol : Symbol} {from to : ℕ}
+      → RefersToSymbol Call symbol at from to
+      → (to ≡ from + 5) × Refers [ 0xE8 # 8 ] 5 from (it.offset symbol)
+  is_call {symbol = symbol} {from = from} call =
+      let (distance, is, lands) = is_direct Call small_at call in
+      let ends : _ ≡ from + 5 = is.ends ∙ ap (λ n. from + n) (call_size distance) in
+      (ends,
+        record {
+          distance = distance;
+          has_bytes =
+              subst (HasInFile (image can_link it stack_size) from) (call_is distance is.in_range)
+                (has_instruction is);
+          leads = reaches (from + 5) distance _ is.in_range (
+              ap (λ from. Assembled.displace from distance) (sym ends)
+              ∙ lands
+              ∙ ap (λ image. image.address symbol) same_image);
+        })
+
+  is_address : {symbol : Symbol} {from to : ℕ}
+      → RefersToSymbol (LoadAddress Rax) symbol at from to
+      → (to ≡ from + 7) × Refers [ 0x48 # 8, 0x8D # 8, 0x05 # 8 ] 7 from (it.offset symbol)
+  is_address {symbol = symbol} {from = from} loads =
+      let (distance, is, lands) = is_direct (LoadAddress Rax) small_at loads in
+      let ends : _ ≡ from + 7 = is.ends ∙ ap (λ n. from + n) (address_size distance) in
+      (ends,
+        record {
+          distance = distance;
+          has_bytes =
+              subst (HasInFile (image can_link it stack_size) from)
+                (address_is distance is.in_range) (has_instruction is);
+          leads = reaches (from + 7) distance _ is.in_range (
+              ap (λ from. Assembled.displace from distance) (sym ends)
+              ∙ lands
+              ∙ ap (λ image. image.address symbol) same_image);
+        })
+
+-- ## Bytes that hold no symbol
+
+abbrev Has : Instruction → List Byte → Type 0
+Has i bytes = (as_bytes (encode i) ≡ bytes) × (length (encode i) ≡ length bytes)
+
+saves_rcx : Has (Mov R13 (Reg Rcx)) [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ]
+unfolding encode direct head rex_prefix opcode_bytes
+saves_rcx = (refl, refl)
+
+saves_rdx : Has (Mov R14 (Reg Rdx)) [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ]
+unfolding encode direct head rex_prefix opcode_bytes
+saves_rdx = (refl, refl)
+
+saves_stack : Has (Mov Rbx (Reg Rsp)) [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ]
+unfolding encode direct head rex_prefix opcode_bytes
+saves_stack = (refl, refl)
+
+aligns : Has (Alu And Rsp (Imm (negsuc 15))) [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ]
+unfolding encode direct head rex_prefix opcode_bytes immediate little_endian
+aligns = (refl, refl)
+
+adds_size : Has (Alu Add Rax (Reg R12)) [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ]
+unfolding encode direct head rex_prefix opcode_bytes
+adds_size = (refl, refl)
+
+takes_it : Has (Mov Rsp (Reg Rax)) [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ]
+unfolding encode direct head rex_prefix opcode_bytes
+takes_it = (refl, refl)
+
+sizes : (size : ℕ) → size < 2 ^ 32 → Has (MovAbs R12 size) (size_bytes size)
+unfolding encode constant head direct rex_prefix opcode_bytes little_endian little
+sizes size fits =
+    let small : leb size 0xFFFFFFFF ≡ true = grind_qf only fits in (rw small refl, rw small refl)
+
+size_length : (size : ℕ) → length (size_bytes size) ≡ 6
+unfolding little
+size_length _ = refl
+
+-- ## Parts of a row of bytes
+
+front_part : (image : Image) {offset : ℕ} (first rest : List Byte)
+    → HasInFile image offset (first ++ rest)
+    → HasInFile image offset first
+front_part _ first rest has index byte listed =
+    has index byte (in_front first rest index byte listed)
+
+back_part : (image : Image) {offset : ℕ} (first rest : List Byte)
+    → HasInFile image offset (first ++ rest)
+    → HasInFile image (offset + X.length first) rest
+back_part image {offset} first rest has index byte listed =
+    let same : offset + (X.length first + index) ≡ offset + X.length first + index = omega in
+    subst (λ at. (at < image.code_end) × (get_elem? image.file at ≡ some byte)) same
+      (has (X.length first + index) byte (split_code first rest index ∙ listed))
+
+-- ## What both kinds have
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) (stack_size : ℕ) (at : Placement)
+    (same_image : at.image ≡ in_file can_link it) where
+  abbrev its_image : Image
+  its_image = image can_link it stack_size
+
+  named : {i : Instruction} {bytes : List Byte} {from to : ℕ}
+      → Has i bytes
+      → Is i at from to
+      → (to ≡ from + length bytes) × HasInFile its_image from bytes
+  named {from = from} (same, size) is = (is.ends ∙ ap (λ n. from + n) size,
+      subst (HasInFile its_image from) same
+        (has_instruction can_link it stack_size at same_image is))
+
+  moves_to : {from place : ℕ} (bytes : List Byte)
+      → from ≡ place
+      → HasInFile its_image from bytes
+      → HasInFile its_image place bytes
+  moves_to bytes same = subst (λ from. HasInFile its_image from bytes) same
+
+  abbrev default_word : List Byte
+  default_word = [ 0x80 # 8, 0x1F # 8, 0 # 8, 0 # 8 ]
+
+  -- From the first call on: the two moves and the three calls, and the routines that they call.
+  record CallsAt (from : ℕ) : Type 0 where
+    to_off : ℤ
+    to_vectors : ℤ
+    to_floats : ℤ
+    are_linked : (entry at : ℕ) (to_at : ℤ)
+        → IsLinkedCalls its_image from (record {
+          entry = entry;
+          at = at;
+          off = it.offset (own_routine "interrupts_off");
+          vectors = it.offset (own_routine "enable_vectors");
+          floats = it.offset (own_routine "reset_floats");
+          f0 = to_at;
+          f1 = to_off;
+          f2 = to_vectors;
+          f3 = to_floats;
+        })
+
+  calls_at : {Rest : Fragment} {from to : ℕ} (object : Object) (is_linked : IsIn objects object)
+      → HasBareRoutines can_link it object is_linked
+      → it.offset (own_routine "reset_floats") % 4 ≡ 0
+      → (RefersToSymbol Call (own_routine "interrupts_off") ▹ PreparesProcessor ▹ Rest) at from to
+      → CallsAt from
+  calls_at {from = from} object is_linked its is_aligned code =
+      let prepares = code.rest.first in
+      let (one, first) = is_call can_link it stack_size at same_image code.first in
+      let (two, rcx) = named saves_rcx prepares.first in
+      let (three, rdx) = named saves_rdx prepares.rest.first in
+      let (four, second) = is_call can_link it stack_size at same_image prepares.rest.rest.first in
+      let (five, third) =
+        is_call can_link it stack_size at same_image prepares.rest.rest.rest.first in
+      let at_second : prepares.rest.middle ≡ from + 11 = omega only (one, two, three) in
+      let at_third : prepares.rest.rest.middle ≡ from + 16 = omega only (at_second, four) in
+      let off = in_its_file can_link it stack_size interrupts_off its.turns_off in
+      let vectors = in_its_file can_link it stack_size enable_vectors its.enables in
+      let floats = in_its_file can_link it stack_size reset_floats its.resets in
+      let after_floats = back_part its_image default_bytes ([ 0xC3 # 8 ] ++ default_word) floats in
+      let ends = λ (middle start : ℕ) (far : ℤ) (place : ℕ) (same : middle ≡ start).
+        subst (λ at. Reaches at far place) same in
+      record {
+        to_off = far_of first.distance;
+        to_vectors = far_of second.distance;
+        to_floats = far_of third.distance;
+        are_linked = λ _ _ _. record {
+          calls_off = first.has_bytes;
+          saves_rcx = moves_to [ 0x4C # 8, 0x8B # 8, 0xE9 # 8 ] one rcx;
+          saves_rdx = moves_to [ 0x4C # 8, 0x8B # 8, 0xF2 # 8 ] (omega only (one, two)) rdx;
+          calls_vectors =
+              moves_to (0xE8 # 8 ∷ distance_bytes (far_of second.distance)) at_second
+                second.has_bytes;
+          calls_floats =
+              moves_to (0xE8 # 8 ∷ distance_bytes (far_of third.distance)) at_third third.has_bytes;
+          turns_off = front_part its_image [ 0xFA # 8 ] [ 0xC3 # 8 ] off;
+          off_returns = back_part its_image [ 0xFA # 8 ] [ 0xC3 # 8 ] off;
+          turns_on = front_part its_image turning_on [ 0xC3 # 8 ] vectors;
+          vectors_return = back_part its_image turning_on [ 0xC3 # 8 ] vectors;
+          resets = front_part its_image default_bytes ([ 0xC3 # 8 ] ++ default_word) floats;
+          floats_return = front_part its_image [ 0xC3 # 8 ] default_word after_floats;
+          has_default =
+              moves_to default_word omega
+                (back_part its_image [ 0xC3 # 8 ] default_word after_floats);
+          to_off = first.leads;
+          to_vectors =
+              ends _ (from + 16) (far_of second.distance) _ (omega only at_second) second.leads;
+          to_floats =
+              ends _ (from + 21) (far_of third.distance) _ (omega only at_third) third.leads;
+          floats_are_aligned = is_aligned;
+        };
+      }
+
+-- ## The start code
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) (object : Object) (is_linked : IsIn objects object)
+    {config : BareConfig} {launch : Option Launch} {main : Symbol} {defaults : RuntimeConfig}
+    {reserve : ℕ}
+    (runtime : IsBareRuntime config launch (pos 16) (pos 24) main defaults reserve object)
+    (enough : 32 ≤ defaults.stack_size) where
+  abbrev pub start_at : ℕ
+  start_at = it.offset (Symbols.Runtime Start)
+
+  code : HasFragment (in_file can_link it) start_at (
+      StartCode config.own_stack launch
+        (pos 16)
+        (pos 24)
+        main defaults.stack_size runtime.tables
+        (pos reserve)
+        (FillsTables runtime.ids runtime.holes))
+  code = found can_link it object is_linked runtime.start
+
+  its_place : Placement
+  its_place = record {
+    image = in_file can_link it;
+    base = start_at;
+    offset = code.offset;
+    has_label = code.has_label;
+  }
+
+  routines : HasBareRoutines can_link it object is_linked
+  routines = has_bare_routines can_link it object is_linked runtime
+
+  -- ### The jump at the first byte
+
+  jump_is : (distance : ℕ)
+      → distance < 2 ^ 32
+      → as_bytes (0xE9 ∷ to_le_bytes w32 distance) ≡ 0xE9 # 8 ∷ distance_bytes (far_of distance)
+  unfolding little
+  jump_is distance small = rw (same_word distance small) refl
+
+  far : ℕ
+  far = start_at - 5
+
+  far_is : (far < 2 ^ 31) × (far + 5 ≡ start_at)
+  unfolding far
+  far_is = omega only (it.starts_in_code, it.is_in_order)
+
+  same_front : (index : ℕ)
+      → index < 5
+      → get_or (first_words start_at it.zeros_start it.memory_size it.ending_offset) index 0
+        ≡ get_or (0xE9 ∷ to_le_bytes w32 far) index 0
+  unfolding far
+  same_front zero _ = refl
+  same_front (suc zero) _ = refl
+  same_front (suc (suc zero)) _ = refl
+  same_front (suc (suc (suc zero))) _ = refl
+  same_front (suc (suc (suc (suc zero)))) _ = refl
+  same_front (suc (suc (suc (suc (suc _))))) never = absurd (omega only never)
+
+  page_size : length (first_words start_at it.zeros_start it.memory_size it.ending_offset) ≡ 40
+  unfolding replicate
+  page_size = refl
+
+  jumps_first :
+      (stack : ℕ) → HasInFile (image can_link it stack) 0 (0xE9 # 8 ∷ distance_bytes (far_of far))
+  unfolding far
+  jumps_first stack =
+      subst (HasInFile (image can_link it stack) 0) (jump_is far (omega only far_is)) (
+        in_its_file can_link it stack (0xE9 ∷ to_le_bytes w32 far) (record {
+          in_user_space = omega;
+          byte = λ index inside.
+              let five : index < 5 = inside in
+              let first = it.has_first_page.byte index (omega only (five, page_size)) in
+              let in_code : ltb (0 + index) it.code_end ≡ true =
+                grind_qf only (five, it.is_in_order) in
+              rw in_code (ap some (first ∙ same_front index five));
+        }))
+
+  jumps_there : Reaches 5 (far_of far) start_at
+  unfolding Assembled.sign_extend
+  jumps_there = reaches 5 far start_at (omega only far_is) (grind_qf only far_is)
+
+  -- ### Where the items lie
+
+  floats_are_aligned : it.offset (own_routine "reset_floats") % 4 ≡ 0
+  floats_are_aligned =
+      let (index, own, is_index, is_it, are) = runtime.resets in
+      let is_item =
+        part_is_in (λ (object : Object). object.definitions) objects is_linked
+          (rw is_it at (index_is_in object.definitions index own is_index)) in
+      let here =
+        holds_of_one (IsInImage it.offset file it.zeros_start it.memory_size it.code_end)
+          it.has_items is_item in
+      let place = ap it.offset are.has_symbol in
+      elim here.starts_a_slot [
+        | inl (_, is_local) ↦ absurd (cc only (sym are.has_symbol ∙ is_local))
+        | inr in_sixteens ↦ omega only (in_sixteens, place)
+      ]
+
+  -- ### The two kinds
+
+  -- `cld` has no name in the assembler, so the contract gives its byte.
+  counts_up : (stack : ℕ) {from to : ℕ}
+      → Writes [ 0xFC ] its_place from to
+      → HasInFile (image can_link it stack) from [ 0xFC # 8 ]
+  unfolding its_place
+  counts_up stack writes = in_its_file can_link it stack [ 0xFC ] writes.0.has_text
+
+  code_as : (kind : Bool)
+      → config.own_stack ≡ kind
+      → StartCode kind launch
+          (pos 16)
+          (pos 24)
+          main defaults.stack_size runtime.tables
+          (pos reserve)
+          (FillsTables runtime.ids runtime.holes)
+          its_place start_at code.to
+  unfolding its_place
+  code_as kind same =
+      subst
+        (λ kind.
+          StartCode kind launch (pos 16) (pos 24) main defaults.stack_size runtime.tables
+            (pos reserve) (FillsTables runtime.ids runtime.holes) its_place start_at code.to)
+        same code.meets
+
+  same_image : its_place.image ≡ in_file can_link it
+  unfolding its_place
+  same_image = refl
+
+  abbrev places_for :
+      {stack from : ℕ} → CallsAt can_link it stack its_place same_image from → Places
+  places_for calls = record {
+    entry = 0;
+    at = start_at;
+    off = it.offset (own_routine "interrupts_off");
+    vectors = it.offset (own_routine "enable_vectors");
+    floats = it.offset (own_routine "reset_floats");
+    f0 = far_of far;
+    f1 = calls.to_off;
+    f2 = calls.to_vectors;
+    f3 = calls.to_floats;
+  }
+
+  pub loaders_start :
+      config.own_stack ≡ false
+      → (places : Places) × (places.at ≡ start_at)
+        × IsLinkedStart (image can_link it defaults.stack_size) places
+  loaders_start kind =
+      let stack = defaults.stack_size in
+      let all = code_as false kind in
+      let one = all.first.1 in
+      let (two, saves) = named can_link it stack its_place same_image saves_stack all.rest.first in
+      let (three, size) =
+        named can_link it stack its_place same_image (sizes stack runtime.stack_fits)
+          all.rest.rest.first in
+      let (four, align) =
+        named can_link it stack its_place same_image aligns all.rest.rest.rest.first in
+      let ten : all.rest.rest.middle ≡ start_at + 10 =
+        omega only (one, two, three, size_length stack) in
+      let calls =
+        calls_at can_link it stack its_place same_image object is_linked routines floats_are_aligned
+          all.rest.rest.rest.rest in
+      (places_for calls, refl,
+        record {
+          is_first = refl;
+          jumps = jumps_first stack;
+          counts_up = counts_up stack all.first;
+          saves_stack =
+              moves_to can_link it stack its_place same_image [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ] one
+                saves;
+          sizes =
+              moves_to can_link it stack its_place same_image (size_bytes stack)
+                (omega only (one, two)) size;
+          aligns =
+              moves_to can_link it stack its_place same_image
+                [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ] ten align;
+          calls =
+              subst (λ from. IsLinkedCalls (image can_link it stack) from (places_for calls))
+                (omega only (ten, four)) (calls.are_linked 0 start_at (far_of far));
+          to_start = jumps_there;
+          has_room = (enough, runtime.stack_fits);
+        })
+
+  -- Its own stack is among the image's zeros, on a page of its own.
+  own_stack_lies :
+      config.own_stack ≡ true
+      → (it.zeros_start ≤ it.offset own_stack_symbol)
+        × (it.offset own_stack_symbol + defaults.stack_size ≤ it.memory_size)
+  own_stack_lies kind =
+      let (index, own, is_index, is_it, (has_symbol, is_zeroed)) = runtime.stack kind in
+      let is_item =
+        part_is_in (λ (object : Object). object.definitions) objects is_linked
+          (rw is_it at (index_is_in object.definitions index own is_index)) in
+      let here =
+        holds_of_one (IsInImage it.offset file it.zeros_start it.memory_size it.code_end)
+          it.has_items is_item in
+      let kept = rw is_zeroed at here.has_bytes in
+      omega only (kept, ap it.offset has_symbol, ap size_of is_zeroed)
+
+  pub own_start :
+      config.own_stack ≡ true
+      → (places : Places) × (bottom : ℕ) × (far : ℤ) × (places.at ≡ start_at)
+        × (it.zeros_start ≤ bottom)
+        × IsLinkedOwnStart (image can_link it 0) defaults.stack_size bottom far places
+  own_start kind =
+      let stack : ℕ = 0 in
+      let all = code_as true kind in
+      let one = all.first.1 in
+      let (two, saves) = named can_link it stack its_place same_image saves_stack all.rest.first in
+      let (three, size) =
+        named can_link it stack its_place same_image (sizes defaults.stack_size runtime.stack_fits)
+          all.rest.rest.first in
+      let takes = all.rest.rest.rest.first in
+      let (four, bottom) = is_address can_link it stack its_place same_image takes.first in
+      let (five, adds) = named can_link it stack its_place same_image adds_size takes.rest.first in
+      let (six, sets) =
+        named can_link it stack its_place same_image takes_it takes.rest.rest.first in
+      let (seven, align) =
+        named can_link it stack its_place same_image aligns takes.rest.rest.rest in
+      let ten : all.rest.rest.middle ≡ start_at + 10 =
+        omega only (one, two, three, size_length defaults.stack_size) in
+      let seventeen : takes.middle ≡ start_at + 17 = omega only (ten, four) in
+      let twenty : takes.rest.middle ≡ start_at + 20 = omega only (seventeen, five) in
+      let last : takes.rest.rest.middle ≡ start_at + 23 = omega only (twenty, six) in
+      let calls =
+        calls_at can_link it stack its_place same_image object is_linked routines floats_are_aligned
+          all.rest.rest.rest.rest in
+      let lies = own_stack_lies kind in
+      (places_for calls, it.offset own_stack_symbol, far_of bottom.distance, refl, lies.0,
+        record {
+          is_first = refl;
+          jumps = jumps_first stack;
+          counts_up = counts_up stack all.first;
+          saves_stack =
+              moves_to can_link it stack its_place same_image [ 0x48 # 8, 0x8B # 8, 0xDC # 8 ] one
+                saves;
+          sizes =
+              moves_to can_link it stack its_place same_image (size_bytes defaults.stack_size)
+                (omega only (one, two)) size;
+          finds_bottom =
+              moves_to can_link it stack its_place same_image
+                (0x48 # 8 ∷ 0x8D # 8 ∷ 0x05 # 8 ∷ distance_bytes (far_of bottom.distance)) ten
+                bottom.has_bytes;
+          adds_size =
+              moves_to can_link it stack its_place same_image [ 0x49 # 8, 0x03 # 8, 0xC4 # 8 ]
+                seventeen adds;
+          takes_it =
+              moves_to can_link it stack its_place same_image [ 0x48 # 8, 0x8B # 8, 0xE0 # 8 ]
+                twenty sets;
+          aligns =
+              moves_to can_link it stack its_place same_image
+                [ 0x48 # 8, 0x83 # 8, 0xE4 # 8, 0xF0 # 8 ] last align;
+          calls =
+              subst (λ from. IsLinkedCalls (image can_link it stack) from (places_for calls))
+                (omega only (last, seven)) (calls.are_linked 0 start_at (far_of far));
+          to_start = jumps_there;
+          to_bottom =
+              subst (λ at. Reaches at (far_of bottom.distance) (it.offset own_stack_symbol))
+                (omega only ten) bottom.leads;
+          has_room = (enough, runtime.stack_fits);
+          is_past_code = omega only (lies.0, it.is_in_order);
+          is_inside = lies.1;
+        })
