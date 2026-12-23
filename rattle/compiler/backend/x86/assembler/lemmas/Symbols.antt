@@ -20,7 +20,7 @@ from Rattle.assembler.specs.Lemmas.Appends use
 from Rattle.assembler.specs.Loaded use
     Detours, HasStub, HasText, Reaches, displace, rotate_right, routed, sign_extend, through
 from Rattle.object.specs.Code use
-    distance, field_value, fill, is_near, little_endian, overwrite, relocate, width
+    distance, field_value, fill, is_close, is_near, little_endian, overwrite, relocate, width
 from Rattle.object.specs.Lemmas.Relocate use
     field_value-lt, inside_with, length-little_endian, overwrite-last, relocate-more
 from Rattle.object.specs.Stubs use far_load, suits_stub
@@ -30,7 +30,7 @@ from Rattle.object.types use
 from RattleLists.Ends use map_next
 from native.List use length, length-append
 from native.Nat use zero-add
-from std.Bool use true
+from std.Bool use false, true
 from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -167,7 +167,19 @@ mod _ (at : Placement) where
       },
       arrives)
 
-mod _ (at : Placement) (target : ℕ) (is_low : target < 2 ^ 47) where
+has_stubs_if_large : (end from target : ℕ)
+    → from ≤ end
+    → target ≤ end
+    → is_close from target ≡ false
+    → 2 ^ 31 ≤ end
+unfolding is_close
+has_stubs_if_large end from target from_inside inside is_far =
+    grind_qf only (from_inside, inside, is_far)
+
+mod _ (at : Placement) (target : ℕ) (inside : target ≤ at.image.end) where
+  is_low : target < 2 ^ 47
+  is_low = omega only (inside, at.image.in_user_space)
+
   pub loads_far : (r : Register) (start : ℕ) (rest : List ℕ)
       → suits_stub (Address (number r)) ≡ true
       → HasText at.image.text start (
@@ -223,7 +235,7 @@ mod _ (at : Placement) (target : ℕ) (is_low : target < 2 ^ 47) where
 
   mod _ (gap from to place : ℕ) where
     goes_by_stub : (op : RelativeOp)
-        → (to ≡ place + 4) × (to ≡ from + length (relative_opcode op) + 4)
+        → (to ≡ place + 4) × (to ≡ from + length (relative_opcode op) + 4) × (to ≤ at.image.end)
         → HasText at.image.text from
             (fill (NearOrStub gap) (length (relative_opcode op)) place target (relative op 0))
         → HasStub at.image.text Near place gap target
@@ -233,6 +245,9 @@ mod _ (at : Placement) (target : ℕ) (is_low : target < 2 ^ 47) where
         record {
           stub = place + 4 + gap;
           stub_end = _;
+          is_large =
+              has_stubs_if_large at.image.end (place + 4) target (omega only ends) inside
+                stub.is_far;
           leaves =
               refers_by at op gap (rw (stub.is_far, ends_with op gap) at has_text)
                 (omega only stub.is_short, ends.1)
@@ -248,7 +263,7 @@ mod _ (at : Placement) (target : ℕ) (is_low : target < 2 ^ 47) where
         }
 
     loads_by_stub : (r : Register)
-        → (to ≡ place + 7) × (place ≡ from)
+        → (to ≡ place + 7) × (place ≡ from) × (to ≤ at.image.end)
         → HasText at.image.text from
             (fill (AddressOrStub gap) 0 place target (relative (LoadAddress r) 0))
         → HasStub at.image.text (Address (number r)) place gap target
@@ -267,6 +282,9 @@ mod _ (at : Placement) (target : ℕ) (is_low : target < 2 ^ 47) where
           stub = start;
           stub_end = start + 32;
           jump_end = place + 5;
+          is_large =
+              has_stubs_if_large at.image.end (place + 7) target (omega only ends) inside
+                stub.is_far;
           leaves =
               refers_by at Jump gap jump.0 (omega only (stub.is_short, ends, (jump_is gap).1))
                 (skips (place + 5) gap (omega only (all_low, stub.is_short)));
@@ -297,6 +315,16 @@ mod _ (at : Placement) (target : ℕ) (is_low : target < 2 ^ 47) where
       from_far (loads_by_stub gap from to place r (omega only ends) has_text stub)
   refers op (some gap) from to place ends has_text stub =
       from_far (goes_by_stub gap from to place op (omega only ends) has_text stub)
+
+-- So in a small image each instruction reaches its symbol by itself.
+pub is_direct : {at : Placement} {address from to : ℕ} (op : RelativeOp)
+    → at.image.end < 2 ^ 31
+    → RefersToAddress op address at from to
+    → RefersTo op address at from to
+is_direct _ _ (from_near near) = near
+is_direct (LoadAddress _) is_small (from_far far) =
+    absurd (omega only (is_small, far.is_large))
+is_direct _ is_small (from_far far) = absurd (omega only (is_small, far.is_large))
 
 -- ## Drafts
 
@@ -353,7 +381,7 @@ mod _ {draft : Draft} (op : RelativeOp) (symbol : Symbol) (valid : IsValid draft
             let code = grown.adds at placed in
             let place = at.base + added.offset in
             refers at (at.image.address symbol)
-              (omega only (at.image.has_symbol symbol, at.image.in_user_space)) op
+              (at.image.has_symbol symbol).1 op
               (code.detours place) _ _ place (omega only (size draft op symbol, code.is_inside))
               code.has_text (code.reaches 0 added (omega only) (field_is_near op));
       }

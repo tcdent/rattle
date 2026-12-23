@@ -1,0 +1,144 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An example for `Carried`: pruning, for a program whose loader adds statics. Pruning drops no static, so
+-- it makes no difference whether the loader adds its own before or after.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal_image.specs.Executable use IsExecutableOf
+from Rattle.metal_image.specs.Lemmas.Carried use is_image_of_old
+from Rattle.metal_image.specs.Loaded use Image
+from Rattle.metal_image.specs.Passed use ArePassed, laid_out
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use FunctionId, Static
+from RattleLanguage.Types use Concrete, Environment
+from RattleMachine.Statics use Placement, value_of_constant
+from RattleMetalInputs.Launch use two_words
+from RattleMirOptimizer.Proofs.Lists use in_either, in_right
+from RattlePruning.Names use Name, in_static
+from RattlePruning.Proofs.Machine.Statics use pruning_keeps_statics
+from RattlePruning.Proofs.Theorem use pruning_composes
+from RattlePruning.Pruned use
+    IsPruned, Items, context_in, items_of, starting_at, static_terms, with_items
+from RattlePruning.Reaching use
+    Reaches, from_function, from_impl, from_static, from_thread_local, from_type, is_main
+from RattleTables.Table use IsIn
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub with_loaded : List Static → List Range → Program → Program
+with_loaded added usable program =
+    record program { statics = program.statics ++ added; usable = usable }
+
+-- `main` reaches what the loader's statics name without them, too. For a launch value that is its type.
+-- This can fail: code that names the static need not use the type, and pruning may then drop it.
+abbrev pub NameNoMore : Program → FunctionId → List Static → Type 0
+NameNoMore source main added =
+    (item : Static) (name : Name)
+    → IsIn item added
+    → IsIn name (in_static item)
+    → Reaches source main name
+
+mod _ (source : Program) (main : FunctionId) (kept : Items) (added : List Static)
+    (usable : List Range) (names : NameNoMore source main added) where
+  abbrev whole : Program
+  whole = with_loaded added usable source
+
+  reached_without : {name : Name} → Reaches whole main name → Reaches source main name
+  reached_without is_main = is_main
+  reached_without (from_static {name} it listed named) =
+      elim (in_either it source.statics added listed) [
+        | inl own ↦ from_static it own named
+        | inr more ↦ names it name more named
+      ]
+  reached_without (from_function id it above found named) =
+      from_function id it (reached_without above) found named
+  reached_without (from_type id it above found named) =
+      from_type id it (reached_without above) found named
+  reached_without (from_impl id it above found named) =
+      from_impl id it (reached_without above) found named
+  reached_without (from_thread_local id it above found named) =
+      from_thread_local id it (reached_without above) found named
+
+  mod _ (pruned : IsPruned source main kept) where
+    pub still_pruned : IsPruned whole main kept
+    still_pruned = record {
+      is_tame = pruned.is_tame;
+      keeps = λ id reached. pruned.keeps id (reached_without reached);
+    }
+
+    -- The bytes that the loader passes are the same value in the pruned program.
+    mod _ (item : Static) (listed : IsIn item (source.statics ++ added))
+        (placement : Placement source.declarations.target) (nans : ℕ) where
+      abbrev Encoded : Type 0
+      Encoded = Option (ℕ × Bytes)
+
+      abbrev from_terms : Items → Environment → Encoded
+      from_terms items terms =
+          let program = with_items whole items in
+          bind (type_layout (context_in program terms) item.type) λ layout.
+            bind
+              (value_of_constant program placement item.id (context_in program terms) item.initial)
+              λ value. bind (layout.encode nans value) λ bytes. some (layout.size, bytes)
+
+      same_encoding :
+          laid_out (with_items whole kept) placement nans item ≡ laid_out whole placement nans item
+      same_encoding = by_terms (static_terms whole item) refl
+        where
+          by_terms : (terms : Option Environment)
+              → static_terms whole item ≡ terms
+              → laid_out (with_items whole kept) placement nans item
+                ≡ laid_out whole placement nans item
+          by_terms none found =
+              let same = pruning_keeps_statics whole main kept item still_pruned listed in
+              ap (λ it. bind it (from_terms kept)) (same.0 ∙ found)
+              ∙ sym (ap (λ it. bind it (from_terms (items_of whole))) found)
+          by_terms (some terms) found =
+              let same = pruning_keeps_statics whole main kept item still_pruned listed in
+              let (same_layout, same_value) = same.1 terms found in
+              ap (λ it. bind it (from_terms kept)) (same.0 ∙ found)
+              ∙ (λ i. bind (same_layout i) λ layout.
+                bind (same_value placement i) λ value.
+                  bind (layout.encode nans value) λ bytes. some (layout.size, bytes))
+              ∙ sym (ap (λ it. bind it (from_terms (items_of whole))) found)
+
+    passes : (more : List Static) (passed : List ℕ)
+        → ((item : Static) → IsIn item more → IsIn item added)
+        → ArePassed whole more passed
+        → ArePassed (with_items whole kept) more passed
+    passes [] _ _ nothing = nothing
+    passes (first ∷ _) _ inside it = record {
+      placement = it.placement;
+      nans = it.nans;
+      bytes = it.bytes;
+      is_laid_out =
+          same_encoding first (in_right first source.statics added (inside first (inl refl)))
+            it.placement it.nans
+          ∙ it.is_laid_out;
+      agrees = it.agrees;
+    }
+
+    pub image_of_unpruned : (config : RuntimeConfig) (result : Concrete) (image : Image)
+        → IsExecutableOf
+            (starting_at config (with_loaded added usable (with_items source kept)) main result)
+            image added
+        → IsExecutableOf (starting_at config whole main result) image added
+    image_of_unpruned config result image =
+        is_image_of_old (pruning_composes config whole main kept result still_pruned)
+          (λ launch. passes added launch.input λ _ it. it) refl
+
+-- A program whose `main` takes nothing, as `tests/bare/total` is: its loader adds no static.
+pub names_none : (source : Program) (main : FunctionId) → NameNoMore source main []
+names_none _ _ _ _ never _ = absurd never
+
+-- One that is entered with two words, whose type names no item.
+pub names_words : (source : Program) (main : FunctionId) (words : ℕ × ℕ)
+    → NameNoMore source main (two_words.statics words)
+names_words _ _ _ _ _ (inl same) named =
+    absurd (subst (λ (it : Static). IsIn _ (in_static it)) same named)
+names_words _ _ _ _ _ (inr never) _ = absurd never
