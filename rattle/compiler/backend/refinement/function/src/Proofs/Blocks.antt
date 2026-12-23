@@ -4,17 +4,18 @@
 -- What each of MIR's memory operations does, in terms of looking up blocks.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌
-from RattleLanguage.Bytes use Bytes, from_offset, is_inside, overlap, overwrite, range
-from RattleLanguage.MemoryOp use free_stack, load, store
+from RattleLanguage.Bytes use Bytes, Range, from_offset, is_inside, overlap, overwrite, range
+from RattleLanguage.MemoryOp use claim, free_stack, load, release, store
 from RattleLanguage.Options use any, repeat
 from RattleLanguage.Target use x86_64
 from RattleLanguage.Value use BlockId, Pointer, uninit
 from RattleMemory.Memory use
-    Block, Memory, access, block_id, deallocate, is_stack, load_bytes, new_block, pages,
-    perform_memory, store_bytes, write_block
+    Block, Memory, access, block_id, claim_range, deallocate, is_granted, is_stack, is_usable,
+    is_usable_at, load_bytes, new_block, pages, perform_memory, release_range, store_bytes,
+    write_block
 from RattleMemory.Proofs.Memory use IfDone
 from RattleMemory.Result use Result, done, impossible, require, ◌>>=◌, ◌>>◌
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -153,6 +154,18 @@ PointsInto memory pointer size found =
     × (found.1.live && is_inside (range pointer.address size) found.1.addresses ≡ true)
     × (any (overlap (range pointer.address size)) found.1.holes ≡ false)
 
+-- A claim is made out of a usable block.
+pub claim_finds : (r : Range) (memory : Memory) (made : Pointer × Memory)
+    → claim_range r memory ≡ done made
+    → (id : BlockId) × (block : Block) × (get_elem? memory id ≡ some block)
+      × (is_usable block.kind ≡ true)
+claim_finds r memory made went =
+    let there : ltb 0 r.size && any (is_usable_at r) memory ≡ true =
+      by_test (ltb 0 r.size && any (is_usable_at r) memory) (λ holds. holds)
+        λ fails. absurd (grind_qf only (fails, went)) in
+    let (id, block, found, passes) = any_found (is_usable_at r) memory (grind_qf only there) in
+    (id, block, found, grind_qf only passes)
+
 mod _ (memory : Memory) (pointer : Pointer) (size : ℕ) where
   access_reaches : IfDone (access memory pointer size) (PointsInto memory pointer size)
   access_reaches = grind_qf
@@ -247,6 +260,42 @@ mod _ (memory : Memory) (pointer : Pointer) (size : ℕ) where
             >> done (set memory found.0 (record found.1 { live = false })))
           P (λ _ block. when_allowed (eqb size block.addresses.size && is_stack block.kind) _)
           (access memory pointer size) access_reaches)
+
+  when_allowed_too : (is_allowed : Bool) (after : Memory)
+      → IfDone (require is_allowed >> done after) λ it. (after ≡ it) × (is_allowed ≡ true)
+  when_allowed_too true _ = (refl, refl)
+  when_allowed_too false _ = tt
+
+  abbrev pub released : Block → Block
+  released block = record block {
+    holes = range pointer.address size ∷ block.holes;
+    live = block.live && ltb size block.addresses.size;
+  }
+
+  pub release_writes : (after : Memory)
+      → release_range memory pointer size ≡ done after
+      → (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+        × ((set memory id (released block) ≡ after) × (is_granted block.kind && ltb 0 size ≡ true))
+  release_writes after went =
+      let P : BlockId → Block → Memory → Type 0 = λ id block it.
+        (set memory id (released block) ≡ it) × (is_granted block.kind && ltb 0 size ≡ true) in
+      let Q : Memory → Type 0 = λ it.
+        (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+        × P id block it in
+      when_done Q (release_range memory pointer size) went (
+        after_access
+          (λ found.
+            require (is_granted found.1.kind && ltb 0 size)
+            >> done (set memory found.0 (released found.1)))
+          P (λ _ block. when_allowed_too (is_granted block.kind && ltb 0 size) _)
+          (access memory pointer size) access_reaches)
+
+  pub claim_is_possible :
+      (start : ℕ) → ¬ (perform_memory x86_64 (claim start size) tt memory ≡ impossible)
+  claim_is_possible start never = grind_qf
+
+  pub release_is_possible : ¬ (perform_memory x86_64 (release pointer size) tt memory ≡ impossible)
+  release_is_possible never = grind_qf
 
   pub load_is_possible :
       (align : ℕ) → ¬ (perform_memory x86_64 (load pointer size align) tt memory ≡ impossible)

@@ -6,14 +6,15 @@
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.flat_ir.specs.Meaning use number, word
 from Rattle.flat_ir.specs.Program use barrier
-from Rattle.flat_ir.specs.Words use Word, is_marked, unknown
+from Rattle.flat_ir.specs.Words use Word, is_marked, settled, unknown
 from Rattle.flat_ir.types use Kind, Op
 from Rattle.flat_rules.specs.Lemmas.Acting.Answering use answers_if, giving, is_scalar, performing
+from Rattle.flat_rules.specs.Lemmas.Acting.Atomics use unit_fits
 from Rattle.flat_rules.specs.Lemmas.Acting.Inputs use
-    AreBefore, are_shared, inputs_after_moves, inputs_after_steps, open_if_unmarked
+    AreBefore, are_shared, inputs_after_moves, inputs_after_steps, low_number, open_if_unmarked
 from Rattle.flat_rules.specs.Lemmas.Acting.Rules use
-    acts_after_moving, acts_by_operating, acts_faulting, acts_giving, acts_learning, acts_less,
-    acts_unless_none, acts_when
+    acts_after_moving, acts_by_finding, acts_by_operating, acts_faulting, acts_giving,
+    acts_learning, acts_less, acts_unless_none, acts_when
 from Rattle.flat_rules.specs.Lemmas.Reading.Gaining use barrier_action, barrier_is_call
 from Rattle.flat_rules.specs.Lemmas.Reading.Moving use covers_itself, moves_less, moves_nothing
 from Rattle.flat_rules.specs.Lemmas.Reading.Obeying use flat_obeys
@@ -25,10 +26,12 @@ from Rattle.flat_rules.specs.Reading.Moving use Facts, IsFurther, Made, Moves, n
 from Rattle.o3_interface.specs.Lowered use MirState
 from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
 from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Addresses use
-    added, expose_operates, finds_by_waiting, represents_difference, subtracted, with_addr_operates,
-    with_exposed_operates
+    added, claim_operates, expose_operates, finds_by_releasing, finds_by_waiting,
+    represents_difference, subtracted, with_addr_operates, with_exposed_operates
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Operating use pointer_input, unit_is_in
 from Rattle.o3_rules.specs.Lemmas.Reading.Calling use call_less
 from Rattle.o3_rules.specs.Lemmas.Reading.Following use as_tree, knowing
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use finds_less
 from Rattle.o3_rules.specs.Lemmas.Values.Computing use valid_of_image
 from Rattle.o3_rules.specs.Lemmas.Values.Numbers use number_of_image, on_x86, only_number
 from Rattle.o3_tracking.specs.Homes use IsImage
@@ -200,6 +203,10 @@ mod _ (it : Run) where
       let empty =
         size_of_layout declarations (type_of unit) _ (on_x86 declarations is_x86 Syntax.unit) in
       (unknown, refl, λ _ never. absurd (omega only (never, empty)))
+
+  no_bytes_are_small : (regs : Regs) → low_number it regs (0, 0) < 2 ^ 64
+  unfolding settled
+  no_bytes_are_small _ = omega only
 
   mod _ (made : Made) (known : Known) (now : MirState) where
     abbrev pub Does : (to : ℕ) → Intrinsic → List Value → (words : List ℕ) (result : ℕ) → Type 1
@@ -375,6 +382,31 @@ mod _ (it : Run) where
                 (barrier_is_call it made.position op is_barrier (taken_of made) (omega only)))))
     with_exposed_acts _ _ _ _ _ = acts_faulting it
 
+    pub claim_acts : (op : Op) (values : List Value)
+        → (get_elem? it.program.ops made.position ≡ some op) × (op.kind ≡ Kind.Barrier)
+        → (made.objects ≤ length it.program.objects) × AreBefore made.position (first ∷ rest)
+        → TakeWords values
+        → Does made known now (suc made.position) Intrinsic.claim values (first ∷ rest) first
+    claim_acts op [ start, count ] is_barrier is_made take =
+        let values = [ start, count ] in
+        acts_unless_none it (as_usize it.context start) _ λ address found.
+          acts_unless_none it (as_usize it.context count) _ λ size also. rw (found, also) at (
+            acts_by_operating it {made = made}
+              {action = intrinsic_action it.context Intrinsic.claim values} (first ∷ rest) values
+              is_made take
+              (grind_qf only (is_plain now start address found, is_plain now count size also))
+              (answers_if (as_usize it.context start) _ λ _ _.
+                answers_if (as_usize it.context count) _ λ _ _.
+                  performing _ _ λ (made_at : Pointer) value same.
+                    subst (λ own. is_scalar own ≡ true) (some-injective (ptr made_at) value same)
+                      refl)
+              (claim_operates (reader_of it) (taken_of made) known now barrier _ _ values first rest
+                (inr (barrier_action it made.position op is_barrier))
+                (call_less _ _ _ (λ _ _. tt) (λ _ _ _. tt)
+                  (λ _ _ _ _ same. same first (is_made.1 first (inl refl)))
+                  (barrier_is_call it made.position op is_barrier (taken_of made) (omega only)))))
+    claim_acts _ _ _ _ _ = acts_faulting it
+
     -- The code goes on only if the first word has no mark.
     abbrev pub Exposes : (to : ℕ) → Type 1
     Exposes to =
@@ -388,15 +420,16 @@ mod _ (it : Run) where
     mod _ (more : Made) (further : IsFurther it made more) (exposes : Exposes more.position)
         (is_made : (more.objects ≤ length it.program.objects)
           × AreBefore made.position (first ∷ rest)) where
-      after_exposing : (name : Intrinsic) (pointer : Pointer) (values : List Value) (result : ℕ)
+      after_exposing :
+          {to : ℕ} (name : Intrinsic) (pointer : Pointer) (values : List Value) (result : ℕ)
           → TakeWords (ptr pointer ∷ values)
           → ((later : MirState)
               → are_shared later [ ptr pointer ] ≡ true
-              → Does more known later more.position name
+              → Does more known later to name
                   (ptr pointer ∷ values)
                   (first ∷ rest)
                   result)
-          → Does made known now more.position name (ptr pointer ∷ values) (first ∷ rest) result
+          → Does made known now to name (ptr pointer ∷ values) (first ∷ rest) result
       after_exposing _ pointer values _ take acts =
           let all = ptr pointer ∷ values in
           acts_after_moving it more
@@ -435,6 +468,35 @@ mod _ (it : Run) where
               (expose_operates (reader_of it) (taken_of more) known later _ [ ptr pointer ] first
                 rest)
       expose_acts _ _ = acts_faulting it
+
+      pub release_acts : (op : Op) (values : List Value)
+          → (get_elem? it.program.ops more.position ≡ some op) × (op.kind ≡ Kind.Barrier)
+          → TakeWords values
+          → Does made known now (suc more.position) Intrinsic.release values (first ∷ rest) 0
+      release_acts op [ ptr pointer, count ] is_barrier take =
+          let values = [ ptr pointer, count ] in
+          after_exposing Intrinsic.release pointer [ count ] 0 take λ later shared.
+            acts_unless_none it (as_usize it.context count) _ λ size found. rw found at (
+              acts_by_finding it {made = more} {to = some (suc more.position)} {known = known}
+                {now = later}
+                {action = intrinsic_action it.context Intrinsic.release values} {result = 0}
+                (first ∷ rest) values are_early take 0
+                (grind_qf only (shared, is_plain later count size found))
+                (answers_if (as_usize it.context count) _ λ _ _.
+                  performing _ _ λ _ value same.
+                    rw (← some-injective unit value same) (unit_fits declarations is_x86))
+                λ next hidden. rw found (
+                  finds_less
+                    (finds_by_releasing (reader_of it) (taken_of more) known later barrier _ _
+                      pointer size next (inr (barrier_action it more.position op is_barrier))
+                      (call_less _ _ _ (λ _ _. tt) (λ _ _ _. tt) (λ _ _ _ _ _. tt)
+                        (barrier_is_call it more.position op is_barrier (taken_of more)
+                          (omega only)))
+                      hidden)
+                    (λ regs _ _ given. (pointer_input (reader_of it) later _ pointer given.0).2)
+                    λ _ last _ _. (unit, refl, refl,
+                      λ regs _ _ _. (unit_is_in (reader_of it) last _, no_bytes_are_small regs))))
+      release_acts _ _ _ _ = acts_faulting it
 
   pub with_addr_acts :
       (made more : Made) (known : Known) (now : MirState) (first second : ℕ) (rest : List ℕ)

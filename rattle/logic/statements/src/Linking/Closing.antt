@@ -17,6 +17,7 @@ from RattleContracts.Main {𝓁} use
 from RattleContracts.Markers {𝓁} use markers_with
 from RattleContracts.Program {𝓁} use has_no_clash
 from RattleContracts.Proofs.Markers {𝓁} use markers_hold_with
+from RattleContracts.Proofs.Program {𝓁} use both_true
 from RattleContracts.Proofs.Marking {𝓁} use linked_marks
 from RattleContracts.Theorem {𝓁} use Assumptions, CrateTheorem, no_more, using_only, ◌&◌
 from RattleDenotation.Operations use Builtin, Invocation, call
@@ -55,7 +56,7 @@ from RattleSpecs.Ambient {𝓁} use Globals, HasGlobals, fstatics, static_entry
 from RattleSpecs.Contract {𝓁} use Meets, the_logic
 from RattleSpecs.Crate {𝓁} use first_of
 from RattleSpecs.Markers {𝓁} use CopyLaws, MarkerImpls, Markers, MarkersHold, Preserves
-from RattleSpecs.Proofs.SepAssertion {𝓁} use along, first, itself, mono
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along
 from RattleSpecs.Proofs.SepScript {𝓁} use entailed
 from RattleSpecs.Runtime {𝓁} use HasRuntime
 from RattleSpecs.Spec {𝓁} use Specs, Trees
@@ -84,8 +85,8 @@ from RattleStatements.Linking.Programs {𝓁} use
     AreExported, KnownHostWith, LinkedCrate, MeetWithin, all_contents, all_exports, all_imports,
     all_together, depths_within, every_import, given_are_met, given_by, host_uses
 from RattleStatements.Linking.Starting {𝓁} use
-    HasFirstValues, without_ids, as_items, MayWeakenBy, once_listed, are_listed, facts_hold,
-    depths_hold, all_start
+    HasFirstValues, handed_once, has_memory, without_ids, as_items, MayWeakenBy, once_listed,
+    are_listed, facts_hold, depths_hold, all_start
 from RattleStatements.Linking.ThreadLocals {𝓁} use
     AllStartZeroed, local_code, local_items, locals_known, start_zeroed
 from RattleStatements.Mode {𝓁} use all_but_panics
@@ -98,7 +99,7 @@ from RattleTriples.Fold use Fold
 from RattleTriples.Measure use Measure, no_calls
 from RattleTriples.Memory {𝓁} use CallsReturn, ReportsAreFree, SharesAreFree
 from RattleTriples.Outside use FreesReports, KeepsReturns
-from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use inl
 from std.Option use Option, none, some
@@ -153,10 +154,12 @@ mod _ (host : Host) (valid : IsValidTarget host.target) (c : Contents)
   abbrev pub outline : KnownLoader → Executable
   outline loading = with_specs_of (λ _ _ _. no_specs) (unlaunched loading) no_calls
 
-  -- Each of the inputs' types is the one that its rule is for, and each static is `Sync`.
+  -- Each of the inputs' types is the one that its rule is for, each static is `Sync`, and at most one of
+  -- them starts with each thing that the start hands over.
   abbrev pub marks_found : KnownLoader → InputTypes × Bool
   marks_found loading = (inputs_found (interface_for (outline loading)).types,
-      are_sync_by (rules_of c.rules) (globals_of host.target c loading.sharing).statics)
+      are_sync_by (rules_of c.rules) (globals_of host.target c loading.sharing).statics
+        && handed_once loading.names_memory c.statics)
 
   abbrev pub marks_claimed : KnownLoader → InputTypes × Bool
   marks_claimed loading =
@@ -396,6 +399,8 @@ mod _ (host : Host) {trees : ℕ → Trees} (known : KnownHostWith host trees) (
             fold = fold;
           }) in
       let table = rule_for (rules_of c.rules) in
+      let is_right =
+        both_true _ (handed_once known.loading.names_memory c.statics) λ i. (shared i).1 in
       let program = interface_for e in
       let D = (program_for e).declarations in
       let agree =
@@ -423,7 +428,7 @@ mod _ (host : Host) {trees : ℕ → Trees} (known : KnownHostWith host trees) (
                 are_sync =
                     subst (λ (mark : Name → Mark). Alike mark (fstatics the_globals.statics)) marks
                       (statics_alike table the_globals.statics
-                        (without_index (rules_of c.rules) the_globals.statics ∙ λ i. (shared i).1));
+                        (without_index (rules_of c.rules) the_globals.statics ∙ is_right.0));
               } in
               let basics : HasRuntime = record {
                 builtins = inside.builtins;
@@ -511,14 +516,15 @@ mod _ (host : Host) {trees : ℕ → Trees} (known : KnownHostWith host trees) (
                       (sym has_no_mir) meets;
                 globals = globals;
                 statics = λ placement.
-                    entailed (mono itself (first _))
+                    has_memory known.loading.names_memory launch.usable launch.started _ _
+                      (λ named. known.loading.names_it named inputs)
                     ▸ all_start basics G.markers all.height (program_for e) placement
                         inside.declarations known.loading offer.1 has_inputs inputs is_given
                         c.statics
                         (subst (HasFirstValues c.statics)
                           (same_program host known.valid c main all.specs launch measure) values
                           placement)
-                        (it.1.statics it.2)
+                        (it.1.statics it.2) known.loading.names_memory is_right.1
                     ▸ entailed (
                         along
                           (λ (h : Host).

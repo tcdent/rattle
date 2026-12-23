@@ -10,20 +10,28 @@ from Rattle.o3_interface.specs.Frame use CpuOf, processor_of
 from Rattle.o3_interface.specs.Lowered use GoesOn, IsFrom, MirState, Points, Soon, beside, mir_of
 from Rattle.o3_interface.specs.Names use Action, barrier, is_jump, thread_offset
 from Rattle.o3_refinement.specs.Lemmas.Traps use only_jumps_stop
-from Rattle.o3_rules.specs.Lemmas.Machine.Passing use agrees_when_shown, passed
+from Rattle.o3_rules.specs.Lemmas.Machine.Moving use moved
+from Rattle.o3_rules.specs.Lemmas.Machine.Passing use agrees_when_shown, passed, shown_in_frame
 from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use synced
 from Rattle.o3_tracking.specs.Activation use
-    Activation, Agrees, Ends, Goes, IsLaidOut, Passed, Public, setting
+    Activation, Agrees, Describes, Ends, Goes, IsLaidOut, Passed, Public, setting, the_start
 from Rattle.o3_tracking.specs.Tracks use Halts
 from Rattle.wide_run.specs.Run use AreWords, Bytes, Junk, call
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsWellFormed
 from RattleFunction.Cache use no_updates
 from RattleFunction.Frames use Frame, frames_after
-from RattleFunction.Operations use Finds, finds_exposed, finds_thread_local
+from RattleFunction.Operations use
+    Finds, IsLocal, at_builtin, finds_exposed, finds_thread_local, perform_local, resumed
 from RattleFunction.Processor use Setting
-from RattleFunction.Proofs.Frame use Slots, grows_reflexive
+from RattleFunction.Proofs.Frame use Grows, InFrame, Slots, grows_reflexive
 from RattleFunction.Simulation use Reaches, State
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
 from RattleLanguage.Value use Pointer, Provenance
-from RattleMachine.Thread use Thread
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Result use done, impossible
 from std.Bool use Bool, false, false≢true, or-false, or-true, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -158,6 +166,97 @@ mod _ (this : Activation) {points : Points this.mid} {mir : Bool} {now : MirStat
               is_given
               (rest provenance (mir_of this.scene later) later.cpu.bytes thread is_public
                 has_passed))
+
+  -- MIR claims memory or gives it up, and no other thread moves. What Mid may access can shrink,
+  -- which it can't between two calls.
+  pub by_claiming :
+      (o : MemoryOp) (onward : MemoryAnswer o → Computation) (callers : List Caller)
+      (choice : MemoryChoice o) (Learned : MemoryAnswer o → MirState → Type 0) (results : List ℕ)
+      → now.thread ≡ at_builtin (on_memory o) onward callers
+      → frames_after (at_builtin (on_memory o) onward callers) now.frames ≡ now.frames
+      → (((this.scene.names.callee number).action ≡ barrier) × (results ≡ []))
+        ⊎ (((this.scene.names.callee number).action ≡ thread_offset)
+            × (results ≡ [ wrap (setting this).thread_pointer ]))
+      → IsLaidOut this slots now
+      → Agrees this now bytes
+      → ((old : Bytes)
+          → IsWellFormed (setting this) now.memory old
+          → InFrame (the_start this) (Describes this now) slots now.memory old
+          → IsLocal (setting this) now.memory o choice
+            × ((skipped : ℕ) → ¬ (perform_local now.memory o choice skipped ≡ impossible))
+            × ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
+                → perform_local now.memory o choice skipped ≡ done (answer, memory)
+                → Learned answer
+                    (moved now (resumed (onward answer) callers) memory (plain_access o answer))
+                  × InFrame (the_start this) (Describes this now) slots memory old
+                  × Grows (setting this) now.memory memory))
+      → ((answer : MemoryAnswer o) (later : MirState) (new : Bytes)
+          → later.thread ≡ resumed (onward answer) callers
+          → Learned answer later
+          → Passed this slots (λ _. false) now bytes later new
+          → Goes this points true true later (IsFrom (next results) new))
+      → Ends this points mir now bytes (call number words next)
+  by_claiming o onward callers choice Learned results is_at same_frames kind
+        laid_out agrees moves rest =
+      let Back : List ℕ → State (processor_of this.scene) → Type 0 = λ given later.
+        (given ≡ results)
+        × (answer : MemoryAnswer o)
+        × (later.thread ≡ resumed (onward answer) callers)
+        × Learned answer (mir_of this.scene later)
+        × Passed this slots (λ _. false) now bytes (mir_of this.scene later) later.cpu.bytes in
+      Halts.calls true (λ ready. ready ≡ now) Back
+        (λ jumps. absurd (false≢true (sym (is_no_jump this number words results kind) ∙ jumps)))
+        (λ _ _ _. Reaches.arrives (refl, (refl, laid_out.spills_are_private,
+          is_ready this number words results kind _ bytes)))
+        (λ _ cpu count same at_call.
+          subst⁻¹
+            (λ ready.
+              Soon this.scene (GoesOn this.frame number words Back ready cpu true)
+                (beside this.scene ready cpu count))
+            same
+            (Reaches.assumes λ valid.
+              let frame = shown_in_frame this laid_out agrees cpu.bytes at_call.0 in
+              let (is_local, is_possible, each) = moves cpu.bytes valid.0 frame in
+              Reaches.by_memory is_at choice is_local is_possible λ skipped answer memory went.
+                Reaches.assumes λ valid_after.
+                  let (learned, in_frame, grows) = each skipped answer memory went in
+                  let last =
+                    moved now (resumed (onward answer) callers) memory (plain_access o answer) in
+                  let has_passed =
+                    passed this laid_out agrees cpu.bytes at_call.0 last cpu.bytes (λ _. true)
+                      (λ _. false) valid.0 valid_after.0 valid_after.2
+                      (record {
+                        same_addresses = grows.keeps;
+                        same_stack_blocks = λ id. in_frame.blocks id ∙ sym (laid_out.blocks id);
+                        same_private_bytes = λ _ _ _. refl;
+                      })
+                      no_updates in_frame.agree
+                      (ap (λ waiting. frames_after waiting now.frames) is_at ∙ same_frames)
+                      (λ _ _ _ _. refl)
+                      λ _ never. absurd (false≢true never) in
+                  Reaches.arrives (
+                    inl (λ _. omega only, (results, are_small this number words results kind,
+                      is_after this number words results kind cpu cpu (record {
+                        has_results = refl;
+                        same_registers = refl;
+                        keeps_frame = λ _ _ _. refl;
+                      }),
+                      has_passed.is_laid_out.spills_are_private, (refl, answer, refl, learned,
+                      has_passed))))))
+        (λ _ _ _ _ stopped.
+          absurd (only_jumps_stop stopped (is_no_jump this number words results kind)))
+        λ got later (is_given, answer, thread, learned, has_passed).
+          subst⁻¹
+            (λ moves_too.
+              Goes this points moves_too true (mir_of this.scene later)
+                (IsFrom (next got) later.cpu.bytes))
+            (or-true mir)
+            (subst⁻¹
+              (λ given.
+                Goes this points true true (mir_of this.scene later)
+                  (IsFrom (next given) later.cpu.bytes))
+              is_given
+              (rest answer (mir_of this.scene later) later.cpu.bytes thread learned has_passed))
 
   -- MIR stands still.
   pub by_pausing : (results : List ℕ)
