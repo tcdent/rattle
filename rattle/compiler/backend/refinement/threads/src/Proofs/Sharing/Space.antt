@@ -8,7 +8,7 @@ from RattleDenotation.Coroutine use inside
 from RattleFunction.Agreement use IsWellFormed, has_byte, is_own, is_real, lies_on, shadow
 from RattleFunction.Processor use Processor, in_cache
 from RattleFunction.Proofs.Blocks use any_found, by_test
-from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
 from RattleLanguage.Options use any, is_some
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Value use BlockId
@@ -19,9 +19,10 @@ from RattleMemory.Memory use
 from RattleThreads.Buffers use Holds
 from RattleThreads.Build use
     ArePages, Build, IsRegion, Region, aligned_up, in_region, in_slots, locals_in, pages_under,
-    region_in, setting_of
+    region_in, setting_of, source_in
 from RattleThreads.Kernel use whole_pages
 from RattleThreads.Loaded use IsLaidOut, local_place
+from RattleThreads.Needs use MaySpawn
 from RattleThreads.Proofs.Protocol use Reserve
 from RattleThreads.Proofs.Sharing.Blocks use
     OwnsStack, SameShape, block_at, block_found_at, block_is_at, in_holes, is_unbroken, shape_has,
@@ -39,6 +40,7 @@ both_true _ _ both = grind_qf
 
 pub data Owner : Type 0 where
   nobody executable slots : Owner
+  given : Owner  -- what the platform calls usable
   pages_of : BlockId → Owner
   region_of spare_of : ThreadId → Owner
 
@@ -49,6 +51,9 @@ is_aside = elim [ slots ↦ true | spare_of _ ↦ true | _ ↦ false ]
 -- What no thread has in its picture.
 abbrev pub is_unseen : Owner → Bool
 is_unseen = elim [ nobody ↦ true | slots ↦ true | spare_of _ ↦ true | _ ↦ false ]
+
+abbrev pub holds_usable : (address : ℕ) → Block → Bool
+holds_usable address block = is_usable block.kind && in_range block.addresses address
 
 abbrev pub is_empty_mapping : Block → Bool
 is_empty_mapping block = is_pages block.kind && (is_real block && eqb block.addresses.size 0)
@@ -104,6 +109,7 @@ mod _ {processor : Processor} (build : Build processor) where
   is_backed _ _ nobody = true
   is_backed _ address executable = build.host.is_loaded address
   is_backed _ address slots = build.host.is_loaded_writable address
+  is_backed _ address given = build.host.is_loaded_writable address
   is_backed _ address (region_of zero) = build.host.is_loaded_writable address
   is_backed mapped address _ = mapped address
 
@@ -134,9 +140,12 @@ mod _ {processor : Processor} (build : Build processor) where
       (region : Region) × (align offset : ℕ) × (chart.regions thread ≡ some region)
       × (build.host.image.thread_local_offset item addresses.size align ≡ some offset)
       × (addresses.start ≡ region.first_local + (local_place build offset addresses.size).start)
-  -- A process has no usable memory, so it has no claim either.
   LiesAs _ _ _ _ _ usable = ⊥
-  LiesAs _ _ _ _ _ granted = ⊥
+  LiesAs chart _ addresses holes _ granted =
+      (address : ℕ)
+      → in_range addresses address ≡ true
+      → in_holes holes address ≡ false
+      → chart.owner address ≡ given
 
   -- A mapping of no bytes has a page too, which nothing gives back.
   abbrev pub KeepsPage : Map → BlockId → Block → Type 0
@@ -154,21 +163,9 @@ mod _ {processor : Processor} (build : Build processor) where
     | stack ↦ block.writable && (is_real block || not block.exposed) && is_unbroken block.holes
     | thread_local _ thread ↦
         block.writable && is_real block && ltb thread count && is_unbroken block.holes
-    | usable ↦ false
-    | granted ↦ false
+    | usable ↦ block.writable && is_real block && not block.live && ltb 0 block.addresses.size
+    | granted ↦ block.writable && is_real block
   ]
-
-  -- A sane block is no usable memory, so every range is outside it.
-  pub sane_is_outside : (count : ℕ) (block : Block) (new : Range)
-      → is_sane count block ≡ true
-      → is_outside_usable new block ≡ true
-  sane_is_outside count block new sane = grind_qf only sane
-
-  -- Nor can any of it be claimed or released.
-  pub sane_is_plain : (count : ℕ) (block : Block)
-      → is_sane count block ≡ true
-      → (is_usable block.kind ≡ false) × (is_granted block.kind ≡ false)
-  sane_is_plain count block sane = (grind_qf only sane, grind_qf only sane)
 
   -- A spawned thread's region is whole pages, with the thread locals right after the stack.
   abbrev pub IsRegionOf : ThreadId → Region → Type 0
@@ -197,6 +194,10 @@ mod _ {processor : Processor} (build : Build processor) where
           },
             λ _. (refl, omega only (it, sizes))),
         λ address inside. in_whole_pages part address (grind_qf only (inside, it.3.1, sizes)))
+
+  -- So far, only a program that never starts a thread may have usable memory.
+  abbrev pub IsAlone : (count : ℕ) → Type 0
+  IsAlone count = (count ≡ 1) × ¬ (MaySpawn (source_in build))
 
   pub record Regions (chart : Map) (mapped : ℕ → Bool) (count : ℕ) : Type 0 where
     pub has_region : (id : ThreadId) (region : Region)
@@ -234,6 +235,10 @@ mod _ {processor : Processor} (build : Build processor) where
         → has_byte address (block_at memory id) ≡ true
         → has_byte address (block_at memory other) ≡ true
         → id ≡ other
+    pub usable_owner : (id : BlockId) (address : ℕ)
+        → holds_usable address (block_at memory id) ≡ true
+        → chart.owner address ≡ given
+    pub is_alone : (id : BlockId) → is_usable (block_at memory id).kind ≡ true → IsAlone count
 
 mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart : Map}
     {mapped : ℕ → Bool} {count : ℕ} (space : Space build memory chart mapped count) where
@@ -340,6 +345,8 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
         → chart.regions thread ≡ some region
         → in_range (locals_in build region) address ≡ true
         → ByteOf id address
+    of_granted :
+        (block_at memory id).kind ≡ granted → chart.owner address ≡ given → ByteOf id address
 
   pub byte_of : (id : BlockId) (address : ℕ)
       → has_byte address (block_at memory id) ≡ true
@@ -360,7 +367,8 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
       by_kind pages is_kind lies inside =
           of_pages is_kind (lies address address inside (grind_qf only has) refl)
       by_kind usable is_kind lies inside = elim lies [ ]
-      by_kind granted is_kind lies inside = elim lies [ ]
+      by_kind granted is_kind lies inside =
+          of_granted is_kind (lies address inside (grind_qf only has))
       by_kind stack is_kind (thread, region, has_region, lies) _ =
           let on_stack : in_range region.stack address ≡ true = grind_qf only (has, lies) in
           of_stack thread region is_kind (stack_owner thread region address has_region on_stack)
@@ -373,6 +381,30 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
               (inside, starts, fits.0, (region_bounds thread region has_region).has_first_local) in
           of_local item thread region is_kind (locals_owner thread region address has_region among)
             has_region among
+
+  pub given_is_granted : (id : BlockId) (address : ℕ)
+      → has_byte address (block_at memory id) ≡ true
+      → chart.owner address ≡ given
+      → is_granted (block_at memory id).kind ≡ true
+  given_is_granted id address has free = elim (byte_of id address has) [
+    | of_granted is_kind _ ↦ ap is_granted is_kind
+    | of_static _ _ owned _ _ ↦ absurd (grind_qf only (owned, free))
+    | of_pages _ owned ↦ absurd (grind_qf only (owned, free))
+    | of_stack _ _ _ owned _ _ _ ↦ absurd (grind_qf only (owned, free))
+    | of_local _ _ _ _ owned _ _ ↦ absurd (grind_qf only (owned, free))
+  ]
+
+  pub granted_owner : (id : BlockId) (address : ℕ)
+      → is_granted (block_at memory id).kind ≡ true
+      → has_byte address (block_at memory id) ≡ true
+      → chart.owner address ≡ given
+  granted_owner id address is_kind has = elim (byte_of id address has) [
+    | of_granted _ owned ↦ owned
+    | of_static _ other _ _ _ ↦ absurd (grind_qf only (is_kind, other))
+    | of_pages other _ ↦ absurd (grind_qf only (is_kind, other))
+    | of_stack _ _ other _ _ _ _ ↦ absurd (grind_qf only (is_kind, other))
+    | of_local _ _ _ other _ _ _ ↦ absurd (grind_qf only (is_kind, other))
+  ]
 
   pub owned_is_mapped : (address : ℕ)
       → ¬ (chart.owner address ≡ nobody)
@@ -401,6 +433,7 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
         | of_pages _ owned ↦ grind_qf only (owned, backed, image)
         | of_stack _ _ _ owned _ _ _ ↦ grind_qf only (owned, backed, image, loaded)
         | of_local _ _ _ _ owned _ _ ↦ grind_qf only (owned, backed, image, loaded)
+        | of_granted _ owned ↦ grind_qf only (owned, backed, image, loaded)
       ]
 
   pub byte_is_not_aside : (id : BlockId) (address : ℕ)
@@ -411,6 +444,7 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
     | of_pages _ owned ↦ grind_qf only (owned, aside)
     | of_stack _ _ _ owned _ _ _ ↦ grind_qf only (owned, aside)
     | of_local _ _ _ _ owned _ _ ↦ grind_qf only (owned, aside)
+    | of_granted _ owned ↦ grind_qf only (owned, aside)
   ]
 
   pub byte_is_seen : (id : BlockId) (address : ℕ)
@@ -421,6 +455,7 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
     | of_pages _ owned ↦ ap is_unseen owned
     | of_stack _ _ _ owned _ _ _ ↦ ap is_unseen owned
     | of_local _ _ _ _ owned _ _ ↦ ap is_unseen owned
+    | of_granted _ owned ↦ ap is_unseen owned
   ]
 
   pub mapped_bounds : (address : ℕ)
@@ -429,6 +464,56 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
   mapped_bounds address is_mapped =
       grind_qf only
         (is_mapped, space.regions.in_user_space address, space.laid_out.is_in_user_space address)
+
+  pub usable_bounds : (id : BlockId)
+      → is_usable (block_at memory id).kind ≡ true
+      → 0 < (block_at memory id).addresses.start × end_of (block_at memory id).addresses ≤ 2 ^ 63
+  usable_bounds id is_kind =
+      let part = (block_at memory id).addresses in
+      let last = part.start + (part.size - 1) in
+      let sane = space.sane id in
+      let owned = space.usable_owner id last (grind_qf only (is_kind, sane)) in
+      let low = mapped_bounds last (owned_is_mapped last (grind_qf only owned)) in
+      grind_qf only (is_kind, sane, low)
+
+  pub usable_is_off : (id : ThreadId) (region : Region)
+      → chart.regions id ≡ some region
+      → (block : BlockId) (part : Range) → is_usable (block_at memory block).kind ≡ true
+      → lies_on region.stack part ≡ true
+      → overlap (block_at memory block).addresses part ≡ false
+  usable_is_off id region has_region block part is_kind lies =
+      let addresses = (block_at memory block).addresses in
+      let meeting = max addresses.start part.start in
+      by_test (overlap addresses part)
+        (λ meets. absurd (
+          grind_qf only (meets, lies, is_kind, usable_bounds block is_kind,
+            (region_bounds id region has_region).has_stack, space.usable_owner block meeting,
+            stack_owner id region meeting has_region)))
+        λ apart. apart
+
+  pub stack_is_outside : (id : ThreadId) (region : Region)
+      → chart.regions id ≡ some region
+      → (part : Range) → lies_on region.stack part ≡ true
+      → (block : BlockId) → is_outside_usable part (block_at memory block) ≡ true
+  stack_is_outside id region has_region part lies block =
+      by_test (is_usable (block_at memory block).kind)
+        (λ is_kind.
+          ap₂ (λ a b. not (a && b)) is_kind
+            (usable_is_off id region has_region block part is_kind lies))
+        λ is_not. rw is_not
+
+  -- A new block goes outside usable memory if none of its bytes is in it.
+  pub elsewhere_is_outside : (part : Range)
+      → ((address : ℕ) → in_range part address ≡ true → ¬ (chart.owner address ≡ given))
+      → (block : BlockId) → is_outside_usable part (block_at memory block) ≡ true
+  elsewhere_is_outside part elsewhere block =
+      let addresses = (block_at memory block).addresses in
+      let meeting = max addresses.start part.start in
+      by_test (is_usable (block_at memory block).kind && overlap addresses part)
+        (λ meets. absurd (
+          elsewhere meeting (grind_qf only meets)
+            (space.usable_owner block meeting (grind_qf only meets))))
+        (ap not)
 
   mod _ (id : ThreadId) (region : Region) (has_region : chart.regions id ≡ some region) where
     pub owns_own_stack : OwnsStack (setting_of build region) memory
@@ -445,6 +530,7 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
           | of_local _ thread other _ owned theirs among ↦ absurd (
               grind_qf only (owned, mine, theirs, has_region, on_stack,
                 locals_are_off_stack thread other address theirs among))
+          | of_granted _ owned ↦ absurd (grind_qf only (owned, mine))
         ]
 
     pub overlapping_is_own : (block : BlockId) (address : ℕ)
@@ -530,17 +616,15 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
           let same = block_found_at memory block found in
           sym (ap (is_own (setting_of build region)) same)
           ∙ overlapping_is_own block address ((λ i. has_address (same i) address) ∙ has) overlaps;
-      -- No block of a Linux program is usable memory.
-      usable_is_off_stack = λ block it _ found usable _.
+      usable_is_off_stack = λ block it part found usable lies.
           let same = block_found_at memory block found in
-          let sane : is_sane build count it ≡ true =
-            sym (ap (is_sane build count) same) ∙ space.sane block in
-          absurd (grind_qf only (sane, usable));
+          sym (λ i. overlap (same i).addresses part)
+          ∙ usable_is_off id region has_region block part
+              (ap (λ (b : Block). is_usable b.kind) same ∙ usable) lies;
       usable_is_real = λ block it found usable.
           let same = block_found_at memory block found in
-          let sane : is_sane build count it ≡ true =
-            sym (ap (is_sane build count) same) ∙ space.sane block in
-          absurd (grind_qf only (sane, usable));
+          subst (λ (b : Block). 0 < b.addresses.start × end_of b.addresses ≤ 2 ^ 63) same
+            (usable_bounds block (ap (λ (b : Block). is_usable b.kind) same ∙ usable));
     }
 
   pub space_reshaped : (after : Memory)
@@ -578,4 +662,11 @@ mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart
     disjoint = λ id other address one two.
         space.disjoint id other address (sym (shape_has (same id) address) ∙ one)
           (sym (shape_has (same other) address) ∙ two);
+    usable_owner = λ id address inside. space.usable_owner id address (
+        sym (λ i. holds_usable address (record (block_at after id) {
+          kind = (same id).kind i;
+          addresses = (same id).addresses i;
+        }))
+        ∙ inside);
+    is_alone = λ id is_kind. space.is_alone id (sym (ap is_usable (same id).kind) ∙ is_kind);
   }
