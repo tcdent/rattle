@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A flat image is placed wherever a loader puts it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Image use CanLinkFlat, HasImage, IsInImage, is_in_file
+from Rattle.link.specs.Link use definitions_of
+from Rattle.link.specs.Memory use bytes_at, initial_bytes
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    FirstLocal, LocalsAlign, contents-Contents as Kinds, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, get_or-zeros, holds_of_one
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use Placed, Places
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Program use Instances
+from native.List use get_or, length
+from native.Nat use dvd_of_mod-eq-zero, dvd_trans, mod-eq-zero_of_dvd
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Where a loader may put it.
+pub record IsBase (base memory_size : ℕ) : Type 0 where
+  pub is_page : base % 4096 ≡ 0
+  pub isnt_first : 4096 ≤ base
+  pub is_low : base + memory_size + 4096 ≤ 2 ^ 47
+
+-- `total` of tests/bare, which takes 0x20000 bytes, at 2 MiB, where the tests' loader puts it.
+total_has_base : IsBase 0x200000 0x20000
+total_has_base = record { is_page = refl; isnt_first = omega; is_low = omega; }
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) {base : ℕ} (is_base : IsBase base it.memory_size) where
+  here : {own : Definition}
+      → IsIn (definitions_of objects) own
+      → IsInImage it.offset file it.zeros_start it.memory_size it.code_end own
+  here =
+      holds_of_one (IsInImage it.offset file it.zeros_start it.memory_size it.code_end) it.has_items
+
+  pub is_whole : (align : ℕ) → 4096 % align ≡ 0 → base % align ≡ 0
+  is_whole align divides =
+      mod-eq-zero_of_dvd align
+        (dvd_trans align (dvd_of_mod-eq-zero align divides) (dvd_of_mod-eq-zero 4096 is_base.is_page))
+
+  pub is_whole_local : (base + it.offset (Symbols.Marker FirstLocal))
+        % it.offset (Symbols.Marker LocalsAlign)
+      ≡ 0
+  is_whole_local =
+      rw (it.has_first_local.0) (omega only (it.has_first_local, it.has_locals, is_base.is_page))
+
+  abbrev pub places : Places objects
+  places = record {
+    base = base;
+    offset = it.offset;
+    has_bounds = record {
+      is_aligned = (is_base.is_page, it.has_locals.0, omega only (it.ends, it.are_pages));
+      has_locals = it.has_locals.1;
+      has_first_local =
+          (omega only it.has_first_local, omega only it.has_first_local,
+            is_whole_local, omega only it.has_first_local, omega only it.has_first_local);
+      first = it.first;
+      last = λ symbol _. it.last symbol;
+      is_above_null = is_base.isnt_first;
+      in_user_space = omega only (it.ends, is_base.is_low);
+    };
+    has_items = λ k d inside.
+        let own = it.has_items k d inside in
+        record {
+          has_size = own.has_size;
+          is_aligned = own.is_aligned;
+          starts_a_slot = own.starts_a_slot;
+          base_is_aligned = is_whole _ own.divides_a_page;
+          fits_each_copy = own.fits_each_copy;
+          is_in_range = own.is_in_range;
+          reaches = λ _. omega only (it.ends, it.is_in_order);
+        };
+    are_disjoint = it.are_disjoint;
+    has_labels = it.has_labels;
+    has_text = it.has_text;
+    has_cache = it.has_cache;
+    has_pointers = omega only it.has_pointers.1;
+  }
+
+  -- The file, and zeros after it, as the start code leaves them.
+  abbrev pub raw : (address : ℕ) → ℕ
+  raw address = get_or file (address - base) 0
+
+  holds_zeros : (contents : Contents) (start index : ℕ)
+      → is_in_file contents ≡ false
+      → get_or (bytes_at it.offset start contents) index 0 ≡ 0
+  holds_zeros (Kinds.Zeroed size _) _ index _ = get_or-zeros size index
+  holds_zeros (Kinds.Cache size _) _ index _ = get_or-zeros size index
+  holds_zeros (Kinds.ThreadLocal size _) _ index _ = get_or-zeros size index
+  holds_zeros (Kinds.Code _) _ _ never = absurd (cc only never)
+  holds_zeros (Kinds.Constant _) _ _ never = absurd (cc only never)
+  holds_zeros (Kinds.Variable _) _ _ never = absurd (cc only never)
+
+  past_end : (numbers : List ℕ) (index : ℕ) → length numbers ≤ index → get_or numbers index 0 ≡ 0
+  past_end [] _ _ = refl
+  past_end (_ ∷ _) zero never = absurd (omega only never)
+  past_end (_ ∷ rest) (suc index) past = past_end rest index (omega only past)
+
+  pub has_raw : (own : Definition) (index : ℕ)
+      → IsIn (definitions_of objects) own
+      → index < size_of own.contents
+      → raw (base + it.offset (symbol_of own) + index)
+        ≡ get_or (initial_bytes it.offset own) index 0
+  has_raw own index is_item inside =
+      let has = here is_item in
+      let at : base + it.offset (symbol_of own) + index - base
+          ≡ it.offset (symbol_of own) + index = omega only in
+      ap (λ place. get_or file place 0) at
+      ∙ by_test (is_in_file own.contents)
+          (λ is. (rw is at has.has_bytes).0.byte index (omega only (inside, has.has_size)))
+          λ is_not.
+            let zeros = rw is_not at has.has_bytes in
+            past_end file _ (omega only (zeros, it.file_ends))
+            ∙ sym (holds_zeros own.contents (it.offset (symbol_of own)) index is_not)
+
+  -- What the runtime's object and the build add.
+  mod _ (tables : ℕ) (settings : Definition)
+      (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+      (instances : Instances) where
+    abbrev pub placed : Placed
+    placed = record {
+      objects = objects;
+      program = places;
+      names = record {
+        can_lay_out = can_link.can_lay_out;
+        has_imports = can_link.has_imports;
+        has_targets = can_link.has_targets;
+      };
+      pointers_fit = λ k d is_item i pointer is_pointer.
+          omega only ((can_link.can_lay_out.are_placeable k d is_item).0.1 i pointer is_pointer);
+      tables = tables;
+      settings = settings;
+      has_settings = has_settings;
+      instances = instances;
+      end = base + it.memory_size;
+      has_symbol = λ symbol. omega only (it.last symbol, it.ends);
+      in_user_space = omega only is_base.is_low;
+      raw = raw;
+      has_raw = has_raw;
+    }
