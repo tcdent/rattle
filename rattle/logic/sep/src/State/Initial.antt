@@ -6,6 +6,7 @@ mod Initial {𝓁} where
 from Prim.Native.Nat use suc, ℕ, ◌+◌
 from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌, ◌⊢◌
 from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Ghost {𝓁} use variable
 from RattleAssertions.Quantifiers use exists, given
 from RattleAssertions.Shares use half, in_halves, whole
 from RattleAssertions.Views use no_accesses
@@ -42,14 +43,14 @@ from RattleSep.State.Spans {𝓁} use by_address, bytes_close, values_at_alike
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
     add_emp, alone, along, at_join, at_mono, emp_objective, first, itself, mono, to_view, ◌⨾◌
 from RattleSpecs.Proofs.SepObtaining use obtain
-from RattleSpecs.Proofs.SepQuantifiers use choosing, give
+from RattleSpecs.Proofs.SepQuantifiers use choosing, give, there_is
 from RattleSpecs.Proofs.SepScript {𝓁} use
     added, begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
 from RattleTriples.Locations use located
 from RattleTriples.Memory {𝓁} use
-    Machine, address_at, bytes_at, claimed, unmade, unseen_pieces, untouched
+    Machine, address_at, bytes_at, claimed, memory_given, unmade, unseen_pieces, untouched,
+    usable_block, usable_blocks
 from RattleTriples.State {𝓁} use heap_state
-from RattleSep.Script {𝓁} use ◌▸◌
 from RattleTriples.State.Blocks {𝓁} use StaticsPlaced, addresses_at, label_of, lasting_state
 from RattleTriples.State.Bytes {𝓁} use
     Coherent, bytes_state, contents_of, shape_of, shapes, share_of
@@ -124,16 +125,16 @@ was_assumed true next y e = (refl, e)
 was_assumed false next y e = absurd (cc only e)
 
 -- A range of usable memory, as the block that the start adds for it.
-abbrev usable_block : Range → Block
-usable_block r = record (new_block usable r λ _. uninit) { live = false }
+abbrev usable_range : Range → Block
+usable_range r = record (new_block usable r λ _. uninit) { live = false }
 
 -- The rest of a start, once one range is set aside, which was clear of every live block.
 later_ranges : (target : Target) (r : Range) (rest : List Range) (memory later : Memory)
     → set_aside target (r ∷ rest) memory ≡ done later
     → (all (is_clear_of r) memory ≡ true)
-      × (set_aside target rest (memory ++ [ usable_block r ]) ≡ done later)
+      × (set_aside target rest (memory ++ [ usable_range r ]) ≡ done later)
 later_ranges target r rest memory later e =
-    let next = set_aside target rest (memory ++ [ usable_block r ]) in
+    let next = set_aside target rest (memory ++ [ usable_range r ]) in
     let first =
       was_assumed (is_memory target r && all (is_outside r) memory)
         (and_next (assume (all (is_clear_of r) memory)) next) later e in
@@ -142,23 +143,27 @@ later_ranges target r rest memory later e =
 mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
   usable_core : (target : Target) (h : History) (ranges : List Range) (memory later : Memory)
       → set_aside target ranges memory ≡ done later
-      → Update emp (heap_core memory h) (heap_core later h)
+      → Update emp (heap_core memory h) (heap_core later h ∗ usable_blocks ranges)
+  unfolding variable usable_block
   usable_core target h [] memory later e =
-      entailed (along (λ m. heap_core m h) (done_alike memory later e))
-  usable_core target h (r ∷ rest) memory later e =
-      core_add_dead memory h (usable_block r) refl refl
-        (later_ranges target r rest memory later e).0
-      ▸ usable_core target h rest (memory ++ [ usable_block r ]) later
-          (later_ranges target r rest memory later e).1
+      entailed (along (λ m. heap_core m h) (done_alike memory later e) ⨾ alone)
+  usable_core target h (r ∷ rest) memory later e = by do
+    let next = later_ranges target r rest memory later e
+    begin [ "core" ]
+    update [ "core" ] [ "core", "this" ] (core_add_dead memory h (usable_range r) refl refl next.0)
+    update [ "core" ] [ "core", "rest" ]
+        (usable_core target h rest (memory ++ [ usable_range r ]) later next.1)
+    have [ "this" ] [ "this" ] (there_is (λ b. usable_block b r) (length memory))
+    finish [ "core", "this", "rest" ] itself
 
   usable_labels : (target : Target) (ranges : List Range) (memory later : Memory)
       → set_aside target ranges memory ≡ done later
       → labels_of memory ≡ labels_of later
   usable_labels target [] memory later e = ap labels_of (done_alike memory later e)
   usable_labels target (r ∷ rest) memory later e =
-      same_labels memory (memory ++ [ usable_block r ]) (length memory) (usable_block r)
-        (get_snoc (usable_block r) memory) (ap (λ o. label_of (shape_of o)) (unborn memory))
-      ∙ usable_labels target rest (memory ++ [ usable_block r ]) later
+      same_labels memory (memory ++ [ usable_range r ]) (length memory) (usable_range r)
+        (get_snoc (usable_range r) memory) (ap (λ o. label_of (shape_of o)) (unborn memory))
+      ∙ usable_labels target rest (memory ++ [ usable_range r ]) later
           (later_ranges target r rest memory later e).1
 
 mod _ (program : Program) (placement : Placement program.declarations.target) where
@@ -514,7 +519,7 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
             heap_state memory empty_history
             ∗ statics_bytes program.statics at no_accesses
             ∗ M.locals.owns (λ _ _ _. some (half whole, []))
-            ∗ claimed λ _. false)
+            ∗ memory_given program.usable)
     heap_initial memory e pointers =
         let target = program.declarations.target in
         let split =
@@ -524,9 +529,9 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
           update [ "fresh" ] [ "heap", "statics", "threads", "account" ]
               (heap_statics split.0 split.1 pointers)
           have [ "heap" ] [ "core", "lasting" ] (heap_apart split.0 empty_history)
-          update [ "core" ] [ "core" ]
+          update [ "core" ] [ "core", "ranges" ]
               (usable_core target empty_history program.usable split.0 memory split.2)
           have [ "lasting" ] [ "lasting" ]
               (along lasting_state (usable_labels target program.usable split.0 memory split.2))
           have [ "core", "lasting" ] [ "heap" ] (heap_together memory empty_history)
-          finish [ "heap", "statics", "threads", "account" ] itself
+          finish [ "heap", "statics", "threads", "account", "ranges" ] itself

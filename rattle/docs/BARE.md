@@ -43,6 +43,16 @@ The image is position independent, and fills in its own pointers.
 
 `--table-space` is part of that memory, and is 64 KiB by default. All of it counts, where Linux gives a page only once it is used.
 
+### Memory for the program to claim
+
+No program can claim memory by its address yet. For one that will, the loader says which ranges are usable, and has to keep to this:
+
+- **None of it is the program's own**: not the image, up to the size in the first page, and not the stack below `rsp`. A map that calls all free memory usable has to leave those out.
+- No range is empty, and no two overlap. Each starts at 4,096 or above and ends below 2^47 - 4,096.
+- All of it is ordinary memory, mapped at the same addresses, readable and writable, and holds no page table that a processor uses.
+
+**Nothing checks this, and nothing fails if it is wrong.** The verdict is then not false of that start, but says nothing about it.
+
 ## What the start code does
 
 It turns interrupts off, turns on SSE and AVX, clears the memory after the file, keeps the loader's registers for the routine `entry_register`, fills in the pointers in statics, and calls `main`. The processor needs AVX2, as every Rattle program does, and nothing checks for it.
