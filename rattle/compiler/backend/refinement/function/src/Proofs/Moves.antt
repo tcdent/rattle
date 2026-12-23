@@ -10,8 +10,8 @@ from RattleFunction.Agreement use
 from RattleFunction.Operations use IsShared, MayFollow, perform_local
 from RattleFunction.Processor use Setting
 from RattleFunction.Proofs.Blocks use
-    Changes, PointsInto, any_at, append_changes, by_test, free_kills, load_reads, set_changes,
-    store_writes, unknown_block, when_done
+    Changes, PointsInto, any_at, append_changes, by_test, free_kills, load_reads, release_writes,
+    released, set_changes, store_writes, unknown_block, when_done
 from RattleFunction.Proofs.Frame use
     Grows, InFrame, Slots, Start, after_change, block_found, callers_stay_private, change_agrees,
     change_grows, or_else, own_at, own_found, own_view, slot_found, stack_is_low, whose_block,
@@ -19,14 +19,14 @@ from RattleFunction.Proofs.Frame use
 from RattleIeee.Compare use below
 from RattleLanguage.Bytes use
     Bytes, Range, end_of, from_offset, in_range, is_inside, overlap, overwrite, range
-from RattleLanguage.MemoryOp use allocate_stack
+from RattleLanguage.MemoryOp use allocate_stack, claim
 from RattleLanguage.Options use all, any, only_if, repeat
 from RattleLanguage.Target use address_space, x86_64
 from RattleLanguage.Value use BlockId, Pointer, Provenance, to_block, uninit
 from RattleMemory.Memory use
-    Block, Memory, block_id, deallocate, has_address, is_clear_of, is_outside, is_stack, is_usable,
-    load_bytes, new_block, pointer_into, stack, store_bytes
-from RattleMemory.Result use Result, assume, done, impossible, undefined, ◌>>=◌, ◌>>◌
+    Block, Memory, block_id, deallocate, granted, has_address, is_clear_of, is_outside, is_stack,
+    is_usable, is_usable_at, load_bytes, new_block, pointer_into, release_range, stack, store_bytes
+from RattleMemory.Result use Result, assume, done, impossible, require, undefined, ◌>>=◌, ◌>>◌
 from native.Bool use all_below_of_forall, eqb, ltb
 from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -241,6 +241,26 @@ all_padded test [] (suc skipped) passes _ = ap₂ ◌&&◌ passes (repeated skip
 all_padded test (first ∷ rest) skipped passes each =
     grind_qf only (each, all_padded test rest skipped passes (grind_qf only each))
 
+was_required : {A : Type 0} (test : Bool) (next : Result A) (a : A)
+    → (require test >> next) ≡ done a
+    → (test ≡ true) × (next ≡ done a)
+was_required true _ _ went = (refl, went)
+was_required false _ _ never = absurd (cc only never)
+
+any_padded : (test : Block → Bool) (memory : Memory) (skipped : ℕ)
+    → test unknown_block ≡ false
+    → any test (memory ++ repeat skipped unknown_block) ≡ true
+    → (id : BlockId) × (block : Block) × (get_elem? memory id ≡ some block) × (test block ≡ true)
+any_padded test [] zero _ never = absurd (cc only never)
+any_padded test [] (suc skipped) fails found =
+    absurd (none-ne-some _ (any_padded test [] skipped fails (grind_qf only (fails, found))).2)
+any_padded test (first ∷ rest) skipped fails found =
+    by_test (test first) (λ passes. (0, first, refl, passes))
+      λ is_not.
+        let (id, block, has, passes) =
+          any_padded test rest skipped fails (grind_qf only (is_not, found)) in
+        (suc id, block, has, passes)
+
 mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Type 0} {slots : Slots}
     {memory : Memory} {bytes : ℕ → ℕ} (frame : InFrame start Describes slots memory bytes) where
   -- MIR stores through a public pointer, and the code makes the same store, now or later.
@@ -390,6 +410,71 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
                       it.addresses)
                   (some-injective part new (sym is_slot ∙ with_slot_here slots id (some new)))
                 ∙ in_frame))
+
+  -- A claim is in no slot, since it is no stack block, and nothing is known of its bytes.
+  pub frame_after_claim : {some_bytes : ℕ → ℕ}
+      → IsWellFormed setting memory some_bytes
+      → (address size skipped : ℕ) (answer : Pointer) (after : Memory)
+      → perform_local memory (claim address size) tt skipped ≡ done (answer, after)
+      → (answer.address ≡ address)
+        × IsPublic Describes after answer.provenance
+        × InFrame start Describes slots after bytes
+        × Grows setting memory after
+  frame_after_claim well_formed address size skipped answer after went =
+      let part = range address size in
+      let new = new_block granted part λ _. uninit in
+      let padded = memory ++ repeat skipped unknown_block in
+      let id = length padded in
+      let (is_there, next) =
+        was_required (ltb 0 size && any (is_usable_at part) padded) _ (answer, after) went in
+      let (_, last) = was_required (all (is_clear_of part) padded) _ (answer, after) next in
+      let same : (pointer_into id address, padded ++ [ new ]) ≡ (answer, after) =
+        from_done _ _ last in
+      let real : is_real new ≡ true =
+        let (other, block, found, passes) =
+          any_padded (is_usable_at part) memory skipped refl (grind_qf only is_there) in
+        grind_qf only
+          (well_formed.usable_is_real other block found (grind_qf only passes), passes, is_there) in
+      let (is_fresh, changes) = append_changes memory skipped new in
+      let grows : Grows setting memory (padded ++ [ new ]) =
+        change_grows changes λ old found. absurd (none-ne-some old (sym is_fresh ∙ found)) in
+      subst
+        (λ (pair : Pointer × Memory).
+          (pair.0.address ≡ address)
+          × IsPublic Describes pair.1 pair.0.provenance
+          × InFrame start Describes slots pair.1 bytes
+          × Grows setting memory pair.1)
+        same (refl,
+          ap (λ found. elim found [ some block ↦ is_real block | none ↦ false ]) changes.here
+            ∙ real,
+          after_change frame slots bytes changes grows
+            (change_agrees changes Describes bytes bytes grows frame.agree (λ _ _. tt)
+              λ _ _ _ _ _ _. refl)
+            (λ _ _ _. refl) (λ _ _. refl) (sym (ap (own_view setting) is_fresh) ∙ frame.blocks id)
+            (frame.are_new id),
+          grows)
+
+  -- What is released is no longer in memory, and nothing else changes.
+  pub frame_after_release : (pointer : Pointer) (size : ℕ) (after : Memory)
+      → release_range memory pointer size ≡ done after
+      → InFrame start Describes slots after bytes × Grows setting memory after
+  frame_after_release pointer size after went =
+      let (id, old, points, writes) = release_writes memory pointer size after went in
+      let new = released memory pointer size old in
+      let changes : Changes memory id new after =
+        subst (Changes memory id new) writes.0 (set_changes memory id old new points.1) in
+      let grows : Grows setting memory after = change_grows changes λ other also.
+        let equal = some-injective old other (sym points.1 ∙ also) in
+        (λ i. (equal i).kind, λ i. (equal i).addresses) in
+      let not_own : own_view setting (some new) ≡ own_view setting (some old) =
+        grind_qf only writes.1 in
+      (after_change frame slots bytes changes grows
+          (change_agrees changes Describes bytes bytes grows frame.agree
+            (λ address has. frame.agree id old address points.1 (grind_qf only has))
+            λ _ _ _ _ _ _. refl)
+          (λ _ _ _. refl) (λ _ _. refl)
+          (not_own ∙ sym (ap (own_view setting) points.1) ∙ frame.blocks id) (frame.are_new id),
+        grows)
 
   mod _ (id : BlockId) (part : Block) (is_slot : slots id ≡ some part) (address size : ℕ) where
     pub may_follow_slot : MayFollow setting memory (pointer_into id address)

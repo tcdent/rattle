@@ -1,0 +1,109 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A frame after the function has claimed usable memory, and after it has released that. The memory here
+-- is one such block, so what the two lemmas ask can be had.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Agreement use Agree, IsPublic, IsWellFormed
+from RattleFunction.Operations use perform_local
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Frame use InFrame, Start, frame_at_start, no_slots
+from RattleFunction.Proofs.Moves use frame_after_claim, frame_after_release
+from RattleFunctionTests.Entry use alone
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.MemoryOp use claim
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Pointer, Provenance, Value, uninit
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use
+    Block, Memory, granted, new_block, pages, pointer_into, release_range, set_aside, usable
+from RattleMemory.Result use done
+from native.List use get_elem?
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+abbrev free_pages : Block
+free_pages = record (new_block usable (range 0x100000 8192) λ _. uninit) { live = false }
+
+abbrev claimable : Memory
+claimable = [ free_pages ]
+
+-- It is what a loader's list makes.
+a_loader_gives_it : set_aside x86_64 [ range 0x100000 8192 ] [] ≡ done claimable
+a_loader_gives_it = refl
+
+only_those :
+    (id : BlockId) (block : Block) → get_elem? claimable id ≡ some block → free_pages ≡ block
+only_those zero block found = some-injective _ block found
+only_those (suc _) block never = absurd (none-ne-some block never)
+
+mod _ (body : List Value → Computation) (bytes : ℕ → ℕ) (are_bytes : (a : ℕ) → bytes a < 256) where
+  is_well_formed : IsWellFormed (alone body) claimable bytes
+  is_well_formed = record {
+    has_bytes = are_bytes;
+    has_image = λ _ n never. absurd (none-ne-some n never);
+    is_mapped = λ address is_used. grind_qf only is_used;
+    image_is_apart = λ address never. grind_qf only never;
+    cache_is_apart = λ address never. grind_qf only never;
+    has_statics =
+        λ id block item found holds. absurd (cc only (rw (← only_those id block found) at holds));
+    are_disjoint = λ id other address both. absurd (grind_qf only both);
+    owns_stack =
+        λ id block address found has _. absurd (cc only (rw (← only_those id block found) at has));
+    usable_is_off_stack =
+        λ id block part found _ on_stack. rw (← only_those id block found) (grind_qf only on_stack);
+    usable_is_real = λ id block found _.
+        subst (λ (it : Block). 0 < it.addresses.start × end_of it.addresses ≤ 2 ^ 63)
+          (only_those id block found) (omega, omega);
+  }
+
+  mod _ (Describes : Provenance → Type 0) where
+    abbrev start : Start (alone body)
+    start = record {
+      top = 69632;
+      is_lent = λ _. false;
+      memory = claimable;
+      bytes = bytes;
+      stack_is_free = λ id block own. absurd (grind_qf only own);
+    }
+
+    abbrev Frame : Memory → Type 0
+    Frame memory = InFrame start Describes no_slots memory bytes
+
+    before : Frame claimable
+    before =
+        frame_at_start
+          λ id block address found has. absurd (cc only (rw (← only_those id block found) at has))
+
+    -- Another thread made a block meanwhile, so the claim's is block 2.
+    abbrev page : Pointer
+    page = pointer_into 2 0x100000
+
+    abbrev unknown : Block
+    unknown = record (new_block pages (range 0 0) λ _. uninit) { live = false }
+
+    abbrev one_claim : Memory
+    one_claim = claimable ++ [ unknown, new_block granted (range 0x100000 4096) λ _. uninit ]
+
+    it_claims : perform_local claimable (claim 0x100000 4096) tt 1 ≡ done (page, one_claim)
+    it_claims = refl
+
+    after_claiming : IsPublic Describes one_claim page.provenance × Frame one_claim
+    after_claiming =
+        let it = frame_after_claim before is_well_formed 0x100000 4096 1 page one_claim it_claims in
+        (it.1, it.2)
+
+    -- Then half of it goes back.
+    abbrev half_left : Memory
+    half_left = claimable ++ [ unknown,
+        record (new_block granted (range 0x100000 4096) λ _. uninit) {
+          holes = [ range 0x100000 2048 ];
+        } ]
+
+    it_releases : release_range one_claim page 2048 ≡ done half_left
+    it_releases = refl
+
+    after_releasing : Frame half_left
+    after_releasing = (frame_after_release after_claiming.1 page 2048 half_left it_releases).0
