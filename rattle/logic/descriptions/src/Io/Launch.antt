@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a program's threads share its launch value: as plain memory, as they share its own read-only statics.
+-- `main` views that at the type that it names. So the start needs nothing of that type.
+
+mod Launch {𝓁} where
+from RattleDescriptions.Crate {𝓁} use TypeRule
+from RattleDescriptions.Io.Launched use started_in
+from RattleDescriptions.Linking.Marking {𝓁} use type_rule
+from RattleDescriptions.Linking.ReadOnly {𝓁} use fread_only
+from RattleDescriptions.Use {𝓁} use Law, Use, a_static, ownership
+from RattleLanguage.Syntax use Constant, Ty
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use Pointer
+from RattleMetalInputs.Launch use launch_static, launch_value_id
+from RattleOwnership.Formula {𝓁} use Definition, Formula, ◌⋆◌
+from RattleOwnership.Formula.Binders use fobservation, fsome
+from RattleOwnership.Formula.Forms {𝓁} use ffalse
+from RattleOwnership.Model use Model, nil
+from RattleOwnership.Name {𝓁} use Name, item, nothing
+from RattleOwnership.Setting {𝓁} use
+    the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use Defines
+from RattleSpecs.Marking {𝓁} use always
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+mod _ {Input : Type 0} (launch : Ty) (value_of : Input → Constant) (model : Input → Model) where
+  -- The value of the input that this run started with. A static's model is the same in every run, so this
+  -- can't be the static's own.
+  abbrev pub flaunch : Declarations → Pointer → Formula
+  flaunch D p = fsome Input λ input.
+      fobservation (λ π. started_in π ≡ model input)
+      ⋆ fread_only D (launch_static launch (value_of input)) p
+
+  abbrev pub launch_type : Declarations → Name → Definition
+  launch_type D _ = record { owned = λ _ _. ffalse; lent = λ _ _. flaunch D; pinned = none }
+
+abbrev pub LaunchValue : Name
+LaunchValue = item (scalar Ty.unit) launch_value_id nothing
+
+-- `main`'s crate exports this. It defines the static's type, as it does its own types.
+abbrev pub launch_law :
+    {Input : Type 0} (launch : Ty) (value_of : Input → Constant) (model : Input → Model) → Law
+launch_law launch value_of model = record {
+  Holds = λ ⦃R⦄ ⦃S⦄ _. Defines launch_value_id (launch_type launch value_of model S.declarations);
+}
+
+-- ---- Of a type that `main` names
+
+-- `Keeps` is what the loader takes to hold of a value: that the type can read it, and that it keeps each
+-- invariant that is in the type. `read` gives the model that it is read as.
+mod _ (launch : Ty) (Keeps : Constant → Type 0) (read : Constant → Model) where
+  abbrev pub LaunchInput : Type 0
+  LaunchInput = (value : Constant) × Keeps value
+
+  abbrev pub typed_launch_type : Declarations → Name → Definition
+  typed_launch_type = launch_type {Input = LaunchInput} launch (λ it. it.0) λ it. read it.0
+
+  -- What a function uses if it borrows the value.
+  abbrev pub launch_uses : List Use
+  launch_uses = [ ownership launch_value_id typed_launch_type,
+      a_static launch_value_id (λ _. LaunchValue) nil ]
+
+  -- Beside the type and the law, `main`'s crate has this rule for it.
+  abbrev pub launch_rule : TypeRule
+  launch_rule = type_rule launch_value_id typed_launch_type always []
