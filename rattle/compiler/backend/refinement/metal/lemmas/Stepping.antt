@@ -368,15 +368,32 @@ pub data Leaves (IsEntry : PAddr → Type 0) (now : Contents) : MemEvent → Typ
       → SameButFlags new old
       → Leaves IsEntry now (MemEvent.walkUpdate (Loc-change (List.range' start 8) old new))
 
+-- What it fetches to run is code.
+abbrev pub RunsCode : (PAddr → Type 0) → MemEvent → Type 0
+RunsCode IsCode (MemEvent.fetch places _) = (place : PAddr) → place ∈ places → IsCode place
+RunsCode _ _ = Unit
+
 -- And it isn't a request to the platform.
-abbrev pub IsUnseen : (PAddr → Type 0) → Contents → ProcessorEvent → Type 0
-IsUnseen IsEntry now (ProcessorEvent.memory event) = Leaves IsEntry now event
-IsUnseen IsEntry now (ProcessorEvent.speculative event) = Leaves IsEntry now event
-IsUnseen _ _ (ProcessorEvent.platform _ _) = ⊥
-IsUnseen _ _ (ProcessorEvent.receive _) = ⊥
-IsUnseen _ _ (ProcessorEvent.raise _) = ⊥
-IsUnseen _ _ (ProcessorEvent.interrupt _) = ⊥
-IsUnseen _ _ _ = Unit
+abbrev pub IsUnseen : (IsCode IsEntry : PAddr → Type 0) → Contents → ProcessorEvent → Type 0
+IsUnseen IsCode IsEntry now (ProcessorEvent.memory event) =
+    Leaves IsEntry now event × RunsCode IsCode event
+IsUnseen _ IsEntry now (ProcessorEvent.speculative event) = Leaves IsEntry now event
+IsUnseen _ _ _ (ProcessorEvent.platform _ _) = ⊥
+IsUnseen _ _ _ (ProcessorEvent.receive _) = ⊥
+IsUnseen _ _ _ (ProcessorEvent.raise _) = ⊥
+IsUnseen _ _ _ (ProcessorEvent.interrupt _) = ⊥
+IsUnseen _ _ _ _ = Unit
+
+runs_nothing :
+    {IsCode : PAddr → Type 0} (event : MemEvent) → IsWalkRead event → RunsCode IsCode event
+runs_nothing (MemEvent.walkRead _ _) _ = tt
+runs_nothing (MemEvent.load _) is_read = absurd is_read
+runs_nothing (MemEvent.store _ _) is_read = absurd is_read
+runs_nothing (MemEvent.rmw _ _) is_read = absurd is_read
+runs_nothing (MemEvent.fence _) is_read = absurd is_read
+runs_nothing (MemEvent.fetch _ _) is_read = absurd is_read
+runs_nothing (MemEvent.prefetch _) is_read = absurd is_read
+runs_nothing (MemEvent.walkUpdate _) is_read = absurd is_read
 
 bytes_harmless : (bytes : Bytes) (code : Bool) → IsHarmless (ReadAhead.Bytes-read bytes code)
 unfolding ReadAhead.Bytes-read
@@ -427,7 +444,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
   Served = IsServed IsCode IsOwn IsEntry seen now
 
   abbrev Unseen : ProcessorEvent → Type 0
-  Unseen = IsUnseen IsEntry now
+  Unseen = IsUnseen IsCode IsEntry now
 
   -- The processor goes on as it was, but for what it has cached.
   pub record Idles (before : Processor) (event : ProcessorEvent) (after : Processor) : Type 0 where
@@ -696,7 +713,16 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
         → Unseen (ProcessorEvent-ofTranslation event)
     unfolding ProcessorEvent-ofTranslation
     unseen_answer none _ = tt
-    unseen_answer (some event) fills = leaves_of calm fills
+    unseen_answer (some event) fills = (leaves_of calm fills, runs_none fills)
+      where
+        runs_none : {event : MemEvent}
+            → Fills cpu
+                (Regs-paging processor.regs)
+                calm.setting.is_long calm.setting.is_paging is_ram contents IsEntry now marked
+                calm.setting.tables_in_memory calm.setting.reads_entries event
+            → RunsCode IsCode event
+        runs_none {event} (Fills.reads is_read) = runs_nothing event is_read
+        runs_none (Fills.marks _ _ _ _ _ _) = tt
 
     looked_up_own :
         {address : Bits 64} {access : Access} {event : Option MemEvent} {answer : Translation}
@@ -787,7 +813,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
         Proceeds.goes _
           (on_with processor.mmu _ _ calm.holds_tables (forgets processor.readAhead _ λ _. refl))
           kept refl (subst (λ it. AsksAt Then processor.regs seen _ (next it)) (sym right) later)
-          (Leaves.all tt)
+          (Leaves.all tt, are_code)
     answered (Asks.chooses _ later) (Processor-Answer.choice {b = taken} admitted) _ =
         Proceeds.goes _
           (on_with processor.mmu _ _ calm.holds_tables
@@ -806,7 +832,7 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
               trusty_load IsCode IsOwn code_is_own trusty (Regs-paging processor.regs) false
                 places))
           kept refl (subst (λ it. AsksAt Then processor.regs seen _ (next it)) (sym right) later)
-          (Leaves.all tt)
+          (Leaves.all tt, tt)
     answered (Asks.stores {kind} {bytes} is_ordered to_data later) Processor-Answer.store _ =
         Proceeds.writes_memory _ bytes _ (Joining.store kind bytes is_ordered) to_data
           (record {
@@ -863,18 +889,18 @@ mod _ (isa : Isa) (profile : Profile) (cpu : CpuModel) (is_ram : PAddr → Bool)
           refl later refl
     answered (Asks.fences Fence.lfence later) Processor-Answer.fence _ =
         Proceeds.goes _ (on_with processor.mmu _ _ calm.holds_tables (past_fence Fence.lfence)) kept
-          refl later (Leaves.all tt)
+          refl later (Leaves.all tt, tt)
     answered (Asks.fences Fence.drain later) Processor-Answer.fence _ =
         Proceeds.goes _ (on_with processor.mmu _ _ calm.holds_tables (past_fence Fence.drain)) kept
-          refl later (Leaves.all tt)
+          refl later (Leaves.all tt, tt)
     answered (Asks.fences Fence.discardPrefetch later) Processor-Answer.fence _ =
         Proceeds.goes _
           (on_with processor.mmu _ _ calm.holds_tables (past_fence Fence.discardPrefetch)) kept refl
-          later (Leaves.all tt)
+          later (Leaves.all tt, tt)
     answered (Asks.fences Fence.discardRewritten later) Processor-Answer.fence _ =
         Proceeds.goes _
           (on_with processor.mmu _ _ calm.holds_tables (past_fence Fence.discardRewritten)) kept
-          refl later (Leaves.all tt)
+          refl later (Leaves.all tt, tt)
     answered (Asks.drops later) Processor-Answer.changeTlb _ =
         Proceeds.goes _
           (on_with _ _ _ fewer_held
