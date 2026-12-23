@@ -1,0 +1,140 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The start code's instructions between the loop and the pointers, none of which jumps: it keeps
+-- what the loader had in seven registers, takes a launch of two words, and finds the stack's limit.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Machine use Core, Flags, exchanged, set_flags, set_register, stored
+from Rattle.assembler.types use
+    Alu, And, Imm, R12, R13, R8, R9, Rax, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp,
+    instruction-Register as Register
+from Rattle.runtime.specs.Bare use FindsLimit, KeepsWords, RecordsEntry, launch_symbol
+from Rattle.runtime_theory.specs.Built use settings_address
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, RunsFrom, Task, adds, goes_on, plainly, regroups, stores, subtracts, takes_address,
+    ◌◁◌
+from RattleIntegers.Integer use negsuc
+from RattleLanguage.Bytes use range
+from RattleLemmas.Proofs.Bits.Numerals use bit_and_high_numeral
+from native.Bool use eqb
+from std.Bool use Bool
+from std.List use [], ◌∷◌
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+-- A part of what may be written may be written.
+pub part_passes : {allows : ℕ → Bool} {start size : ℕ} (offset : ℕ)
+    → AllPass allows (range start size)
+    → offset + 8 ≤ size
+    → AllPass allows (range (start + offset) 8)
+part_passes _ whole inside = record {
+  each = λ address above below. whole.each address (omega only above) (omega only (below, inside));
+  is_low = omega only (inside, whole.is_low);
+}
+
+-- ## What the loader had
+
+-- The seven registers, in the order that the settings keep them.
+abbrev pub recorded : (settings : ℕ) → Core → (bytes : ℕ → ℕ) → ℕ → ℕ
+recorded settings s bytes = stored 8 (settings + 80) (s.register Rbx) (
+    stored 8 (settings + 72) (s.register R9) (
+      stored 8 (settings + 64) (s.register R8) (
+        stored 8 (settings + 56) (s.register Rcx) (
+          stored 8 (settings + 48) (s.register Rdx) (
+            stored 8 (settings + 40) (s.register Rsi)
+              (stored 8 (settings + 32) (s.register Rdi) bytes))))))
+
+pub records_entry : {task : Task} {Rest : Fragment} {s : Core}
+    → let settings = settings_address task.site.at.image in
+      AllPass task.writable (range settings 112)
+      → Performs task Rest
+          (record (set_register Rax settings s) { bytes = recorded settings s s.bytes })
+      → Performs task (RecordsEntry ▹ Rest) s
+records_entry may_write next =
+    let low = may_write.is_low in
+    regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ stores (_ + 32) (omega only low) (part_passes 32 may_write omega)
+    ◁ regroups
+    ◁ stores (_ + 40) (omega only low) (part_passes 40 may_write omega)
+    ◁ regroups
+    ◁ stores (_ + 48) (omega only low) (part_passes 48 may_write omega)
+    ◁ regroups
+    ◁ stores (_ + 56) (omega only low) (part_passes 56 may_write omega)
+    ◁ regroups
+    ◁ stores (_ + 64) (omega only low) (part_passes 64 may_write omega)
+    ◁ regroups
+    ◁ stores (_ + 72) (omega only low) (part_passes 72 may_write omega)
+    ◁ stores (_ + 80) (omega only low) (part_passes 80 may_write omega)
+    ◁ next
+
+pub keeps_words : {task : Task} {Rest : Fragment} {s : Core}
+    → let at = task.site.at.image.address launch_symbol in
+      AllPass task.writable (range at 16)
+      → Performs task Rest (record (set_register Rax at s) {
+        bytes = stored 8 (at + 8) (s.register Rdx) (stored 8 at (s.register Rcx) s.bytes);
+      })
+      → Performs task (KeepsWords ▹ Rest) s
+keeps_words may_write next =
+    let low = may_write.is_low in
+    let first = part_passes 0 may_write omega in
+    regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ stores _ (omega only low) (record {
+      each = λ address above below. may_write.each address above (omega only below);
+      is_low = omega only low;
+    })
+    ◁ stores (_ + 8) (omega only low) (part_passes 8 may_write omega)
+    ◁ next
+
+-- ## The stack's limit
+
+-- `and` with -16 rounds down to a multiple of 16.
+rounds_down : (word : ℕ) → word < 2 ^ 64 → bit_and word (2 ^ 64 - 16) ≡ word / 16 * 16
+rounds_down word fits =
+    let kept : bit_and word 0xFFFF_FFFF_FFFF_FFF0 + word % 16 ≡ word =
+      bit_and_high_numeral word 0xFFFF_FFFF_FFFF_FFEF refl fits in
+    omega only kept
+
+masks : {task : Task} {Rest : Fragment} {s : Core} {r : Register}
+    → s.register r < 2 ^ 64
+    → ((flags : Flags)
+        → Performs task Rest (set_flags flags (set_register r (s.register r / 16 * 16) s)))
+    → Performs task (Is (Alu And r (Imm (negsuc 15))) ▹ Rest) s
+masks {task} {Rest} {s} {r} fits next = record {
+  from = λ code. goes_on task.site.has_code code.first tt tt λ _.
+      let word = bit_and (s.register r) (2 ^ 64 - 16) in
+      subst⁻¹
+        (λ it. RunsFrom task code.middle (set_flags (exchanged (eqb word 0)) (set_register r it s)))
+        (rounds_down _ fits) ((next _).from code.rest);
+}
+
+-- The register `top` has where the program's bytes of stack end. They are as many as `R12` says.
+abbrev pub limit_of : (top size : ℕ) → ℕ
+limit_of top size = (top - size + 15) / 16 * 16
+
+pub finds_limit : {task : Task} {Rest : Fragment} {s : Core} {top : Register}
+    → s.register R12 ≤ s.register top
+    → s.register top < 2 ^ 47
+    → 16 ≤ s.register Rsp × s.register Rsp < 2 ^ 47
+    → ((after : Core)
+        → after.bytes ≡ s.bytes
+        → [ after.register R12, after.register R13, after.register Rsp ]
+          ≡ [ s.register R12, limit_of (s.register top) (s.register R12), s.register Rsp - 16 ]
+        → Performs task Rest after)
+    → Performs task (FindsLimit top ▹ Rest) s
+finds_limit {s} {top} fits is_low has_room next =
+    let size = s.register R12 in
+    let at = s.register top in
+    regroups
+    ◁ plainly
+    ◁ regroups
+    ◁ subtracts (at - size) refl (omega only (fits, is_low)) λ _.
+      regroups
+      ◁ adds (at - size + 15) refl (omega only is_low) λ _.
+        regroups
+        ◁ masks (omega only is_low)
+            λ _. subtracts (s.register Rsp - 16) refl (omega only has_room) λ _. next _ refl refl
