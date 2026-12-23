@@ -1,0 +1,228 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A stretch in a loaded image: `StoringImage` once more, whose first instruction is the compiler's
+-- `mov [rsp - 8], rax`. That one may run, and wherever it leads the word is on the stack. So all
+-- that `then_stretch` assumes is met, and on every run the processor gets there and sees the word.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.metal_example.specs.Lemmas.CompiledStore use at_start, it, spelled
+from Rattle.metal_example.specs.Lemmas.OneImage use boot, cfg
+from Rattle.metal_example.specs.Lemmas.StoringImage use code_fits, image, is_loaded, launch, start
+use Rattle.metal_example.specs.Lemmas.Zen
+from Rattle.metal_image.specs.Executable use metal, sends_none
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions, IsInside, IsPast, image_runs
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.RingZero use ring_0_laws
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story
+from Rattle.metal_image.specs.Lemmas.Stretching use
+    CarriesIt, StretchOf, arrives, goes_on, is_readable_at, is_writable_at, then_stretch
+from Rattle.metal_image.specs.RingZero use IsRingZero, on_metal
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, little
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Chip, MayRun, Registers, Step, registers_of
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use
+    HasInst, core_of, executes, runs_baseline, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLanguage.Bytes use in_range, range
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, store_bytes
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Config.Feature as Feature
+from X86.Machine.Label use Label
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Regs
+from X86User.Machine.UserConfig use Supports, UserConfig
+from native.List use get_elem?, get_or
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The image as the compiler has it
+
+abbrev byte_of : Option (Bits 8) → Option ℕ
+byte_of (some byte) = some (toNat byte)
+byte_of none = none
+
+abbrev pub code : Image
+code = record {
+  bytes = λ address. byte_of (get_elem? image.file (address - 0x4000));
+  code = range 0x4000 7;
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+pub has_code : HasItsCode image launch 0 code
+has_code = record {
+  is_code = λ address there. grind_qf only there;
+  is_past_start = λ address there. grind_qf only there;
+  is_low = omega;
+}
+
+abbrev settings : UserConfig
+settings = record Zen.settings { osxsave = at_start.cr4.osxsave; xcr0 = at_start.xcr0 }
+
+pub is_baseline : Supports settings [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
+unfolding Zen.all
+is_baseline _ = refl
+
+abbrev pub chip : Chip
+chip = record {
+  config = settings;
+  has_baseline = is_baseline;
+  uses_avx512 = false;
+  has_avx512 = λ never. absurd (false≢true never);
+}
+
+-- ## Before the instruction
+
+abbrev pub before : Cpu Registers
+before = record {
+  registers = registers_of at_start.user;
+  bytes = λ address. toNat (Table.get start.mem.contents address);
+}
+
+suits : IsRingZero chip.config at_start
+unfolding Zen.all
+suits = record {
+  is_long_mode = refl;
+  is_in_ring_0 = refl;
+  copies_forward = refl;
+  has_no_traps = (refl, refl, refl, refl);
+  has_default_floats = refl;
+  sse = (refl, refl, refl);
+  osxsave = refl;
+  xcr0 = refl;
+  no_extensions = (refl, refl, refl, refl);
+}
+
+of_byte : (it : Option (Bits 8)) (byte : ℕ)
+    → byte_of it ≡ some byte
+    → (held : Bits 8) × (it ≡ some held) × (toNat held ≡ byte)
+of_byte (some held) _ found = (held, refl, cc found)
+of_byte none _ never = absurd (cc never)
+
+carries : CarriesIt image launch chip code before at_start start.mem.contents
+carries = record {
+  suits = suits;
+  is_supervisor = is_loaded.is_supervisor;
+  has_registers = refl;
+  same_bytes = λ _ _. refl;
+  has_image = λ address n found inside.
+      let past : 0x4000 ≤ address = grind_qf only inside in
+      let (held, in_file, same) = of_byte _ n found in
+      let at : 0x4000 + (address - 0x4000) ≡ address = omega only past in
+      ap (λ place. toNat (Table.get start.mem.contents place)) (sym at)
+      ∙ ap toNat (is_loaded.holds_file (address - 0x4000) held in_file)
+      ∙ same;
+}
+
+-- ## The instruction
+
+its_bytes : (index : ℕ)
+    → index < 5
+    → (code.bytes (0x4000 + index) ≡ some (get_or [ 0x48, 0x89, 0x44, 0x24, 0xF8 ] index 0))
+      × (in_range code.code (0x4000 + index) ≡ true)
+      × (get_or [ 0x48, 0x89, 0x44, 0x24, 0xF8 ] index 0 < 256)
+unfolding X86.Proofs.Unfold.all
+its_bytes zero _ = (refl, refl, omega)
+its_bytes (suc zero) _ = (refl, refl, omega)
+its_bytes (suc (suc zero)) _ = (refl, refl, omega)
+its_bytes (suc (suc (suc zero))) _ = (refl, refl, omega)
+its_bytes (suc (suc (suc (suc zero)))) _ = (refl, refl, omega)
+its_bytes (suc (suc (suc (suc (suc _))))) never = absurd (omega only never)
+
+has_store : HasInst (on_metal chip) code 0x4000 it 0x4005
+unfolding lay_head lay_rm lay_disp little
+has_store = record {
+  bytes = [ 0x48, 0x89, 0x44, 0x24, 0xF8 ];
+  in_image = its_bytes;
+  ends = (refl, omega);
+  encodes = ((encodes it spelled.fit spelled.real).0, spelled);
+  can_run = runs_baseline (on_metal chip) it refl refl;
+  is_simple = refl;
+}
+
+abbrev rights : Rights
+rights = plain (is_readable_at image launch) (is_writable_at image launch)
+
+abbrev given : Core
+given = record (core_of before) { perm = permissions code rights }
+
+abbrev after : State
+after = record { core = record given { mem = store_bytes given.mem 8 0x2ff8 0x21 }; pc = 0x4005 }
+
+ran : exec it 0x4005 given ≡ some after
+unfolding Zen.all exec meaning perform allowed
+ran = refl
+
+is_at : toNat before.registers.rip ≡ 0x4000
+unfolding Zen.all
+is_at = refl
+
+-- 0x21, which `rax` holds, is at 0x2ff8.
+pub HasStored : Cpu Registers → Type 0
+HasStored cpu = (toNat cpu.registers.rip ≡ 0x4005) × (cpu.bytes 0x2ff8 ≡ 0x21)
+
+pub it_runs :
+    MayRun (on_metal chip) code rights before
+    × ((new : Cpu Registers) → Step (on_metal chip) code rights before new → HasStored new)
+unfolding HasStored store_bytes
+it_runs =
+    let (may_run, leads) =
+      executes ring_0_laws rights has_store
+        (subst (λ at. Shows (on_metal chip) view (core_of before) at before) is_at
+          (shows_its_core (on_metal chip) before))
+        tt ran in
+    (may_run,
+      λ new step.
+        let shown = leads new step in
+        let there : after.core.mem 0x2ff8 ≡ 0x21 = refl in (shown.rip, shown.bytes 0x2ff8 ∙ there))
+
+pub stretch : StretchOf image launch chip code HasStored before
+stretch = goes_on it_runs.0 λ new step. arrives (it_runs.1 new step)
+
+-- ## On the machine
+
+-- The processor sees the word, stored or still waiting, and goes on behind the instruction.
+pub SeesIt : Regs → Contents → Type 0
+SeesIt last final = (toNat last.user.rip ≡ 0x4005) × (toNat (Table.get final 0x2ff8) ≡ 0x21)
+
+reads_there : is_readable_at image launch 0x2ff8 ≡ true
+unfolding X86.Proofs.Unfold.all
+reads_there = refl
+
+row :
+    Instructions cfg boot image launch start is_loaded code_fits
+      (Reaches SeesIt)
+      at_start start.mem.contents Story.done
+unfolding HasStored SeesIt
+row =
+    then_stretch cfg boot image launch start is_loaded code_fits chip code has_code refl refl boot
+      refl stretch carries
+      λ there last final has carried _.
+        Row.ends (ap (λ (all : Registers). toNat all.rip) carried.has_registers ∙ has.0,
+          carried.same_bytes 0x2ff8 reads_there ∙ has.1)
+
+pub every_run_gets_there : {now : X86Machine 1} {labels : List (Label 1)}
+    → Lts.Steps (metal cfg sends_none) start labels now
+    → IsInside cfg boot image launch start is_loaded code_fits Story.done labels now
+      ⊎ IsPast cfg boot image launch start is_loaded code_fits
+          (Reaches SeesIt)
+          Story.done start labels now
+every_run_gets_there steps = image_runs cfg boot image launch start is_loaded code_fits row steps
