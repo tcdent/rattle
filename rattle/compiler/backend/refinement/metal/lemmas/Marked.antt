@@ -1,0 +1,207 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which answer an instruction got. What is left of a story after it can name the answer, if nothing
+-- of that is ever told: then the answer that showed is the one that the instruction ended with.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.metal_image.specs.Lemmas.Stepping use Asks
+from Rattle.metal_image.specs.Lemmas.Story use End, Says, Story, Tells, Way, port_write
+from Rattle.metal_image.specs.Observe use call, in_name
+from RattleDenotation.Platform use Event
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Bits, ofNat, toNat
+from X86.Base.Size use Size32Down
+from X86.Config.Profile use Policy, Policy-admits, Profile
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Port, Port-Value
+from X86.State.Regs use Regs
+from X86.Std.BitVec use add
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Names for numbers
+
+abbrev no_port : Port
+no_port = record { number = ofNat 16 0; width = Size32Down.b8 }
+
+tag : ℕ → Story
+tag zero = Story.done
+tag (suc n) = Story.sends no_port (ofNat 8 0) (tag n)
+
+-- No number's name is a part of another's.
+pub mark : ℕ → Story
+mark n = Story.reads_clock λ _. tag n
+
+same_tag : (a b : ℕ) → tag a ≡ tag b → a ≡ b
+unfolding tag
+same_tag zero zero _ = refl
+same_tag zero (suc _) never = absurd (cc never)
+same_tag (suc _) zero never = absurd (cc never)
+same_tag (suc a) (suc b) same = ap suc (same_tag a b (cc same))
+
+-- ## What may be left of a story
+
+pub data Under (part : Story) : Story → Type 0 where
+  whole : {all : Story} → part ≡ all → Under part all
+  sent : {port : Port} {value : Port-Value port} {rest : Story}
+      → Under part rest
+      → Under part (Story.sends port value rest)
+  received : {port : Port} {later : Port-Value port → Story} (answer : Port-Value port)
+      → Under part (later answer)
+      → Under part (Story.receives port later)
+  read : {later : ℕ → Story} (time : ℕ)
+      → Under part (later time)
+      → Under part (Story.reads_clock later)
+
+pub under_trans : {one two three : Story} → Under one two → Under two three → Under one three
+under_trans {one} first (Under.whole same) = subst (Under one) same first
+under_trans first (Under.sent rest) = Under.sent (under_trans first rest)
+under_trans first (Under.received answer rest) = Under.received answer (under_trans first rest)
+under_trans first (Under.read time rest) = Under.read time (under_trans first rest)
+
+no_mark_in_tag : (b n : ℕ) → Under (mark b) (tag n) → ⊥
+unfolding tag mark
+no_mark_in_tag _ zero (Under.whole never) = cc never
+no_mark_in_tag _ (suc _) (Under.whole never) = cc never
+no_mark_in_tag b (suc n) (Under.sent rest) = no_mark_in_tag b n rest
+
+pub same_mark : (b a : ℕ) → Under (mark b) (mark a) → b ≡ a
+unfolding mark
+same_mark b a (Under.whole same) =
+    let one : ℕ → Story = λ _. tag b in
+    let other : ℕ → Story = λ _. tag a in
+    let same_later : one ≡ other = cc same in
+    same_tag b a (ap (λ (it : ℕ → Story). it 0) same_later)
+same_mark b a (Under.read _ rest) = absurd (no_mark_in_tag b a rest)
+
+tells_under : {adjust : Bits 64} {left all : Story} {events : List Event}
+    → Tells adjust left all events
+    → Under left all
+tells_under (Tells.nothing same) = Under.whole (sym same)
+tells_under (Tells.says _ Says.sent rest) = Under.sent (tells_under rest)
+tells_under (Tells.says _ (Says.received answer) rest) = Under.received answer (tells_under rest)
+tells_under (Tells.says _ (Says.read time) rest) = Under.read time (tells_under rest)
+
+-- ## An instruction can end
+
+-- With one of the ends that it is said to have, and with a part of its story left.
+pub record CanEnd (Then : End) (told : Story) : Type 0 where
+  pub way : Way
+  pub last : Regs
+  pub final : Contents
+  pub left : Story
+  pub ended : Then way last final left
+  pub is_part : Under left told
+
+some_choice : (policy : Policy) → (taken : Bool) × (Policy-admits policy taken ≡ true)
+unfolding Policy-admits
+some_choice Policy.never = (false, refl)
+some_choice Policy.may = (true, refl)
+some_choice Policy.always = (true, refl)
+
+through : {Then : End} {part told : Story} → Under part told → CanEnd Then part → CanEnd Then told
+through under end = record {
+  way = end.way;
+  last = end.last;
+  final = end.final;
+  left = end.left;
+  ended = end.ended;
+  is_part = under_trans end.is_part under;
+}
+
+pub can_end :
+    {profile : Profile} {one : Regs} {IsCode IsOwn IsData : PAddr → Type 0} {Then : End}
+    {saved : Regs} {seen : Contents} {told : Story} {tree : Prog Regs}
+    → Asks profile one IsCode IsOwn IsData Then saved seen told tree
+    → CanEnd Then told
+can_end (Asks.returns ended) = record {
+  way = _;
+  last = _;
+  final = _;
+  left = _;
+  ended = ended;
+  is_part = Under.whole refl;
+}
+can_end (Asks.halts ended) = record {
+  way = _;
+  last = _;
+  final = _;
+  left = _;
+  ended = ended;
+  is_part = Under.whole refl;
+}
+can_end {profile} (Asks.chooses which later) =
+    let (taken, admits) = some_choice (profile which) in can_end (later taken admits)
+can_end (Asks.picks _ later) = can_end (later 0 omega)
+can_end (Asks.translates _ _ _ later) = can_end later
+can_end (Asks.fetches _ later) = can_end later
+can_end (Asks.loads _ later) = can_end later
+can_end (Asks.stores _ later) = can_end later
+can_end (Asks.swaps _ later) = can_end later
+can_end (Asks.fences _ later) = can_end later
+can_end (Asks.drops later) = can_end later
+can_end (Asks.settles later) = can_end later
+can_end (Asks.persists _ later) = can_end later
+can_end (Asks.sends _ _ later) = through (Under.sent (Under.whole refl)) (can_end later)
+can_end (Asks.receives _ later) =
+    through (Under.received (ofNat _ 0) (Under.whole refl)) (can_end (later (ofNat _ 0)))
+can_end (Asks.reads_clock later) = through (Under.read 0 (Under.whole refl)) (can_end (later 0))
+
+-- ## The answer that showed
+
+abbrev pub port_read : (port : Port) → Port-Value port → List Event
+port_read port answer = call (in_name port.width) [ toNat port.number ] (pos (toNat answer))
+
+abbrev pub clock_read : (adjust : Bits 64) (time : ℕ) → List Event
+clock_read adjust time = call "read_tsc" [] (from_bits i64 (toNat (add (ofNat 64 time) adjust)))
+
+-- Once only a name is left, nothing more shows for as long as the instruction can end with one.
+only_named : {adjust : Bits 64} {left : Story} {a b : ℕ} {events : List Event}
+    → Tells adjust left (mark a) events
+    → Under (mark b) left
+    → (events ≡ []) × (left ≡ mark a)
+unfolding mark
+only_named (Tells.nothing same) _ = (refl, sym same)
+only_named {a} {b} (Tells.says _ (Says.read _) rest) under =
+    absurd (no_mark_in_tag b a (under_trans under (tells_under rest)))
+
+-- Nothing has shown yet, or the read of the port with its answer, and that answer is named.
+pub received_one :
+    {port : Port} {number : Port-Value port → ℕ} {adjust : Bits 64} {left : Story} {b : ℕ}
+    {events : List Event}
+    → Tells adjust left (Story.receives port λ answer. mark (number answer)) events
+    → Under (mark b) left
+    → ((events ≡ []) × (left ≡ Story.receives port λ answer. mark (number answer)))
+      ⊎ ((answer : Port-Value port) × (events ≡ port_read port answer)
+          × (left ≡ mark (number answer)))
+received_one (Tells.nothing same) _ = inl (refl, sym same)
+received_one {port} (Tells.says _ (Says.received answer) rest) under =
+    let (none_more, is_left) = only_named rest under in
+    inr (answer, ap (λ more. port_read port answer ++ more) none_more ∙ append-nil _, is_left)
+
+pub sent_one :
+    {port : Port} {value : Port-Value port} {name : ℕ} {adjust : Bits 64} {left : Story} {b : ℕ}
+    {events : List Event}
+    → Tells adjust left (Story.sends port value (mark name)) events
+    → Under (mark b) left
+    → ((events ≡ []) × (left ≡ Story.sends port value (mark name)))
+      ⊎ ((events ≡ port_write port value) × (left ≡ mark name))
+sent_one (Tells.nothing same) _ = inl (refl, sym same)
+sent_one {port} {value} (Tells.says _ Says.sent rest) under =
+    let (none_more, is_left) = only_named rest under in
+    inr (ap (λ more. port_write port value ++ more) none_more ∙ append-nil _, is_left)
+
+pub read_one : {adjust : Bits 64} {left : Story} {b : ℕ} {events : List Event}
+    → Tells adjust left (Story.reads_clock mark) events
+    → Under (mark b) left
+    → ((events ≡ []) × (left ≡ Story.reads_clock mark))
+      ⊎ ((time : ℕ) × (events ≡ clock_read adjust time) × (left ≡ mark time))
+read_one (Tells.nothing same) _ = inl (refl, sym same)
+read_one {adjust} (Tells.says _ (Says.read time) rest) under =
+    let (none_more, is_left) = only_named rest under in
+    inr (time, ap (λ more. clock_read adjust time ++ more) none_more ∙ append-nil _, is_left)
