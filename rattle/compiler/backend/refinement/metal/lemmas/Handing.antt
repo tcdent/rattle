@@ -1,0 +1,180 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the start code to a process. What the start code leaves is a state where a stretch of
+-- compiled code may begin, and where that stretch arrives a process begins, with those registers
+-- and that memory. So `runs_as` gets its row from the start code's theorem, the stretch, and that
+-- the process follows its source.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
+from Rattle.metal_image.specs.Lemmas.Compiled use Instructions
+from Rattle.metal_image.specs.Lemmas.HeldInCommon use HasItsCode
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.RingZero use Describes, it_follows
+from Rattle.metal_image.specs.Lemmas.Rows use Row
+from Rattle.metal_image.specs.Lemmas.RunningAs use HandsOver
+from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Lemmas.Started use HasStarted, still_supervisor
+from Rattle.metal_image.specs.Lemmas.Story use Reaches, Story
+from Rattle.metal_image.specs.Lemmas.Stretching use
+    CarriesIt, StretchOf, is_readable_at, then_stretch
+use Rattle.metal_image.specs.Loaded as Metal
+from Rattle.metal_image.specs.Loaded use IsLoaded, IsSupervisorState, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, registers_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Processor use Cpu, Image
+from RattleInstances.Behavior use Source
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Holds
+from RattleThreads.Machine use Process, Task, absent, code_bytes
+from RattleThreads.Runs use FollowsSource, stays
+from X86.Base.Address use Contents
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Regs
+from X86.State.Segment use CodeSize, codeSize
+from X86.Std.Fin use Fin
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## After the start code
+
+-- The registers and what the processor sees, as the program's own.
+abbrev pub seen_by : Regs → Contents → Cpu Registers
+seen_by regs seen = record {
+  registers = registers_of regs.user;
+  bytes = λ address. toNat (Table.get seen address);
+}
+
+mod _ (image : Metal.Image) (launch : Launch) (chip : Chip) (code : Image) where
+  -- A stretch may begin where the start code ends, if the code is still there.
+  pub may_begin : {loaded now : Regs} {seen : Contents}
+      → IsSupervisorState loaded
+      → HasStarted loaded now
+      → Describes chip.config now
+      → Holds (λ address. toNat (Table.get seen address)) (code_bytes code)
+      → CarriesIt image launch chip code (seen_by now seen) now seen
+  may_begin was started says holds = record {
+    suits = (it_follows was started says).0;
+    is_supervisor = still_supervisor was started;
+    has_registers = refl;
+    same_bytes = λ _ _. refl;
+    has_image = λ address n found inside. holds address n (rw (inside, found) refl);
+  }
+
+-- ## The process where a stretch arrives
+
+mod _ (chip : Chip) (abi : Abi) where
+  abbrev the_tasks : Registers → ℕ → Task (x86 (on_metal chip) abi)
+  the_tasks registers zero = Task.ready registers
+  the_tasks _ (suc _) = absent
+
+  -- One thread, which has asked for nothing and shown nothing. Its stack is in memory from the start,
+  -- and what the machine's stores haven't written yet its memory has already.
+  abbrev pub process_at : Cpu Registers → Process (x86 (on_metal chip) abi)
+  process_at cpu = record {
+    tasks = the_tasks cpu.registers;
+    task_count = 1;
+    memory = record { ram = cpu.bytes; buffers = λ _. [] };
+    mapped = λ _. false;
+    leaving = λ _. false;
+    stable = λ _ _. false;
+    trace = [];
+    ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+    is_set_up = true;
+    has_stack = true;
+    main_stack = range 0 0;
+    ended = none;
+  }
+
+  no_other_task :
+      (registers : Registers) (other : ℕ) → eqb other 0 ≡ false → the_tasks registers other ≡ absent
+  no_other_task _ zero never = absurd (cc never)
+  no_other_task _ (suc _) _ = refl
+
+  known : (inside : Bool) (held : Option ℕ) (byte : ℕ)
+      → cond inside held none ≡ some byte
+      → (held ≡ some byte) × (inside ≡ true)
+  known true _ _ same = (same, refl)
+  known false _ _ never = absurd (cc never)
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Metal.Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (block : ℕ) (code : Image) (chip : Chip)
+    (abi : Abi) (addresses : Addresses) (source : Source) where
+  pub begins_there : {cpu : Cpu Registers} {regs : Regs} {seen : Contents}
+      → CarriesIt image launch chip code cpu regs seen
+      → regs.systemFlags.ie ≡ false
+      → codeSize regs.cs ≡ CodeSize.code64
+      → FollowsSource
+          (metal_host image launch block chip abi addresses code)
+          source
+          (process_at chip abi cpu)
+      → HandsOver cfg boot image launch start loaded code_fits block code chip abi addresses source
+          regs seen
+  begins_there {cpu} {regs} {seen} it is_off is_64_bit follows = record {
+    process = process_at chip abi cpu;
+    place = record {
+      labels = [];
+      steps = stays;
+      stands = record {
+        is_task = ap Task.ready (sym it.has_registers);
+        no_others = no_other_task chip abi cpu.registers;
+        none_waits = refl;
+        no_other_waits = λ _ _. refl;
+        none_mapped = λ _. refl;
+        goes_on = refl;
+        same_trace = refl;
+        refused_none = (λ _. refl, refl);
+        agrees = λ address there.
+            let same : address / 4096 * 4096 + address % 4096 ≡ address = omega in
+            let may : is_readable_at image launch address ≡ true = grind_qf only there in
+            ap (λ at. toNat (Table.get seen at)) same ∙ it.same_bytes address may;
+        has_image = λ address byte found.
+            let (held, inside) =
+              known chip abi (in_range code.code address) (code.bytes address) byte found in
+            it.has_image address byte held inside;
+      };
+      in_ring_zero = it.suits;
+      is_supervisor = it.is_supervisor;
+      interrupts_are_off = is_off;
+      has_clock = refl;
+      is_64_bit = is_64_bit;
+    };
+    shows_nothing = refl;
+    follows = follows;
+  }
+
+  mod _ (has_code : HasItsCode image launch block code)
+      (same_profile : chip.config.cfg.profile ≡ cfg.profile) (is_plain : chip.uses_avx512 ≡ false)
+      (core : Fin (suc chip.config.lastCore))
+      (same_model : chip.config.cfg.cpu core ≡ cfg.cpu boot) where
+    -- The row that `runs_as` asks for, from where the start code ends.
+    pub hands_over :
+        {Then : Cpu Registers → Type 0} {cpu : Cpu Registers} {regs : Regs} {seen : Contents}
+        → StretchOf image launch chip code Then cpu
+        → CarriesIt image launch chip code cpu regs seen
+        → regs.systemFlags.ie ≡ false
+        → codeSize regs.cs ≡ CodeSize.code64
+        → ((there : Cpu Registers)
+            → Then there
+            → FollowsSource
+                (metal_host image launch block chip abi addresses code)
+                source
+                (process_at chip abi there))
+        → Instructions cfg boot image launch start loaded code_fits
+            (Reaches (
+              HandsOver cfg boot image launch start loaded code_fits block code chip abi addresses
+                source))
+            regs seen Story.done
+    hands_over stretch carried is_off is_64_bit follows =
+        then_stretch cfg boot image launch start loaded code_fits chip code has_code same_profile
+          is_plain core same_model stretch carried
+          λ there last final is_there it since. Row.ends (
+            begins_there it (since.keeps.same_flag ∙ is_off)
+              (ap codeSize since.keeps.same_code ∙ is_64_bit) (follows there is_there))
