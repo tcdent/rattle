@@ -53,6 +53,7 @@ from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
 from Rattle.runtime_theory.specs.Lemmas.Regions use IsStack, Stack
 from Rattle.runtime_theory.specs.Lemmas.Runs use Runs, goes_on, stops
 from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Backend use with_cache
 from Rattle.x64_refinement.specs.Convention use reserved_stack
 from Rattle.x64_refinement.specs.Interface use Interface, abi_for
 from Rattle.x86_processor.specs.Instruction use Chip, Registers
@@ -60,7 +61,7 @@ from Rattle.x86_processor.specs.Processor use Abi, x86
 use RattleBehavior.Behavior
 from RattleBehavior.Budget use RuntimeConfig
 from RattleDenotation.Operations use call
-from RattleFunction.Cache use no_updates
+from RattleFunction.Cache use Cache, no_updates
 use RattleFunction.Processor as Compiled
 from RattleFunction.Processor use Cpu, Routine
 from RattleInstances.Behavior use IsSafe, as_loaded
@@ -212,12 +213,14 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
     addresses = placed_at launch.base routines_here
 
     -- The build of the theorem about processes, once the settings are known.
-    abbrev pub build_at :
-        (chip : Chip) → Space → Build (x86 (on_metal chip) (its_abi interface chip))
-    build_at chip space =
+    abbrev pub build_at : (chip : Chip)
+        → Space
+        → (cache : Cache interface.Tables)
+        → Build (x86 (on_metal chip) (its_abi (with_cache interface cache) chip))
+    build_at chip space cache =
         build_on here space symbol_for
           (metal_host (linked_image can_link it is_linked runtime has_room) launch block chip
-            (its_abi interface chip) addresses code)
+            (its_abi (with_cache interface cache) chip) addresses code)
           source
 
     abbrev pub starts : StartCode (linked_image can_link it is_linked runtime has_room)
@@ -257,14 +260,14 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
     -- there, the build is linked, and memory holds MIR's first.
     pub record IsReadyThere (chip : Chip) (there : Cpu Registers) : Type 1 where
       pub space : Space
-      pub linked : IsLinked (build_at chip space)
+      pub cache : Cache interface.Tables
+      pub linked : IsLinked (build_at chip space cache)
       pub placement : Placement source.program.declarations.target
       pub statics : Memory
       pub is_initial :
-          let its_source = source_in (build_at chip space) in
+          let its_source = source_in (build_at chip space cache) in
           initial_memory (as_loaded its_source.config its_source.program) placement ≡ done statics
-      pub holds :
-          IsLoadedThere (build_at chip space) region statics interface.cache.empty there.bytes
+      pub holds : IsLoadedThere (build_at chip space cache) region statics cache.empty there.bytes
 
     abbrev pub GetsReady : Type 1
     GetsReady =
@@ -359,7 +362,8 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
     follows_here safe chip hosts there at_main now =
         let settled = image_of here now.space symbol_for in
         let same_code = code_stays here unsettled symbol_for now.space in
-        let can : IsRunnable (x86_chip (on_metal chip)) interface (build_at chip now.space) =
+        let can : IsRunnable (x86_chip (on_metal chip)) (with_cache interface now.cache)
+            (build_at chip now.space now.cache) =
           record {
             follows = x86_follows (on_metal chip) (has_extensions chip hosts);
             is_for_x86 = names.is_for_x86;
@@ -378,13 +382,13 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
           ends_apart code (image_has_bytes here unsettled symbol_for) (linked_of here)
             (image_has_code here unsettled symbol_for) has_end are_named_here in
         follows_on (linked_image can_link it is_linked runtime has_room) launch block chip
-          (its_abi interface chip) interface.cache addresses code settled same_code there
-          (build_at chip now.space) refl now.linked
+          (its_abi interface chip) now.cache addresses code settled same_code there
+          (build_at chip now.space now.cache) refl now.linked
           (is_ready can addresses (sym (same_services addresses code settled same_code))
             (linked_of here) (image_has_code here now.space symbol_for) refl has_end is_no_routine
-            way id main (record { memory = now.statics; tables = interface.cache.empty }) is_stack
+            way id main (record { memory = now.statics; tables = now.cache.empty }) is_stack
             (omega only) names.same_reserve (locals_range here).start names.has_main
-            (main_is_there now.space) now.placement now.statics interface.cache.empty
+            (main_is_there now.space) now.placement now.statics now.cache.empty
             (reaches_too code settled same_code at_main) now.is_initial no_updates now.holds refl)
           safe
 
