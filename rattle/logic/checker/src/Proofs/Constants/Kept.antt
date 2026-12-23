@@ -1,0 +1,244 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a loader may give of a type, with every invariant in it, and that such memory can be shared at the
+-- type. It is `../Constants.antt` for values that nobody knows before the program runs.
+mod Kept {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌
+from RattleAssertions.Shares use Share, half
+from RattleChecker.Proofs.Constants {𝓁} use ReadsAs
+from RattleChecker.Goals.Constants {𝓁} use ConstantReader
+from RattleDescriptions.Linking.Constant {𝓁} use IsOfVariant, Witnesses, aggregate_type
+from RattleLanguage.Syntax use Constant, Constants, aggregate_constant, next_constant, no_constants
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, Values, aggregate, next_value
+from RattleOwnership.Atom {𝓁} use has_remainder, has_variant
+from RattleOwnership.Builtin {𝓁} use
+    DataOf, HasBuiltins, concretes, data_type, fshared_fields, name_at, name_count, spread, trimmed,
+    variant_concretes
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula {𝓁} use fatom
+from RattleOwnership.Meaning {𝓁} use mean, shared
+from RattleOwnership.Model use Model, listed, nil, pair
+from RattleOwnership.Name {𝓁} use Name, a_witness, args, concrete_of, datum, nothing
+from RattleOwnership.Place {𝓁} use points, remainder
+from RattleOwnership.References use variant
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Values use
+    HasType, HasVariants, field_pointer, first_value, other_values, values_in
+from RattleSep.Obtaining use learn
+from RattleSep.Place {𝓁} use each_field
+from RattleSep.Places.Fields {𝓁} use points_fields, points_tag
+from RattleSep.Places.Laws {𝓁} use points_place, points_split, points_typed
+from RattleSep.Places.Typing use is_aggregate
+from RattleSep.Typing use field_values
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, along, assoc', first, itself, mono, same, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing
+from RattleSpecs.Proofs.SepScript {𝓁} use ◌>>=◌, ◌>>◌, begin, by, entailed, finish, have, update
+from RattleSpecs.Steps {𝓁, 𝓁} use on_thread
+from RattleStatements.ReadOnly {𝓁} use AreValuesIn, IsValueIn
+from RattleTypes.Builtin.Frozen {𝓁} use readable_for_good
+from RattleTypes.Builtin.Owned {𝓁} use is_variant, spread_typed, typed_values
+from RattleTypes.Observing use observed_always
+from RattleTypes.Rules.Ownership {𝓁} use pack_shared_elastic
+from RattleTyping.Holders.Data {𝓁} use Datatype, IsDeclared
+from native.Bool use ltb
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a loader may give
+
+-- What has to hold of a constant, and the model that it is read as. `ConstantReader` has a test in the place
+-- of `Keeps`, so it can't ask for an invariant that nobody computes.
+pub record Taken : Type 1 where
+  pub Keeps : Constant → Type 0
+  pub read : Constant → Model
+
+abbrev pub taken_by : ConstantReader → Taken
+taken_by r = record { Keeps = λ k. r.accepts k ≡ true; read = r.read }
+
+abbrev pub takes_nothing : Taken
+takes_nothing = record { Keeps = λ _. ⊥; read = λ _. nil }
+
+abbrev pub KeepFields : List Taken → Constants → Type 0
+KeepFields [] no_constants = Unit {0}
+KeepFields (it ∷ others) (next_constant k ks) = it.Keeps k × KeepFields others ks
+KeepFields _ _ = ⊥
+
+abbrev pub take_fields : List Taken → Constants → List Model
+take_fields (it ∷ others) (next_constant k ks) = it.read k ∷ take_fields others ks
+take_fields _ _ = []
+
+abbrev pub taken_at : List (List Taken) → ℕ → List Taken
+taken_at [] _ = []
+taken_at (fields ∷ _) zero = fields
+taken_at (_ ∷ others) (suc n) = taken_at others n
+
+-- Of a struct or an enum: its fields are taken, and its own invariant holds of what they are read as.
+abbrev pub taken_data : (Invariant : Model → Type 0) → List (List Taken) → Taken
+taken_data Invariant variants = record {
+  Keeps = elim [
+    | aggregate_constant _ n ks ↦
+        (ltb n (length variants) ≡ true)
+        × KeepFields (taken_at variants n) ks
+        × Invariant (variant n (take_fields (taken_at variants n) ks))
+    | _ ↦ ⊥
+  ];
+  read = elim [
+    | aggregate_constant _ n ks ↦ variant n (take_fields (taken_at variants n) ks)
+    | _ ↦ nil
+  ];
+}
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
+  -- Memory that holds such a constant can be shared at the type, at the model that it is read as.
+  abbrev pub KeptAs : Name → Taken → Type (𝓁 + 1)
+  KeptAs T it =
+      (E : Witnesses) (k : Constant) (v : Value) (t : Thread) (q : Share) (p : Pointer)
+      → it.Keeps k
+      → IsValueIn E k v
+      → on_thread t ∗ points (concrete_of T) q p v ⇛ on_thread t ∗ shared T [] (it.read k) p
+
+  pub kept_by : (T : Name) (r : ConstantReader)
+      → ((E : Witnesses) → ReadsAs {E = E} T r)
+      → KeptAs T (taken_by r)
+  kept_by _ _ reads E = (reads E).shares
+
+  abbrev pub FieldsKeptAs : (fields : Name) → List Taken → Type (𝓁 + 1)
+  FieldsKeptAs nothing [] = Unit {𝓁 + 1}
+  FieldsKeptAs (args T fields) (it ∷ others) = KeptAs T it × FieldsKeptAs fields others
+  FieldsKeptAs _ _ = ⊥ × Unit {𝓁 + 1}
+
+  abbrev pub VariantsKeptAs : (variants : Name) → List (List Taken) → Type (𝓁 + 1)
+  VariantsKeptAs _ [] = Unit {𝓁 + 1}
+  VariantsKeptAs variants (its ∷ others) = elim variants [
+    | args fields later ↦ FieldsKeptAs fields its × VariantsKeptAs later others
+    | _ ↦ ⊥ × Unit {𝓁 + 1}
+  ]
+
+  variant_kept : (variants : Name) (all : List (List Taken)) (n : ℕ)
+      → VariantsKeptAs variants all
+      → ltb n (length all) ≡ true
+      → (ltb n (name_count variants) ≡ true) × FieldsKeptAs (name_at variants n) (taken_at all n)
+  variant_kept _ [] _ _ e = absurd (grind only e)
+  variant_kept (args _ _) (_ ∷ _) zero each _ = (grind only tt, each.0)
+  variant_kept (args _ later) (_ ∷ others) (suc n) each e =
+      let it = variant_kept later others n each.1 (grind only e) in (grind only it.0, it.1)
+  variant_kept _ (_ ∷ _) _ clash _ = absurd clash.0
+
+  mod _ {E : Witnesses} where
+    fields_agree : (fields : Name) (its : List Taken) (ks : Constants) (values : Values)
+        → FieldsKeptAs fields its
+        → KeepFields its ks
+        → AreValuesIn E ks values
+        → (trimmed fields (listed (take_fields its ks)) ≡ listed (take_fields its ks))
+          × (spread fields values ≡ values)
+    fields_agree nothing [] no_constants _ _ _ are = (refl, are)
+    fields_agree nothing [] (next_constant _ _) _ _ e _ = absurd e
+    fields_agree (args _ _) (_ ∷ _) no_constants _ _ e _ = absurd e
+    fields_agree (args _ fields) (it ∷ its) (next_constant k ks) values each e are =
+        let rest = fields_agree fields its ks (other_values values) each.1 e.1 are.2 in
+        (ap (pair (it.read k)) rest.0, ap (next_value (first_value values)) rest.1 ∙ are.0)
+    fields_agree _ _ _ _ clash _ _ = absurd clash.0
+
+    mod _ (t : Thread) (q : Share) where
+      fields_shared :
+          (fields : Name) (its : List Taken) (ks : Constants) (values : Values)
+          (address : ℕ → Pointer) (last : Assertion)
+          → FieldsKeptAs fields its
+          → KeepFields its ks
+          → AreValuesIn E ks values
+          → on_thread t
+              ∗ each_field
+                  (λ i c. points c q (address i))
+                  (concretes fields)
+                  (typed_values fields values)
+                  last
+            ⇛ on_thread t
+              ∗ mean (fshared_fields [] fields (listed (take_fields its ks)) address)
+              ∗ last
+      fields_shared nothing [] _ _ _ _ _ _ _ = entailed (mono itself add_emp)
+      fields_shared (args _ _) (_ ∷ _) no_constants _ _ _ _ e _ = absurd e
+      fields_shared (args _ fields) (_ ∷ its) (next_constant k ks) values address last each e are =
+          by do
+            begin [ "thread", "first", "rest" ]
+            update [ "thread", "first" ] [ "thread", "first" ]
+                (each.0 E k (first_value values) t q (address 0) e.0 are.1)
+            update [ "thread", "rest" ] [ "thread", "rest" ] (
+                fields_shared fields its ks (other_values values) (λ i. address (suc i)) last each.1
+                  e.1 are.2)
+            finish [ "thread", "first", "rest" ] (mono itself (assoc' _ _ _))
+      fields_shared _ _ _ _ _ _ clash _ _ = absurd clash.0
+
+    mod _ (c : Concrete) (variants : Name) (n : ℕ) (its : List Taken) (ks : Constants) (v : Value)
+        (declared : HasVariants c false (variant_concretes variants))
+        (is_listed : ltb n (name_count variants) ≡ true)
+        (each : FieldsKeptAs (name_at variants n) its) (e : KeepFields its ks)
+        (is_value : IsOfVariant n v × AreValuesIn E ks (values_in v)) where
+      is_fields :
+          HasType c v
+          → let fields = name_at variants n in
+            aggregate c n (field_values (concretes fields) (typed_values fields (values_in v))) ≡ v
+      is_fields is_typed =
+          let is_c : c ≡ aggregate_type v = ap aggregate_type (is_aggregate declared is_typed).is in
+          let it = fields_agree (name_at variants n) its ks (values_in v) each e is_value.1 in
+          ap (aggregate c n) (spread_typed (name_at variants n) (values_in v))
+          ∙ (λ i. aggregate (is_c i) n (it.1 i))
+          ∙ is_value.0
+
+      variant_shared : (t : Thread) (q : Share) (p : Pointer)
+          → on_thread t ∗ points c q p v
+            ⇛ on_thread t ∗ shared (DataOf c variants) [] (variant n (take_fields its ks)) p
+      variant_shared t q p = by do
+        begin [ "thread", "place" ]
+        is_typed ← learn [ "place" ] (points_typed c q p v)
+        is_place ← learn [ "place" ] (points_place c q p v)
+        let fields = name_at variants n
+        let values = typed_values fields (values_in v)
+        let it = fields_agree fields its ks (values_in v) each e is_value.1
+        have [ "place" ] [ "tag", "fields" ] (
+            along (points c q p) (sym (is_fields is_typed))
+            ⨾ points_split _ _ _ _
+            ⨾ mono (points_tag (half q) p n _ declared ⨾ first _)
+                (points_fields (half q) p (is_variant variants declared n is_listed) values))
+        update [ "thread", "fields" ] [ "thread", "fields", "padding" ] (
+            fields_shared t (half q) fields its ks (values_in v) (λ i. field_pointer c n i p)
+              (remainder c (half q) p n) each e is_value.1)
+        update [ "tag" ] [ "tag" ]
+            (readable_for_good (λ r. fatom (has_variant c r p n)) (half (half q)))
+        update [ "padding" ] [ "padding" ]
+            (readable_for_good (λ r. fatom (has_remainder c r p n)) (half q))
+        let a = args (datum (a_witness c)) variants
+        let m = variant n (take_fields its ks)
+        have [ "padding", "tag", "fields" ] [ "lent" ] (
+            mono (choosing _ (is_listed, refl, it.0) itself) itself
+            ⨾ same (mean ((data_type a).lent [] m p)))
+        update [ "lent" ] [ "shared" ] (pack_shared_elastic emp B.structs c a [] m p is_place)
+        finish [ "thread", "shared" ] itself
+
+  -- A type's own rule, from its fields'. `Invariant` is as its author wrote it, and has to give what the type
+  -- asks of each run.
+  pub kept_data : {d : Datatype} (Invariant : Model → Type 0) (all : List (List Taken))
+      → IsDeclared d
+      → ((m : Model) → Invariant m → (π : Ends) → d.IsValid m π)
+      → VariantsKeptAs d.variants all
+      → KeptAs d.name (taken_data Invariant all)
+  kept_data {d} _ all declared valid each E (aggregate_constant _ n ks) v t q p keeps is_value =
+      by do
+        begin [ "thread", "place" ]
+        is_place ← learn [ "place" ] (points_place _ _ _ _)
+        let m = variant n (take_fields (taken_at all n) ks)
+        let it = variant_kept d.variants all n each keeps.0
+        update [ "thread", "place" ] [ "thread", "shared" ] (
+            variant_shared (concrete_of d.name) d.variants n (taken_at all n) ks v
+              declared.has_variants it.0 it.1 keeps.1 is_value t q p)
+        have [] [ "valid" ] (observed_always (valid m keeps.2))
+        update [ "valid", "shared" ] [ "shared" ] (declared.closes_shared [] m p is_place)
+        finish [ "thread", "shared" ] itself
+  kept_data _ _ _ _ _ _ _ _ _ _ _ never _ = absurd never

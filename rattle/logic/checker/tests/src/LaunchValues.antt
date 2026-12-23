@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a loader may give of a type with an invariant that holds others with one, as a kernel's list of memory
+-- does. Each level's invariant is asked for, and it needn't be a test that computes.
+mod LaunchValues {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleChecker.Goals.Constants {𝓁} use array_reader, scalar_reader
+from RattleChecker.Proofs.Constants.Kept {𝓁} use Taken, taken_by, taken_data
+from RattleLanguage.Syntax use
+    Constant, Ty, aggregate_constant, next_constant, no_constants, scalar_constant, u64
+from RattleOwnership.Model use Model, left_of, number_of, right_of, unlisted
+from native.List use get_or
+from std.List use List, [], map, ◌∷◌
+from std.Path use refl
+
+-- Two parallel arrays, and how many entries count: ascending and apart, as a list of ranges has them.
+abbrev Apart : List ℕ → List ℕ → ℕ → Type 0
+Apart starts ends len =
+    ((i : ℕ) → i < len → get_or starts i 0 < get_or ends i 0)
+    × ((i : ℕ) → suc i < len → get_or ends i 0 < get_or starts (suc i) 0)
+
+abbrev starts_of : Model → List ℕ
+starts_of m = map number_of (unlisted (left_of (right_of m)))
+
+abbrev ends_of : Model → List ℕ
+ends_of m = map number_of (unlisted (left_of (right_of (right_of m))))
+
+abbrev len_of : Model → ℕ
+len_of m = number_of (left_of (right_of (right_of (right_of m))))
+
+abbrev words_taken : Taken
+words_taken = taken_by (array_reader 65 scalar_reader 4)
+
+abbrev ranges_taken : Taken
+ranges_taken =
+    taken_data (λ m. Apart (starts_of m) (ends_of m) (len_of m))
+      [ [ words_taken, words_taken, taken_by scalar_reader ] ]
+
+-- It holds two such lists, and asks something of the first: that its first range is large.
+abbrev memory_taken : Taken
+memory_taken =
+    taken_data
+      (λ m.
+        let ram = left_of (right_of m) in
+        get_or (starts_of ram) 0 0 + 100 < get_or (ends_of ram) 0 0)
+      [ [ ranges_taken, ranges_taken, taken_by scalar_reader ] ]
+
+abbrev word : ℕ → Constant
+word n = scalar_constant (Ty.int u64) n
+
+abbrev four : (a b c d : ℕ) → Constant
+four a b c d = aggregate_constant (Ty.array (Ty.int u64) 4) 0 (
+    next_constant (word a)
+      (next_constant (word b) (next_constant (word c) (next_constant (word d) no_constants))))
+
+abbrev three : Constant → Constant → Constant → Constant
+three a b c =
+    aggregate_constant (Ty.named 1) 0
+      (next_constant a (next_constant b (next_constant c no_constants)))
+
+abbrev ranges : Constant
+ranges = three (four 1000 5000 0 0) (four 4000 9000 0 0) (word 2)
+
+each_is : (i : ℕ) → i < 2 → get_or [ 1000, 5000, 0, 0 ] i 0 < get_or [ 4000, 9000, 0, 0 ] i 0
+each_is zero _ = omega
+each_is (suc zero) _ = omega
+each_is (suc (suc _)) few = absurd (omega only few)
+
+next_is :
+    (i : ℕ) → suc i < 2 → get_or [ 4000, 9000, 0, 0 ] i 0 < get_or [ 1000, 5000, 0, 0 ] (suc i) 0
+next_is zero _ = omega
+next_is (suc _) few = absurd (omega only few)
+
+apart : Apart [ 1000, 5000, 0, 0 ] [ 4000, 9000, 0, 0 ] 2
+apart = (each_is, next_is)
+
+its_example : memory_taken.Keeps (three ranges ranges (word 7))
+its_example =
+    let one : ranges_taken.Keeps ranges = (refl, (refl, (refl, (refl, tt))), apart) in
+    (refl, (one, (one, (refl, tt))), omega)
+
+-- Ranges that overlap aren't taken, however deep.
+abbrev overlapping : Constant
+overlapping = three (four 1000 3000 0 0) (four 4000 9000 0 0) (word 2)
+
+not_taken : ¬ (memory_taken.Keeps (three ranges overlapping (word 7)))
+not_taken (_, (_, ((_, _, (_, next)), _)), _) = omega only (next 0 omega)
