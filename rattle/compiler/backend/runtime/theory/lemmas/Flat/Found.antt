@@ -1,0 +1,106 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the runtime's object defines, where the link of a flat image put it.
+
+from Rattle.runtime_theory.specs.Lemmas.Flat.Loaded use code_is_in_file, in_file, is_small
+from Rattle.runtime_theory.specs.Lemmas.Flat.Ends use EndsIn, ends_in
+from Rattle.runtime_theory.specs.Lemmas.Flat.Reports use KeepsIn, keeps_in
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Contains, Fragment, HasFragment
+from Rattle.assembler.specs.Loaded use HasText
+from Rattle.link.specs.Image use CanLinkFlat, HasImage, IsInImage
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use
+    Overflow, Panic, symbol-Runtime as Runtime, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Bare use
+    IsBareRuntime, enable_vectors, ending_symbol, interrupts_off, own_routine, plain, reset_floats, returned, stop
+from Rattle.runtime.specs.Object use Provides
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, holds_of_one, index_is_in, part_is_in
+from RattleBehavior.Budget use RuntimeConfig
+from RattleIntegers.Integer use ℤ
+from std.List use List
+from std.Option use Option
+from std.Path use ap, subst, ◌≡◌
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) (object : Object) (is_linked : IsIn objects object) where
+  pub found : {name : Runtime} {fragment : Fragment}
+      → Provides object name fragment
+      → HasFragment (in_file can_link it) (it.offset (Symbols.Runtime name)) fragment
+  found (k, own, inside, is_at, routine) =
+      let is_item =
+        part_is_in (λ (it : Object). it.definitions) objects is_linked
+          (subst (IsIn object.definitions) is_at
+            (index_is_in object.definitions k own inside)) in
+      subst (λ symbol. HasFragment (in_file can_link it) (it.offset symbol) _) routine.has_symbol
+        (routine.meets _ _
+          (code_is_in_file can_link it routine.code is_item routine.is_code))
+
+  pub has_bytes : {name : Runtime} (bytes : List ℕ)
+      → Provides object name (Contains (plain bytes))
+      → HasText (in_file can_link it).text (it.offset (Symbols.Runtime name)) bytes
+  has_bytes _ provides = (found provides).meets.has_text
+
+  -- ## The three that a program ends or reports by, and the others that the start code calls
+
+  pub record HasBareRoutines : Type 0 where
+    pub panics : EndsIn (in_file can_link it) (it.offset (Symbols.Runtime Panic)) 1
+    pub overflows : EndsIn (in_file can_link it) (it.offset (Symbols.Runtime Overflow)) 2
+    pub reports : KeepsIn (in_file can_link it) (it.offset (own_routine "report"))
+    pub stops : HasText (in_file can_link it).text (it.offset (own_routine "stop")) stop
+    pub returns : HasText (in_file can_link it).text (it.offset (own_routine "returned")) returned
+    pub turns_off :
+        HasText (in_file can_link it).text (it.offset (own_routine "interrupts_off")) interrupts_off
+    pub enables :
+        HasText (in_file can_link it).text (it.offset (own_routine "enable_vectors")) enable_vectors
+    pub resets :
+        HasText (in_file can_link it).text (it.offset (own_routine "reset_floats")) reset_floats
+
+  pub has_bare_routines :
+      {config : BareConfig} {launch : Option Launch} {zeros_start memory_end : ℤ} {main : Symbol}
+      {defaults : RuntimeConfig} {reserve : ℕ}
+      → IsBareRuntime config launch zeros_start memory_end main defaults reserve object
+      → HasBareRoutines
+  has_bare_routines runtime = record {
+    panics = ends_in (is_small can_link it) (found runtime.panic);
+    overflows = ends_in (is_small can_link it) (found runtime.overflow);
+    reports = keeps_in (is_small can_link it) (found runtime.report);
+    stops = has_bytes stop runtime.stops;
+    returns = has_bytes returned runtime.returns;
+    turns_off = has_bytes interrupts_off runtime.turns_off;
+    enables = has_bytes enable_vectors runtime.enables;
+    resets = has_bytes reset_floats runtime.resets;
+  }
+
+  -- ## The block that keeps why the program ended
+
+  pub record HasBlock (block : ℕ) : Type 0 where
+    pub is_past_code : it.code_end ≤ block
+    pub is_past_start : 4096 ≤ block
+    pub is_in_image : block + 1040 ≤ it.memory_size
+    pub are_pages : it.memory_size % 4096 ≡ 0
+
+  pub has_block :
+      {config : BareConfig} {launch : Option Launch} {zeros_start memory_end : ℤ} {main : Symbol}
+      {defaults : RuntimeConfig} {reserve : ℕ}
+      → IsBareRuntime config launch zeros_start memory_end main defaults reserve object
+      → HasBlock (it.offset ending_symbol)
+  has_block runtime =
+      let (k, own, inside, is_at, (has_symbol, is_zeroed)) = runtime.ending in
+      let is_item =
+        part_is_in (λ (it : Object). it.definitions) objects is_linked
+          (subst (IsIn object.definitions) is_at (index_is_in object.definitions k own inside)) in
+      let here =
+        holds_of_one (IsInImage it.offset file it.zeros_start it.memory_size it.code_end)
+          it.has_items is_item in
+      let start = ap it.offset has_symbol in
+      let kept = rw is_zeroed at here.has_bytes in
+      let apart = rw is_zeroed at here.is_apart in
+      record {
+        is_past_code = omega only (apart, start);
+        is_past_start = omega only (apart, start, it.is_in_order);
+        is_in_image = omega only (kept, start, ap size_of is_zeroed);
+        are_pages = it.are_pages.2;
+      }
