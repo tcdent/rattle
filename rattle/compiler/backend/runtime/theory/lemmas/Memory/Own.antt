@@ -1,0 +1,106 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first memory of a program that gets no inputs from its platform: its own statics, each where the
+-- link put it, and nothing else.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.object.types use symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Owns, Placed, address_of, final_bytes, place_is_real, place_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use
+    AreDistinct, Each, IsEmitted, IsStatic, adds_statics, each_at
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, filled_in
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Agree, Encodes, block_is, is_real
+from RattleLanguage.Bytes use Bytes, in_range
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.OnX86 use IsOnX86
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use BlockId, Provenance, uninit
+from RattleMachine.Statics use Placement, initial_memory, value_of_constant
+from RattleMemory.Memory use Block, Memory
+from RattleMemory.Result use done
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+mod _ (placed : Placed) (program : Program) (placement : Placement program.declarations.target)
+    (Describes : Provenance → Type 0) (late : List Entry) (HasTables : Type 0) where
+  abbrev pub IsOwn : (fill : Bytes → Bytes) → Block → Type 0
+  IsOwn fill = IsStatic placed program placement Describes late HasTables fill []
+
+  mod _
+      (is_placed : (id : StaticId) → placement.of_static id ≡ address_of placed (Symbols.Static id))
+      (is_for_x86 : IsOnX86 program.declarations.target)
+      (emitted : Each (IsEmitted placed program placement Describes late HasTables) program.statics)
+      (distinct : AreDistinct program.statics) (none_usable : program.usable ≡ []) where
+    pub own_memory :
+        (memory : Memory) × (initial_memory program placement ≡ done memory)
+        × Each (IsOwn λ bytes. bytes) memory
+        × (length memory ≡ length program.statics)
+    own_memory =
+        let adds =
+          adds_statics placed program placement Describes late HasTables is_placed is_for_x86 in
+        let (_, checks, _, _) =
+          adds (λ _ _ _. some λ _. uninit) (λ _ _. uninit) (λ _ _. refl) program.statics emitted
+            distinct [] tt in
+        let (memory, is_done, are_own, has_count) =
+          adds
+            (λ item context layout.
+              bind (value_of_constant program placement item.id context item.initial)
+                (layout.encode (placement.of_nans item.id)))
+            (λ bytes. bytes) (λ _ it. it.has_bytes) program.statics emitted distinct [] tt in
+        (memory, rw (none_usable, checks, is_done) refl, are_own, omega only has_count)
+
+  -- ## What it takes for real memory to agree with it
+
+  own_is_real : (block : Block) → IsOwn (λ bytes. bytes) block → is_real block ≡ true
+  own_is_real block own =
+      let has_place = place_is_real placed own.emitted.is_item in
+      rw own.is_block (grind_qf only has_place)
+
+  all_are_real : (memory : Memory)
+      → Each (IsOwn λ bytes. bytes) memory
+      → (id : BlockId) → id < length memory
+      → block_is is_real memory id ≡ true
+  all_are_real [] _ _ inside = absurd (omega only inside)
+  all_are_real (block ∷ _) (first, _) zero _ = own_is_real block first
+  all_are_real (_ ∷ rest) (_, others) (suc id) inside =
+      all_are_real rest others id (omega only inside)
+
+  -- A static's item holds what the link says, once its late entries are filled in.
+  abbrev pub HoldsOwn : (ram : ℕ → ℕ) → Type 0
+  HoldsOwn ram =
+      (block : Block) (own : IsOwn (λ bytes. bytes) block) (address : ℕ)
+      → Owns placed own.emitted.it address
+      → ram address ≡ filled_in 0 late (final_bytes placed own.emitted.it) address
+
+  pub own_agrees : (memory : Memory) (ram : ℕ → ℕ)
+      → Each (IsOwn λ bytes. bytes) memory
+      → length memory ≡ length program.statics
+      → HasTables
+      → HoldsOwn ram
+      → Agree Describes memory ram
+  own_agrees memory ram each has_count has_tables holds id block address found has =
+      let own = each_at (IsOwn λ bytes. bytes) memory each id block found in
+      let addresses = place_of placed own.emitted.it in
+      let same_size = own.emitted.has_shape.0 in
+      let has_own = rw own.is_block at has in
+      let is_inside : (addresses.start ≤ address) × (address < addresses.start + addresses.size) =
+        grind_qf only has_own in
+      let is_at : addresses.start + (address - addresses.start) ≡ address = omega only is_inside in
+      let encodes =
+        own.emitted.encodes has_tables memory (address - addresses.start)
+          (λ other below. all_are_real memory each other (omega only (below, has_count)))
+          (omega only (is_inside, same_size)) in
+      let is_final =
+        holds block own address (record { is_item = own.emitted.is_item; is_inside = is_inside }) in
+      let in_place : in_range addresses address ≡ true = grind_qf only is_inside in
+      rw (is_final, own.is_block, in_place)
+        (subst
+          (λ at.
+            Encodes Describes memory (own.emitted.bytes (address - addresses.start))
+              (filled_in 0 late (final_bytes placed own.emitted.it) at))
+          is_at encodes)
