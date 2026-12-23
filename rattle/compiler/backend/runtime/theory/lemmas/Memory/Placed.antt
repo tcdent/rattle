@@ -5,6 +5,7 @@
 -- got there, and what else is there, is the platform's.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use HasCode
 from Rattle.assembler.specs.Lemmas.Detours use all_direct, one_is_near
 use Rattle.assembler.specs.Loaded as Assembled
 from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
@@ -28,23 +29,25 @@ from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.Strings use
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use
     IsIn, holds_of_one, index_is_in, one_passes, which_passes
 from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
-    Misses, PointerFits, all_miss, entries_of, filling_is_pointwise, others_miss, pointers_miss
+    Misses, PointerFits, all_miss, entries_of, filling_is_pointwise, filling_keeps_bytes,
+    others_miss, pointers_miss, settings_keep_bytes
 from Rattle.runtime_theory.specs.Lemmas.Runs use passes
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, Space, filled_in, told_bytes, with_settings
 from RattleFunction.Processor use Image, Routine
 from RattleInstances.Program use Instances
 from RattleLanguage.Bytes use Range, end_of, in_range, range
-from RattleLanguage.Options use any, only_if
+from RattleLanguage.Options use any, is_some, only_if
 from RattleLanguage.Syntax use StaticId
 from RattleLemmas.Lists use flat_map
 from RattleLemmas.Quantifiers use All, AllPairs
+from RattleThreads.Machine use code_bytes
 from native.Bool use eqb
 from native.List use get_or, length
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, []
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, bind, none, some
-from std.Path use ap, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, fun_ext, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 -- The program never writes these.
 abbrev pub is_fixed : Contents → Bool
@@ -70,7 +73,8 @@ pub record IsPlacedAt (offset : Symbol → ℕ) (base : ℕ) (it : Definition) :
   pub base_is_aligned : base % align_of it.contents ≡ 0
   pub fits_each_copy : FitsEachCopy offset (start_of_item offset it) it.contents
   pub is_in_range : IsInRange offset (start_of_item offset it) (end_of_item offset it) it.contents
-  pub reaches : has_near (relocations_of it.contents) ≡ true → offset (Symbols.Marker LocalsEnd) < 2 ^ 31
+  pub reaches :
+      has_near (relocations_of it.contents) ≡ true → offset (Symbols.Marker LocalsEnd) < 2 ^ 31
 
 -- `HasProgram` without it. The names are the same, so that a proof can take either.
 pub record Places (objects : List Object) : Type 0 where
@@ -92,8 +96,7 @@ pub record Places (objects : List Object) : Type 0 where
   pub has_text : AreTogether is_code offset (definitions_of objects)
   pub has_cache : AreTogether is_cache offset (definitions_of objects)
   -- The linker's list of pointers lies between these two.
-  pub has_pointers :
-      offset (Symbols.Marker PointersStart) ≤ offset (Symbols.Marker PointersEnd)
+  pub has_pointers : offset (Symbols.Marker PointersStart) ≤ offset (Symbols.Marker PointersEnd)
 
 pub record Placed : Type 0 where
   pub objects : List Object
@@ -109,14 +112,14 @@ pub record Placed : Type 0 where
   pub instances : Instances
   -- Every address of a symbol is up to here. On Linux two symbols lie on the first stack.
   pub end : ℕ
-  pub has_symbol :
-      (symbol : Symbol)
+  pub has_symbol : (symbol : Symbol)
       → (program.base ≤ program.base + program.offset symbol)
         × (program.base + program.offset symbol ≤ end)
   pub in_user_space : IsUserAddress end
   -- What the items hold before the pointers are filled in. Nothing is said of any other place, so a
   -- platform may give whatever it finds there.
   pub raw : (address : ℕ) → ℕ
+  pub raw_has_bytes : (address : ℕ) → raw address < 256
   pub has_raw : (it : Definition) (index : ℕ)
       → IsIn (definitions_of objects) it
       → index < size_of it.contents
@@ -208,10 +211,7 @@ mod _ (placed : Placed) where
   abbrev pub linked_of : Linked
   linked_of = record {
     text = λ address.
-        only_if
-          (in_range text_range address
-            && in_an_item is_fixed address)
-          (final_ram address);
+        only_if (in_range text_range address && in_an_item is_fixed address) (final_ram address);
     address = address_of;
     start = placed.program.base;
     end = placed.end;
@@ -320,8 +320,7 @@ mod _ (placed : Placed) where
   item_holds {it} {address} owns =
       let is_item = owns.is_item in
       let i = address - (place_of it).start in
-      let is_first : placed.raw address
-          ≡ get_or (initial_bytes placed.program.offset it) i 0 =
+      let is_first : placed.raw address ≡ get_or (initial_bytes placed.program.offset it) i 0 =
         ap placed.raw (omega only owns.is_inside)
         ∙ placed.has_raw it i is_item (omega only owns.is_inside) in
       let is_own =
@@ -332,10 +331,10 @@ mod _ (placed : Placed) where
               (rw (is_item.is_at d) at
                   (indices_are_apart k is_item.index d inside is_item.is_index differs),
                 owns.is_inside)))
-          (placed.raw) in
+          placed.raw in
       (rw (is_item.is_at it) at is_own)
       ∙ filling_is_pointwise placed.program.base
-          (entries_of placed.program.base placed.program.offset it) (placed.raw)
+          (entries_of placed.program.base placed.program.offset it) placed.raw
           (λ at. get_or (initial_bytes placed.program.offset it) (at - (place_of it).start) 0)
           address is_first
 
@@ -500,3 +499,111 @@ mod _ (placed : Placed) where
                 default is_index near,
               placed.program.has_bounds.last (get_or code.relocations k default).target is_linked);
       }
+
+  -- ## The compiler's image
+
+  pub place_is_real : {it : Definition}
+      → IsIn items it
+      → (4096 ≤ (place_of it).start) × (end_of (place_of it) + 4096 ≤ 2 ^ 47)
+  place_is_real is_item =
+      let bounds = placed.program.has_bounds in
+      omega only (item_is_inside is_item, bounds.first, bounds.has_locals, bounds.in_user_space)
+
+  mod _ (space : Space) (symbol_for : Routine → Option Symbol) where
+    pub image_has_code : HasCode (image_of space symbol_for) linked_of
+    image_has_code _ _ found = grind_qf only found
+
+    pub image_has_bytes :
+        (address n : ℕ) → (image_of space symbol_for).bytes address ≡ some n → n < 256
+    image_has_bytes address _ found = grind_qf only (found,
+        filling_keeps_bytes placed.program.base all_entries placed.raw placed.raw_has_bytes address,
+        settings_keep_bytes settings_range.start space (told_bytes space) (λ _. omega) address)
+
+    pub code_stays : (other : Space)
+        → code_bytes (image_of other symbol_for) ≡ code_bytes (image_of space symbol_for)
+    code_stays _ = fun_ext λ address. grind_qf only (settings_are_not_code address)
+
+    pub image_is_not_cache : (address : ℕ)
+        → is_some ((image_of space symbol_for).bytes address) ≡ true
+        → in_range cache_range address ≡ false
+    image_is_not_cache address found =
+        let fixed_is_other : (contents : Contents)
+            → is_fixed contents ≡ true
+            → is_cache contents ≡ false =
+          λ _ fixed. grind_qf only fixed in
+        let not_fixed : in_an_item is_fixed address ≡ true → in_range cache_range address ≡ false =
+          λ inside.
+            let (it, owns, fixed) = which_item is_fixed address inside in
+            is_outside_cache owns (fixed_is_other it.contents fixed) in
+        let not_settings : in_range settings_range address ≡ true
+            → in_range cache_range address ≡ false =
+          λ inside.
+            is_outside_cache (owns_settings address inside) (ap is_cache placed.has_settings.1.1) in
+        grind_qf only (found, not_fixed, not_settings)
+
+    -- Every byte of it lies low, whatever else is there.
+    pub image_is_low : (address : ℕ)
+        → is_some ((image_of space symbol_for).bytes address) ≡ true
+        → (4096 ≤ address) × (address + 4096 < 2 ^ 47)
+    image_is_low address found =
+        let in_item : in_an_item is_fixed address ≡ true
+            → (4096 ≤ address) × (address + 4096 < 2 ^ 47) =
+          λ inside.
+            let owns = (which_item is_fixed address inside).1 in
+            omega only (owns.is_inside, place_is_real owns.is_item) in
+        let in_settings : in_range settings_range address ≡ true
+            → (4096 ≤ address) × (address + 4096 < 2 ^ 47) =
+          λ inside.
+            let owns = owns_settings address inside in
+            omega only (owns.is_inside, place_is_real owns.is_item) in
+        grind_qf only (found, in_item, in_settings)
+
+  pub settings_are_low : (4096 ≤ settings_range.start) × (end_of settings_range + 4096 ≤ 2 ^ 47)
+  settings_are_low =
+      let (has_symbol, has_contents) = placed.has_settings.1 in
+      omega only
+        (place_is_real placed.has_settings.0, ap address_of has_symbol, ap size_of has_contents)
+
+  -- ## The tables
+
+  -- They follow the settings and the slots. All that the compiled code needs of a stack is its size.
+  pub record FitsSpace (space : Space) : Type 0 where
+    pub has_tables :
+        (end_of slots_range ≡ space.start)
+        × (placed.tables ≡ space.table_size)
+        × (4096 ≤ space.table_size)
+    pub has_size : space.stack_size ≤ 2 ^ 46
+
+  mod _ (space : Space) where
+    pub settings_are_in_image : (symbol_for : Routine → Option Symbol) (address : ℕ)
+        → in_range settings_range address ≡ true
+        → (image_of space symbol_for).bytes address ≡ some (settings_bytes space address)
+    settings_are_in_image _ address inside = rw (inside,
+        not_in_other_item is_fixed (owns_settings address inside)
+          (ap is_fixed placed.has_settings.1.1))
+
+    mod _ (it : FitsSpace space) where
+      pub tables_are_owned : (address : ℕ)
+          → in_range (range space.start space.table_size) address ≡ true
+          → Owns placed.settings address × (in_range settings_range address ≡ false)
+      tables_are_owned address inside =
+          (owns_tables address (rw (it.has_tables.0, it.has_tables.1) inside),
+            grind_qf only (inside, it.has_tables))
+
+      pub tables_are_not_in_image : (address : ℕ)
+          → in_range (range space.start space.table_size) address ≡ true
+          → (image_of space λ _. none).bytes address ≡ none
+      tables_are_not_in_image address inside =
+          let (owns, outside) = tables_are_owned address inside in
+          rw (outside, not_in_other_item is_fixed owns (ap is_fixed placed.has_settings.1.1))
+
+      pub tables_fit :
+          (4096 ≤ space.start)
+          × (space.start % 8 ≡ 0)
+          × (space.start + space.table_size + 4096 ≤ 2 ^ 47)
+      tables_fit =
+          let bounds = placed.program.has_bounds in
+          let (has_symbol, has_contents) = placed.has_settings.1 in
+          omega only (it.has_tables, bounds.is_above_null, bounds.is_aligned, bounds.in_user_space,
+            rw (has_symbol, has_contents) at (has_item placed.has_settings.0).is_aligned,
+            rw (has_symbol, has_contents) at (item_is_inside placed.has_settings.0).1)

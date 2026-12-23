@@ -24,14 +24,15 @@ from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.Arrays use
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
     Mapped, Owns, address_of, bounds_range, final_bytes, first_stack, has_item, is_in_item,
     is_not_bounds, is_not_settings, item_holds, item_is_inside, items, lists_are_placed, place_of,
-    same_or_apart, same_owner, stack_is_above, strings_are_placed
+    placed_of, same_or_apart, same_owner, stack_is_above, strings_are_placed
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use place_is_real
 from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use filling_is_pointwise
 from Rattle.runtime_theory.specs.Lemmas.Memory.Space use
-    IsSpace, bounds_are_set, keeps_file, keeps_stack, prepared_ram
+    IsSpace, bounds_are_set, keeps_file, keeps_stack
 from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use
     AreDistinct, Each, IsEmitted, IsStatic, MayHold, adds_statics, each_at, each_passes,
-    each_weaken, each_with_last, place_is_real
+    each_weaken, each_with_last
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, Space, filled_in
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from Rattle.x64_refinement.specs.Lemmas.Values use digits-word_bytes
@@ -52,8 +53,8 @@ from RattleLanguage.Syntax use Constant, Static, StaticId, Ty, scalar_constant, 
 from RattleLanguage.Target use x86_64
 from RattleLanguage.Value use BlockId, Byte, Provenance, Value, fits, no_provenance, ptr, uninit
 from RattleLinuxInputs.Inputs use
-    Inputs, input_bounds_id, input_bytes, input_bytes_id, input_pointers_id, input_statics,
-    pointers_to, terminated
+    input_bounds_id, input_bytes, input_bytes_id, input_pointers_id, input_statics, pointers_to,
+    terminated
 from RattleMachine.Statics use
     Placement, add_static, add_statics, initial_memory, position_of, value_of_constant
 from RattleMemory.Memory use
@@ -132,7 +133,8 @@ mod _ (mapped : Mapped) where
   IsResident block = IsInItem block ⊎ IsOnFirstStack block
 
   pub resident_is_real : (block : Block) → IsResident block → is_real block ≡ true
-  resident_is_real _ (inl it) = grind_qf only (it.is_inside, place_is_real mapped it.is_item)
+  resident_is_real _ (inl it) =
+      grind_qf only (it.is_inside, place_is_real (placed_of mapped) it.is_item)
   resident_is_real _ (inr it) =
       grind_qf only (it.is_inside, pointer_is_high mapped.is_valid, top_is_low mapped.is_valid)
 
@@ -231,7 +233,7 @@ mod _ (mapped : Mapped) where
             [ 0, 8 * length argv, 8 * length (argv ++ envp) ];
     is_scalar = λ _. refl;
     has_layout = refl;
-    is_low = omega only (bounds_fit, place_is_real mapped mapped.input_bounds.1);
+    is_low = omega only (bounds_fit, place_is_real (placed_of mapped) mapped.input_bounds.1);
     is_aligned = omega only (bounds_fit, mapped.program.has_bounds.is_aligned,
         rw mapped.input_bounds.2.1 at (has_item mapped mapped.input_bounds.1).is_aligned);
   }
@@ -426,7 +428,7 @@ mod _ (mapped : Mapped) where
 
     mod _ (program : Program) (placement : Placement program.declarations.target) where
       abbrev IsOwn : (fill : Bytes → Bytes) → Block → Type 0
-      IsOwn fill = IsStatic mapped program placement Describes late HasTables fill []
+      IsOwn fill = IsStatic (placed_of mapped) program placement Describes late HasTables fill []
 
       abbrev own_is_in_item :
           {fill : Bytes → Bytes} (block : Block) → IsOwn fill block → IsInItem block
@@ -502,7 +504,8 @@ mod _ (mapped : Mapped) where
 
         still_static : (it : Array) (Was : Block → Type 0)
             → ((block : Block) → Was block → HasStatic block)
-            → (block : Block) → UpTo it Was block → HasStatic block
+            → (block : Block) → UpTo it Was block
+            → HasStatic block
         still_static _ _ each block (inl older) = each block older.0
         still_static it _ _ _ (inr (_, _, same)) =
             (it.id, ap (λ (own : Block). own.kind) (sym same))
@@ -539,7 +542,7 @@ mod _ (mapped : Mapped) where
             → placement.of_static id ≡ address_of mapped (Symbols.Static id))
           (is_for_x86 : IsOnX86 program.declarations.target)
           (emitted : Each
-            (IsEmitted mapped program placement Describes late HasTables)
+            (IsEmitted (placed_of mapped) program placement Describes late HasTables)
             program.statics)
           (distinct : AreDistinct program.statics) where
         strings_are_at : placement.of_static input_bytes_id ≡ start
@@ -583,7 +586,9 @@ mod _ (mapped : Mapped) where
 
         one_pass : (contents : Filling) (fill : Bytes → Bytes)
             → ((item : Static)
-                  (it : IsEmitted mapped program placement Describes late HasTables item)
+                  (it : IsEmitted
+                    (placed_of mapped)
+                    program placement Describes late HasTables item)
                 → contents item it.context it.layout ≡ some (fill it.bytes))
             → UnlessFaulty
                 (IsFilled contents fill)
@@ -592,8 +597,8 @@ mod _ (mapped : Mapped) where
             let more = input_statics (inputs_of mapped.launch) in
             let add = add_statics program placement contents in
             let (own, is_done, are_own, has_count) =
-              adds_statics mapped program placement Describes late HasTables is_placed is_for_x86
-                contents fill has_contents program.statics emitted distinct [] tt in
+              adds_statics (placed_of mapped) program placement Describes late HasTables is_placed
+                is_for_x86 contents fill has_contents program.statics emitted distinct [] tt in
             let WithStrings = UpTo contents strings (IsOwn fill) in
             let are_own_static = own_is_static fill in
             let with_strings = still_static contents strings _ are_own_static in
@@ -690,21 +695,22 @@ mod _ (mapped : Mapped) where
               when_sound
                 (and_then (set_aside program.declarations.target [])
                   (and_then (λ _. add_statics loaded placement contents loaded.statics [])
-                  (one_pass (λ _ _ _. some λ _. uninit) (λ _ _. uninit) λ _ _. refl)
-                  λ _ _.
-                    one_pass contents (λ bytes. bytes)
-                      λ item it.
-                        let encode = it.layout.encode (placement.of_nans item.id) in
-                        let (value, has_value, has_bytes) =
-                          bind_found
-                            (value_of_constant program placement item.id it.context item.initial)
-                            encode it.has_bytes in
-                        (λ i.
-                          bind
-                            (same_value program placement (input_statics (inputs_of mapped.launch))
-                              item.id it.context item.initial value has_value i)
-                            encode)
-                        ∙ has_bytes)
+                    (one_pass (λ _ _ _. some λ _. uninit) (λ _ _. uninit) λ _ _. refl)
+                    λ _ _.
+                      one_pass contents (λ bytes. bytes)
+                        λ item it.
+                          let encode = it.layout.encode (placement.of_nans item.id) in
+                          let (value, has_value, has_bytes) =
+                            bind_found
+                              (value_of_constant program placement item.id it.context item.initial)
+                              encode it.has_bytes in
+                          (λ i.
+                            bind
+                              (same_value program placement
+                                (input_statics (inputs_of mapped.launch)) item.id it.context
+                                item.initial value has_value i)
+                              encode)
+                          ∙ has_bytes)
                   λ _ filled. gives filled)
                 is_sound in
             (memory, is_done, is_first_memory memory filled)

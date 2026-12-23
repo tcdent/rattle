@@ -10,37 +10,29 @@ from Rattle.object.specs.Contents use pointers_of
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Bounds use beside_bounds, bounds_keep_bytes, with_bounds
-from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, stored_byte
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes
 from Rattle.runtime_theory.specs.Lemmas.Environment use bounds_of, ram_has_bytes, ram_of
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    Mapped, Owns, all_entries, bounds_range, final_ram, first_stack, has_entries, has_item,
-    has_no_pointer, image_of, is_below_stack, is_fixed, is_in_item, is_not_bounds,
-    is_outside_locals, is_per_thread, is_present, item_holds, item_is_inside, linked_of,
-    locals_are_zeros, locals_range, may_be_written, not_in_other_item, owns_bounds, owns_settings,
-    owns_slots, owns_tables, same_or_apart, same_owner, settings_are_not_bounds, settings_bytes,
-    settings_range, slots_range
+    Mapped, Owns, all_entries, bounds_range, final_ram, first_stack, has_entries, has_no_pointer,
+    image_of, is_below_stack, is_in_item, is_not_bounds, is_outside_locals, is_per_thread,
+    is_present, item_holds, item_is_inside, linked_of, locals_are_zeros, locals_range,
+    may_be_written, owns_bounds, owns_settings, owns_slots, placed_of, same_or_apart, same_owner,
+    settings_are_not_bounds, settings_bytes, settings_range, slots_range
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use get_or-zeros
+use Rattle.runtime_theory.specs.Lemmas.Memory.Placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use FitsSpace
 from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
-    filling_is_pointwise, stored_is_pointwise
+    filling_is_pointwise, filling_keeps_bytes, settings_keep_bytes, stored_is_pointwise
 from Rattle.runtime_theory.specs.Lemmas.Prepare use launched_ram
 from Rattle.runtime_theory.specs.Lemmas.Requests use other_word
 from Rattle.runtime_theory.specs.Lemmas.Start use
-    Entry, HasEntries, HoldsSettings, Space, filled_in, told_bytes, with_settings
+    HasEntries, HoldsSettings, Space, filled_in, told_bytes, with_settings
 from RattleFunction.Processor use Routine
 from RattleLanguage.Bytes use end_of, in_range, range
 from std.Bool use false, true
-from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
-
-pub filling_keeps_bytes : (base : ℕ) (entries : List Entry) (bytes : ℕ → ℕ)
-    → AreBytes bytes
-    → AreBytes (filled_in base entries bytes)
-filling_keeps_bytes _ [] _ are_bytes = are_bytes
-filling_keeps_bytes base (first ∷ rest) bytes are_bytes = filling_keeps_bytes base rest _ λ address.
-    omega only
-      (are_bytes address, stored_byte 8 (base + first.place) (base + first.target) bytes address)
 
 mod _ (at : ℕ) (space : Space) (bytes : ℕ → ℕ) where
   abbrev with_one : ℕ → ℕ
@@ -48,12 +40,6 @@ mod _ (at : ℕ) (space : Space) (bytes : ℕ → ℕ) where
 
   abbrev with_two : ℕ → ℕ
   with_two = stored 8 (at + 8) space.table_size with_one
-
-  pub settings_keep_bytes : AreBytes bytes → AreBytes (with_settings at space bytes)
-  settings_keep_bytes are_bytes address = omega only (are_bytes address,
-      stored_byte 8 at space.start bytes address,
-      stored_byte 8 (at + 8) space.table_size with_one address,
-      stored_byte 8 (at + 16) space.stack_size with_two address)
 
   beside_settings : (address : ℕ)
       → in_range (range at 112) address ≡ false
@@ -86,6 +72,18 @@ mod _ (at : ℕ) (space : Space) (bytes : ℕ → ℕ) where
           ∙ load-stored 8 _ _ _
           ∙ omega only are_words,
         word (at + 16) omega ∙ load-stored 8 _ _ _ ∙ omega only are_words)
+
+-- What the settings hold once the start code has recorded them.
+pub settings_hold : (placed : Placed.Placed) (space : Space)
+    → FitsSpace placed space
+    → (ram : ℕ → ℕ)
+    → ((address : ℕ)
+        → in_range (Placed.settings_range placed) address ≡ true
+        → ram address ≡ Placed.settings_bytes placed space address)
+    → HoldsSettings (Placed.settings_range placed).start space ram
+settings_hold placed space fits ram =
+    has_settings _ space (told_bytes space) ram
+      (omega only (Placed.tables_fit placed space fits, fits.has_size))
 
 abbrev pub bounded_ram : Mapped → (address : ℕ) → ℕ
 bounded_ram mapped =
@@ -131,9 +129,7 @@ mod _ (mapped : Mapped) (space : Space) where
       → in_range (settings_range mapped) address ≡ true
       → (image_of mapped space symbol_for).bytes address
         ≡ some (settings_bytes mapped space address)
-  settings_are_in_image _ address inside = rw (inside,
-      not_in_other_item mapped is_fixed (owns_settings mapped address inside)
-        (ap is_fixed mapped.has_settings.1.1))
+  settings_are_in_image = Placed.settings_are_in_image (placed_of mapped) space
 
   pub holds_clock : (ram : ℕ → ℕ)
       → ((address : ℕ)
@@ -151,38 +147,32 @@ mod _ (mapped : Mapped) (space : Space) where
           ∙ (stored_writes 8 at space.start (told_bytes space)).keeps address (omega only))
 
   mod _ (it : IsSpace) where
+    -- What of it compiled code needs.
+    pub fits_space : Placed.FitsSpace (placed_of mapped) space
+    fits_space = record { has_tables = it.has_tables; has_size = it.has_size }
+
     pub tables_are_owned : (address : ℕ)
         → in_range (range space.start space.table_size) address ≡ true
         → Owns mapped mapped.settings address × (in_range (settings_range mapped) address ≡ false)
-    tables_are_owned address inside =
-        (owns_tables mapped address (rw (it.has_tables.0, it.has_tables.1) inside),
-          grind_qf only (inside, it.has_tables))
+    tables_are_owned = Placed.tables_are_owned (placed_of mapped) space fits_space
 
     pub tables_are_not_in_image : (address : ℕ)
         → in_range (range space.start space.table_size) address ≡ true
         → (image_of mapped space λ _. none).bytes address ≡ none
-    tables_are_not_in_image address inside =
-        let (owns, outside) = tables_are_owned address inside in
-        rw (outside, not_in_other_item mapped is_fixed owns (ap is_fixed mapped.has_settings.1.1))
+    tables_are_not_in_image = Placed.tables_are_not_in_image (placed_of mapped) space fits_space
 
     pub tables_fit :
         (4096 ≤ space.start)
         × (space.start % 8 ≡ 0)
         × (space.start + space.table_size + 4096 ≤ 2 ^ 47)
-    tables_fit =
-        let bounds = mapped.program.has_bounds in
-        let (has_symbol, has_contents) = mapped.has_settings.1 in
-        omega only (it.has_tables, bounds.is_above_null, bounds.is_aligned, bounds.in_user_space,
-          rw (has_symbol, has_contents) at (has_item mapped mapped.has_settings.0).is_aligned,
-          rw (has_symbol, has_contents) at (item_is_inside mapped mapped.has_settings.0).1)
+    tables_fit = Placed.tables_fit (placed_of mapped) space fits_space
 
     pub holds_settings : (ram : ℕ → ℕ)
         → ((address : ℕ)
             → in_range (settings_range mapped) address ≡ true
             → ram address ≡ settings_bytes mapped space address)
         → HoldsSettings (settings_range mapped).start space ram
-    holds_settings ram =
-        has_settings _ space (told_bytes space) ram (omega only (tables_fit, it.has_size))
+    holds_settings = settings_hold (placed_of mapped) space fits_space
 
     launch_keeps : (address : ℕ)
         → is_present mapped address ≡ true

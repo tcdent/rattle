@@ -17,12 +17,13 @@ from Rattle.runtime.specs.Routines use Hole
 from Rattle.runtime_theory.specs.Built use HasDescriptors
 from Rattle.runtime_theory.specs.Lemmas.Linux use linux_kernel
 from Rattle.runtime_theory.specs.Lemmas.Memory.File use clock_of
-from Rattle.runtime_theory.specs.Lemmas.Memory.Holes use HoleFits, entry_for
-from Rattle.runtime_theory.specs.Lemmas.Memory.Items use Mapped, address_of, image_of, linked_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use Mapped, image_of, linked_of, placed_of
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
 from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use build_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use Placed, address_of
 from Rattle.runtime_theory.specs.Lemmas.Memory.Space use IsSpace
 from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use AreDistinct, Each, IsEmitted
+from Rattle.runtime_theory.specs.Lemmas.Memory.Variables use HoleFits, entry_for
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, Space
 from Rattle.runtime_theory.specs.Lemmas.Theorem.Early use CanStartItems
 from Rattle.x64_refinement.specs.Convention use reserved_stack
@@ -71,6 +72,17 @@ pub record IsServed (source : Behavior.Source) (objects : List Object) : Type 0 
 abbrev pub with_cache : (it : Interface) → Cache it.Tables → Interface
 with_cache it cache = record it { cache = cache }
 
+mod _ (source : Behavior.Source) (placed : Placed) where
+  -- Each static has a definition that holds its value.
+  pub record HasStatics (Describes : Provenance → Type 0) (late : List Entry) (HasTables : Type 0)
+      : Type 0 where
+    pub placement : Placement source.program.declarations.target
+    pub is_placed : (id : StaticId) → placement.of_static id ≡ address_of placed (Symbols.Static id)
+    pub each :
+        Each
+          (IsEmitted placed source.program placement Describes late HasTables)
+          source.program.statics
+
 mod _ (source : Behavior.Source) (host : Processor.Host) (mapped : Mapped) where
   mod _ (space : Space) (interface : Interface) where
     abbrev pub image_with : Image
@@ -82,16 +94,6 @@ mod _ (source : Behavior.Source) (host : Processor.Host) (mapped : Mapped) where
         build_of mapped space (symbol_in interface)
           (linux_kernel host (abi_for (x86_chip host) interface) (clock_of mapped 0) image_with)
           source
-
-  -- Each static has a definition that holds its value.
-  pub record HasStatics (Describes : Provenance → Type 0) (late : List Entry) (HasTables : Type 0)
-      : Type 0 where
-    pub placement : Placement source.program.declarations.target
-    pub is_placed : (id : StaticId) → placement.of_static id ≡ address_of mapped (Symbols.Static id)
-    pub each :
-        Each
-          (IsEmitted mapped source.program placement Describes late HasTables)
-          source.program.statics
 
   pub record IsBacked (main : FunctionId) (entry : Symbols) (ids : List ℕ) (holes : List Hole)
       : Type 1 where
@@ -128,15 +130,19 @@ mod _ (source : Behavior.Source) (host : Processor.Host) (mapped : Mapped) where
               })
               ids
               (Started space is_space)
-    pub holes_fit : (space : Space) → Each (HoleFits mapped) holes
+    pub holes_fit : (space : Space) → Each (HoleFits (placed_of mapped)) holes
     -- MIR has a first memory, even if the start gives up before there are tables.
     pub are_distinct : AreDistinct source.program.statics
-    pub are_typed : HasStatics (λ _. ⊥) [] ⊥
+    pub are_typed : HasStatics source (placed_of mapped) (λ _. ⊥) [] ⊥
     pub has_statics : (space : Space) (is_space : IsSpace mapped space) (tables : interface.Tables)
         → let own = cache space is_space in
           Updates own (λ _. true) own.empty tables
           → Started space is_space tables
-          → HasStatics (own.Describes tables) (map (entry_for mapped (own.bytes tables)) holes) Unit
+          → HasStatics source
+              (placed_of mapped)
+              (own.Describes tables)
+              (map (entry_for (placed_of mapped) (own.bytes tables)) holes)
+              Unit
     -- This is of every function in the program, even one that nothing calls.
     pub implements :
         (space : Space) (is_space : IsSpace mapped space) (region : Region) (f : FunctionId)
