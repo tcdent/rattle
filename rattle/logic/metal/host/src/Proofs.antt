@@ -3,7 +3,7 @@
 -- Metal has what crates ask of a host, for each of its two kinds of image.
 
 mod Proofs {𝓁} where
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌<◌
 from Prim.Native.String use String
 from RattleDenotation.Platform use Exchange, Footprint, SystemCall
 from RattleDescriptions.Io.Launched use memory_in, ranges_in
@@ -18,9 +18,10 @@ from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.Target use Target
 from RattleMetal.Calls use
-    halt, halt_operands, is_below, its_text, launching_calls, metal_calls, no_operands, port_in16,
-    port_in32, port_in8, port_out16, port_out32, port_out8, read_operands, read_tsc, report,
-    stop_others, wide_read_operands, wide_write_operands, write_operands
+    halt, halt_operands, is_below, its_text, launch, launch_address, launch_operands,
+    launching_calls, metal_calls, no_operands, port_in16, port_in32, port_in8, port_out16,
+    port_out32, port_out8, read_operands, read_tsc, report, stop_others, wide_read_operands,
+    wide_write_operands, write_operands
 from RattleMetal.Target use x86_64_metal
 from RattleMetalHost.Host {𝓁} use host_with, launching_host, metal_host
 from RattleMetalHost.Words {𝓁} use known_two_words
@@ -32,7 +33,7 @@ from RattleSpecs.Proofs.SepScript {𝓁} use entailed
 from RattleSpecs.SystemCalls use
     Argument, HasCallAs, IsAnswer, footprint_of, is_defined, operands_of, parameter_of,
     returns_below, returns_count, sending, sends_bytes, stops_program, takes_u32, takes_u8,
-    with_u32, with_u8
+    takes_usize, with_u32, with_u8, with_usize
 from RattleSpecs.ThisTarget use targeting
 from RattleStatements.Linking.Launching {𝓁} use KnownLoader, no_loader
 from RattleStatements.Linking.Programs {𝓁} use HostFact, KnownHost, nothing_foreign
@@ -93,6 +94,15 @@ has_its_text : (arguments : List Argument)
 has_its_text [ sending _ _ ] _ = refl
 has_its_text _ fits = absurd (cc only fits)
 
+has_its_image : (arguments : List Argument)
+    → map parameter_of arguments
+      ≡ [ sends_bytes, takes_usize, takes_usize, takes_usize, takes_usize ]
+    → is_defined (named "launch") (footprint_of arguments) ≡ true
+    → launch_operands (operands_of x86_64_metal arguments) ≡ some (footprint_of arguments)
+has_its_image [ sending _ _, with_usize _, with_usize _, with_usize _, with_usize _ ] _ defined =
+    rw defined refl
+has_its_image _ fits _ = absurd (cc only fits)
+
 -- ---- Each row answers as its signature says
 
 answers_a_byte : (call : Exchange) (result : ℤ)
@@ -124,6 +134,12 @@ shows_nothing : (call : Exchange) (result : ℤ)
     → IsAnswer (named "report") call result
 shows_nothing _ (pos _) it = (grind only it, tt)
 shows_nothing _ (negsuc _) never = let clash : false ≡ true = never in absurd (cc only clash)
+
+comes_to_zero : (call : Exchange) (result : ℤ)
+    → is_below 1 result ≡ true
+    → IsAnswer (named "launch") call result
+comes_to_zero _ (pos n) it = let below : n < 1 = grind only it in (below, (omega, tt))
+comes_to_zero _ (negsuc _) never = let clash : false ≡ true = never in absurd (cc only clash)
 
 -- ---- The facts
 
@@ -243,8 +259,7 @@ mod _ (table : (name : String) → Option SystemCall) where
   }
 
   pub reports :
-      table "report" ≡ some report
-      → HasCallAs true x86_64_metal table "report" (named "report")
+      table "report" ≡ some report → HasCallAs true x86_64_metal table "report" (named "report")
   reports listed = record {
     row = report;
     listed = listed;
@@ -268,6 +283,33 @@ mod _ (table : (name : String) → Option SystemCall) where
     accepts = λ _ _. refl;
     stops = refl;
     answers = λ _ call. answers_if_sent call call.result;
+  }
+
+  pub tells_the_address :
+      table "launch_address" ≡ some launch_address
+      → (target : Target) → HasCallAs false target table "launch_address" (named "launch_address")
+  tells_the_address listed target = record {
+    row = launch_address;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ _ _ _. has_no_operands target arguments fits;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ _ _. tt;
+  }
+
+  pub launches :
+      table "launch" ≡ some launch → HasCallAs false x86_64_metal table "launch" (named "launch")
+  launches listed = record {
+    row = launch;
+    listed = listed;
+    kind = refl;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ defined _ _. has_its_image arguments fits defined;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ call. comes_to_zero call call.result;
   }
 
 abbrev return_fact :
@@ -393,9 +435,13 @@ known_launching limits = record {
       basic_facts launching_calls limits
       ++ call_facts launching_calls (refl, refl, refl, refl, refl, refl, refl, refl, refl) limits
       ++ [ call_fact launching_calls limits "stop_others"
-            (stops_others launching_calls refl x86_64_metal) ]
+            (stops_others launching_calls refl x86_64_metal),
+          call_fact launching_calls limits "launch" (launches launching_calls refl),
+          call_fact launching_calls limits "launch_address"
+            (tells_the_address launching_calls refl x86_64_metal) ]
       ++ return_facts launching_calls limits
-      ++ [ return_fact launching_calls limits "stop_others" (record { it = λ _. refl }) ];
+      ++ [ return_fact launching_calls limits "stop_others" (record { it = λ _. refl }),
+          return_fact launching_calls limits "launch_address" (record { it = λ _. refl }) ];
 }
 
 -- The same two for a program that is entered with two words. The link looks up what a crate asks of the
