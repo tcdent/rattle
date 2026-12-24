@@ -16,12 +16,12 @@ from RattleDescriptions.Linking.HostFacts {𝓁} use
 from RattleDescriptions.Use {𝓁} use Host
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Limits use CompilationConfig
-from RattleLanguage.Target use Target
+from RattleLanguage.Target use Target, is_report
 from RattleMetal.Calls use
-    halt, halt_operands, is_below, its_text, launch, launch_address, launch_operands,
-    launching_calls, metal_calls, no_operands, port_in16, port_in32, port_in8, port_out16,
-    port_out32, port_out8, read_operands, read_tsc, report, stop_others, wide_read_operands,
-    wide_write_operands, write_operands
+    cpuid, cpuid_operands, halt, halt_operands, is_below, its_text, launch, launch_address,
+    launch_operands, launching_calls, metal_calls, no_operands, port_in16, port_in32, port_in8,
+    port_out16, port_out32, port_out8, read_operands, read_tsc, reads_register, report, stop_others,
+    wide_read_operands, wide_write_operands, write_operands
 from RattleMetal.Target use x86_64_metal
 from RattleMetalHost.Host {𝓁} use host_with, launching_host, metal_host
 from RattleMetalHost.Words {𝓁} use known_two_words
@@ -32,8 +32,8 @@ from RattleSpecs.Proofs.SepAssertion {𝓁} use second
 from RattleSpecs.Proofs.SepScript {𝓁} use entailed
 from RattleSpecs.SystemCalls use
     Argument, HasCallAs, IsAnswer, footprint_of, is_defined, operands_of, parameter_of,
-    returns_below, returns_count, sending, sends_bytes, stops_program, takes_u32, takes_u8,
-    takes_usize, with_u32, with_u8, with_usize
+    returns_below, returns_count, returns_word, sending, sends_bytes, stops_program, takes_u32,
+    takes_u8, takes_usize, with_u32, with_u8, with_usize
 from RattleSpecs.ThisTarget use targeting
 from RattleStatements.Linking.Launching {𝓁} use KnownLoader, no_loader
 from RattleStatements.Linking.Programs {𝓁} use HostFact, KnownHost, nothing_foreign
@@ -93,6 +93,12 @@ has_its_text : (arguments : List Argument)
     → its_text (operands_of x86_64_metal arguments) ≡ some (footprint_of arguments)
 has_its_text [ sending _ _ ] _ = refl
 has_its_text _ fits = absurd (cc only fits)
+
+has_a_leaf : (target : Target) (arguments : List Argument)
+    → map parameter_of arguments ≡ [ takes_u32, takes_u32 ]
+    → cpuid_operands (operands_of target arguments) ≡ some (footprint_of arguments)
+has_a_leaf _ [ with_u32 _, with_u32 _ ] _ = refl
+has_a_leaf _ _ fits = absurd (cc only fits)
 
 has_its_image : (arguments : List Argument)
     → map parameter_of arguments
@@ -299,6 +305,37 @@ mod _ (table : (name : String) → Option SystemCall) where
     answers = λ _ _ _. tt;
   }
 
+  pub reads_a_register : (name : String)
+      → is_report name ≡ false
+      → table name ≡ some reads_register
+      → (target : Target) → HasCallAs false target table name (returns_word [] λ _. true)
+  reads_a_register _ kind listed target = record {
+    row = reads_register;
+    listed = listed;
+    kind = kind;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ _ _ _. has_no_operands target arguments fits;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ _ _. tt;
+  }
+
+  pub asks_the_processor : (name : String)
+      → is_report name ≡ false
+      → table name ≡ some cpuid
+      → (target : Target)
+      → HasCallAs false target table name (returns_word [ takes_u32, takes_u32 ] λ _. true)
+  asks_the_processor _ kind listed target = record {
+    row = cpuid;
+    listed = listed;
+    kind = kind;
+    loads = λ _ _. (refl, refl);
+    has_footprint = λ arguments fits _ _ _ _. has_a_leaf target arguments fits;
+    accepts = λ _ _. refl;
+    stops = refl;
+    answers = λ _ _ _. tt;
+  }
+
   pub launches :
       table "launch" ≡ some launch → HasCallAs false x86_64_metal table "launch" (named "launch")
   launches listed = record {
@@ -438,10 +475,31 @@ known_launching limits = record {
             (stops_others launching_calls refl x86_64_metal),
           call_fact launching_calls limits "launch" (launches launching_calls refl),
           call_fact launching_calls limits "launch_address"
-            (tells_the_address launching_calls refl x86_64_metal) ]
+            (tells_the_address launching_calls refl x86_64_metal),
+          call_fact launching_calls limits "cpuid_ax_bx"
+            (asks_the_processor launching_calls "cpuid_ax_bx" refl refl x86_64_metal),
+          call_fact launching_calls limits "cpuid_cx_dx"
+            (asks_the_processor launching_calls "cpuid_cx_dx" refl refl x86_64_metal),
+          call_fact launching_calls limits "read_cr0"
+            (reads_a_register launching_calls "read_cr0" refl refl x86_64_metal),
+          call_fact launching_calls limits "read_cr4"
+            (reads_a_register launching_calls "read_cr4" refl refl x86_64_metal),
+          call_fact launching_calls limits "read_efer"
+            (reads_a_register launching_calls "read_efer" refl refl x86_64_metal),
+          call_fact launching_calls limits "read_dr7"
+            (reads_a_register launching_calls "read_dr7" refl refl x86_64_metal),
+          call_fact launching_calls limits "read_flags"
+            (reads_a_register launching_calls "read_flags" refl refl x86_64_metal) ]
       ++ return_facts launching_calls limits
       ++ [ return_fact launching_calls limits "stop_others" (record { it = λ _. refl }),
-          return_fact launching_calls limits "launch_address" (record { it = λ _. refl }) ];
+          return_fact launching_calls limits "launch_address" (record { it = λ _. refl }),
+          return_fact launching_calls limits "cpuid_ax_bx" (record { it = λ _. refl }),
+          return_fact launching_calls limits "cpuid_cx_dx" (record { it = λ _. refl }),
+          return_fact launching_calls limits "read_cr0" (record { it = λ _. refl }),
+          return_fact launching_calls limits "read_cr4" (record { it = λ _. refl }),
+          return_fact launching_calls limits "read_efer" (record { it = λ _. refl }),
+          return_fact launching_calls limits "read_dr7" (record { it = λ _. refl }),
+          return_fact launching_calls limits "read_flags" (record { it = λ _. refl }) ];
 }
 
 -- The same two for a program that is entered with two words. The link looks up what a crate asks of the
