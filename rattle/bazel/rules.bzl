@@ -23,7 +23,7 @@ load(":dev.bzl", "dev_script")
 load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "foreign_info", "image_library", "link_image")
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
-load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
+load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "logic_for", "prove_and_compile", "prove_crate")
 load(":targets.bzl", "DEFAULT_TARGET", "PLATFORM_LOGIC", "TARGET_ATTRIBUTES", "UNCOVERED_TARGETS")
 
 CrateInfo = provider(
@@ -239,13 +239,18 @@ def _library_impl(ctx):
     crate = _compile(ctx)
     beside = [crate.bodies, crate.dev_objects, crate.exports, crate.objects]
     code = depset([crate.interface, crate.codegen_interface], transitive = beside)
-    common = [crate, foreign_info(ctx), OutputGroupInfo(code = code)]
+    common = [crate, foreign_info(ctx)]
     if not ctx.attr.proved:
-        return common + [DefaultInfo(files = code)]
+        return common + [DefaultInfo(files = code), OutputGroupInfo(code = code)]
 
     # These can't be validations, which Bazel would run for an unproved dependent too.
     proof = _prove(ctx, is_program = False)
-    return common + [proof, DefaultInfo(files = depset(transitive = [code, proof.checks]))]
+    return common + [
+        proof,
+        DefaultInfo(files = depset(transitive = [code, proof.checks])),
+        # For a check with antt alone of a theorem among the crate's lemmas.
+        OutputGroupInfo(code = code, lemmas = depset(transitive = [depset([logic_for(ctx, "contracts").checked]), proof.contract_caches], order = "postorder")),
+    ]
 
 def _build_whole(ctx, crate):
     """Compiles every crate's bodies in one step, as a verdict would."""

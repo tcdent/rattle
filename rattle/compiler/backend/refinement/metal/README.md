@@ -1,11 +1,11 @@
 # An image on the processor itself
 
-What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. **No image that the compiler writes is proved to meet them yet.** What is proved:
+What a backend has to prove of a flat image that runs with no operating system, so that the contracts of its MIR hold of it too. The statements are in the form of [`../linux/specs`](../linux/specs), against the model of the whole machine and not of a process. The build gives images that are proved to meet them, of some programs: [`docs/BARE.md`](../../../../docs/BARE.md#what-is-proved-of-an-image) lists which it leaves out. [`tests/bare/total`](../../../../tests/bare/total) is the first, and [`Proved.antt`](../../build/metal/specs/Proved.antt) says what that means. Behind it:
 
 - **A small image that is put together by hand meets them,** on every host and wherever a loader puts it ([`AtEveryLaunch.antt`](tests/lemmas/AtEveryLaunch.antt)). It has the start code of a built image and the runtime's three routines, and its program calls itself for ever.
 - **The start code that the compiler writes** brings the processor, on every run and from any state that a loader may leave, to where compiled code may run: SSE on with its default settings, and the direction flag clear ([`FromLoader.antt`](lemmas/FromLoader.antt)).
 - **Any instruction that the compiler writes,** or a row of them, does on every run what the tables behind Linux's proofs say of it ([`Compiled.antt`](lemmas/Compiled.antt)).
-- **A linked image meets the statements if the link and its program's objects do their part** ([`Whole.antt`](../../runtime/metal/program/lemmas/Whole.antt)). That isn't shown of any program yet.
+- **A linked image meets the statements if the link and its program's objects do their part** ([`Whole.antt`](../../runtime/metal/program/lemmas/Whole.antt)). The build shows that of a program as it builds it.
 
 All of this holds with any number of processors, if the loader leaves the others stopped. [`tests`](tests) has machines that meet all of it: one processor with nothing cached, one that still remembers what ran before, and two processors. No entry of their page tables is marked as used yet.
 
@@ -17,7 +17,7 @@ The image also runs nothing but its own code, and never writes any of it (`Keeps
 
 It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says. A loader promises that the image's address is a multiple of 4,096, so no static may ask for more. The compiler refuses such a type in source.
 
-[`Claim.antt`](specs/Claim.antt) says the same of a program's own contract: it holds of what the image shows, as on Linux. An image shows no panic's report, so reports are taken out of a claim that may panic, and a program that never panics makes none. [`lemmas/Claim.antt`](lemmas/Claim.antt) proves it from the program's verdict, for an image that is compiled as the theorem above says. **No image that the compiler writes is proved to be yet.**
+[`Claim.antt`](specs/Claim.antt) says the same of a program's own contract: it holds of what the image shows, as on Linux. An image shows no panic's report, so reports are taken out of a claim that may panic, and a program that never panics makes none. [`lemmas/Claim.antt`](lemmas/Claim.antt) proves it from the program's verdict, for an image that is compiled as the theorem above says. [`Theorem.antt`](../../build/metal/lemmas/Theorem.antt) joins the two.
 
 ## Limits
 
@@ -31,9 +31,9 @@ It applies to a program whose MIR can't fault, with no foreign code, that a load
 
 - **The model of x86-64 is right.** That takes the conditions of its `CLAIM.md`: it is tested and not proved, and it covers Intel's processors from Haswell and AMD's from Zen, bare or in a virtual machine. It doesn't cover an emulator. It follows FRED, the newer way to deliver interrupts, on Intel's processors only. So FRED has to be off on AMD's when the image begins. No processor is ruled out for having it.
 - **The processor is x86-64-v3 with an x2APIC**, which is the only interrupt controller. A machine without one isn't covered. CPUID has to say so too: it reports XSAVE, and lists the state of x87, SSE and AVX. That is no further limit on hardware, since x86-64-v3 has AVX and so XSAVE. A virtual machine that hides them from its guest isn't one.
-- **No device writes memory or sends an interrupt,** which is what the model calls a closed machine. A port may give any value.
+- **No device writes memory or sends an interrupt,** which is what the model calls a closed machine. No NMI or machine check comes either. A port may give any value.
 - **Every device answers a port access,** as [the table of calls](../../../../logic/metal/README.md) says. In the model, a system with one that never answers has no fair run.
-- **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0, with no breakpoint, single step or other setting that makes an instruction trap or fault; the image lies below 2^47; every table that the loader's tables lead to is in ordinary memory; and nothing can interrupt the processor before its first instruction.
+- **The loader did what `IsLoaded` says:** the file is in ordinary memory, mapped where it is; the processor is in 64-bit mode and ring 0, with no breakpoint, single step or other setting that makes an instruction trap or fault; the image lies below 2^47; caches are on; every table that the loader's tables lead to is in ordinary memory, and none is in the image or its stack; and nothing can interrupt the processor before its first instruction.
 - **Nothing is in the first page of memory or in the last one below 2^47,** which the rules for compiled code leave out: not the stack, the value that a loader passes, or usable memory. The image isn't at address 0.
 - **The stack has its room, apart from the image.** Without a stack of its own, an image takes the bytes below its loader's pointer. A loader that puts the stack right above the image has to leave room for both.
 - **Usable memory is mapped, and holds no page table that is in use.** The image runs on the tables that its loader left. The memory of those tables can stand as free in the map that a loader was given itself, so one that passes that map on as it is breaks this. A program that claimed such a table would keep to its MIR, and change what its own addresses mean.
