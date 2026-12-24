@@ -9,7 +9,8 @@
 # of the image's instructions, and this says on stderr how many did. With CALLED set, the loader's stack ends that
 # many bytes lower, and this says on stderr what the program took as its stack's limit, and what is in the bytes
 # from the multiple of 16 below that end up to it, which are zeros if nobody wrote there. BOOT_SECONDS is another way to give the time.
-# QEMU_PROCESSOR has QEMU's options for the processor, which is `-cpu max` without it.
+# QEMU_PROCESSOR has QEMU's options for the processor, which is `-cpu max` without it. PROCESSOR_STATE has bits that
+# the loader sets in its registers, as -DSET_CR0=BITS, -DSET_DR7=BITS and -DSET_EFER=BITS.
 #
 # After that time it asks QEMU's monitor about the processor, and fails unless that has halted with interrupts
 # off, as every image here does in the end. With -no-reboot QEMU exits when the machine resets, as a fault with
@@ -26,7 +27,7 @@ if [ -n "${LAUNCH_VALUE:-}" ]; then
   cp "$LAUNCH_VALUE" "$work/value.bin"
   LAUNCH_SIZE=${LAUNCH_SIZE:-$(stat -c %s "$LAUNCH_VALUE")}
 fi
-gcc -m32 -c ${INTERRUPTED:+-DINTERRUPTED} ${LAUNCH_SIZE:+"-DLAUNCH_SIZE=$LAUNCH_SIZE"} ${LAUNCH_VALUE:+-DLAUNCH_VALUE} ${CALLED:+"-DCALLED=$CALLED"} -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
+gcc -m32 -c ${PROCESSOR_STATE:-} ${INTERRUPTED:+-DINTERRUPTED} ${LAUNCH_SIZE:+"-DLAUNCH_SIZE=$LAUNCH_SIZE"} ${LAUNCH_VALUE:+-DLAUNCH_VALUE} ${CALLED:+"-DCALLED=$CALLED"} -I "$work" -Wa,-I,"$work" "$here/loader/stub.S" -o "$work/stub.o"
 ld -m elf_i386 -Ttext=0x100000 -o "$work/stub.elf" "$work/stub.o"
 
 # The loader puts the image at 2 MiB, and byte 32 of its first page has the block's offset.

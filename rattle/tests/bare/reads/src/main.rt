@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes what the crate `launch` reads of the processor to the first serial port, and what its check says of that.
+
+#![targets("x86_64-metal")]
+
+use launch::{Cpuid, Processor, Unready};
+
+const COM1: u16 = 0x3f8;
+
+fn put(text: &[u8]) {
+    for &byte in text {
+        while metal::port_in8(COM1 + 5) & 0x20 == 0 {}
+        metal::port_out8(COM1, byte);
+    }
+}
+
+fn put_hex(value: u64, count: u32) {
+    let digits = b"0123456789abcdef";
+    let mut shift = 4 * count;
+    while shift > 0 {
+        shift -= 4;
+        put(&[digits[((value >> shift) & 15) as usize]]);
+    }
+}
+
+fn put_leaf(name: &[u8], it: &Cpuid) {
+    put(name);
+    for part in [it.eax, it.ebx, it.ecx, it.edx] {
+        put(b" ");
+        put_hex(part as u64, 8);
+    }
+    put(b"\n");
+}
+
+fn put_register(name: &[u8], value: u64) {
+    put(name);
+    put(b" ");
+    put_hex(value, 16);
+    put(b"\n");
+}
+
+fn main() -> u8 {
+    let it = Processor::read();
+    put_leaf(b"0", &it.leaf_0);
+    put_leaf(b"1", &it.leaf_1);
+    put_leaf(b"7", &it.leaf_7);
+    put_leaf(b"d", &it.leaf_d);
+    put_leaf(b"80000000", &it.leaf_8000_0000);
+    put_leaf(b"80000001", &it.leaf_8000_0001);
+    put_leaf(b"80000002", &launch::cpuid(0x8000_0002, 0));
+    put_leaf(b"d,2", &launch::cpuid(0xd, 2));
+    put_register(b"CR0", it.cr0);
+    put_register(b"CR4", it.cr4);
+    put_register(b"EFER", it.efer);
+    put_register(b"DR7", it.dr7);
+    put_register(b"RFL", it.flags);
+    put(match it.check() {
+        Ok(()) => b"ready",
+        Err(Unready::LacksFeature) => b"lacks a feature",
+        Err(Unready::InterruptsAreOn) => b"interrupts are on",
+        Err(Unready::FredIsOn) => b"FRED is on",
+        Err(Unready::CachesAreOff) => b"caches are off",
+        Err(Unready::MayTrap) => b"may trap",
+        Err(Unready::VirtualMachinesAreOn) => b"virtual machines are on",
+    });
+    put(b"\n");
+    0
+}

@@ -5,7 +5,8 @@
    the image's first byte with a stack that ends at 4 MiB and a number in rdi. With LAUNCH_SIZE, it passes
    a value of 13 bytes instead, or with LAUNCH_VALUE the file value.bin, says that it has that size, and leaves DF and MXCSR as no program wants them. With INTERRUPTED,
    an interrupt arrives after each of the image's instructions, and `taken` counts them. With CALLED, the
-   stack ends that many bytes lower, as a call leaves it 8 lower. */
+   stack ends that many bytes lower, as a call leaves it 8 lower. SET_CR0, SET_DR7 and SET_EFER are bits to set in
+   those registers. */
 .code32
 .section .text
 .globl _start
@@ -98,6 +99,22 @@ long:
     pushfq
     orl $0x100, (%rsp)
     popfq
+#endif
+#ifdef SET_CR0
+    mov %cr0, %rax
+    or $SET_CR0, %rax
+    mov %rax, %cr0
+#endif
+#ifdef SET_DR7
+    mov %dr7, %rax
+    or $SET_DR7, %rax
+    mov %rax, %dr7
+#endif
+#ifdef SET_EFER
+    mov $0xC0000080, %ecx
+    rdmsr
+    or $SET_EFER, %eax
+    wrmsr
 #endif
     mov $0x200000, %eax
     jmp *%rax
