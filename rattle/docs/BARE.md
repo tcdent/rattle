@@ -214,7 +214,7 @@ A verdict is about the program's MIR. Some images are made by a link with a theo
 | it is a PE image | Only a flat image is proved. |
 | the program calls foreign code, or a routine of the runtime by its symbol | Nothing proves those. |
 | its `main` takes what its loader passes | A value, or the two words. |
-| the program can start another image, or a crate of it names foreign code | It uses the crate `launch`, or a `sliced` crate that has an import, even one that the program never calls. |
+| the program can start another image | It uses the crate `launch`. |
 | the program calls `NAME`, and only port calls are proved | Such as `read_tsc` or `halt`. |
 | a static of the program has a symbol that the runtime keeps for itself | |
 | its stack leaves room for foreign code | As `--foreign-stack` asks. |
