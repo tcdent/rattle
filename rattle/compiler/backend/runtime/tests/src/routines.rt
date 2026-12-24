@@ -3,7 +3,7 @@
 //! Which routines an image with nothing under it gets.
 
 use base::ItemId;
-use object::{Runtime, Symbol, foreign_id};
+use object::{Contents, Runtime, Symbol, foreign_id};
 use runtime::Calls;
 
 fn names_with(imported: &[&str]) -> Vec<String> {
@@ -70,4 +70,35 @@ fn each_call_but_a_report_has_a_routine() {
     let all = runtime::bare_call_names();
     let names: Vec<&str> = all.iter().map(|it| it.as_str()).collect();
     assert_eq!(calls_with(&names).len() + 1, names.len());
+}
+
+/// The bytes of the routine for this call, in an image that makes just this one.
+fn code_of(made: &str) -> Vec<u8> {
+    let mut calls = Calls::none();
+    calls.add(ItemId::root(made));
+    let symbol = Symbol::Runtime(Runtime::SystemCall(ItemId::root(made)));
+    for batch in runtime::bare_calls(&calls).batches() {
+        for definition in batch.definitions() {
+            if definition.symbol() == symbol
+                && let Contents::Code(code) = definition.contents()
+            {
+                return code.bytes().to_vec();
+            }
+        }
+    }
+    panic!("no routine for {made}")
+}
+
+/// `launch_address` counts the bytes of `launch` up to its write of `CR3`, and the crate `launch` says that fewer
+/// than 16 come after them.
+#[test]
+fn launch_address_is_after_the_write_of_the_root() {
+    assert_eq!(calls_with(&["launch_address"]), ["launch", "launch_address"]);
+    let (launch, address) = (code_of("launch"), code_of("launch_address"));
+    let write_root = [0x41, 0x0f, 0x22, 0xd9];
+    let at = launch.windows(4).position(|it| it == write_root).unwrap() + 4;
+    assert!(launch.len() - at < 16);
+    // `add rax, N` and `ret`
+    let end = [0x48, 0x83, 0xc0, at as u8, 0xc3];
+    assert_eq!(address[address.len() - 5..], end);
 }
