@@ -594,13 +594,33 @@ fn read_theorems(
     Ok((all_layers(crates), proved, ids))
 }
 
-/// For a program that calls foreign code.
+/// For a program that calls foreign code, and for each one with nothing under it.
 #[unconfined]
 pub fn conditional_verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     panics_only_if { AnttMayPanic }
 {
     let (prover, known) = start(arguments)?;
     let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
+    if is_alone(arguments, &theorems) {
+        // This is the platform that the theorem about an image is stated with.
+        let platform = targets::platform_of(arguments.target);
+        let verdict = prover
+            .check_program(
+                theorems,
+                &proved,
+                arguments.crate_name,
+                platform,
+                arguments.limits,
+                false,
+            )
+            .map_err(without_sources)?;
+        let described = prover
+            .describe_axioms(verdict.axioms())
+            .map_err(without_sources)?;
+        note_limits(verdict.limits())?;
+        note_space(arguments.runtime())?;
+        return crate::hosted::write_image(arguments, &verdict, platform, ids, &described, pool);
+    }
     let platform = platform_for(arguments, &theorems);
 
     let verdict = prover
@@ -619,6 +639,17 @@ pub fn conditional_verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(),
     note_limits(verdict.limits())?;
     note_space(arguments.runtime())?;
     crate::hosted::write_executable(arguments, &verdict, platform, ids, &described, pool)
+}
+
+/// Whether the program is one that a proved link may make an image of: with nothing under it, and with nothing
+/// that its verdict assumes, that its loader passes or that starts another image.
+#[never_panics]
+fn is_alone(arguments: &Arguments<'_>, theorems: &[Theorem]) -> bool {
+    let crates: Vec<&str> = theorems.iter().map(|it| it.krate()).collect();
+    arguments.format().trusts_if_proved.is_some()
+        && taken_in(arguments, theorems) == Taken::Nothing
+        && !targets::launches(arguments.target, &crates)
+        && prover::assumes_nothing(theorems)
 }
 
 /// What `main` takes from the program's loader, by the item and by its header.
@@ -644,15 +675,20 @@ fn is_entered(main: syntax::Item<'_>) -> bool {
 #[never_panics]
 fn platform_for(arguments: &Arguments<'_>, theorems: &[Theorem]) -> &'static Platform {
     let crates: Vec<&str> = theorems.iter().map(|it| it.krate()).collect();
+    targets::platform_for(arguments.target, &crates, taken_in(arguments, theorems))
+}
+
+/// What `main` takes from the program's loader, by the crates' MIR.
+#[never_panics]
+fn taken_in(arguments: &Arguments<'_>, theorems: &[Theorem]) -> Taken {
     let main = ItemId::root(arguments.crate_name).child("main");
-    let taken = if theorems.iter().any(|it| crate::hosted::is_entered(it.mir(), main)) {
+    if theorems.iter().any(|it| crate::hosted::is_entered(it.mir(), main)) {
         Taken::Words
     } else if theorems.iter().any(|it| crate::hosted::is_given(it.mir(), main)) {
         Taken::Value
     } else {
         Taken::Nothing
-    };
-    targets::platform_for(arguments.target, &crates, taken)
+    }
 }
 
 /// This and the notes come before the executable, so that none is left without them.

@@ -1,0 +1,165 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of `ClaimingSource`, as the compiler's encoder writes it: `main` stores a 7 at the start
+-- of the page and loads it, stores what it loaded in the second half and loads that as its status.
+-- A claim and a release are no instructions, so nothing here is for them. Then come a `cli` and a
+-- `hlt`, which is `halt`.
+--
+-- Behind them is another `cli`, by which the host knows the routine for a stack that is full.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Width
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, Asked, asked_at
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, little
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm
+from Rattle.x64_performs.specs.Lemmas.Performs use Spelled
+from Rattle.x86_processor.specs.Instruction use Chip
+from Rattle.x86_processor.specs.Lemmas.Execute use CanRun, HasInst, is_special, runs_baseline
+from RattleFunction.Processor use Image, Routine, overflow
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use only_if
+from native.Bool use all_below, eqb, ltb, of_all_below
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev base : ℕ
+base = 0x1_6000
+
+abbrev pub puts : (register value : ℕ) → Inst
+puts register value = Inst.Op Coding.Plain (Op.Const (record { n = register }) value)
+
+-- Through `rdi`: from `al`, and to a register.
+abbrev pub stores_it : Inst
+stores_it =
+    Inst.Op Coding.Plain
+      (Op.Store Width.W8 (Mem.Base (record { n = 7 }) (pos 0)) (record { n = 0 }))
+
+abbrev pub loads_to : (register : ℕ) → Inst
+loads_to register =
+    Inst.Op Coding.Plain
+      (Op.Movzx Narrow.N8 (record { n = register }) (Rm.Mem (Mem.Base (record { n = 7 }) (pos 0))))
+
+abbrev pub its_code : List ℕ
+its_code = [ 0xBF, 0x00, 0x80, 0, 0, 0xB8, 0x07, 0, 0, 0, 0x88, 0x07, 0x0F, 0xB6, 0x07, 0xBF, 0x00,
+    0x88, 0, 0, 0x88, 0x07, 0x0F, 0xB6, 0x17, 0xB8, 0, 0, 0, 0, 0xFA, 0xF4, 0xFA ]
+
+-- ## The image
+
+abbrev byte_in : (code : List ℕ) (address : ℕ) → Option ℕ
+byte_in code address =
+    cond (in_range (range base (length code)) address) (get_elem? code (address - base)) none
+
+abbrev pub code : Image
+code = record {
+  bytes = byte_in its_code;
+  code = range base 33;
+  entry = elim [
+    | Routine.function callee _ _ ↦ only_if (eqb callee.id 0) base
+    | Routine.system_call _ ↦ some 0x1_601E
+    | overflow ↦ some 0x1_6020
+    | _ ↦ none
+  ];
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+abbrev is_spelled_at : (pc : ℕ) → List ℕ → (j : ℕ) → Bool
+is_spelled_at pc bytes j =
+    in_range code.code (pc + j)
+    && eqb (get_or its_code (pc + j - base) 0) (get_or bytes j 0)
+    && ltb (get_or bytes j 0) 256
+
+has_inst : (chip : Chip) (pc : ℕ) (i : Inst) (next : ℕ)
+    → Spelled i
+    → CanRun (on_metal chip) i
+    → (all_below (length (bytes_of i)) (is_spelled_at pc (bytes_of i)) ≡ true)
+      × (next ≡ pc + length (bytes_of i))
+    → next < 2 ^ 47
+    → is_special i ≡ false
+    → HasInst (on_metal chip) code pc i next
+has_inst _ pc i _ spelled can_run (is_there, ends) is_low is_simple = record {
+  bytes = bytes_of i;
+  in_image = λ j inside.
+      let passes =
+        of_all_below (length (bytes_of i)) (is_spelled_at pc (bytes_of i)) is_there j inside in
+      (in_code (pc + j) (grind_qf only passes) ∙ ap some (grind_qf only passes),
+        grind_qf only passes, grind_qf only passes);
+  ends = (ends, is_low);
+  encodes = ((encodes i spelled.fit spelled.real).0, spelled);
+  can_run = can_run;
+  is_simple = is_simple;
+}
+  where
+    in_code : (address : ℕ)
+        → in_range code.code address ≡ true
+        → code.bytes address ≡ some (get_or its_code (address - base) 0)
+    in_code address inside = rw inside (listed its_code (address - base) (grind_qf only inside))
+      where
+        listed : (list : List ℕ) (index : ℕ)
+            → index < length list
+            → get_elem? list index ≡ some (get_or list index 0)
+        listed [] _ never = absurd (omega only never)
+        listed (_ ∷ _) zero _ = refl
+        listed (_ ∷ rest) (suc index) inside = listed rest index (omega only inside)
+
+-- Each is where the one before it ends, and `halt` is after the last.
+pub has_code : (chip : Chip)
+    → HasInst (on_metal chip) code 0x1_6000 (puts 7 0x8000) 0x1_6005
+      × HasInst (on_metal chip) code 0x1_6005 (puts 0 7) 0x1_600A
+      × HasInst (on_metal chip) code 0x1_600A stores_it 0x1_600C
+      × HasInst (on_metal chip) code 0x1_600C (loads_to 0) 0x1_600F
+      × HasInst (on_metal chip) code 0x1_600F (puts 7 0x8800) 0x1_6014
+      × HasInst (on_metal chip) code 0x1_6014 stores_it 0x1_6016
+      × HasInst (on_metal chip) code 0x1_6016 (loads_to 2) 0x1_6019
+      × HasInst (on_metal chip) code 0x1_6019 (puts 0 0) 0x1_601E
+unfolding lay_head lay_rm lay_disp little
+has_code chip =
+    (has_inst chip _ (puts 7 0x8000) _ (record { fit = omega; real = grind_qf })
+        (runs_baseline (on_metal chip) (puts 7 0x8000) refl refl) (refl, refl) omega refl,
+      has_inst chip _ (puts 0 7) _ (record { fit = omega; real = grind_qf })
+        (runs_baseline (on_metal chip) (puts 0 7) refl refl) (refl, refl) omega refl,
+      has_inst chip _ stores_it _ (record { fit = tt; real = (omega, omega) })
+        (runs_baseline (on_metal chip) stores_it refl refl) (refl, refl) omega refl,
+      has_inst chip _ (loads_to 0) _ (record { fit = tt; real = (omega, omega) })
+        (runs_baseline (on_metal chip) (loads_to 0) refl refl) (refl, refl) omega refl,
+      has_inst chip _ (puts 7 0x8800) _ (record { fit = omega; real = grind_qf })
+        (runs_baseline (on_metal chip) (puts 7 0x8800) refl refl) (refl, refl) omega refl,
+      has_inst chip _ stores_it _ (record { fit = tt; real = (omega, omega) })
+        (runs_baseline (on_metal chip) stores_it refl refl) (refl, refl) omega refl,
+      has_inst chip _ (loads_to 2) _ (record { fit = tt; real = (omega, omega) })
+        (runs_baseline (on_metal chip) (loads_to 2) refl refl) (refl, refl) omega refl,
+      has_inst chip _ (puts 0 0) _ (record { fit = omega; real = grind_qf })
+        (runs_baseline (on_metal chip) (puts 0 0) refl refl) (refl, refl) omega refl)
+
+-- ## What it asks of the host
+
+abbrev pub addresses : Addresses
+addresses = record { report = 0; report_end = 0; panic = 0; overflow = 0x1_6020 }
+
+pub full_stack_ends_it : asked_at addresses code 0x1_6020 ≡ some Asked.overflows
+full_stack_ends_it = refl
+
+pub halt_ends_it : asked_at addresses code 0x1_601E ≡ some Asked.ends
+halt_ends_it = refl
+
+-- None of the instructions is a request.
+pub asks_for_nothing :
+    (asked_at addresses code 0x1_6000 ≡ none)
+    × (asked_at addresses code 0x1_6005 ≡ none)
+    × (asked_at addresses code 0x1_600A ≡ none)
+    × (asked_at addresses code 0x1_600C ≡ none)
+    × (asked_at addresses code 0x1_600F ≡ none)
+    × (asked_at addresses code 0x1_6014 ≡ none)
+    × (asked_at addresses code 0x1_6016 ≡ none)
+    × (asked_at addresses code 0x1_6019 ≡ none)
+asks_for_nothing = (refl, refl, refl, refl, refl, refl, refl, refl)

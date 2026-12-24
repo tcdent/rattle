@@ -5,24 +5,30 @@
 //! verdict's crates, and [`write_built`] writes only such bytes. Two things are trusted: that what antt
 //! accepted (`WasChecked`) makes those `IsVerified`, or `IsVerifiedWith` routines whose bytes are
 //! `IsAssembled`, if its axioms hold; and the steps around that call.
+//!
+//! The same holds of a program with nothing under it, by [`image`] and [`write_built_image`].
 
 ghost { from Rattle.assembled.specs.Assembled use IsBuiltWithRoutines };
 ghost { from Rattle.backend.specs.Build use Builds };
 ghost { from Rattle.sparse_file.specs.Writing use MayWrite, Writes };
 ghost { from Rattle.codegen.specs.Program use IsBuiltFrom, code_of };
+ghost { from Rattle.metal_build.specs.Built use IsProvedImage };
+ghost { from Rattle.metal_build.types use Proved };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from std.List use map };
 
 use crate::ids::Ids;
 use crate::{bodies, config, notes};
 use backend::{Built, Config, Program, Retry};
-use cli::arguments::Arguments;
+use cli::arguments::{Arguments, Level};
+use cli::steps::bare_link_error;
 use cli::{disk, messages, mir_file};
 use codegen::BuildError;
+use metal_build::{Attempt, Wanted};
 use object::Rope;
 use pool::Pool;
 use prover::Verdict;
-use runtime::RuntimeConfig;
+use runtime::{BareConfig, RuntimeConfig};
 use std::fs::File;
 use std::io;
 
@@ -73,6 +79,93 @@ where
           (map code_of it.crates)
           it.main
           bytes.now
+    }
+    ensures { IfOk result λ _. Writes file.old [] file.new bytes.now }
+{
+    sparse_file::write_rope(file, bytes)
+}
+
+/// Builds the image of a program that has nothing under it, takes nothing from its loader and calls no foreign
+/// code, by the link that a theorem is about. An error is the build's own, which any other way of building the
+/// program would have too.
+#[never_panics]
+#[unconfined]
+pub fn image<level l>(
+    arguments: &Arguments<'_>,
+    verdict: &Verdict,
+    config: RuntimeConfig,
+    bare: BareConfig,
+    pool: &Pool,
+) -> Result<Attempt, String>
+where
+    l >= 1,
+    logic l
+    ensures {
+        let it = verdict.now in
+        (bytes : List ℕ) → result ≡ Ok (Proved bytes)
+        → IsProvedImage it.limits it.crates it.main config bare bytes
+    }
+{
+    let wanted = Wanted {
+        baseline: matches!(arguments.level(), Level::Baseline),
+        format: cli::steps::flat_format(arguments),
+        foreign: false,
+        launch: None,
+        bare,
+        stack: arguments.stack()?,
+    };
+    match metal_build::image(
+        verdict.crates(),
+        verdict.main(),
+        verdict.limits(),
+        config,
+        wanted,
+        pool,
+    ) {
+        Ok(attempt) => Ok(attempt),
+        Err(error) => Err(bare_link_error(arguments, &error)),
+    }
+}
+
+#[never_panics]
+#[unconfined]
+pub fn write_image<level l>(
+    arguments: &Arguments<'_>,
+    verdict: &Verdict,
+    config: RuntimeConfig,
+    bare: BareConfig,
+    bytes: &Rope,
+) -> Result<(), String>
+where
+    l >= 1,
+    logic l
+    requires {
+        let it = verdict.now in
+        IsProvedImage it.limits it.crates it.main config bare bytes.now
+    }
+{
+    let (mut file, partial) = disk::begin_executable(arguments.output)?;
+    let outcome = write_built_image(&mut file, bytes, verdict, config, bare).map_err(
+        |error| disk::cannot("write", arguments.output, &error),
+    );
+    disk::end_executable(arguments.output, file, &partial, outcome)
+}
+
+#[never_panics]
+fn write_built_image<level l>(
+    file: &mut File,
+    bytes: &Rope,
+    verdict: &Verdict,
+    config: RuntimeConfig,
+    bare: BareConfig,
+) -> io::Result<()>
+where
+    l >= 1,
+    logic l
+    requires allowed { MayWrite File-ghosts.allows file.old }
+    requires built {
+        let it = verdict.now in
+        IsProvedImage it.limits it.crates it.main config bare bytes.now
     }
     ensures { IfOk result λ _. Writes file.old [] file.new bytes.now }
 {

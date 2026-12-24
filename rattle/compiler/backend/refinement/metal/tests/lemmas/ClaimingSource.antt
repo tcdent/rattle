@@ -1,0 +1,404 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that uses the memory that its platform calls usable. `main` claims a page and writes a
+-- 7 at its start. Then it releases the second half and claims it again, in the hole that it left.
+-- It reads the 7 through its first pointer, writes it through the new one, reads that back and
+-- halts with it. So it needs what is left of the first claim, and the second. Every step in memory
+-- is defined, so it ends with 7, unless its stack runs out before `main` has begun.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleBehavior.Behavior use
+    IsSafe, Shows, Source, StartsIn, Status, exited, has_aborted, has_exited, next_operation
+from RattleDenotation.Operations use
+    Call, Invocation, Op, await_reply, call, for_frame, on_memory, on_world, plain, reserve, spawn,
+    system_call
+from RattleDenotation.Platform use Event, OpenCall, SystemRequest, requested
+from RattleDenotation.Program use Program, enter
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Proofs.ToMir use may_reach
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, from_offset, overwrite, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, claim, load, release, store
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Ty, stack_overflow, u8
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Byte, Pointer, Value, byte, int, no_provenance, uninit
+from RattleMachine.History use empty_history
+use RattleMachine.Machine as Machine
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, Steps, aborted, calls_platform, exhausts, first_step, halted,
+    halts, misuses_platform, moves, no_steps, pauses, performs, runs_out, schedules, stopped,
+    violates, wakes_up
+from RattleMachine.Thread use Caller, at_node, calls, reserves
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use MemoryChoice, pointer_into, set_aside
+from RattleMemory.Result use Result, done
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattleThreads.Needs use MaySpawn
+from RattleTrees.Node use Node, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use Tree, node, pure, root
+from native.List use get_elem?
+from std.Bool use cond, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Code : Type 0
+Code = Tree (Op ⊕ Call) Value
+
+-- What such code does first.
+abbrev pub Top : Type 0
+Top = Node (Op ⊕ Call) Value Code
+
+-- ## The program
+
+abbrev pub main : Invocation
+main = call (record { id = 0; generic_args = [] }) [] (scalar (Ty.int u8))
+
+-- The byte as a status.
+abbrev pub status : Byte → Value
+status (byte n _) = int u8 (pos n)
+status _ = int u8 (pos 0)
+
+abbrev pub one_byte : Bytes
+one_byte _ = byte 7 no_provenance
+
+abbrev pub second_half : Pointer → Pointer
+second_half page = record page { address = 0x8800 }
+
+abbrev pub halts_with : Bytes → Top
+halts_with found = op (inl (system_call "halt" [ status (found 0) ])) λ _. pure (int u8 (pos 0))
+
+abbrev pub loads_again : Pointer → Top
+loads_again half = op (inl (on_memory (load half 1 1))) λ found. node (halts_with found)
+
+abbrev pub copies : Pointer → Bytes → Top
+copies half found = op (inl (on_memory (store half 1 1 found))) λ _. node (loads_again half)
+
+abbrev pub loads : (page half : Pointer) → Top
+loads page half = op (inl (on_memory (load page 1 1))) λ found. node (copies half found)
+
+abbrev pub claims_again : Pointer → Top
+claims_again page = op (inl (on_memory (claim 0x8800 2048))) λ half. node (loads page half)
+
+abbrev pub releases : Pointer → Top
+releases page = op (inl (on_memory (release (second_half page) 2048))) λ _. node (claims_again page)
+
+abbrev pub stores : Pointer → Top
+stores page = op (inl (on_memory (store page 1 1 one_byte))) λ _. node (releases page)
+
+abbrev pub claims : Top
+claims = op (inl (on_memory (claim 0x8000 4096))) λ page. node (stores page)
+
+abbrev pub claiming : Code
+claiming = node claims
+
+abbrev pub program : Program
+program = record {
+  declarations = record {
+    target = x86_64_metal;
+    limits = record { max_type_depth = 0 };
+    types = λ _. none;
+    impls = λ _. none;
+    thread_locals = λ _. none;
+    any_trait = 0;
+  };
+  functions = λ _. none;
+  statics = [];
+  system_calls = metal_calls;
+  foreign = λ _ _ _. claiming;
+  usable = [ range 0x8000 4096 ];
+}
+
+abbrev pub source : Source
+source = record {
+  program = program;
+  main = main;
+  config = record {
+    stack_size = 2 ^ 16;
+    thread_overhead = 0;
+    table_space = 2 ^ 16;
+    uses_avx512 = false;
+    inputs = none;
+  };
+}
+
+-- ## The worlds that it goes through
+
+abbrev got : {A : Type 0} (otherwise : A) → Result A → A
+got _ (done it) = it
+got otherwise _ = otherwise
+
+abbrev empty : World
+empty = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+
+abbrev pub at_first : World
+at_first = record empty { memory = got [] (set_aside x86_64_metal [ range 0x8000 4096 ] []) }
+
+abbrev after : (o : MemoryOp) → MemoryChoice o → World → World
+after o choice world = elim (perform x86_64_metal 0 (plain o) choice world) [
+  | done it ↦ it.1
+  | _ ↦ empty
+]
+
+abbrev page : Pointer
+page = pointer_into 1 0x8000
+
+abbrev half : Pointer
+half = pointer_into 2 0x8800
+
+abbrev claimed : World
+claimed = after (claim 0x8000 4096) tt at_first
+
+abbrev stored : World
+stored = after (store page 1 1 one_byte) tt claimed
+
+abbrev released : World
+released = after (release (second_half page) 2048) tt stored
+
+abbrev claimed_again : World
+claimed_again = after (claim 0x8800 2048) tt released
+
+-- What it reads at each place.
+abbrev first_read : Bytes
+first_read =
+    overwrite (range 0 1) (from_offset 0x8000 (overwrite (range 0x8000 1) one_byte λ _. uninit))
+      λ _. uninit
+
+abbrev read : World
+read = after (load page 1 1) tt claimed_again
+
+abbrev copied : World
+copied = after (store half 1 1 first_read) tt read
+
+abbrev last_read : Bytes
+last_read =
+    overwrite (range 0 1) (from_offset 0x8800 (overwrite (range 0x8800 1) first_read λ _. uninit))
+      λ _. uninit
+
+abbrev at_last : World
+at_last = after (load half 1 1) tt copied
+
+it_reads_the_seven : (first_read 0 ≡ byte 7 no_provenance) × (last_read 0 ≡ byte 7 no_provenance)
+it_reads_the_seven = (refl, refl)
+
+-- ## Where it can be
+
+abbrev ends_with_seven : SystemRequest
+ends_with_seven = record { name = "halt"; arguments = [ 7 ]; sent = [] }
+
+abbrev calls_main : Top
+calls_main = op (inr main) pure
+
+abbrev pub enters : Code → Top
+enters code = op (inl (reserve for_frame)) λ _. code
+
+abbrev here : Top → List Caller → World → State
+here top callers world = Machine.running [ at_node top callers ] world
+
+data IsThere : State → Type 0 where
+  is_at_main : IsThere (here calls_main [] at_first)
+  enters_main : IsThere (here (enters claiming) [ pure ] at_first)
+  will_claim : IsThere (here claims [ pure ] at_first)
+  will_store : IsThere (here (stores page) [ pure ] claimed)
+  will_release : IsThere (here (releases page) [ pure ] stored)
+  will_claim_again : IsThere (here (claims_again page) [ pure ] released)
+  will_load : IsThere (here (loads page half) [ pure ] claimed_again)
+  will_copy : IsThere (here (copies half first_read) [ pure ] read)
+  will_load_again : IsThere (here (loads_again half) [ pure ] copied)
+  will_halt : IsThere (here (halts_with last_read) [ pure ] at_last)
+  has_halted : IsThere (halted stopped [ requested 0 ends_with_seven ])
+  gave_up : IsThere (halted (aborted stack_overflow) [])
+
+-- ## It is safe
+
+-- What one step of the one thread leads to.
+abbrev Leads : Top → List Caller → World → Type 0
+Leads top callers world =
+    (later : State)
+    → StepBy program [ at_node top callers ] world 0 (at_node top callers) later
+    → IsThere later
+
+-- A step in memory that is defined, and has one choice, leads to one state.
+memory_steps :
+    (o : MemoryOp) (next : MemoryAnswer o → Code) (callers : List Caller) (world after : World)
+    (answer : MemoryAnswer o) (top : Top)
+    → next answer ≡ node top
+    → ((choice : MemoryChoice o)
+        → perform x86_64_metal 0 (plain o) choice world ≡ done (answer, after))
+    → runs_out (at_node (op (inl (on_memory o)) next) callers) ≡ none
+    → IsThere (here top callers after)
+    → Leads (op (inl (on_memory o)) next) callers world
+memory_steps o next callers world after answer top is_next goes _ there later
+      (performs _ _ _ choice found reached went) =
+    let same : done (answer, after) ≡ done (found, reached) = sym (goes choice) ∙ went in
+    subst (λ (it : MemoryAnswer o × World). IsThere (here (root (next it.0)) callers it.1))
+      (ap (got (answer, after)) same)
+      (subst (λ first. IsThere (here first callers after)) (sym (ap root is_next ∙ root-node top))
+        there)
+memory_steps _ _ _ _ _ _ _ _ goes _ _ _ (violates _ _ _ choice never) =
+    absurd (cc (goes choice, never))
+memory_steps _ _ _ _ _ _ _ _ _ _ _ _ (halts _ _ never) = absurd (cc never)
+memory_steps _ _ _ _ _ _ _ _ _ _ _ _ (moves step) = elim step [ ]
+memory_steps _ _ _ _ _ _ _ _ _ never _ _ (exhausts _ out) =
+    absurd (none-ne-some _ (sym never ∙ out))
+
+-- A call takes its frame first, or gives up there.
+call_steps :
+    (invocation : Invocation) (code : Code) (next : Caller) (callers : List Caller) (world : World)
+    → enter program invocation ≡ node (enters code)
+    → IsThere (here (enters code) (next ∷ callers) world)
+    → Leads (op (inr invocation) next) callers world
+call_steps _ code next callers world is_it there _ (moves (calls _ _ _)) =
+    subst (λ first. IsThere (here first (next ∷ callers) world))
+      (sym (ap root is_it ∙ root-node (enters code))) there
+call_steps _ _ _ _ _ _ _ _ (halts _ _ never) = absurd (cc never)
+call_steps _ _ _ _ _ _ _ _ (exhausts _ never) = absurd (cc never)
+
+frame_steps : Leads (enters claiming) [ pure ] at_first
+frame_steps _ (moves (reserves _ _ _)) =
+    subst (λ first. IsThere (here first [ pure ] at_first)) (sym (root-node claims)) will_claim
+frame_steps _ (halts _ _ never) = absurd (cc never)
+frame_steps _ (exhausts _ out) =
+    subst (λ kind. IsThere (halted (aborted kind) [])) (some-injective _ _ out) gave_up
+
+halt_steps : Leads (halts_with last_read) [ pure ] at_last
+halt_steps _ (calls_platform _ _ _ _ _ it after went) =
+    let same : done (it, after) ≡ done (_, _) = sym went ∙ refl in
+    subst
+      (λ (it : OpenCall × World). IsThere (
+        cond it.0.row.exits (halted stopped it.1.trace) (
+          Machine.running
+            [ at_node (op (inl (on_world (await_reply it.0))) λ _. pure (int u8 (pos 0))) [ pure ] ]
+            it.1)))
+      (ap (got (it, after)) (sym same)) has_halted
+halt_steps _ (misuses_platform _ _ _ _ _ never) = absurd (cc never)
+halt_steps _ (moves step) = elim step [ ]
+halt_steps _ (halts _ _ never) = absurd (cc never)
+halt_steps _ (exhausts _ never) = absurd (cc never)
+
+only_one : (top : Top) (callers : List Caller) (world : World)
+    → world.sleepers ≡ []
+    → IsThere (here top callers world)
+    → Leads top callers world
+    → (later : State) → Step program (here top callers world) later
+    → IsThere later
+only_one top callers world _ _ leads later (schedules _ _ zero _ is_it _ step) = leads later (
+    subst (λ it. StepBy program [ at_node top callers ] world 0 it later)
+      (sym (some-injective _ _ is_it)) step)
+only_one _ _ _ _ _ _ _ (schedules _ _ (suc _) _ never _ _) = absurd (cc never)
+only_one _ _ _ awake _ _ _ (wakes_up _ _ _ never) = absurd (cc (rw awake at never))
+only_one _ _ _ _ there _ _ (pauses _) = there
+
+stays_over : {outcome : Outcome} {trace : List Event} {later : State}
+    → IsThere (halted outcome trace)
+    → Step program (halted outcome trace) later
+    → IsThere later
+stays_over there (pauses _) = there
+
+one_step :
+    {before : State} → IsThere before → (later : State) → Step program before later → IsThere later
+one_step gave_up = λ _ step. stays_over gave_up step
+one_step has_halted = λ _ step. stays_over has_halted step
+one_step is_at_main =
+    only_one _ _ _ refl is_at_main (call_steps main claiming pure [] at_first refl enters_main)
+one_step enters_main = only_one _ _ _ refl enters_main frame_steps
+one_step will_claim = only_one _ _ _ refl will_claim (
+    memory_steps (claim 0x8000 4096) _ [ pure ] at_first claimed page (stores page) refl (λ _. refl)
+      refl will_store)
+one_step will_store = only_one _ _ _ refl will_store (
+    memory_steps (store page 1 1 one_byte) _ [ pure ] claimed stored tt (releases page) refl
+      (λ _. refl) refl will_release)
+one_step will_release = only_one _ _ _ refl will_release (
+    memory_steps (release (second_half page) 2048) _ [ pure ] stored released tt (claims_again page)
+      refl (λ _. refl) refl will_claim_again)
+one_step will_claim_again = only_one _ _ _ refl will_claim_again (
+    memory_steps (claim 0x8800 2048) _ [ pure ] released claimed_again half (loads page half) refl
+      (λ _. refl) refl will_load)
+one_step will_load = only_one _ _ _ refl will_load (
+    memory_steps (load page 1 1) _ [ pure ] claimed_again read first_read (copies half first_read)
+      refl (λ _. refl) refl will_copy)
+one_step will_copy = only_one _ _ _ refl will_copy (
+    memory_steps (store half 1 1 first_read) _ [ pure ] read copied tt (loads_again half) refl
+      (λ _. refl) refl will_load_again)
+one_step will_load_again = only_one _ _ _ refl will_load_again (
+    memory_steps (load half 1 1) _ [ pure ] copied at_last last_read (halts_with last_read) refl
+      (λ _. refl) refl will_halt)
+one_step will_halt = only_one _ _ _ refl will_halt halt_steps
+
+stays : {before later : State} → IsThere before → Steps program before later → IsThere later
+stays there (no_steps _) = there
+stays there (first_step step rest) = stays (one_step there _ step) rest
+
+abbrev EndsWell : State → Type 0
+EndsWell (halted outcome trace) =
+    ∥ ((status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown) ∥₁
+EndsWell (Machine.running _ _) = Unit
+
+ends_well : {state : State} → IsThere state → EndsWell state
+ends_well gave_up = ∣ (_, _, has_aborted) ∣₁
+ends_well has_halted = ∣ (exited 7, _, has_exited [] 0 ends_with_seven refl) ∣₁
+ends_well is_at_main = tt
+ends_well enters_main = tt
+ends_well will_claim = tt
+ends_well will_store = tt
+ends_well will_release = tt
+ends_well will_claim_again = tt
+ends_well will_load = tt
+ends_well will_copy = tt
+ends_well will_load_again = tt
+ends_well will_halt = tt
+
+-- Where the program starts, the platform's memory is set aside. So this has a start to speak of.
+pub starts : StartsIn source (here calls_main [] at_first)
+starts =
+    (record {
+      of_static = λ _. 0;
+      of_nans = λ _. 0;
+      of_function = λ _ _. (0, omega);
+      of_table = λ _ _. (0, omega);
+    },
+      refl)
+
+pub is_safe : IsSafe source
+is_safe outcome trace (first, (_, begins), steps) =
+    ends_well (stays (subst IsThere (some-injective _ _ begins) is_at_main) steps)
+
+-- ## It starts no thread
+
+-- Nothing that any of its threads is about to ask for is another thread.
+abbrev AsksForNone : State → Type 0
+AsksForNone (halted _ _) = Unit
+AsksForNone (Machine.running threads _) =
+    (id : ℕ) (invocation : Invocation) (asked : ℕ)
+    → ¬ (bind (get_elem? threads id) next_operation ≡ some (spawn invocation asked))
+
+asks_for_none : {state : State} → IsThere state → AsksForNone state
+asks_for_none gave_up = tt
+asks_for_none has_halted = tt
+asks_for_none is_at_main = elim [ zero ↦ λ _ _ never. cc never | suc _ ↦ λ _ _ never. cc never ]
+asks_for_none enters_main = elim [ zero ↦ λ _ _ never. cc never | suc _ ↦ λ _ _ never. cc never ]
+asks_for_none will_claim = elim [ zero ↦ λ _ _ never. cc never | suc _ ↦ λ _ _ never. cc never ]
+asks_for_none will_store = elim [ zero ↦ λ _ _ never. cc never | suc _ ↦ λ _ _ never. cc never ]
+asks_for_none will_release = elim [ zero ↦ λ _ _ never. cc never | suc _ ↦ λ _ _ never. cc never ]
+asks_for_none will_claim_again = elim [
+  | zero ↦ λ _ _ never. cc never
+  | suc _ ↦ λ _ _ never. cc never
+]
+asks_for_none will_load = elim [ zero ↦ λ _ _ never. cc never | suc _ ↦ λ _ _ never. cc never ]
+asks_for_none will_copy = elim [ zero ↦ λ _ _ never. cc never | suc _ ↦ λ _ _ never. cc never ]
+asks_for_none will_load_again = elim [
+  | zero ↦ λ _ _ never. cc never
+  | suc _ ↦ λ _ _ never. cc never
+]
+asks_for_none will_halt = elim [ zero ↦ λ _ _ never. cc never | suc _ ↦ λ _ _ never. cc never ]
+
+-- So it may have usable memory by the theorem about processes, which asks this for now.
+pub starts_no_thread : ¬ (MaySpawn (plain_source source))
+starts_no_thread (invocation, asked, reached) =
+    let it = may_reach source reached in
+    asks_for_none (stays (subst IsThere (some-injective _ _ it.starts.1) is_at_main) it.steps) it.id
+      invocation asked it.is_next
