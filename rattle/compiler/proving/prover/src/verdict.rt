@@ -43,9 +43,10 @@ use limits::CompilationConfig;
 use quote::{cite, quote_id};
 use targets::Platform;
 
-/// MIR that antt has found to meet `main`'s contract, on x86-64 Linux with these limits.
+/// MIR that antt has found to meet `main`'s contract, on this platform with these limits.
 #[derive(Drop)]
 pub struct Verdict<level l> logic l {
+    platform: &'static Platform,
     crates: Vec<Unit>,
     main: ItemId,
     limits: CompilationConfig,
@@ -55,7 +56,7 @@ pub struct Verdict<level l> logic l {
     kept: Vec<Name>,
     axioms: Vec<String>,
     pub ghost was_checked: {
-        ∥ (WasChecked {l}) crates main limits uses_avx512
+        ∥ (WasChecked {l}) platform.now crates main limits uses_avx512
           (map (λ it. (it.id, it.item)) assembly) axioms ∥₁
     },
 }
@@ -67,6 +68,7 @@ impl Prover {
         mut theorems: Vec<Theorem>,
         proved: &[StoredInterface],
         main_crate: &str,
+        platform: &'static Platform,
         limits: CompilationConfig,
         allows_avx512: bool,
     ) -> Result<Verdict, Vec<Error>>
@@ -89,7 +91,7 @@ impl Prover {
 
         let routines = Routines::of(&theorems);
         routines.check_processor(allows_avx512)?;
-        add_typing_with(&mut project, &theorems, &routines, &targets::LINUX, limits);
+        add_typing_with(&mut project, &theorems, &routines, platform, limits);
 
         let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
         let (layers, assembled) = (layers_of(&stacked), routines.assembled());
@@ -102,6 +104,7 @@ impl Prover {
             &layers,
             &assembled,
             main_crate,
+            platform,
             limits,
             uses_avx512,
         );
@@ -115,6 +118,7 @@ impl Prover {
         };
 
         Ok(Verdict {
+            platform,
             crates: mir_of(layers),
             main: main_of(main_crate),
             limits,
@@ -305,7 +309,7 @@ fn main_of(main_crate: &str) -> ItemId
     ItemId::root(main_crate).child("main")
 }
 
-/// `theorem : IsVerified x86_64 limits linux_calls linux_loader code main main-guarantee`
+/// `theorem : IsVerified target limits calls loader code main main-guarantee`, with the platform's three.
 ///
 /// With machine code, it is `IsVerifiedWith routines` of the same.
 #[never_panics]
@@ -316,6 +320,7 @@ fn program_theorem<level l>(
     layers: &[Layer],
     routines: &[Assembled],
     main_crate: &str,
+    platform: &'static Platform,
     limits: CompilationConfig,
     uses_avx512: bool,
 ) -> Module
@@ -323,7 +328,7 @@ fn program_theorem<level l>(
     ensures stated {
         (IsStated {l})
           (definitions_of result)
-          ((statement {l}) (length routines.now) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now)
+          ((statement {l}) platform.now (length routines.now) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now)
     }
     ensures assembled {
         0 < length routines.now
@@ -333,20 +338,20 @@ fn program_theorem<level l>(
     let mut program = Module::new();
     program.take_level();
     let host = Host {
-        platform: &targets::LINUX,
+        platform,
         limits,
         has_routines: !routines.is_empty(),
         has_imports: false,
     };
 
-    let about = statement(routines, Term::Innermost(0), main_crate, limits);
+    let about = statement(routines, Term::Innermost(0), main_crate, platform, limits);
     define_crates(&mut program, theorems, added);
     let proof = is_verified(&mut program, stacked, main_crate, &host);
     let carried = quoting::carry(&mut program, layers, Term::lambda("code", about), proof);
-    let target = targets::LINUX.terms.target;
+    let target = platform.terms.target;
     all_for_the_build(target, &mut program);
 
-    let stated = statement(routines, quoting::code(layers), main_crate, limits);
+    let stated = statement(routines, quoting::code(layers), main_crate, platform, limits);
     let (stated, proof) = (for_the_build(target, stated), for_the_build(target, carried));
     assembling::define(&mut program, routines, uses_avx512);
     program.define_opaque("theorem", stated, proof, None);
@@ -370,21 +375,22 @@ fn statement<level l>(
     routines: &[Assembled],
     code: Term,
     main_crate: &str,
+    platform: &Platform,
     limits: CompilationConfig,
 ) -> Term
     logic l
     ensures {
-        term_of result ≡ (statement_of {l}) (length routines.now) limits (term_of code) main_crate.now
+        term_of result ≡ (statement_of {l}) platform.now (length routines.now) limits (term_of code) main_crate.now
     }
 {
     let contracts = ItemPath::root("Rattle")
         .child(main_crate)
         .child("contracts");
     claim(routines)
-        .apply(cited(targets::LINUX.terms.target))
+        .apply(cited(platform.terms.target))
         .apply(quote_limits(limits))
-        .apply(cited(targets::LINUX.host.calls))
-        .apply(cited(targets::LINUX.host.loader))
+        .apply(cited(platform.host.calls))
+        .apply(cited(platform.host.loader))
         .apply(code)
         .apply(quote_id(main_of(main_crate)))
         .apply(Term::global(&contracts, "main-guarantee"))
