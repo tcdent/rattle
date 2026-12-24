@@ -32,6 +32,8 @@ check panics a 1 "panicked: the loader's word wasn't zero"
 check overflows a 2 ""
 check returns a 0 "" 1
 check total ! 0 "" 3
+# A routine that only an import's adapter calls is there too.
+check foreign "" 0 "" 7
 check total/total.default ! 0 "" 3
 
 # The program takes no more below its loader's stack pointer than its size of stack, wherever that pointer is. It
