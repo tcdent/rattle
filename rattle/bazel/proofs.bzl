@@ -20,7 +20,7 @@ ProofInfo = provider(
     fields = {
         "all_contracts": "A depset of its contracts and those of all the crates below it, for type checks.",
         "all_records": "A depset of what the contracts steps of it and of all the crates below it read, for trials.",
-        "caches": "A depset of the caches that its steps left and those of all the crates below it, each after those that it uses. Only a check of a verdict from outside the compiler reads them.",
+        "caches": "A depset of the caches that its steps left and those of all the crates below it, each after those that it uses. Only a check of a verdict from outside the compiler reads them. It leaves out a sliced crate's typing step: a verdict checks a slice of its own, which has the same name there, and antt-core refuses two versions of one module.",
         "checks": "A depset of its theorem, its tests' and those of all the crates below it, which a proved build needs.",
         "contracts": "The File that its direct dependents' proofs read.",
         "is_sliced": "Whether a verdict takes only what it reaches of the crate.",
