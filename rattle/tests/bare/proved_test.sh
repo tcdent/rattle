@@ -1,10 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# The list beside an image says whether that is proved to do what its MIR says, and if not, why.
+# The list beside an image says whether the proved link made it, and if not, why.
 set -euo pipefail
 
-covered='^The image is proved to do what that MIR says\.'
+covered='^The proved link made the image\.'
 grep -q "$covered" tests/bare/total/total.verdict.axioms
 
 # says NAME REASON: this program's image isn't, for that reason.

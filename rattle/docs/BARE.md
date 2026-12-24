@@ -206,7 +206,7 @@ A program can also use `core`, and crates that need no more. There are no pages 
 
 ## What is proved of an image
 
-A verdict is about the program's MIR. For some programs the build also proves that the image does what that MIR says, on [a model of the processor](../compiler/backend/refinement/metal/README.md). It tries for each program that has a verdict, and the list beside the image says which it is: `The image is proved to do what that MIR says`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
+A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). No theorem joins the two for a whole program yet. The build tries that link for each program that has a verdict, and the list beside the image says which it was: `The proved link made the image`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
 
 | Reason | |
 |---|---|
@@ -218,7 +218,7 @@ A verdict is about the program's MIR. For some programs the build also proves th
 | a static of the program has a symbol that the runtime keeps for itself | |
 | its stack leaves room for foreign code | As `--foreign-stack` asks. |
 
-An image that isn't proved also rests on the backend, the link, the start code, the routines and the code that keeps why a program ended.
+An image that another link made also rests on the backend, the link, the start code, the routines and the code that keeps why a program ended.
 
 ## What is missing
 
