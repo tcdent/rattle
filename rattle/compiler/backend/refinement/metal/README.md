@@ -15,6 +15,8 @@ Every fair run of the image corresponds to a fair run of its MIR. A read or a wr
 
 The image also runs nothing but its own code, and never writes any of it (`KeepsCode`). On Linux the file shows that, since its segments say what can't be written. A flat image has no segments, and a loader maps all of it to be written, so here it is a part of what is proved of each run. `Image.code_end` says where the code ends. The first page, whose jump is the first instruction to run, and the constants lie before that.
 
+And it stores only where it may (`WritesWithin`): to its own bytes that aren't code, its stack, and what its loader calls usable. On Linux the kernel holds a process to its memory, and here nothing does. Two things are left out. A processor marks the entries of the loader's page tables as it uses them, which is no store of the program's. And the statement sees only what is usable, not whether the program has claimed it. Its MIR never stores to memory that it hasn't claimed, but nothing here says that of the image.
+
 It applies to a program whose MIR can't fault, with no foreign code, that a loader has left as `IsLoaded` says. A loader promises that the image's address is a multiple of 4,096, so no static may ask for more. The compiler refuses such a type in source.
 
 [`Claim.antt`](specs/Claim.antt) says the same of a program's own contract: it holds of what the image shows, as on Linux. An image shows no panic's report, so reports are taken out of a claim that may panic, and a program that never panics makes none. [`lemmas/Claim.antt`](lemmas/Claim.antt) proves it from the program's verdict, for an image that is compiled as the theorem above says. [`Theorem.antt`](../../build/metal/lemmas/Theorem.antt) joins the two.
