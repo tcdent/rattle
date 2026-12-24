@@ -6,7 +6,8 @@
 mod Verdict {𝓁} where
 from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.antt.specs.Project {𝓁} use Accepted, Definition, Libraries, Library, generated, sent_to
-from Rattle.antt.specs.Term use Term, global, let_instance, number, pair, project, ◌·◌
+from Rattle.antt.specs.Term use
+    Term, global, innermost, lambda, let_instance, number, pair, project, ◌·◌
 from Rattle.base.specs.Item use Path, item_id
 from Rattle.base.specs.Text use Text
 from Rattle.codegen.specs.Crate use Crate
@@ -23,6 +24,7 @@ from native.Bool use eqb
 from native.List use length
 from std.Bool use Bool, cond, false
 from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 abbrev pub quote_limits : CompilationConfig → Term
@@ -46,14 +48,38 @@ claim_of routines = cond (eqb routines 0) (item "RattleGuarantees" "Verified" "I
     item "RattleRoutines" "Verified" "IsVerifiedWith"
     · global [ codes "Program" ] (codes "routines"))
 
+-- What `main`'s crate says of the value that its loader gives it.
+abbrev pub launched : (main_crate part : Text) → Term
+launched main_crate part =
+    project (global [ codes "Rattle", main_crate, codes "contracts" ] (codes "main-launched")) part
+
+-- `passes` is the id of the type of the value that `main` takes, if it takes one. It is written out here, and the
+-- proof is about the type that `main`'s crate says. So antt finds that they are one.
+abbrev pub loader_of :
+    Platform → CompilationConfig → (code : Term) (main_crate : Text) (passes : Option ℕ) → Term
+loader_of platform _ _ _ none = cited platform.host.loader
+loader_of platform limits code main_crate (some id) =
+    cited platform.host.loader
+    · project
+        (item "RattleGuarantees" "Crates" "link"
+          · cited platform.terms.target
+          · quote_limits limits
+          · cited platform.host.calls
+          · code)
+        (codes "declarations")
+    · (item "RattleLanguage" "Syntax" "named" · number id)
+    · launched main_crate (codes "Keeps")
+    · lambda (codes "value") (
+        launched main_crate (codes "usable") · (launched main_crate (codes "read") · innermost 0))
+
 abbrev pub statement_of :
-    Platform → (routines : ℕ) → CompilationConfig → (code : Term) (main_crate : Text) → Term
-statement_of platform routines limits code main_crate =
+    Platform → (routines : ℕ) → CompilationConfig → (loader code : Term) (main_crate : Text) → Term
+statement_of platform routines limits loader code main_crate =
     claim_of routines
     · cited platform.terms.target
     · quote_limits limits
     · cited platform.host.calls
-    · cited platform.host.loader
+    · loader
     · code
     · number (item_id [ main_crate, codes "main" ])
     · global [ codes "Rattle", main_crate, codes "contracts" ] (codes "main-guarantee")
@@ -61,9 +87,14 @@ statement_of platform routines limits code main_crate =
 -- `paths` are the libraries that have the crates' code.
 abbrev pub statement :
     Platform → (routines : ℕ) → CompilationConfig → (paths : List Path) (main_crate : Text)
+      (passes : Option ℕ)
     → Term
-statement platform routines limits paths main_crate = for_the_build (cited platform.terms.target) (
-    statement_of platform routines limits (quote_list (λ path. global path (codes "code")) paths) main_crate)
+statement platform routines limits paths main_crate passes =
+    let code = quote_list (λ path. global path (codes "code")) paths in
+    for_the_build (cited platform.terms.target) (
+      statement_of platform routines limits
+        (loader_of platform limits code main_crate passes)
+        code main_crate)
 
 abbrev pub IsStated : List Definition → (type : Term) → Type 0
 IsStated program type =
@@ -125,7 +156,7 @@ IsQuotedIn libraries path unit =
 
 -- The program's library is the last, so it finds the others.
 pub record WasChecked (platform : Platform) (crates : List Crate) (main : ℕ) (limits : CompilationConfig)
-    (uses_avx512 : Bool) (assembly : List Code) (axioms : List Text) : Type 0 where
+    (passes : Option ℕ) (uses_avx512 : Bool) (assembly : List Code) (axioms : List Text) : Type 0 where
   pub below : Libraries
   pub program : List Definition
   pub accepted : Accepted axioms (below ++ [ ([ codes "Program" ], generated program) ])
@@ -134,7 +165,7 @@ pub record WasChecked (platform : Platform) (crates : List Crate) (main : ℕ) (
   pub quoted : AllZip (IsQuotedIn below) paths crates
   pub main_crate : Text
   pub is_main : main ≡ item_id [ main_crate, codes "main" ]
-  pub stated : IsStated program (statement platform (length assembly) limits paths main_crate)
+  pub stated : IsStated program (statement platform (length assembly) limits paths main_crate passes)
   pub assembled : 0 < length assembly → HasRoutines uses_avx512 program assembly
   pub is_needed : length assembly ≡ 0 → uses_avx512 ≡ false
 

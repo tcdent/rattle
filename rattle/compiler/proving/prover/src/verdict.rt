@@ -18,7 +18,7 @@ ghost { from Rattle.prover.specs.Internal.Quoted use StaysDirect, backward, path
 ghost { from Rattle.prover.specs.Internal.Routines use code_in };
 ghost {
   from Rattle.prover.specs.Verdict use
-    HasRoutines, IsStated, WasChecked, claim_of, statement, statement_of
+    HasRoutines, IsStated, WasChecked, claim_of, launched, loader_of, statement, statement_of
 };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleLemmas.Text use codes };
@@ -31,7 +31,9 @@ use crate::link::routines::Routines;
 use crate::link::slices::{add_slices, cut_to_slices};
 use crate::select::find_missing;
 use crate::target::{all_for_the_build, cited, for_the_build};
-use crate::verdict::staged::{Host, define_crates, is_verified, program_path, quote_limits};
+use crate::verdict::staged::{
+    Host, define_crates, is_verified, passed_type, program_path, quote_limits,
+};
 use crate::{Error, Prover, Theorem};
 use antt::{Interface, Later, Module, Project, StoredInterface, Term};
 use base::{ItemId, ItemPath, Name};
@@ -50,13 +52,14 @@ pub struct Verdict<level l> logic l {
     crates: Vec<Unit>,
     main: ItemId,
     limits: CompilationConfig,
+    passes: Option<ItemId>,
     uses_avx512: bool,
     assembly: Vec<Named<Vec<u8>>>,
     references: Unit,
     kept: Vec<Name>,
     axioms: Vec<String>,
     pub ghost was_checked: {
-        ∥ (WasChecked {l}) platform.now crates main limits uses_avx512
+        ∥ (WasChecked {l}) platform.now crates main limits passes uses_avx512
           (map (λ it. (it.id, it.item)) assembly) axioms ∥₁
     },
 }
@@ -97,6 +100,7 @@ impl Prover {
         let (layers, assembled) = (layers_of(&stacked), routines.assembled());
         let uses_avx512 = assembling::uses_avx512(&assembled, allows_avx512);
         quoting::add_all(&mut project, &layers);
+        let passes = passed_type(&theorems, main_crate, platform);
         let program = program_theorem(
             &theorems,
             added,
@@ -106,6 +110,7 @@ impl Prover {
             main_crate,
             platform,
             limits,
+            passes,
             uses_avx512,
         );
         project.add_module(program_path(), program);
@@ -122,6 +127,7 @@ impl Prover {
             crates: mir_of(layers),
             main: main_of(main_crate),
             limits,
+            passes,
             uses_avx512,
             assembly: assembling::code_of(assembled),
             references: routines.references(),
@@ -132,6 +138,14 @@ impl Prover {
 }
 
 impl Verdict {
+    /// The type of the value that `main` takes from its loader, if it takes one.
+    #[total]
+    pub fn passes(&self) -> Option<ItemId>
+        ensures { result ≡ self.now.passes }
+    {
+        self.passes
+    }
+
     /// The crates' layers, in the order that the theorem lists them.
     #[total]
     pub fn crates(&self) -> &[Unit]
@@ -322,13 +336,14 @@ fn program_theorem<level l>(
     main_crate: &str,
     platform: &'static Platform,
     limits: CompilationConfig,
+    passes: Option<ItemId>,
     uses_avx512: bool,
 ) -> Module
     logic l
     ensures stated {
         (IsStated {l})
           (definitions_of result)
-          ((statement {l}) platform.now (length routines.now) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now)
+          ((statement {l}) platform.now (length routines.now) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now passes)
     }
     ensures assembled {
         0 < length routines.now
@@ -344,14 +359,16 @@ fn program_theorem<level l>(
         has_imports: false,
     };
 
-    let about = statement(routines, Term::Innermost(0), main_crate, platform, limits);
+    let given = loader(platform, limits, Term::Innermost(0), main_crate, passes);
+    let about = statement(routines, given, Term::Innermost(0), main_crate, platform, limits);
     define_crates(&mut program, theorems, added);
     let proof = is_verified(&mut program, stacked, main_crate, &host);
     let carried = quoting::carry(&mut program, layers, Term::lambda("code", about), proof);
     let target = platform.terms.target;
     all_for_the_build(target, &mut program);
 
-    let stated = statement(routines, quoting::code(layers), main_crate, platform, limits);
+    let given = loader(platform, limits, quoting::code(layers), main_crate, passes);
+    let stated = statement(routines, given, quoting::code(layers), main_crate, platform, limits);
     let (stated, proof) = (for_the_build(target, stated), for_the_build(target, carried));
     assembling::define(&mut program, routines, uses_avx512);
     program.define_opaque("theorem", stated, proof, None);
@@ -373,6 +390,7 @@ fn claim<level l>(routines: &[Assembled]) -> Term
 #[never_panics]
 fn statement<level l>(
     routines: &[Assembled],
+    loader: Term,
     code: Term,
     main_crate: &str,
     platform: &Platform,
@@ -380,7 +398,7 @@ fn statement<level l>(
 ) -> Term
     logic l
     ensures {
-        term_of result ≡ (statement_of {l}) platform.now (length routines.now) limits (term_of code) main_crate.now
+        term_of result ≡ (statement_of {l}) platform.now (length routines.now) limits (term_of loader) (term_of code) main_crate.now
     }
 {
     let contracts = ItemPath::root("Rattle")
@@ -390,8 +408,46 @@ fn statement<level l>(
         .apply(cited(platform.terms.target))
         .apply(quote_limits(limits))
         .apply(cited(platform.host.calls))
-        .apply(cited(platform.host.loader))
+        .apply(loader)
         .apply(code)
         .apply(quote_id(main_of(main_crate)))
         .apply(Term::global(&contracts, "main-guarantee"))
+}
+
+/// The loader of a program that is made of this code, with the type of what it passes written out by its id.
+#[never_panics]
+fn loader<level l>(
+    platform: &Platform,
+    limits: CompilationConfig,
+    code: Term,
+    main_crate: &str,
+    passes: Option<ItemId>,
+) -> Term
+    logic l
+    ensures { term_of result ≡ (loader_of {l}) platform.now limits (term_of code) main_crate.now passes }
+{
+    let Some(id) = passes else {
+        return cited(platform.host.loader);
+    };
+    let linked = cite("RattleGuarantees", "Crates", "link")
+        .apply(cited(platform.terms.target))
+        .apply(quote_limits(limits))
+        .apply(cited(platform.host.calls))
+        .apply(code);
+    let read = launched(main_crate, "read").apply(Term::Innermost(0));
+    let usable = launched(main_crate, "usable").apply(read);
+    cited(platform.host.loader)
+        .apply(Term::project(linked, "declarations"))
+        .apply(cite("RattleLanguage", "Syntax", "named").apply(quote_id(id)))
+        .apply(launched(main_crate, "Keeps"))
+        .apply(Term::lambda("value", usable))
+}
+
+#[never_panics]
+fn launched<level l>(main_crate: &str, part: &str) -> Term
+    logic l
+    ensures { term_of result ≡ (launched {l}) main_crate.now part.now }
+{
+    let contracts = ItemPath::root("Rattle").child(main_crate).child("contracts");
+    Term::project(Term::global(&contracts, "main-launched"), part)
 }
