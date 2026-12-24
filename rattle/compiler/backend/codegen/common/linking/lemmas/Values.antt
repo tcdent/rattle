@@ -24,7 +24,7 @@ from Rattle.x64_linking.specs.Lemmas.Loads use is_item
 from Rattle.x64_linking.specs.Lemmas.Statics use first_bytes, has_descriptor, is_written
 from Rattle.x64_linking.specs.Lemmas.Tables use image_in, linking_for
 from Rattle.x64_linking.specs.Objects use Choices, FitsBackend, HoldsCode
-from Rattle.x64_linking.specs.Statics use HoldsStatics
+from Rattle.x64_linking.specs.Statics use HoldsStatics, with_statics
 from Rattle.x64_refinement.specs.Internal.Statics use tables_in
 from Rattle.x64_refinement.specs.Internal.Thunk use is_named
 from Rattle.x64_refinement.specs.Lemmas.Statics.Tables use has_table
@@ -88,9 +88,13 @@ all_distinct (first ∷ rest) differ =
 
 mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) where
   mod _ (code : HoldsCode source.program choices (items placed)) (fits : FitsBackend source) where
-    mod _ (statics : HoldsStatics source.program (items placed)) where
+    -- `emitted` are the statics that the compiler had. The program may have more, which a loader added.
+    mod _ (emitted : List Static)
+        (within : (item : Static) → IsIn item emitted → IsIn item source.program.statics)
+        (statics : HoldsStatics (with_statics source.program emitted) (items placed)) where
       abbrev own_placement : View → Placement source.program.declarations.target
-      own_placement = placement_for (linked_of placed) source.program statics.compiled
+      own_placement =
+          placement_for (linked_of placed) (with_statics source.program emitted) statics.compiled
 
       are_placed : (id : StaticId)
           → (0 < address_of placed (Symbols.Static id))
@@ -108,33 +112,37 @@ mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) where
       is_emitted :
           (placement : Placement source.program.declarations.target)
           {Described : Provenance → Type 0} {late : List Filling} {HasTables : Type 0}
-          (item : Static) (is_listed : IsIn item source.program.statics) (layout : Layout)
-          (bytes : Bytes)
-          → let own = (statics.each item is_listed).is_defined.it in
+          (item : Static) (is_listed : IsIn item emitted) (layout : Layout) (bytes : Bytes)
+          → let placed_as = (statics.each item is_listed).is_defined.it in
             type_layout (context_for item) item.type ≡ some layout
             → bind
-                (value_of_constant source.program placement item.id (context_for item) item.initial)
+                (value_of_constant
+                  (with_statics source.program emitted)
+                  placement item.id
+                  (context_for item)
+                  item.initial)
                 (layout.encode (placement.of_nans item.id))
               ≡ some bytes
             → (HasTables
                 → (memory : Memory) (i : ℕ)
-                → ((id : BlockId)
-                    → id < length source.program.statics
-                    → block_is is_real_block memory id ≡ true)
+                → ((id : BlockId) → id < length emitted → block_is is_real_block memory id ≡ true)
                 → i < layout.size × i < size_of (statics.each item is_listed).contents
-                → Encodes Described memory
-                    (bytes i)
-                    (filled_in 0 late (final_bytes placed own) ((place_of placed own).start + i)))
-            → IsEmitted placed source.program placement Described late HasTables item
+                → Encodes Described memory (bytes i) (
+                    filled_in 0 late
+                      (final_bytes placed placed_as)
+                      ((place_of placed placed_as).start + i)))
+            → IsEmitted placed
+                (with_statics source.program emitted)
+                placement Described late HasTables item
       is_emitted _ item is_listed layout bytes has_layout has_bytes encodes =
           let it = statics.compiled item.id in
           let holds = statics.each item is_listed in
           let has_contents = holds.is_defined.has_contents in
           let (ty, is_type, describes) =
             holds.is_compiled.has_shapes.shape item.type it.shape holds.is_compiled.has_shape in
-          let (own, has_own, has_size, has_align) =
+          let (found, has_own, has_size, has_align) =
             holds.is_compiled.has_shapes.layout it.shape ty describes in
-          let same = some-injective own layout (
+          let same = some-injective found layout (
             sym (ap (λ found. bind found (layout_of source.program.declarations)) is_type ∙ has_own)
             ∙ has_layout) in
           let is_size : size_of holds.contents ≡ layout.size =
@@ -160,7 +168,12 @@ mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) where
                 encodes has_tables memory i are_real (inside, omega only (inside, is_size));
           }
 
-      pub statics_are_typed : (host : Processor.Host) → HasStatics source placed (λ _. ⊥) [] ⊥
+      pub statics_are_typed : (host : Processor.Host)
+          → HasStatics
+              (record source { program = with_statics source.program emitted })
+              placed
+              (λ _. ⊥)
+              [] ⊥
       statics_are_typed _ =
           let placement =
             record (own_placement (record { word = λ _. none; table_at = λ _. none })) {
@@ -169,7 +182,7 @@ mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) where
           record {
             placement = placement;
             is_placed = λ _. refl;
-            each = each_listed _ source.program.statics λ item is_listed.
+            each = each_listed _ emitted λ item is_listed.
                 let (value, has_value, has_type) =
                   (statics.each item is_listed).is_typed placement are_placed in
                 let encode = λ (layout : Layout). layout.encode 0 value in
@@ -183,8 +196,9 @@ mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) where
           }
 
       mod _ {ids : List ℕ}
-          (fills : HoldsFills source.program choices.tables.needs choices.tables.has_globals
-            statics.compiled ids
+          (fills : HoldsFills
+            (with_statics source.program emitted)
+            choices.tables.needs choices.tables.has_globals statics.compiled ids
             (holes_of (items placed)))
           (space : Space) (growth : Growth)
           (serves : ServesTables source choices placed space growth) (tables : Tables)
@@ -199,20 +213,21 @@ mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) where
         abbrev linking : Linking
         linking = linking_for source choices placed space growth
 
-        mod _ (item : Static) (is_listed : IsIn item source.program.statics) (pair : ℕ × ℕ)
+        mod _ (item : Static) (is_listed : IsIn item emitted) (pair : ℕ × ℕ)
             (has_table : IsIn pair (tables_in (statics.compiled item.id).written)) where
           is_served :
               IsServed
                 (linked_of placed)
-                source.program statics.compiled tables.view linking.executable item
+                (with_statics source.program emitted)
+                statics.compiled tables.view linking.executable item
           is_served =
               let it = (statics.each item is_listed).is_compiled in
               let has_needs =
-                has_own_needs source choices placed space code statics fills item is_listed pair
-                  has_table in
+                has_own_needs source choices placed space code emitted statics fills item is_listed
+                  pair has_table in
               started item.id
-                (is_started source choices placed space code statics fills item is_listed pair
-                  has_table)
+                (is_started source choices placed space code emitted statics fills item is_listed
+                  pair has_table)
                 _ _ has_needs
                 (ap
                     (λ found.
@@ -227,42 +242,49 @@ mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) where
               load 8 (address_of placed (Symbols.Shortcut item.id) + pair.1) (growth.bytes tables)
               ≡ slot_word
                   (linked_of placed)
-                  source.program statics.compiled tables.view item.id pair.1
+                  (with_statics source.program emitted)
+                  statics.compiled tables.view item.id pair.1
           has_word =
               let it = (statics.each item is_listed).is_compiled in
               let lies =
-                slot_is_in_cache source choices placed space code statics fills item is_listed pair
-                  has_table in
+                slot_is_in_cache source choices placed space code emitted statics fills item
+                  is_listed pair has_table in
               let asked =
-                table_is_asked (linked_of placed) source.program statics.compiled tables.view item
-                  it pair has_table in
+                table_is_asked (linked_of placed) (with_statics source.program emitted)
+                  statics.compiled tables.view item it pair has_table in
               (serves.has_words tables (growth.bytes tables) _ _
                 (serves.are_tables tables is_reachable) (λ _ _. refl)
                 (omega only (lies.0, asked.1.is_offset), inr (omega only lies))
-                (slot_is_filled (linked_of placed) source.program statics.compiled tables.view item
-                  it pair has_table linking.executable is_served)).1
+                (slot_is_filled (linked_of placed) (with_statics source.program emitted)
+                  statics.compiled tables.view item it pair has_table linking.executable
+                  is_served)).1
 
         -- `placement_for` is the backend's, at these tables.
         pub each_is_loaded :
             Each
-              (IsEmitted placed source.program
-                (placement_for (linked_of placed) source.program statics.compiled tables.view)
+              (IsEmitted placed
+                (with_statics source.program emitted)
+                (placement_for
+                  (linked_of placed)
+                  (with_statics source.program emitted)
+                  statics.compiled tables.view)
                 ((cache_of linking).Describes tables)
                 (map (entry_for placed (growth.bytes tables)) (holes_of (items placed)))
                 Unit)
-              source.program.statics
-        each_is_loaded = each_listed _ source.program.statics λ item is_listed.
+              emitted
+        each_is_loaded = each_listed _ emitted λ item is_listed.
             let it = statics.compiled item.id in
             let holds = statics.each item is_listed in
             let (value, has_value, has_type) =
               holds.is_typed (own_placement tables.view) are_placed in
             let (layout, bytes, has_layout, _, has_bytes, encodes) =
-              static_is_encoded (linked_of placed) source.program statics.compiled tables.view
-                linking (image_in choices placed space) fits.is_for_x86 item holds.is_compiled
+              static_is_encoded (linked_of placed) (with_statics source.program emitted)
+                statics.compiled tables.view linking (image_in choices placed space) fits.is_for_x86
+                item holds.is_compiled
                 (λ pair has_table. (serves.are_tables tables is_reachable,
                   serves.are_unique tables is_reachable, is_served item is_listed pair has_table))
                 (λ id is_named.
-                  let exists = code.statics_name item id is_listed is_named in
+                  let exists = code.statics_name item id (within item is_listed) is_named in
                   (has_descriptor source choices placed space id (code.descriptor id exists), (refl,
                     refl, exists)))
                 value has_value has_type in
@@ -272,18 +294,21 @@ mod _ (source : Behavior.Source) (choices : Choices) (placed : Placed) where
               λ _ memory i are_real inside.
                 subst⁻¹ (Encodes ((cache_of linking).Describes tables) memory (bytes i))
                   (fills_static placed holds (growth.bytes tables)
-                    (slot_word (linked_of placed) source.program statics.compiled tables.view
-                      item.id)
+                    (slot_word (linked_of placed) (with_statics source.program emitted)
+                      statics.compiled tables.view item.id)
                     (final_bytes placed holds.is_defined.it)
                     (loaded_byte (address_of placed) it.written)
                     ((place_of placed holds.is_defined.it).start + i) i
                     (omega only (ap (address_of placed) holds.is_defined.has_symbol), inside.1)
                     (has_word item is_listed)
-                    (is_written source choices placed item it holds i inside.1))
+                    (is_written (record source { program = with_statics source.program emitted })
+                      choices placed item it holds i inside.1))
                   (encodes memory i are_real inside.0)
 
         pub loads_statics : (host : Processor.Host)
-            → HasStatics source placed
+            → HasStatics
+                (record source { program = with_statics source.program emitted })
+                placed
                 ((cache_of linking).Describes tables)
                 (map (entry_for placed (growth.bytes tables)) (holes_of (items placed)))
                 Unit
