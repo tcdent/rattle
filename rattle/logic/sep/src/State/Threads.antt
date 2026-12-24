@@ -23,9 +23,9 @@ from RattleMachine.History use
     Access, History, Message, insert_message, join, learn as acquiring, message_at_age, messages_at,
     record_access, sees_conflicts, set_messages, view_if
 from RattleMachine.World use
-    RequestChoice, World, access_at, before_seq_cst, fill_buffers, may_write, needs_a_number,
-    perform, perform_atomic, perform_plain, plain_access, reads, refusals, send_buffers,
-    skips_nothing_fenced, start_call, written
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, has_seen_it_free, may_write,
+    needs_a_number, perform, perform_atomic, perform_plain, plain_access, reads, refusals,
+    send_buffers, skips_nothing_fenced, start_call, written
 from RattleMemory.Memory use Memory, MemoryChoice, ThreadId, load_bytes, perform_memory, store_bytes
 from RattleMemory.Proofs.Memory use IfDone
 from RattleMemory.Result use
@@ -79,19 +79,23 @@ mod _ (target : Target) (me : ThreadId) (w : World) (t : ThreadId) (k : ℕ)
   after_plain :
       (o : MemoryOp) (choice : MemoryChoice o) → StillSeen (perform_plain target me o choice w)
   after_plain o choice = past (perform_memory target o choice w.memory) _ λ result.
-      elim (plain_access o result.0)
-        as (λ access. StillSeen {A = MemoryAnswer o} (
-          and_with
-            (elim access as (λ _. Result History) [
-              | some new ↦ record_access me new w.history
-              | none ↦ done w.history
-            ])
-            λ later. done (result.0,
-              record w {
-                memory = result.1;
-                history = later;
-                trace = refusals o result.0 w.trace;
-              }))) [ some new ↦ recording new w.history _ was_seen λ _ has. has | none ↦ was_seen ]
+      past (require (has_seen_it_free me o w.history)) _ λ _.
+        elim (plain_access o result.0)
+          as (λ access. StillSeen {A = MemoryAnswer o} (
+            and_with
+              (elim access as (λ _. Result History) [
+                | some new ↦ record_access me new w.history
+                | none ↦ done w.history
+              ])
+              λ later. done (result.0,
+                record w {
+                  memory = result.1;
+                  history = later;
+                  trace = refusals o result.0 w.trace;
+                }))) [
+                  | some new ↦ recording new w.history _ was_seen λ _ has. has
+                  | none ↦ was_seen
+                ]
 
   after_atomic : (o : AtomicOp) (p : Pointer) (size age : ℕ)
       → StillSeen (perform_atomic target me o p size age w)
@@ -220,12 +224,14 @@ mod _ (target : Target) (me : ThreadId) (first : World) where
   plain_leaves o choice w h = by_result (perform_plain target me o choice w) refl (
       any_done (perform_memory target o choice w.memory) _ (SleepAsIn {A = MemoryAnswer o} w)
         λ result.
-          any_done
-            (elim (plain_access o result.0) as (λ _. Result History) [
-              | some new ↦ record_access me new w.history
-              | none ↦ done w.history
-            ])
-            _ (SleepAsIn {A = MemoryAnswer o} w) λ _. refl)
+          any_done (require (has_seen_it_free me o w.history)) _ (SleepAsIn {A = MemoryAnswer o} w)
+            λ _.
+              any_done
+                (elim (plain_access o result.0) as (λ _. Result History) [
+                  | some new ↦ record_access me new w.history
+                  | none ↦ done w.history
+                ])
+                _ (SleepAsIn {A = MemoryAnswer o} w) λ _. refl)
     where
       by_result : (r : Result (MemoryAnswer o × World))
           → perform_plain target me o choice w ≡ r

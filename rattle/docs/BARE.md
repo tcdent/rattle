@@ -31,7 +31,8 @@ The image is position independent, and fills in its own pointers.
 2. Leave the memory after it free, up to the size that the first page gives. The start code clears that, so it may hold anything.
 3. Be in long mode and ring 0, with those pages mapped at the same addresses, writable and executable. What the control registers hold has to be something that the processor can hold, which hardware sees to by itself. On AMD's processors, FRED has to be off. That is a limit of [the processor's model](../compiler/backend/refinement/metal/README.md), and rules out no processor for having it.
 4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory. Either way the link refuses a size of 4 GiB or more, and one below 4,176 bytes: the runtime keeps 4,112 of them, or `--foreign-stack` if that is more, and the start code may leave out 64.
-5. Jump or call to the first byte.
+5. Leave 0 in `rsi`, unless the program takes [a value](#a-value-from-the-loader), whose size goes there. The start code reads it only for a value, but [the theorem about images](../compiler/backend/refinement/metal/README.md) is of loaders that say in every case how much they pass.
+6. Jump or call to the first byte.
 
 **Nothing that it gives the program lies in the first page of memory, or in the last one below 2^47**: not the image, the stack, [a value](#a-value-from-the-loader) or [usable memory](#memory-for-the-program-to-claim). Compiled code uses neither page.
 
@@ -49,7 +50,7 @@ The image is position independent, and fills in its own pointers.
 
 ### Memory for the program to claim
 
-No program can claim memory by its address yet. For one that will, the loader says which ranges are usable, and has to keep to this:
+A program claims memory at an address with [`metal::memory`](../library/metal/README.md#memory). [The loader's value](#a-value-from-the-loader) says which ranges are usable, and has to keep to this:
 
 - **None of it is the program's own**: not the image, up to the size in the first page, and not the stack below `rsp`. A map that calls all free memory usable has to leave those out.
 - No range is empty, and no two overlap.
@@ -119,6 +120,13 @@ fn main(machine: &'static Machine) -> u8 { .. }
 - **A program with a verdict has that type from another crate.** The type's own crate proves how it is read, and `main`'s crate can assume that only of others.
 - **The loader has to keep the type's layout and its invariants.** Nothing checks the invariants when the program starts. The program and its proofs rely on them.
 - **The example shows that the program can start at all.** It is a static of the type, and the program never sees it.
+- **The type can say which memory the program may claim,** as a list of ranges of the logic's:
+
+  ```rattle
+  ghost usable: { specs.pages_from start pages },
+  ```
+
+  In a struct that derives `Launch` this is no invariant. The list has to leave out [the program's own memory](#memory-for-the-program-to-claim), or the program could never start, and for the example the link checks that. `main`'s proof knows as `launched.names_memory` that the ranges are its value's. A type without this line names no memory, even if the type of one of its fields has it. In one crate that is an error at the field. In any other type, `usable` is an invariant like the rest.
 - **A PE image has no such value,** so the link refuses this `main` there.
 
 ## A PE image
@@ -204,9 +212,25 @@ unsafe extern "C" {
 
 A program can also use `core`, and crates that need no more. There are no pages to map, no threads and no futex, so one that reaches those through `alloc`, `os` or `std` doesn't link.
 
+## What is proved of an image
+
+A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). No theorem joins the two for a whole program yet. The build tries that link for each program that has a verdict, and the list beside the image says which it was: `The proved link made the image`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
+
+| Reason | |
+|---|---|
+| only a `--baseline` build is proved | The default build runs an optimizer. `baseline = True` in a rule leaves it out. |
+| it is a PE image | Only a flat image is proved. |
+| the program calls foreign code, or a routine of the runtime by its symbol | Nothing proves those. |
+| its `main` takes what its loader passes | A value, or the two words. |
+| the program calls `NAME`, and only port calls are proved | Such as `read_tsc` or `halt`. |
+| a static of the program has a symbol that the runtime keeps for itself | |
+| its stack leaves room for foreign code | As `--foreign-stack` asks. |
+
+An image that another link made also rests on the backend, the link, the start code, the routines and the code that keeps why a program ended.
+
 ## What is missing
 
-- A theorem about the image. The verdict stops at MIR, as it does for a program that calls C, and the start code, the routines, the code that keeps why a program ended, and the two link steps are trusted.
+- [A theorem about most images](#what-is-proved-of-an-image).
 - Interrupt handlers, control registers and model-specific registers.
 - A way for a PE image to return to its caller.
 - A way for a program to show a panic's message. `core` gives it to the call `report`, which only keeps it for a debugger here.

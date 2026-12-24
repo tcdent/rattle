@@ -7,12 +7,12 @@ use crate::clauses::{
     all_clauses, has_attribute, named_clause, parameter_names, plain_clauses,
 };
 use crate::functions::specs::spec_of;
-use crate::names::{Library, Named, list, logic, name_of, quote_bool, quote_id};
+use crate::names::{Library, Named, logic, name_of, quote_bool, quote_id};
 use crate::stating::{Stated, Written};
 use crate::terms::Terms as ItemTerms;
 use crate::{Error, Feature, Summary, data};
 use antt::{Level, Term};
-use targets::{Cite, Terms};
+use targets::{Cite, Terms, Told};
 use types::{FunctionRef, Head, IntTy, Item, ItemKind, ItemRef, KindRef, Scalar};
 
 /// The least lock limit that `main`'s proof assumes. `main` starts with no lock held, so any number will do.
@@ -36,7 +36,8 @@ pub(crate) fn with_its_call(
         return names;
     }
     let main = written.item;
-    let shown = || given(platform, platform.call, main).apply(Term::project(Term::Local(call), "ends"));
+    let taken = || applied(platform.call, platform.told_to_call(), main);
+    let shown = || taken().apply(Term::project(Term::Local(call), "ends"));
     let mut names = names.with("this-call", shown());
     for (name, part) in parameter_names(written.syntax).iter().zip(platform.parameters) {
         names = names.with(name.as_str(), Term::project(shown(), part));
@@ -90,17 +91,20 @@ fn cited(it: Cite) -> Term {
 
 /// One of the terms that may depend on what `main`'s loader gives it.
 fn given(platform: &Terms, it: Cite, main: ItemRef<'_>) -> Term {
-    if platform.takes_launched {
-        cited(it).apply(Library::Contracts.cite(main, "launched"))
-    } else {
-        cited(it)
+    applied(it, platform.told, main)
+}
+
+fn applied(it: Cite, told: Option<Told>, main: ItemRef<'_>) -> Term {
+    match told {
+        Some(told) => cited(it).apply(Library::Contracts.cite(main, told.name())),
+        None => cited(it),
     }
 }
 
 /// Defines `main-launched`, for a `main` that takes a value from its loader. The example has its type,
 /// which `main`'s own header doesn't have.
 fn define_launched(written: &Written<'_>, stated: &mut Stated) -> Result<(), Error> {
-    if !stated.platform.takes_launched {
+    if stated.platform.told != Some(Told::Launched) {
         return Ok(());
     }
     let refused = || Error::Unsupported(Feature::LaunchType);
@@ -117,13 +121,12 @@ fn define_launched(written: &Written<'_>, stated: &mut Stated) -> Result<(), Err
     // The declarations are variable 0.
     let source = Term::lambda("this-declarations", terms.source(&value)?);
 
-    let taken = || data::taken(ty).ok_or(refused());
+    let taken = || data::of_launch(ty, "launch").ok_or(refused());
     let launched = Named::new()
         .with("type", data::closed_type(ty).ok_or(refused())?)
         .with("Keeps", data::of_kept("Keeps").apply(taken()?))
         .with("read", Term::project(taken()?, "read"))
-        // No type can say yet which memory its value names.
-        .with("usable", Term::lambda("_", list(Vec::new())))
+        .with("usable", data::of_launch(ty, "launch_usable").ok_or(refused())?)
         .with("Value", value_type)
         .with("view", logic("constant_value").apply(source));
     written.define(

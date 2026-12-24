@@ -4,18 +4,19 @@
 //! Words the refusals that come of confinement.
 
 use crate::error::Error;
+use crate::generated::Debt;
 use antt::Location;
-use base::Name;
+use base::{ItemId, Name};
 use goals::{Callee, Offer, Plan};
 
 /// A confined function that uses an unconfined one has no proof, so that isn't the generator's fault.
 #[never_panics]
-pub fn explain_confined(errors: Vec<Error>, plan: &Plan<'_>) -> Vec<Error> {
+pub fn explain_confined(errors: Vec<Error>, plan: &Plan<'_>, debts: &[Debt]) -> Vec<Error> {
     let mut explained = Vec::new();
     for error in errors {
         let found = match &error {
             Error::Unsupported(location, name, _) | Error::GeneratorBug(location, name, _) =>
-                confinement_error(plan, *location, name),
+                confinement_error(plan, *location, name, forbidden_in(debts, name)),
             _ => None,
         };
         explained.push(found.unwrap_or(error));
@@ -23,8 +24,21 @@ pub fn explain_confined(errors: Vec<Error>, plan: &Plan<'_>) -> Vec<Error> {
     explained
 }
 
+/// The call that stopped the generator, which the error's location is of.
 #[never_panics]
-fn confinement_error(plan: &Plan<'_>, location: Location, name: &Name) -> Option<Error> {
+fn forbidden_in(debts: &[Debt], goal: &Name) -> Option<ItemId> {
+    debts.iter().find(|it| it.goal == *goal)?.forbidden
+}
+
+/// Without `forbidden`, the function comes by a bound that its type meets, and any of those that are
+/// unconfined says why.
+#[never_panics]
+fn confinement_error(
+    plan: &Plan<'_>,
+    location: Location,
+    name: &Name,
+    forbidden: Option<ItemId>,
+) -> Option<Error> {
     for function in plan.functions().values() {
         let Some(Callee { summary: own, .. }) = plan.callee(function.id()) else {
             continue;
@@ -34,6 +48,8 @@ fn confinement_error(plan: &Plan<'_>, location: Location, name: &Name) -> Option
             continue;
         }
 
+        // A method's own id isn't always the one that its caller uses.
+        let forbidden = forbidden.filter(|known| function.uses().iter().any(|it| it.id() == *known));
         for it in function.uses() {
             if let Some(
                 Callee {
@@ -43,6 +59,7 @@ fn confinement_error(plan: &Plan<'_>, location: Location, name: &Name) -> Option
             ) = plan.callee(it.id())
                 && summary.is_plain
                 && summary.is_unconfined
+                && forbidden.is_none_or(|known| known == it.id())
             {
                 let path = callee.item().get().path().as_str();
                 if does_io && !summary.has_io {

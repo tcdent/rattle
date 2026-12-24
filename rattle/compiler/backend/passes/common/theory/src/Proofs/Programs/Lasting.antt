@@ -16,8 +16,8 @@ from RattleInstances.Program use Program
 from RattleLanguage.Bytes use Bytes, Range, end_of, from_list, overwrite, range, read_number
 from RattleLanguage.Layout.Scalars use is_byte
 from RattleLanguage.MemoryOp use
-    MemoryAnswer, MemoryOp, adopt, allocate_stack, claim, expose, find_exposed, find_static,
-    free_stack, free_thread_local, load, map_pages, release, store, unmap_pages
+    MemoryAnswer, MemoryOp, allocate_stack, claim, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, release, store, unmap_pages
 from RattleLanguage.Options use all, any, is_some
 from RattleLanguage.Syntax use acquire_release, seq_cst
 from RattleLanguage.Target use Target, address_space, signed_word
@@ -28,14 +28,14 @@ from RattleMachine.History use
 from RattleMachine.Machine use State, halted, running, stopped
 from RattleMachine.Thread use Thread
 from RattleMachine.World use
-    RequestChoice, World, access_at, before_seq_cst, fill_buffers, may_write, needs_a_number,
-    perform, perform_atomic, perform_plain, plain_access, reads, send_buffers, skips_nothing_fenced,
-    start_call, written
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, has_seen_it_free, may_write,
+    needs_a_number, perform, perform_atomic, perform_plain, plain_access, reads, send_buffers,
+    skips_nothing_fenced, start_call, written
 from RattleMemory.Memory use
     Block, BlockKind, Memory, MemoryChoice, allocate, block_id, claim_range, deallocate, find_block,
-    granted, holds_static, is_clear_of, is_granted, is_memory, is_outside, is_pages, is_stack,
-    is_thread_local, is_usable, is_usable_at, load_bytes, mark_exposed, new_block, perform_memory,
-    pointer_into, release_range, set_aside, store_bytes, unmap, usable
+    granted, holds_static, is_clear_of, is_granted, is_outside, is_pages, is_stack, is_thread_local,
+    is_usable_at, load_bytes, mark_exposed, new_block, perform_memory, pointer_into, release_range,
+    store_bytes, unmap
 from RattleMemory.Result use
     Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
 from RattleMemory.ThreadLocals use is_copy_of, own_copy
@@ -66,18 +66,6 @@ mod _ {I : Type 0} (id_of : I → BlockId) (Fits : I → Block → Type 0)
   abbrev pub AllFit : Memory → Type 0
   AllFit memory =
       (i : I) → (block : Block) × (get_elem? memory (id_of i) ≡ some block) × Fits i block
-
-  -- Usable memory that is set aside comes after every block, so each stays as it fits.
-  set_aside_keeps : (chip : Target) (ranges : List Range) (memory : Memory)
-      → AllFit memory
-      → IfDone AllFit (set_aside chip ranges memory)
-  set_aside_keeps chip [] memory has = record { out = has }
-  set_aside_keeps chip (r ∷ rest) memory has =
-      let block : Block = record (new_block usable r λ _. uninit) { live = false } in
-      after_check (assume (is_memory chip r && all (is_outside r) memory)) λ _.
-        after_check (assume (all (is_clear_of r) memory)) λ _.
-          set_aside_keeps chip rest (memory ++ [ block ])
-            λ i. ((has i).0, snoc_old memory (id_of i) (has i).0 block (has i).1, (has i).2)
 
   mod _ (memory : Memory) (has : AllFit memory) where
     after_set : (other : BlockId) (old new : Block)
@@ -223,10 +211,6 @@ mod _ {I : Type 0} (id_of : I → BlockId) (Fits : I → Block → Type 0)
     after_operation _ (claim address size) _ = after_claiming (range address size)
     after_operation _ (release pointer size) _ =
         mapped _ (λ m. (tt, m)) (after_releasing pointer size) λ _ p. p
-    after_operation _ (adopt _) false = record { out = has }
-    after_operation chip (adopt ranges) true =
-        after_check (assume (not (any (λ (block : Block). is_usable block.kind) memory)))
-          λ _. mapped _ (λ m. (true, m)) (set_aside_keeps chip ranges memory has) λ _ p. p
     after_operation _ (expose pointer) _ = record { out = after_exposing (block_id pointer) }
     after_operation _ (find_exposed _) _ = record { out = has }
     after_operation _ (find_static own) _ =
@@ -253,7 +237,8 @@ mod _ {I : Type 0} (id_of : I → BlockId) (Fits : I → Block → Type 0)
         → perform_plain chip me o choice w ≡ done after
         → Stays w after.1
     plain_stays o choice w _ p old =
-        let (result, performed, q) = done_parts (perform_memory chip o choice w.memory) _ p in
+        let (result, performed, checked) = done_parts (perform_memory chip o choice w.memory) _ p in
+        let (_, _, q) = done_parts (require (has_seen_it_free me o w.history)) _ checked in
         let (_, _, last) =
           done_parts
             (elim (plain_access o result.0) as (λ _. Result History) [

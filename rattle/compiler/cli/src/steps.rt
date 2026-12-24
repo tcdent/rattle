@@ -23,7 +23,7 @@ use resolve::Interface;
 use runtime::Launch;
 use std::collections::HashMap;
 use std::sync::Arc;
-use targets::{File, Runtime};
+use targets::{File, Linked, Taken};
 
 #[unconfined]
 pub fn interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
@@ -216,14 +216,14 @@ pub fn link_inputs(
     inputs: Vec<Input>,
     pool: &Pool,
 ) -> Result<(), String> {
-    match (arguments.format().runtime, arguments.image) {
-        (Runtime::Metal, _) => {
+    match (arguments.format().linked, arguments.image) {
+        (Linked::Bare, _) => {
             return link_bare(arguments, stored::load_whole(inputs, pool)?, pool);
         }
-        (Runtime::Libc, Some(path)) => {
+        (Linked::Joined, Some(path)) => {
             return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
         }
-        (Runtime::Libc, None) | (Runtime::Linux, _) => {}
+        (Linked::Joined, None) | (Linked::Alone, _) => {}
     }
     check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
 
@@ -243,10 +243,9 @@ pub fn link_inputs(
 
 /// Which of the two images of a program with nothing under it.
 pub fn flat_format(arguments: &Arguments<'_>) -> link::Flat {
-    if arguments.format().file == File::Pe {
-        link::Flat::Pe
-    } else {
-        link::Flat::Image
+    match arguments.format().file {
+        File::Pe => link::Flat::Pe,
+        _ => link::Flat::Image,
     }
 }
 
@@ -282,19 +281,16 @@ fn link_bare(arguments: &Arguments<'_>, objects: Vec<Object>, pool: &Pool) -> Re
     disk::write_executable(arguments.output, &program)
 }
 
-/// What the start code has to keep for the program, which reads it or doesn't. Only a caller that follows
-/// Microsoft's convention gives the two words, so a flat image has none. And only a flat image's loader
-/// gives a value. `copied` is such a one's size and alignment, if `main` takes it.
+/// What the start code has to keep for the program, which reads it or doesn't. The format says what its loader
+/// passes. `copied` is a value's size and alignment, if `main` takes one.
 pub fn launch_of(
     arguments: &Arguments<'_>,
     is_read: bool,
     copied: Option<(u64, u64)>,
 ) -> Result<Option<Launch>, String> {
     if let Some((size, align)) = copied {
-        if arguments.format().file == File::Pe {
-            return Err(String::from(
-                "error: this program's `main` takes a value from its loader, so it can't be a PE image, whose loader passes two words; an `extern \"win64\"` `main` takes those",
-            ));
+        if arguments.format().passes != Taken::Value {
+            return Err(needs_format(arguments, Taken::Value, "takes a value from its loader"));
         }
         if align > MAX_LAUNCH_ALIGN {
             return Err(String::from(
@@ -306,12 +302,20 @@ pub fn launch_of(
     if !is_read {
         return Ok(None);
     }
-    if arguments.format().file != File::Pe {
-        return Err(String::from(
-            "error: this program's `main` is `extern \"win64\"`, so it needs `--format pe`; in Bazel, `format = \"pe\"`",
-        ));
+    if arguments.format().passes != Taken::Words {
+        return Err(needs_format(arguments, Taken::Words, "is `extern \"win64\"`"));
     }
     Ok(Some(Launch::Words))
+}
+
+fn needs_format(arguments: &Arguments<'_>, taken: Taken, form: &str) -> String {
+    let target = arguments.platform().name.name();
+    match arguments.platform().format_passing(taken).and_then(|it| it.file.name()) {
+        Some(name) => format!(
+            "error: this program's `main` {form}, so it needs `--format {name}`; in Bazel, `format = \"{name}\"`",
+        ),
+        None => format!("error: this program's `main` {form}, and `--target {target}` has no loader that passes that"),
+    }
 }
 
 /// A page. No loader has to keep to more.

@@ -12,7 +12,7 @@ mkdir -p "$1"
 cd "$1"
 
 build() {
-  "$rattle" build --unproved --baseline --target "$1" --output app --crate-name app --library-crates core \
+  "$rattle" build --unproved --baseline --target $1 --output app --crate-name app --library-crates core \
     "core=$core" "app=$source,core" 2>&1 | grep '^error' || true
 }
 
@@ -23,3 +23,9 @@ build() {
 upstream="error: \`app::main\` must be defined in the crate's root, with no parameters and no \`async\`"
 [ "$(build x86_64-linux)" = "$upstream" ]
 [ "$(build x86_64-metal)" = "$upstream; one that takes a value from its loader needs an \`#[example(..)]\` that names a static of that type" ]
+
+# With one it is a flat image, and no PE image, whose loader passes no value.
+{ sed 's/^fn main/#[example(SMALLEST)]\nfn main/; s/"x86_64-linux", //' "$source"; } > given.rt
+source=given.rt
+[ -z "$(build x86_64-metal)" ]
+[ "$(build "x86_64-metal --format pe")" = "error: this program's \`main\` takes a value from its loader, so it needs \`--format flat\`; in Bazel, \`format = \"flat\"\`" ]

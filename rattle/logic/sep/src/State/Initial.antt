@@ -39,6 +39,7 @@ from RattleSep.State.Blocks.Exposing {𝓁} use static_label
 from RattleSep.State.Cells {𝓁} use over_split
 from RattleSep.State.Locals {𝓁} use locals_initial
 from RattleSep.State.Log {𝓁} use length_snoc, log_empty, snapshots_empty
+from RattleSep.State.Quiet {𝓁} use claimed_none, quiet_initial, quiet_unused
 from RattleSep.State.Spans {𝓁} use by_address, bytes_close, values_at_alike
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
     add_emp, alone, along, at_join, at_mono, emp_objective, first, itself, mono, to_view, ◌⨾◌
@@ -464,7 +465,8 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
         ∗ M.exposures.owns (λ _ _ _. some (whole, false))
         ∗ M.locals.owns (λ _ _ _. some (whole, []))
         ∗ M.addresses.owns (λ _ _ _. some (whole, tt))
-        ∗ M.claims.owns λ _ _ _. some (whole, λ _. false)
+        ∗ M.claims.owns (λ _ _ _. some (whole, λ _. false))
+        ∗ M.released.owns λ _ _ _. some (whole, no_accesses)
 
     heap_statics : (memory : Memory)
         → initial_statics program placement ≡ done memory
@@ -477,7 +479,7 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
     unfolding bytes_state
     heap_statics memory e pointers = by do
       begin [ "values", "accesses", "snapshots", "blocks", "exposures", "locals", "addresses",
-          "claims" ]
+          "claims", "released" ]
       let coherent : Coherent (contents_of []) empty_history = record {
         views = λ _ _ h. absurd (cc only h);
         fenced = λ _ h. absurd (cc only h);
@@ -491,6 +493,8 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
           (mono itself (add_emp ⨾ mono log_empty (snapshots_empty empty_history)) ⨾ give coherent)
       update [ "accesses", "blocks", "exposures", "addresses", "claims" ] [ "layout", "account" ]
           layout_empty
+      have [ "released" ] [ "quiet", "seen" ] (quiet_initial (shapes memory))
+      have [ "account", "seen" ] [ "account" ] (claimed_none λ _. false)
       update [ "bytes", "layout" ] [ "core", "statics" ] (
           load_all memory program.statics []
             (record {
@@ -503,11 +507,13 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
       have [ "locals" ] [ "locals", "threads" ] (
           M.locals.split _ (λ _ _ _. some (half whole, [])) (λ _ _ _. some (half whole, []))
             λ _ _ _. in_halves)
-      have [ "core", "locals" ] [ "heap" ] (
+      have [ "core", "locals", "quiet" ] [ "heap" ] (
           mono itself (
-            locals_initial (labels_of memory)
-              (λ b kind r h. let z = loaded.behind b kind r h in (z.0, z.1))
-            ⨾ give (all_placed memory loaded))
+            mono
+              (locals_initial (labels_of memory)
+                  (λ b kind r h. let z = loaded.behind b kind r h in (z.0, z.1))
+                ⨾ give (all_placed memory loaded))
+              itself)
           ⨾ heap_together memory empty_history)
       finish [ "heap", "statics", "threads", "account" ] itself
 
@@ -528,10 +534,11 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
           begin [ "fresh" ]
           update [ "fresh" ] [ "heap", "statics", "threads", "account" ]
               (heap_statics split.0 split.1 pointers)
-          have [ "heap" ] [ "core", "lasting" ] (heap_apart split.0 empty_history)
+          have [ "heap" ] [ "core", "lasting", "quiet" ] (heap_apart split.0 empty_history)
           update [ "core" ] [ "core", "ranges" ]
               (usable_core target empty_history program.usable split.0 memory split.2)
           have [ "lasting" ] [ "lasting" ]
               (along lasting_state (usable_labels target program.usable split.0 memory split.2))
-          have [ "core", "lasting" ] [ "heap" ] (heap_together memory empty_history)
+          have [ "quiet" ] [ "quiet" ] (quiet_unused (shapes split.0) (shapes memory))
+          have [ "core", "lasting", "quiet" ] [ "heap" ] (heap_together memory empty_history)
           finish [ "heap", "statics", "threads", "account", "ranges" ] itself

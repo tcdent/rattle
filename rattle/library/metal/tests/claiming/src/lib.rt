@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a kernel does with memory that it claims, one page at a time. Its contracts are all that this knows of
+//! `metal::memory`.
+
+#![targets("x86_64-metal")]
+
+ghost { from Rattle.core.specs.Unsafe.Slot use AreFull, filled };
+ghost { from Rattle.metal.specs.Memory use IsAt, MayClaim, after, claim_at, is_claimed };
+ghost { from native.List use get_elem?, length, replicate };
+
+use core::slot;
+use metal::memory::{Claimed, Unclaimed};
+
+const PAGE: usize = 4096;
+
+/// A page of zeros, whatever was there before.
+#[total]
+pub fn zeroed_page(account: &mut Unclaimed, address: usize) -> Claimed
+    requires { MayClaim address 4096 account.old }
+    ensures account { account.new ≡ after true address 4096 account.old }
+    ensures zeros { result ≡ claim_at address (filled (replicate 4096 0)) }
+{
+    let mut page = account.claim(address, PAGE);
+    slot::fill(page.bytes_mut(address, PAGE), &0);
+    page
+}
+
+/// The byte is still there when the page is lent again, and afterwards the page is as free as it was.
+#[total]
+pub fn there_and_back(account: &mut Unclaimed, address: usize) -> u8
+    requires { MayClaim address 4096 account.old }
+    ensures value { result ≡ 7 }
+    ensures frees { (a : ℕ) → is_claimed account.new a ≡ is_claimed account.old a }
+{
+    let mut page = zeroed_page(account, address);
+    page.bytes_mut(address, PAGE)[5].put(7);
+    let value = *page.bytes_mut(address, PAGE)[5].get();
+    account.release(page, address, PAGE);
+    value
+}
+
+/// Two pages at once, side by side.
+#[total]
+pub fn two_pages(account: &mut Unclaimed, address: usize) -> (Claimed, Claimed)
+    requires { MayClaim address 8192 account.old }
+    ensures { IsAt address 4096 result.0 × IsAt (address + 4096) 4096 result.1 }
+{
+    let first = zeroed_page(account, address);
+    let second = zeroed_page(account, address + PAGE);
+    (first, second)
+}
+
+// ---- As a frame table has them
+
+/// It knows its number, and its invariant says that its claim is there.
+pub struct Frame {
+    number: usize,
+    bytes: Claimed,
+    ghost placed: { IsAt (number * 4096) 4096 bytes },
+    ghost has_address: { number < 2 ^ 35 },
+}
+
+#[total]
+pub fn take(account: &mut Unclaimed, number: usize) -> Frame
+    requires { number < 2 ^ 35 }
+    requires { MayClaim (number * 4096) 4096 account.old }
+{
+    let bytes = zeroed_page(account, number * PAGE);
+    Frame { number, bytes }
+}
+
+#[total]
+pub fn put(account: &mut Unclaimed, frame: Frame)
+    ensures { account.new ≡ after false (frame.number * 4096) 4096 account.old }
+{
+    let Frame { number, bytes } = frame;
+    account.release(bytes, number * PAGE, PAGE);
+}
+
+/// One byte for each frame, in claimed memory. All of it is set, so it can be read as plain bytes.
+pub struct Table {
+    address: usize,
+    count: usize,
+    storage: Claimed,
+    ghost placed: { IsAt address count storage },
+    ghost all_set: { AreFull storage.contents },
+}
+
+#[total]
+pub fn state_of(table: &Table, index: usize) -> u8
+    requires { index < table.now.count }
+    ensures { get_elem? table.now.storage.contents index ≡ Some (Some result) }
+{
+    table.storage.bytes(table.address, table.count)[index]
+}
+
+#[total]
+pub fn states(table: &mut Table) -> &mut [u8]
+    ensures lends { table.old.storage.contents ≡ filled result.old }
+    ensures writes_back { table.new.storage.contents ≡ filled result.new }
+{
+    slot::values_mut(table.storage.bytes_mut(table.address, table.count))
+}

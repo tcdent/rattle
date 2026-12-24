@@ -3,23 +3,26 @@
 //! What a target is, in one place. Everything that depends on the target asks this, and nothing else
 //! asks which target it is.
 //!
-//! A new target has a name in [`BuildTarget`], a file beside this one, and an arm in [`platform_of`].
+//! A new target has its rows at [`BuildTarget`], a file beside this one, and an arm in [`described`]. A test adds one,
+//! by `tests/platforms/add_toy.py`.
 
 #![targets("x86_64-linux")]
 #![total]
 #![never_panics]
 
+ghost { from Rattle.resolve.types use collect-options-BuildTarget as BuildTarget };
+
 mod linux;
 mod metal;
 
-pub use linux::PLATFORM as LINUX;
-pub use metal::PLATFORM as METAL;
 use resolve::BuildTarget;
 
 /// What a program runs on, besides the processor.
 #[derive(Clone, Copy)]
 pub struct Platform {
     pub name: BuildTarget,
+    /// What `--help` says of it, after its name.
+    pub help: &'static str,
     pub terms: Terms,
     pub host: HostTerms,
     pub sizes: Sizes,
@@ -28,9 +31,26 @@ pub struct Platform {
     pub other_formats: &'static [Format],
     /// What a verdict's note says of the program besides its target.
     pub kind: &'static str,
+    /// Whether a program can have AVX-512, whose registers something has to turn on first.
+    pub has_avx512: bool,
+    /// Whether what arrives on the program's stack leaves the 128 bytes below `rsp` alone.
+    pub spares_red_zone: bool,
 }
 
 impl Platform {
+    /// Its format whose loader passes this to `main`, if it has one.
+    pub fn format_passing(&self, taken: Taken) -> Option<&Format> {
+        if self.format.passes == taken {
+            return Some(&self.format);
+        }
+        for it in self.other_formats {
+            if it.passes == taken {
+                return Some(it);
+            }
+        }
+        None
+    }
+
     /// Its format with this kind of file, if it has one.
     pub fn format_with(&self, file: File) -> Option<&Format> {
         if self.format.file == file {
@@ -54,11 +74,15 @@ pub struct Sizes {
     pub foreign_stack: Option<u64>,
 }
 
-/// What a link writes: a kind of file, with the runtime that starts the program in it.
+/// What a link writes: a kind of file, and what starts the program in it.
 #[derive(Clone, Copy)]
 pub struct Format {
     pub file: File,
-    pub runtime: Runtime,
+    pub linked: Linked,
+    /// What its loader can pass to `main`, which no other loader does.
+    pub passes: Taken,
+    /// Whether the file can have a stack for the program, in place of its loader's.
+    pub has_own_stack: bool,
     /// Whether an incremental build can patch it.
     pub is_patched: bool,
     /// Whether one step can build it with every crate optimized.
@@ -68,6 +92,8 @@ pub struct Format {
     pub is_covered: bool,
     /// What such a verdict says that it trusts besides.
     pub trusts: &'static str,
+    /// What it says instead for a program whose image a proved link made, if the platform has one.
+    pub trusts_if_proved: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,15 +117,26 @@ impl File {
             _ => None,
         }
     }
+
+    /// Its name there.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            File::Flat => Some("flat"),
+            File::Pe => Some("pe"),
+            File::Executable | File::Joined => None,
+        }
+    }
 }
 
-/// What starts a program and ends it, and what answers its platform's calls.
+/// How the link makes a program of the objects.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Runtime {
-    Linux,
-    /// Linux's, for a process that libc starts.
-    Libc,
-    Metal,
+pub enum Linked {
+    /// By itself, with the runtime over a system's calls.
+    Alone,
+    /// With stubs for what the system's linker made, whose start code runs first.
+    Joined,
+    /// With start code and routines of its own, for there is nothing under the program.
+    Bare,
 }
 
 /// An item of the logic, by its library, its module and its name.
@@ -109,6 +146,9 @@ pub struct Cite {
     pub module: &'static str,
     pub name: &'static str,
 }
+
+/// The processor as a target, for what it alone decides, such as what machine code does.
+pub const PROCESSOR: Cite = Cite { library: "RattleLanguage", module: "Target", name: "x86_64" };
 
 /// Where the logic has what the proof of `main` needs. `main`'s crate is proved for one target, and any
 /// other crate for all that it lists.
@@ -132,9 +172,38 @@ pub struct Terms {
     pub returns: Cite,
     /// The parts of `this-call` that `main` has parameters for.
     pub parameters: &'static [&'static str],
-    /// Whether each of those but `target` and `returns` takes `main-launched`, in which `main`'s crate says
-    /// what its loader gives it.
-    pub takes_launched: bool,
+    /// What each of those but `target` and `returns` takes from `main`'s crate, if they take anything. `call`
+    /// takes only what [`Terms::told_to_call`] says.
+    pub told: Option<Told>,
+}
+
+impl Terms {
+    /// A `requires` is itself read with `this-call`, so `call` can't take it.
+    pub fn told_to_call(&self) -> Option<Told> {
+        match self.told {
+            Some(Told::Assumes) => None,
+            told => told,
+        }
+    }
+}
+
+/// What `main`'s crate says of the values that its loader gives it, as a definition beside its contract.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// The type of a value, and what the value keeps to.
+    Launched,
+    /// The `requires` of a `main` that takes two words.
+    Assumes,
+}
+
+impl Told {
+    /// The definition's name, after `main-`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Told::Launched => "launched",
+            Told::Assumes => "assumes",
+        }
+    }
 }
 
 /// What a `main` takes from the program's loader, besides what `this-call` always has.
@@ -143,6 +212,8 @@ pub enum Taken {
     Nothing,
     /// The two words of one that is `extern "win64"`.
     Words,
+    /// The same of one that has a `requires`.
+    AssumedWords,
     /// A reference to a value of a type that it names.
     Value,
 }
@@ -161,47 +232,52 @@ pub struct HostTerms {
     pub unfolded: Option<Cite>,
 }
 
-/// Only this and `variants_of` tell targets apart.
-pub fn platform_of(target: BuildTarget) -> &'static Platform {
+/// Only this tells targets apart, so a new one needs one more arm here.
+fn described(target: BuildTarget) -> Described
+    ensures { target ≡ BuildTarget.X64Linux → specs.IsLinux result.platform.now }
+{
     match target {
-        BuildTarget::X64Linux => &linux::PLATFORM,
-        BuildTarget::X64Metal => &metal::PLATFORM,
+        BuildTarget::X64Linux => linux::described(),
+        BuildTarget::X64Metal => metal::described(),
     }
 }
 
-/// How a platform is described for the programs that it treats apart. It can't hold these itself: a proof
-/// couldn't compute a description that holds another.
+/// All that a target's own file says of it.
 #[derive(Clone, Copy)]
-struct Variants {
-    /// The library's crate that a program has if it starts another image.
-    launcher: &'static str,
-    launching: &'static Platform,
-    /// With an `extern "win64" fn main`.
-    entered: &'static Platform,
-    launching_entered: &'static Platform,
-    /// With one that takes a value.
-    given: &'static Platform,
-    launching_given: &'static Platform,
+pub(crate) struct Described {
+    pub(crate) platform: &'static Platform,
+    pub(crate) variants: Option<Variants>,
 }
 
-fn variants_of(target: BuildTarget) -> Option<Variants> {
-    match target {
-        BuildTarget::X64Linux => None,
-        BuildTarget::X64Metal => Some(Variants {
-            launcher: metal::LAUNCHER,
-            launching: &metal::LAUNCHING,
-            entered: &metal::ENTERED,
-            launching_entered: &metal::LAUNCHING_ENTERED,
-            given: &metal::GIVEN,
-            launching_given: &metal::LAUNCHING_GIVEN,
-        }),
-    }
+/// How a platform is described for the programs that it treats apart. [`Platform`] can't hold these itself:
+/// a proof couldn't compute a description that holds another.
+#[derive(Clone, Copy)]
+pub(crate) struct Variants {
+    /// The library's crate that a program has if it starts another image.
+    pub(crate) launcher: &'static str,
+    pub(crate) launching: &'static Platform,
+    /// With an `extern "win64" fn main`.
+    pub(crate) entered: &'static Platform,
+    pub(crate) launching_entered: &'static Platform,
+    /// With one that has a `requires`.
+    pub(crate) assuming: &'static Platform,
+    pub(crate) launching_assuming: &'static Platform,
+    /// With one that takes a value.
+    pub(crate) given: &'static Platform,
+    pub(crate) launching_given: &'static Platform,
+}
+
+pub fn platform_of(target: BuildTarget) -> &'static Platform
+    ensures { target ≡ BuildTarget.X64Linux → specs.IsLinux result.now }
+{
+    described(target).platform
 }
 
 /// What the proof of a `main` needs that takes this.
 pub fn terms_for(target: BuildTarget, taken: Taken) -> &'static Terms {
-    match (variants_of(target), taken) {
+    match (described(target).variants, taken) {
         (Some(it), Taken::Words) => &it.entered.terms,
+        (Some(it), Taken::AssumedWords) => &it.assuming.terms,
         (Some(it), Taken::Value) => &it.given.terms,
         _ => &platform_of(target).terms,
     }
@@ -209,7 +285,7 @@ pub fn terms_for(target: BuildTarget, taken: Taken) -> &'static Terms {
 
 /// The description of a program that is made of these crates.
 pub fn platform_for(target: BuildTarget, crates: &[&str], taken: Taken) -> &'static Platform {
-    let Some(variants) = variants_of(target) else {
+    let Some(variants) = described(target).variants else {
         return platform_of(target);
     };
     let mut launches = false;
@@ -219,9 +295,11 @@ pub fn platform_for(target: BuildTarget, crates: &[&str], taken: Taken) -> &'sta
     match (launches, taken) {
         (true, Taken::Nothing) => variants.launching,
         (true, Taken::Words) => variants.launching_entered,
+        (true, Taken::AssumedWords) => variants.launching_assuming,
         (true, Taken::Value) => variants.launching_given,
         (false, Taken::Nothing) => platform_of(target),
         (false, Taken::Words) => variants.entered,
+        (false, Taken::AssumedWords) => variants.assuming,
         (false, Taken::Value) => variants.given,
     }
 }
