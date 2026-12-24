@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A type's ghost fields, which every value of it meets. They may name the real fields of their variant.
+//!
+//! `ghost usable` in a struct that derives `Launch` is no such claim: it says which memory a program may claim that
+//! is started with the value.
 
 use crate::clauses::{check_names_of_code, on_one_line};
 use crate::data::kept::{invariants_in, kept_invariant, unkept_names};
+use crate::data::launches::{holds_names_of_memory, is_launched, list_of_ranges};
 use crate::data::values::field_name;
 use crate::data::{Data, Meaning, ignoring};
 use crate::names::{Library, Named, logic};
@@ -13,14 +17,17 @@ use crate::stating::Stated;
 use crate::traits::default_bodies::is_in_name;
 use crate::{Error, Feature, Ghost, Summaries, Summary};
 use antt::Term;
-use base::Name;
+use base::{Name, Span};
 use syntax::{FieldKind, Fields, ItemKind};
 use types::{DataRef, Variant};
 
-pub(crate) fn summarize(item: syntax::Item<'_>, variants: &[Variant]) -> Option<Summary> {
+/// What a clause about usable memory is called.
+const USABLE: &str = "usable";
+
+pub(crate) fn summarize(item: syntax::Item<'_>, ty: DataRef<'_>) -> Option<Summary> {
     let mut ghosts = Vec::new();
-    for (position, variant) in variants.iter().enumerate() {
-        if !ghost_fields(item, position).is_empty() {
+    for (position, variant) in ty.get().variants().iter().enumerate() {
+        if !ghost_fields(item, ty, position).is_empty() {
             ghosts.push(Ghost {
                 name: Name::new(variant.name()),
                 has_default: false,
@@ -37,8 +44,8 @@ pub(crate) fn summarize(item: syntax::Item<'_>, variants: &[Variant]) -> Option<
 /// Notes the ghost fields' text, and the real fields that they may read. No statement depends on this.
 pub(crate) fn note_constrained(summaries: &mut Summaries, item: syntax::Item<'_>, ty: DataRef<'_>) {
     for (position, variant) in ty.get().variants().iter().enumerate() {
-        summaries.insert_invariant_text(ty.id(), position, ghost_fields_text(item, position));
-        for (_, claim) in ghost_fields(item, position) {
+        summaries.insert_invariant_text(ty.id(), position, ghost_fields_text(item, ty, position));
+        for (_, claim) in ghost_fields(item, ty, position) {
             let text = claim.as_str().as_bytes();
             for field in variant.fields() {
                 if has_word(text, field_name(field).as_bytes())
@@ -51,9 +58,9 @@ pub(crate) fn note_constrained(summaries: &mut Summaries, item: syntax::Item<'_>
     }
 }
 
-fn ghost_fields_text(item: syntax::Item<'_>, position: usize) -> String {
+fn ghost_fields_text(item: syntax::Item<'_>, ty: DataRef<'_>, position: usize) -> String {
     let mut text = String::new();
-    for (name, claim) in ghost_fields(item, position) {
+    for (name, claim) in ghost_fields(item, ty, position) {
         let joint = if text.is_empty() { "" } else { "; " };
         text.push_str(&format!("{joint}{name} : {}", on_one_line(claim.as_str())));
     }
@@ -75,7 +82,50 @@ fn has_word(text: &[u8], word: &[u8]) -> bool {
     false
 }
 
-fn ghost_fields<'a>(item: syntax::Item<'a>, position: usize) -> Vec<(&'a str, syntax::Term<'a>)> {
+/// Those of a variant that are claims about every value.
+pub fn ghost_fields<'a>(
+    item: syntax::Item<'a>,
+    ty: DataRef<'_>,
+    position: usize,
+) -> Vec<(&'a str, syntax::Term<'a>)> {
+    let mut claims = Vec::new();
+    for (name, term) in written_ghosts(item, position) {
+        if name != USABLE || !may_name_memory(item, ty) {
+            claims.push((name, term));
+        }
+    }
+    claims
+}
+
+/// The clause that says which memory such a program may claim, if the type has one.
+pub(crate) fn usable_clause<'a>(item: syntax::Item<'a>, ty: DataRef<'_>) -> Option<syntax::Term<'a>> {
+    for (name, term) in written_ghosts(item, 0) {
+        if name == USABLE && may_name_memory(item, ty) {
+            return Some(term);
+        }
+    }
+    None
+}
+
+fn may_name_memory(item: syntax::Item<'_>, ty: DataRef<'_>) -> bool {
+    matches!(item.kind(), ItemKind::Struct(_)) && is_launched(ty)
+}
+
+fn real_field_spans(item: syntax::Item<'_>) -> Vec<Span> {
+    let mut spans = Vec::new();
+    if let ItemKind::Struct(it) = item.kind()
+        && let Fields::Named(written) | Fields::Tuple(written) = it.fields()
+    {
+        for index in 0..written.len() {
+            if let FieldKind::Real { ty, .. } = written.element(index).kind() {
+                spans.push(ty.span());
+            }
+        }
+    }
+    spans
+}
+
+fn written_ghosts<'a>(item: syntax::Item<'a>, position: usize) -> Vec<(&'a str, syntax::Term<'a>)> {
     let fields = match item.kind() {
         ItemKind::Struct(it) => Some(it.fields()),
         ItemKind::Enum(it) => it.variants().get(position).map(|variant| variant.fields()),
@@ -91,6 +141,19 @@ fn ghost_fields<'a>(item: syntax::Item<'a>, position: usize) -> Vec<(&'a str, sy
         }
     }
     found
+}
+
+/// Each field of the value that is the last of `binders` and one more.
+fn fields_by_name(only: &Variant, binders: &Named) -> Result<Named, Error> {
+    let mut names = Named::new();
+    for field in only.fields() {
+        let name = field_name(field);
+        names.push(&name, Term::project(Term::Local(binders.len()), &name));
+    }
+    if names.shares_a_name(binders) {
+        return Err(Error::AmbiguousName);
+    }
+    Ok(names)
 }
 
 impl<'w, 'a> Data<'w, 'a> {
@@ -119,16 +182,7 @@ impl<'w, 'a> Data<'w, 'a> {
 
         let body = match self.definition.variants() {
             [only] if self.has_ghost_fields() => {
-                let mut names = Named::new();
-                for field in only.fields() {
-                    names.push(
-                        &field_name(field),
-                        Term::project(Term::Local(count), &field_name(field)),
-                    );
-                }
-                if names.shares_a_name(&binders) {
-                    return Err(Error::AmbiguousName);
-                }
+                let names = fields_by_name(only, &binders)?;
                 names.into_lets(self.claims(only, 0, count)?)
             }
             _ => logic("Trivial"),
@@ -151,6 +205,55 @@ impl<'w, 'a> Data<'w, 'a> {
         let again = again.with("this-value", self.value_at_slots());
         self.define_raised(stated, "invariant", binders, again, body);
         Ok(())
+    }
+
+    /// Defines `usable-as-written`, of a value. It is a list of ranges, and the snippet has to be one.
+    pub(crate) fn define_usable(&mut self, stated: &mut Stated) -> Result<(), Error> {
+        let Some(item) = self.written.syntax else {
+            return Ok(());
+        };
+        let Some(clause) = usable_clause(item, self.ty) else {
+            self.refuse_lost_clause(item, stated);
+            return Ok(());
+        };
+        let [only] = self.definition.variants() else {
+            return Ok(());
+        };
+        if !matches!(self.meaning, Meaning::Fields) || !self.is_record() {
+            return Err(Error::Unsupported(Feature::LaunchType));
+        }
+        let binders = self.invariant_binders()?;
+        let names = fields_by_name(only, &binders)?;
+        let body = names.into_lets(self.written.snippet(clause));
+        let binders = binders.with("this-value", self.value_at_slots());
+        self.written.define(
+            stated,
+            Library::Contracts,
+            "usable-as-written",
+            binders,
+            list_of_ranges(),
+            body,
+        );
+        Ok(())
+    }
+
+    /// If only the type of a field has such a clause, `main` would get none of that memory, and nobody would be told.
+    /// This sees only types of this crate.
+    fn refuse_lost_clause(&self, item: syntax::Item<'_>, stated: &mut Stated) {
+        if !may_name_memory(item, self.ty) {
+            return;
+        }
+        let spans = real_field_spans(item);
+        for (_, fields) in self.ty.variants_with_fields() {
+            for (field, ty) in fields {
+                if holds_names_of_memory(ty, self.written.summaries)
+                    && let Some(span) = spans.get(field.position() as usize)
+                {
+                    let location = self.written.location_at(*span);
+                    stated.errors.push((self.id(), location, Error::FieldNamesMemory));
+                }
+            }
+        }
     }
 
     fn value_at_slots(&self) -> Term {
@@ -217,14 +320,14 @@ impl<'w, 'a> Data<'w, 'a> {
     }
 
     fn has_claims(&self, position: usize) -> bool {
-        matches!(self.written.syntax, Some(item) if !ghost_fields(item, position).is_empty())
+        matches!(self.written.syntax, Some(item) if !ghost_fields(item, self.ty, position).is_empty())
     }
 
     /// It is under `count` of `invariant_binders`.
     fn claims(&self, variant: &Variant, position: usize, count: usize) -> Result<Term, Error> {
         let mut claims = Named::new();
         if let Some(item) = self.written.syntax {
-            for (name, ty) in ghost_fields(item, position) {
+            for (name, ty) in ghost_fields(item, self.ty, position) {
                 for bound in &unkept_names(self.written.item) {
                     if has_word(ty.as_str().as_bytes(), bound.as_bytes()) {
                         return Err(Error::Unsupported(Feature::UnkeptBound));
