@@ -8,7 +8,7 @@
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
-from Rattle.assembler.specs.Assembler use Fragment, HasFragment
+from Rattle.assembler.specs.Assembler use Contains, Fragment, HasFragment
 from Rattle.assembler.specs.Follows use core_of
 from Rattle.assembler_theory.specs.Chip use x86_chip
 from Rattle.assembler_theory.specs.Lemmas.Chip use x86_follows
@@ -26,9 +26,11 @@ from Rattle.metal_image.specs.Standing use StandsFor
 from Rattle.metal_runtime.specs.Lemmas.Apart use stands
 from Rattle.metal_runtime.specs.Lemmas.Asked use AsksOnlyCalls, calls_are_served
 from Rattle.metal_runtime.specs.Lemmas.AtLaunch use HasRightSize
+from Rattle.metal_runtime.specs.Lemmas.Beginning use halts_apart
 from Rattle.metal_runtime.specs.Lemmas.Coded use are_named, has_code
 from Rattle.metal_runtime.specs.Lemmas.Given use
     AreGiven, each_joined, given_are_held, isnt_own_stack, may_be_statics, stay_distinct
+from Rattle.metal_runtime.specs.Lemmas.Halting use serves_halt
 from Rattle.metal_runtime.specs.Lemmas.Joining use stack_size_of
 from Rattle.metal_runtime.specs.Lemmas.Linked use is_linked as build_is_linked
 from Rattle.metal_runtime.specs.Lemmas.Linking use
@@ -50,7 +52,7 @@ from Rattle.metal_runtime.specs.Lemmas.Zeros use memory_there
 from Rattle.object.specs.Object use Object
 from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
 from Rattle.runtime.specs.Bare use
-    IsBareRuntimeWith, ReadsPort, WritesPort, ending_symbol, own_routine
+    IsBareRuntimeWith, ReadsPort, WritesPort, ending_symbol, halt_with, own_routine, plain
 from Rattle.runtime.specs.Object use IsRoutineOf, call_named
 from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as LaunchValue
 from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable
@@ -488,7 +490,7 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
                 λ _ _ _ _ _. refl);
         }
 
-    -- ## A port's calls
+    -- ## Its calls
 
     -- A routine of the runtime's that some linked object has, where this launch has it.
     routine_there : {name : String} {fragment : Fragment}
@@ -500,8 +502,7 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
           (rw routine.has_symbol at (code_is_loaded there_is routine.code is_item routine.is_code))
 
     mod _ (has_calls : source.program.system_calls ≡ metal_calls) (chip : Chip)
-        (hosts : IsHosts chip) (space : Space) (cache : Cache interface.Tables)
-        (width : Size32Down) where
+        (hosts : IsHosts chip) (space : Space) (cache : Cache interface.Tables) where
       can_there :
           IsRunnable
             (x86_chip (on_metal chip))
@@ -521,42 +522,72 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
       unfolding bind
       leads_there _ leads = rw leads refl
 
-      -- `HasPorts` says of each what it asks here, if the program calls it.
-      pub writes_port_there :
-          Any
-            (IsRoutineOf (call_named (codes (out_name width))) (WritesPort (out_bytes width)))
-            (definitions_of objects)
-          → symbol_for (Routine.system_call (out_name width)) ≡ some (own_routine (out_name width))
-          → IsServed (built chip space cache) (out_name width)
-      writes_port_there has leads =
-          let settled = image_of there_is space symbol_for in
-          let unsettled =
-            code can_link it is_linked runtime has_room words instances interface symbol_for source
-              way id names cfg boot launch start loaded in
-          let where_it_is =
-            addresses can_link it is_linked runtime has_room words instances interface symbol_for
-              source way id names cfg boot launch start loaded in
-          let same =
-            code_stays there_is
-              (unsettled_space can_link it is_linked runtime has_room words instances interface
-                symbol_for source way id names cfg boot launch start loaded)
-              symbol_for space in
-          serves_out can_there where_it_is (sym (same_services where_it_is unsettled settled same))
-            (sym (same_resuming where_it_is unsettled settled same))
-            (image_has_code there_is space symbol_for) width (routine_there has)
-            (leads_there (out_name width) leads)
-            (ap (λ (calls : String → Option SystemCall). calls (out_name width)) has_calls
-              ∙ listed_out width)
+      mod _ (width : Size32Down) where
+        -- `HasPorts` says of each what it asks here, if the program calls it.
+        pub writes_port_there :
+            Any
+              (IsRoutineOf (call_named (codes (out_name width))) (WritesPort (out_bytes width)))
+              (definitions_of objects)
+            → symbol_for (Routine.system_call (out_name width))
+              ≡ some (own_routine (out_name width))
+            → IsServed (built chip space cache) (out_name width)
+        writes_port_there has leads =
+            let settled = image_of there_is space symbol_for in
+            let unsettled =
+              code can_link it is_linked runtime has_room words instances interface symbol_for
+                source way id names cfg boot launch start loaded in
+            let where_it_is =
+              addresses can_link it is_linked runtime has_room words instances interface symbol_for
+                source way id names cfg boot launch start loaded in
+            let same =
+              code_stays there_is
+                (unsettled_space can_link it is_linked runtime has_room words instances interface
+                  symbol_for source way id names cfg boot launch start loaded)
+                symbol_for space in
+            serves_out can_there where_it_is
+              (sym (same_services where_it_is unsettled settled same))
+              (sym (same_resuming where_it_is unsettled settled same))
+              (image_has_code there_is space symbol_for) width (routine_there has)
+              (leads_there (out_name width) leads)
+              (ap (λ (calls : String → Option SystemCall). calls (out_name width)) has_calls
+                ∙ listed_out width)
 
-      pub reads_port_there :
+        pub reads_port_there :
+            Any
+              (IsRoutineOf
+                (call_named (codes (in_name width)))
+                (ReadsPort (in_bytes width) (width_of width)))
+              (definitions_of objects)
+            → symbol_for (Routine.system_call (in_name width)) ≡ some (own_routine (in_name width))
+            → IsServed (built chip space cache) (in_name width)
+        reads_port_there has leads =
+            let settled = image_of there_is space symbol_for in
+            let unsettled =
+              code can_link it is_linked runtime has_room words instances interface symbol_for
+                source way id names cfg boot launch start loaded in
+            let where_it_is =
+              addresses can_link it is_linked runtime has_room words instances interface symbol_for
+                source way id names cfg boot launch start loaded in
+            let same =
+              code_stays there_is
+                (unsettled_space can_link it is_linked runtime has_room words instances interface
+                  symbol_for source way id names cfg boot launch start loaded)
+                symbol_for space in
+            serves_in can_there where_it_is (sym (same_services where_it_is unsettled settled same))
+              (sym (same_resuming where_it_is unsettled settled same))
+              (image_has_code there_is space symbol_for) width (routine_there has)
+              (leads_there (in_name width) leads)
+              (ap (λ (calls : String → Option SystemCall). calls (in_name width)) has_calls
+                ∙ listed_in width)
+
+      -- `HasCallRoutines` says what it asks here, if the program calls `halt`.
+      pub halt_there :
           Any
-            (IsRoutineOf
-              (call_named (codes (in_name width)))
-              (ReadsPort (in_bytes width) (width_of width)))
+            (IsRoutineOf (call_named (codes "halt")) (Contains (plain halt_with)))
             (definitions_of objects)
-          → symbol_for (Routine.system_call (in_name width)) ≡ some (own_routine (in_name width))
-          → IsServed (built chip space cache) (in_name width)
-      reads_port_there has leads =
+          → symbol_for (Routine.system_call "halt") ≡ some (own_routine "halt")
+          → IsServed (built chip space cache) "halt"
+      halt_there has leads =
           let settled = image_of there_is space symbol_for in
           let unsettled =
             code can_link it is_linked runtime has_room words instances interface symbol_for source
@@ -569,12 +600,23 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
               (unsettled_space can_link it is_linked runtime has_room words instances interface
                 symbol_for source way id names cfg boot launch start loaded)
               symbol_for space in
-          serves_in can_there where_it_is (sym (same_services where_it_is unsettled settled same))
-            (sym (same_resuming where_it_is unsettled settled same))
-            (image_has_code there_is space symbol_for) width (routine_there has)
-            (leads_there (in_name width) leads)
-            (ap (λ (calls : String → Option SystemCall). calls (in_name width)) has_calls
-              ∙ listed_in width)
+          let its_code = image_has_code there_is space symbol_for in
+          let its_fragment = routine_there {name = "halt"} has in
+          let place = address_of there_is (own_routine "halt") in
+          serves_halt can_there where_it_is (sym (same_services where_it_is unsettled settled same))
+            its_code its_fragment
+            (halts_apart settled (image_has_bytes there_is space symbol_for) (place + 6)
+              (grind_qf only (its_code (place + 7) 0xF4 (its_fragment.meets.has_text.byte 7 omega)))
+              (are_named can_link it
+                (is_base can_link it (loaders_stack can_link it is_linked runtime has_room)
+                  is_linked runtime has_room words instances cfg boot launch start loaded)
+                runtime.0.tables runtime.0.settings.1
+                (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+                  is_linked runtime has_room words instances cfg boot launch start loaded)
+                instances space symbol_for (loaders_stack can_link it is_linked runtime has_room)
+                object is_linked runtime.0 names.overflow names.panic names.report))
+            (leads_there "halt" leads)
+            (ap (λ (calls : String → Option SystemCall). calls "halt") has_calls ∙ refl)
 
   -- ## The whole image
 

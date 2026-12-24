@@ -1,0 +1,145 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a call of `halt` does for the program, whichever program it is: it ends with the status that
+-- it was passed. The kernel's part begins at the routine's `cli`, two instructions in. The routine's
+-- code is `halt_with` of the runtime's contract.
+--
+-- Open: no image is shown to have the routine by this record yet. `HasCallRoutines` says it of the
+-- runtime's object.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Assembler use Contains, HasFragment
+from Rattle.assembler.specs.Follows use HasCode, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.types use Rdi
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.metal_image.specs.Lemmas.Halted use asks_to_end, its_bytes
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, service_at
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Once use all_there
+from Rattle.metal_runtime.specs.Lemmas.Program use its_abi
+from Rattle.metal_runtime.specs.Lemmas.Stubs use IsServed
+from Rattle.runtime.specs.Bare use halt_with, plain
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable
+from Rattle.runtime_theory.specs.Lemmas.Routines.Passed use Described
+from Rattle.runtime_theory.specs.Lemmas.Words use read_u8
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from RattleDenotation.Platform use Footprint
+from RattleFunction.Processor use Cpu, Routine
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, in_range
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Value, int
+from RattleMetal.Calls use halt
+from RattleThreads.Build use Build, IsRegion, Region, setting_of
+from RattleThreads.Stubs use DoesCall, IsCalled, Knowledge
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr, Gpr-ofBits, Gpr-ofNumber
+use X86.Std.BitVec
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A program can only pass it one byte.
+is_halt : (operands : List Value)
+    → ((code : ℕ) × (operands ≡ [ int u8 (pos code) ]))
+      ⊎ ((header list : Bytes) (footprint : Footprint)
+          → halt.footprint header list operands ≡ some footprint
+          → ⊥)
+is_halt [ int u8 (pos code) ] = inl (code, refl)
+is_halt _ = inr λ _ _ footprint never. none-ne-some footprint never
+
+mod _ {chip : Chip} {interface : Interface}
+    {build : Build
+      (processor_of (x86_chip (on_metal chip)) (abi_for (x86_chip (on_metal chip)) interface))}
+    (can : IsRunnable (x86_chip (on_metal chip)) interface build) (addresses : Addresses)
+    (serves : build.host.kernel.service_at ≡ service_at addresses build.host.image)
+    {linked : Linked} (has_code : HasCode build.host.image linked) {address : ℕ}
+    (has : HasFragment linked address (Contains (plain halt_with)))
+    (is_no_routine : (eqb (address + 6) addresses.report ≡ false)
+      × (eqb (address + 6) addresses.panic ≡ false)
+      × (eqb (address + 6) addresses.overflow ≡ false)) where
+  has_eight : (index : ℕ)
+      → index < 8
+      → (build.host.image.bytes (address + index) ≡ some (get_or its_bytes index 0))
+        × (in_range build.host.image.code (address + index) ≡ true)
+  has_eight index inside =
+      let (found, is_code) =
+        has_code (address + index) _ (has.meets.has_text.byte index (omega only inside)) in
+      (found ∙ ap some (first_eight index inside), is_code)
+    where
+      first_eight : (index : ℕ) → index < 8 → get_or halt_with index 0 ≡ get_or its_bytes index 0
+      first_eight zero _ = refl
+      first_eight (suc zero) _ = refl
+      first_eight (suc (suc zero)) _ = refl
+      first_eight (suc (suc (suc zero))) _ = refl
+      first_eight (suc (suc (suc (suc zero)))) _ = refl
+      first_eight (suc (suc (suc (suc (suc zero))))) _ = refl
+      first_eight (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+      first_eight (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+      first_eight (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) never =
+          absurd (omega only never)
+
+  held_in_rdi : (registers : Registers)
+      → (x86_chip (on_metal chip)).register registers Rdi ≡ toNat (Table.get registers.gpr Gpr.rdi)
+  unfolding Gpr-ofNumber Gpr-ofBits BitVec.toNat BitVec.ofNat
+  held_in_rdi _ = refl
+
+  mod _ (region : Region) (known : Knowledge build) (start : Cpu Registers)
+      (is_region : IsRegion build region) where
+    abbrev Calls : (operands values : List Value) → Type 0
+    Calls operands values =
+        IsCalled build (setting_of build region) known (Routine.system_call "halt") values start
+        → DoesCall build region known (Routine.system_call "halt") values start "halt" operands halt
+
+    does_halt :
+        build.host.image.entry (Routine.system_call "halt") ≡ some address
+        → (code : ℕ) → let operands = [ int u8 (pos code) ] in Calls operands operands
+    does_halt is_entry code called =
+        let is_code : (core_of (x86_chip (on_metal chip)) start).register Rdi % 256 ≡ code =
+          read_u8 (Described can region known start is_region known) known.memory _ can.is_for_x86
+            code _ called.1.has_arguments.0 in
+        let in_dil : toNat (Table.get start.registers.gpr Gpr.rdi) % 256 ≡ code % 256 =
+          ap (λ held. held % 256) (sym (held_in_rdi start.registers)) ∙ omega only is_code in
+        (λ _ never. cc only never,
+          λ _ _ _. (λ _ never. cc only never,
+            λ _ footprint _ found. inl (refl, (refl, code, sym (some-injective _ _ found),
+              asks_to_end chip addresses build.host.image address
+                (omega only has.meets.has_text.in_user_space) has_eight is_no_routine
+                {abi = its_abi interface chip} build _ refl (λ registers i. serves i registers)
+                (code % 256) (sym (some-injective _ _ (sym is_entry ∙ called.0))) in_dil))))
+
+    refused : (operands values : List Value)
+        → ((header list : Bytes) (footprint : Footprint)
+            → halt.footprint header list operands ≡ some footprint
+            → ⊥)
+        → DoesCall build region known (Routine.system_call "halt") values start "halt" operands halt
+    refused _ _ refuses = (λ _ never. cc only never,
+        λ header _ _. (λ _ never. cc only never,
+          λ listed footprint _ found. absurd (refuses header listed footprint found)))
+
+  pub serves_halt :
+      build.host.image.entry (Routine.system_call "halt") ≡ some address
+      → build.source.program.system_calls "halt" ≡ some halt
+      → IsServed build "halt"
+  serves_halt is_entry has_row region known start is_region operands values six called row found =
+      subst (DoesCall build region known (Routine.system_call "halt") values start "halt" operands)
+        (some-injective halt row (sym has_row ∙ found))
+        (elim (is_halt operands) [
+          | inl (code, are) ↦
+              let few : length operands < 6 = subst⁻¹ (λ it. length it < 6) are omega in
+              let same : values ≡ operands = all_there values operands few six in
+              let the_values : values ≡ [ int u8 (pos code) ] = same ∙ are in
+              subst⁻¹ (λ operands. Calls region known start is_region operands values) are
+                (subst⁻¹ (Calls region known start is_region [ int u8 (pos code) ]) the_values
+                  (does_halt region known start is_region is_entry code))
+                called
+          | inr refuses ↦ refused region known start is_region operands values refuses
+        ])
