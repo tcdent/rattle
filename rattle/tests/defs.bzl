@@ -114,6 +114,45 @@ def verdict_test(name, program, tags = [], **kwargs):
         fail("%s isn't proved" % program)
     _verdict_test(name = name, program = program, size = "small", tags = tags, **kwargs)
 
+_RECHECK = """
+{core} --kernel new -j {jobs} --step-limit 400000000000 --memory-limit 24GiB --allow-native-ext nat,char,string \\
+  --allow-axioms Prim.Axiom.lem,Prim.Axiom.ac --show '{theorem}' {inputs} > $TEST_TMPDIR/shown 2>&1 ||
+  {{ tail -n 5 $TEST_TMPDIR/shown >&2; exit 1; }}
+rests=$(grep -A 1 '^"{theorem}" ' $TEST_TMPDIR/shown | tail -n 1)
+echo "{theorem}: $rests"
+case $rests in *"axioms: none") ;; *) exit 1 ;; esac
+"""
+
+_RECHECK_THREADS = 8
+
+def _recheck_test_impl(ctx):
+    # antt-core wants each input after those that it uses, so their order counts.
+    lemmas = [crate[OutputGroupInfo].lemmas for crate in ctx.attr.lemmas]
+    inputs = depset(ctx.files.source, transitive = lemmas + [ctx.attr.program[OutputGroupInfo].proof], order = "postorder").to_list()
+    text = _RECHECK.format(
+        core = ctx.executable._core.short_path,
+        inputs = " ".join([file.short_path for file in inputs]),
+        jobs = _RECHECK_THREADS,
+        theorem = ctx.attr.theorem,
+    )
+    return _script(ctx, text, [ctx.executable._core] + inputs)
+
+_recheck_test = rule(
+    implementation = _recheck_test_impl,
+    attrs = {
+        "lemmas": attr.label_list(doc = "The crates whose lemmas `source` cites.", providers = [ProofInfo]),
+        "program": attr.label(doc = "A program with a conditional verdict, or with nothing under it."),
+        "source": attr.label(doc = "Core text that ends with the theorem.", allow_single_file = [".core.antt"]),
+        "theorem": attr.string(),
+        "_core": attr.label(default = "@antt_src//:antt-core", executable = True, cfg = "target"),
+    },
+    test = True,
+)
+
+def recheck_test(name, program, source = None, lemmas = [], theorem = "Program.theorem", tags = [], **kwargs):
+    """Checks a verdict, or a theorem that `source` proves from it, and that it rests on no axiom. Only a kernel of antt's runs, and no part of this compiler. It takes 3 GB."""
+    _recheck_test(name = name, program = program, source = source, lemmas = lemmas, theorem = theorem, size = "medium", tags = tags + ["cpu:%d" % _RECHECK_THREADS], **kwargs)
+
 def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, **kwargs):
     """Builds the program NAME. NAME_test runs it on these arguments, or else on a scratch directory, with
     these `ulimit` options and environment variables, and checks its status and output.

@@ -4,7 +4,8 @@
 //! Makes the executable of a conditional verdict. The proved backend builds and checks it, with the adapters
 //! and the image's stubs as code that has no MIR. No theorem covers those, or the second link, which gives
 //! the same code the hosted runtime. A program with nothing under it has the runtime's routines for stubs,
-//! and its second link gives the code the runtime for such a machine.
+//! and its second link gives the code the runtime for such a machine. One that assumes nothing has an ordinary
+//! verdict, and an image from the proved link, if that covers it.
 
 use crate::ids::Ids;
 use crate::{axioms, bodies, config, proved};
@@ -17,13 +18,25 @@ use codegen::{Unit, Unlinked};
 use foreign::Crossing;
 use hosted::{Boundary, Image};
 use layout::{ItemMap, Types};
-use metal_build::{Attempt, Reason, Wanted};
+use limits::CompilationConfig;
+use link::Flat;
+use metal_build::{Attempt, Reason};
 use mir::{AllStatements, FunctionRef, Statement};
-use object::{Definition, Object, Rope, foreign_id};
+use object::{Object, Rope, foreign_id};
 use pool::Pool;
-use prover::ConditionalVerdict;
+use prover::{ConditionalVerdict, Import, Verdict};
 use resolve::BuildTarget;
+use runtime::Launch;
 use targets::{Linked, Platform};
+
+/// What an executable is made of, from either kind of verdict.
+#[derive(Clone, Copy)]
+struct Checked<'a> {
+    crates: &'a [Unit],
+    main: ItemId,
+    limits: CompilationConfig,
+    imports: &'a [Import],
+}
 
 #[never_panics]
 #[unconfined]
@@ -36,10 +49,15 @@ pub fn write_executable(
     pool: &Pool,
 ) -> Result<(), String> {
     axioms::check(&arguments.axioms, verdict.imports())?;
-    let (bytes, trusts) = executable(arguments, verdict, pool)?;
+    let checked = Checked {
+        crates: verdict.crates(),
+        main: verdict.main(),
+        limits: verdict.limits(),
+        imports: verdict.imports(),
+    };
+    let (bytes, trusts) = executable(arguments, checked, pool)?;
     ids.with_own()?;
 
-    // No executable is left without its list.
     let list = axioms::list(
         verdict.imports(),
         verdict.assumes(),
@@ -47,9 +65,63 @@ pub fn write_executable(
         platform,
         trusts.as_str(),
     );
+    write_list(arguments, &list)?;
+    unless_written(arguments, disk::write_executable(arguments.output, &bytes))
+}
+
+/// For a program with nothing under it whose verdict assumes nothing. The proved link gets just the crates that
+/// antt accepted, and if it covers them, only what it made is written.
+#[never_panics]
+#[unconfined]
+pub fn write_image(
+    arguments: &Arguments<'_>,
+    verdict: &Verdict,
+    platform: &Platform,
+    ids: Ids,
+    logic_axioms: &[String],
+    pool: &Pool,
+) -> Result<(), String> {
+    let (config, bare) = (arguments.runtime(), arguments.bare());
+    let reason = match proved::image(arguments, verdict, config, bare, pool)? {
+        Attempt::Proved(bytes) => {
+            ids.with_own()?;
+            let trusts = arguments.format().trusts_if_proved.unwrap_or("");
+            write_list(arguments, &axioms::list(&[], None, logic_axioms, platform, trusts))?;
+            let written = proved::write_image(arguments, verdict, config, bare, &bytes);
+            return unless_written(arguments, written);
+        }
+        Attempt::NotCovered(reason) => reason,
+    };
+
+    let checked = Checked {
+        crates: verdict.crates(),
+        main: verdict.main(),
+        limits: verdict.limits(),
+        imports: &[],
+    };
+    let bytes = bare_image(arguments, checked, None, pool)?;
+    ids.with_own()?;
+    let trusts = without_theorem(arguments, &uncovered(&reason));
+    write_list(arguments, &axioms::list(&[], None, logic_axioms, platform, trusts.as_str()))?;
+    unless_written(arguments, disk::write_executable(arguments.output, &bytes))
+}
+
+/// It comes before the executable, so that none is left without it.
+#[never_panics]
+#[unconfined]
+fn write_list(arguments: &Arguments<'_>, list: &str) -> Result<(), String> {
     disk::note(list.trim_end())?;
-    disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
-    if let Err(message) = disk::write_executable(arguments.output, &bytes) {
+    disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())
+}
+
+/// Removes the list again if there is no executable.
+#[never_panics]
+#[unconfined]
+fn unless_written(
+    arguments: &Arguments<'_>,
+    written: Result<(), String>,
+) -> Result<(), String> {
+    if let Err(message) = written {
         disk::remove_old(&disk::axioms_beside(arguments.output))?;
         return Err(message);
     }
@@ -60,11 +132,13 @@ pub fn write_executable(
 #[unconfined]
 fn executable(
     arguments: &Arguments<'_>,
-    verdict: &ConditionalVerdict,
+    checked: Checked<'_>,
     pool: &Pool,
 ) -> Result<(Rope, String), String> {
     if arguments.format().linked == Linked::Bare {
-        return bare_image(arguments, verdict, pool);
+        let launch = launch_of(arguments, checked)?;
+        let image = bare_image(arguments, checked, launch, pool)?;
+        return Ok((image, why_not_covered(arguments, checked, launch)));
     }
     let Some(path) = arguments.image else {
         return Err(String::from("error: expected an `--image`"));
@@ -72,17 +146,18 @@ fn executable(
     let mut image = Image::new(disk::read(path)?).map_err(|error| image_error(path, &error))?;
 
     // No type is aligned to more than a page, so the stubs don't depend on the program's code.
-    let symbols = verdict
-        .imports()
+    let symbols = checked
+        .imports
         .iter()
         .filter_map(|it| it.symbol().cloned());
     let stubs = image
-        .stubs(&Boundary::importing(symbols.collect(), verdict.main()), &[])
+        .stubs(&Boundary::importing(symbols.collect(), checked.main), &[])
         .map_err(|error| image_error(path, &error))?;
 
-    let program = compile(arguments, verdict, &[stubs], pool)?
+    let adapters = adapters_of(checked, arguments.stack()?.keeps_above())?;
+    let program = compile(arguments, checked, &[adapters, stubs], pool)?
         .link_hosted(
-            verdict.limits(),
+            checked.limits,
             arguments.runtime(),
             arguments.foreign_stack().unwrap_or(0),
             pool,
@@ -96,87 +171,84 @@ fn executable(
 
 /// The same for a program with nothing under it. Its imports are routines of the runtime, which
 /// take the place of an image's stubs.
-///
-/// If a build can prove the image to do what the MIR says, this is that one. Otherwise the text says why it isn't.
 #[never_panics]
 #[unconfined]
 fn bare_image(
     arguments: &Arguments<'_>,
-    verdict: &ConditionalVerdict,
+    checked: Checked<'_>,
+    launch: Option<Launch>,
     pool: &Pool,
-) -> Result<(Rope, String), String> {
-    let call = verdict.imports().iter().find(|it| it.symbol().is_none());
+) -> Result<Rope, String> {
+    let call = checked.imports.iter().find(|it| it.symbol().is_none());
     cli::steps::check_foreign_has_room(arguments, call.map(|it| it.function().name().clone()))?;
     let mut imported = Vec::new();
-    'imports: for import in verdict.imports() {
+    'imports: for import in checked.imports {
         if let Some(name) = import.symbol() {
             imported.push(foreign_id(name.as_str()));
         }
     }
-    let routines = runtime::bare_routines(&imported);
-    let launch = cli::steps::launch_of(
-        arguments,
-        verdict.crates().iter().any(|it| is_entered(it, verdict.main())),
-        launched_in(verdict),
-    )?;
-    let mut trusts = String::new();
-    if let Some(proved) = arguments.format().trusts_if_proved {
-        match proved_image(arguments, verdict, launch, pool)? {
-            Attempt::Proved(image) => return Ok((image, String::from(proved))),
-            Attempt::NotCovered(reason) => trusts = format!(
-                "No theorem covers the image, because {}. ",
-                uncovered(&reason)
-            ),
-        }
-    }
-    trusts.push_str(arguments.format().trusts);
+    let adapters = adapters_of(checked, arguments.stack()?.keeps_above())?;
+    let mut stubs = vec![adapters, runtime::bare_routines(&imported)];
 
-    // The proved build links for Linux first, whose runtime lacks this machine's calls.
-    let calls = runtime::bare_calls(&codegen::system_calls_in(verdict.crates()));
-    let mut stubs = vec![routines, calls];
+    // The proved build links for Linux first, whose runtime lacks this machine's calls. An adapter can make one
+    // too, which no MIR shows.
+    let mut calls = codegen::system_calls_in(checked.crates);
+    calls.add_all(&codegen::system_calls_in_objects(&stubs, pool));
+    stubs.push(runtime::bare_calls(&calls));
     if let Some(value) = launch {
         stubs.push(runtime::launch_object(value));
     }
-    let image = compile(arguments, verdict, &stubs, pool)?
+    compile(arguments, checked, &stubs, pool)?
         .link_bare(
             cli::steps::flat_format(arguments),
-            verdict.limits(),
+            checked.limits,
             arguments.runtime(),
             arguments.bare(),
             launch,
             arguments.stack()?,
             pool,
         )
-        .map_err(|error| bare_link_error(arguments, &error))?;
-    Ok((image, trusts))
+        .map_err(|error| bare_link_error(arguments, &error))
 }
 
-/// An error is the build's own, which any other way of building the program would have too.
 #[never_panics]
-#[unconfined]
-fn proved_image(
-    arguments: &Arguments<'_>,
-    verdict: &ConditionalVerdict,
-    launch: Option<runtime::Launch>,
-    pool: &Pool,
-) -> Result<Attempt, String> {
-    let wanted = Wanted {
-        baseline: matches!(arguments.level(), Level::Baseline),
-        format: cli::steps::flat_format(arguments),
-        foreign: !verdict.imports().is_empty(),
-        launch,
-        bare: arguments.bare(),
-        stack: arguments.stack()?,
-    };
-    metal_build::image(
-        verdict.crates(),
-        verdict.main(),
-        verdict.limits(),
-        arguments.runtime(),
-        wanted,
-        pool,
+fn launch_of(arguments: &Arguments<'_>, checked: Checked<'_>) -> Result<Option<Launch>, String> {
+    cli::steps::launch_of(
+        arguments,
+        checked.crates.iter().any(|it| is_entered(it, checked.main)),
+        launched_in(checked),
     )
-    .map_err(|error| bare_link_error(arguments, &error))
+}
+
+/// What the list says of a program that the proved link isn't tried for.
+#[never_panics]
+fn why_not_covered(
+    arguments: &Arguments<'_>,
+    checked: Checked<'_>,
+    launch: Option<Launch>,
+) -> String {
+    let format = arguments.format();
+    if format.trusts_if_proved.is_none() {
+        return String::from(format.trusts);
+    }
+    let reason = if !matches!(arguments.level(), Level::Baseline) {
+        uncovered(&Reason::Optimized)
+    } else if matches!(cli::steps::flat_format(arguments), Flat::Pe) {
+        uncovered(&Reason::Format)
+    } else if !checked.imports.is_empty() {
+        uncovered(&Reason::Foreign)
+    } else if launch.is_some() {
+        uncovered(&Reason::TakesValue)
+    } else {
+        String::from("the program can start another image")
+    };
+    without_theorem(arguments, &reason)
+}
+
+#[never_panics]
+fn without_theorem(arguments: &Arguments<'_>, reason: &str) -> String {
+    let trusts = arguments.format().trusts;
+    format!("No theorem covers the image, because {reason}. {trusts}")
 }
 
 /// Together these are what the theorem about an image leaves out. docs/BARE.md lists them.
@@ -199,25 +271,24 @@ fn uncovered(reason: &Reason) -> String {
 #[unconfined]
 fn compile(
     arguments: &Arguments<'_>,
-    verdict: &ConditionalVerdict,
+    checked: Checked<'_>,
     stubs: &[Object],
     pool: &Pool,
 ) -> Result<Unlinked, String> {
-    let above = arguments.stack()?.keeps_above();
-    let mut foreign = adapters_of(verdict, above)?;
+    let mut foreign = Vec::new();
     'stubs: for object in stubs {
         'batches: for batch in object.batches() {
             foreign.append(&mut batch.definitions().to_vec());
         }
     }
 
-    let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+    let hints = bodies::read_all(&arguments.bodies, checked.limits)?;
     let program = Program {
-        crates: verdict.crates(),
+        crates: checked.crates,
         hints: &hints,
         assembly: &foreign,
-        main: verdict.main(),
-        limits: verdict.limits(),
+        main: checked.main,
+        limits: checked.limits,
         stack: arguments.stack()?,
         runtime: arguments.runtime(),
     };
@@ -265,10 +336,10 @@ pub fn is_given(unit: &Unit, main: ItemId) -> bool {
 
 /// The size and the alignment of the value that `main` takes from the program's loader, if it takes one.
 #[never_panics]
-fn launched_in(verdict: &ConditionalVerdict) -> Option<(u64, u64)> {
-    'crates: for unit in verdict.crates() {
-        if let Some(crossing) = example_in(unit, verdict.main()) {
-            let items = items_of(verdict);
+fn launched_in(checked: Checked<'_>) -> Option<(u64, u64)> {
+    'crates: for unit in checked.crates {
+        if let Some(crossing) = example_in(unit, checked.main) {
+            let items = items_of(checked);
             return adapters::launched_in(&mut Types::new(&items), &crossing);
         }
     }
@@ -288,9 +359,9 @@ fn example_in(unit: &Unit, main: ItemId) -> Option<Crossing> {
 }
 
 #[never_panics]
-fn items_of(verdict: &ConditionalVerdict) -> ItemMap {
-    let mut items = ItemMap::new(verdict.limits());
-    'crates: for unit in verdict.crates() {
+fn items_of(checked: Checked<'_>) -> ItemMap {
+    let mut items = ItemMap::new(checked.limits);
+    'crates: for unit in checked.crates {
         'declarations: for it in unit.declarations() {
             items.insert(it.id(), &it.item().get());
         }
@@ -298,15 +369,16 @@ fn items_of(verdict: &ConditionalVerdict) -> ItemMap {
     items
 }
 
+/// The code that calls each import. What it refers to is declared where it is linked.
 #[never_panics]
-fn adapters_of(verdict: &ConditionalVerdict, keeps_above: bool) -> Result<Vec<Definition>, String> {
-    let items = items_of(verdict);
+fn adapters_of(checked: Checked<'_>, keeps_above: bool) -> Result<Object, String> {
+    let items = items_of(checked);
     let (mut types, mut all) = (Types::new(&items), Vec::new());
-    'imports: for import in verdict.imports() {
+    'imports: for import in checked.imports {
         match adapters::define(&mut types, import.crossing(), keeps_above) {
             Ok(adapter) => all.push(adapter),
             Err(error) => return Err(format!("error: {}", messages::adapter_error(&error))),
         }
     }
-    Ok(all)
+    Ok(Object::new(all, Vec::new()))
 }

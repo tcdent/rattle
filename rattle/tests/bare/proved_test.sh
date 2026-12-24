@@ -1,10 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# The list beside an image says whether the proved link made it, and if not, why.
+# The list beside an image says whether that is proved to do what its MIR says, and if not, why.
 set -euo pipefail
 
-covered='^The proved link made the image\.'
+covered='^If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says, '
 grep -q "$covered" tests/bare/total/total.verdict.axioms
 
 # says NAME REASON: this program's image isn't, for that reason.
@@ -19,3 +19,11 @@ says() {
 
 says total/total.default 'only a `--baseline` build is proved'
 says taken/taken 'only a `--baseline` build is proved'
+
+# An axiom of the logic comes first, and the image is proved all the same.
+list=tests/bare/classical/classical.verdict.axioms
+if ! head -1 "$list" | grep -q 'keeps `main`.s contract if the axioms of the logic below hold$' ||
+  grep -q 'assumes no axiom' "$list" || ! grep -q 'Prim.Axiom.lem' "$list" || ! grep -q "$covered" "$list"; then
+  cat "$list"
+  exit 1
+fi

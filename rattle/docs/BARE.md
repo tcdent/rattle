@@ -25,18 +25,60 @@ With `format = "pe"`, or `--format pe` by hand, the same program is [a PE32+ ima
 
 ## What the loader does
 
-The image is position independent, and fills in its own pointers.
+The image is position independent, and fills in its own pointers. To run it, a loader copies it to a page, leaves the memory behind it free, sets up a stack and jumps to the first byte. [What is proved of an image](#what-is-proved-of-an-image) needs more, and nothing in the image checks any of it: a loader that misses a step may still see the image run, but then nothing is proved of that run.
 
-1. Copy the file to any address that is a multiple of 4,096.
-2. Leave the memory after it free, up to the size that the first page gives. The start code clears that, so it may hold anything.
-3. Be in long mode and ring 0, with those pages mapped at the same addresses, writable and executable. What the control registers hold has to be something that the processor can hold, which hardware sees to by itself. On AMD's processors, FRED has to be off. That is a limit of [the processor's model](../compiler/backend/refinement/metal/README.md), and rules out no processor for having it.
-4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory. Either way the link refuses a size of 4 GiB or more, and one below 4,176 bytes: the runtime keeps 4,112 of them, or `--foreign-stack` if that is more, and the start code may leave out 64.
-5. Leave 0 in `rsi`, unless the program takes [a value](#a-value-from-the-loader), whose size goes there. The start code reads it only for a value, but [the theorem about images](../compiler/backend/refinement/metal/README.md) is of loaders that say in every case how much they pass.
-6. Jump or call to the first byte.
+These are all the steps, in the order in which a loader meets them that firmware or another loader started. **T** marks what only the theorem asks. [`IsLoaded`](../compiler/backend/refinement/metal/specs/Loaded.antt) has the loader's part exactly. Two routines do much of it: [`stop_others`](../library/launch/src/lib.rt) and [`jump`](#routines).
 
-**Nothing that it gives the program lies in the first page of memory, or in the last one below 2^47**: not the image, the stack, [a value](#a-value-from-the-loader) or [usable memory](#memory-for-the-program-to-claim). Compiled code uses neither page.
+**A loader that is written in Rattle can only assume** 1, 5 and 14 to 18. No call or routine reads `cpuid`, a control register, `DR7` or a model-specific register. So these hold by what started the loader, and its verdict doesn't list them. Write them down.
 
-**What the processor reads has to be what is in memory**, of the image, a value and usable memory alike. It may have fetched or read some of that early, before the loader's last write. One serializing instruction after that write drops all of it, whichever memory it was: `cpuid`, or a write of `CR4` that changes `PGE`, which drops the cached translations too. The routine [`jump`](#routines) ends with that write, so a loader that leaves by it has nothing more to do.
+**Some of it nothing shows, whatever a loader reads:** 2 and 3; in 5, that no device is left; in 7, that the other processors have taken their INIT and that their last stores have landed; in 17, that no debug trap is pending; in 18, the global interrupt flag; and 20. These stay assumptions.
+
+**The machine.**
+
+1. **The processor has x2APIC and what compiled code uses.** In `cpuid`'s leaf 1, that is `ecx` bits 0, 9, 12, 19, 20, 21, 23, 26 and 28 (SSE3, SSSE3, FMA, SSE4.1, SSE4.2, x2APIC, POPCNT, XSAVE and AVX). In leaf 7, `ebx` bits 3, 5 and 8 (BMI1, AVX2 and BMI2). In leaf 0x80000001, `ecx` bit 5 (LZCNT). And in leaf 0xD, `eax` bits 0 to 2, the state that XSAVE can keep, which a virtual machine could hide from its guest. The start code turns on what has to be on.
+2. **T: each device answers when the program reads or writes a port,** without which nothing is proved of whether the program ends. **And no NMI or machine check comes.** A loader can do nothing for either, and nothing shows them.
+
+**What came before.**
+
+3. **T: whatever started the loader is finished.** It runs on no processor, and needs none of the memory below. For firmware that serves a loader, that is once it has ended its services. The memory map that the loader goes by is the last one before that. **And no processor has run a virtual machine since it was reset.** A processor remembers its guests, and an INIT doesn't make it forget them. A loader can't see this, so it is a statement about what came before.
+4. **T: interrupts are off on this processor,** by `cli`. The start code turns them off too, but one could come before it does. One that is requested already may stay so.
+5. **T: no device writes memory or sends an interrupt,** whoever started it. For a PCI device it is enough that bit 2 of its command register, the bus master's, is clear. Nothing shows that none is left.
+6. **T: this processor's own timer is masked, and no interrupt of it is on its way.** `stop_others` does this, also on a machine with one processor. By hand: set bit 16 of the timer's entry, the register 0x832, then read it until bit 12 is clear.
+7. **T: no other processor runs, or can be woken but by a device.** Each has taken an INIT and waits for a startup signal, or is halted with interrupts off. None waits in `mwait`.
+   - `stop_others` sends the INIT to all of them. Its answer 1 says that it was sent. Nothing shows that they have taken it, and one that firmware left in VMX operation holds it back. So wait then: Intel's sequence for starting processors waits 10 milliseconds after the same message. A processor that has taken it has its paging off and its timer masked.
+   - For one that is halted instead, no NMI, INIT or startup signal waits, and its timer is masked. If its paging is on, it is in long mode, 13 holds of its page tables, and it holds no translation that differs from them. `CR4.VMXE` and `EFER.SVME` are clear, and on AMD's processors the global interrupt flag is set.
+   - In both cases its last stores have reached memory by then, and no interrupt of its timer is on its way. Nothing shows the first. A processor that was idle before it was stopped has no such stores.
+
+**The memory.** All of it is ordinary memory: RAM that is cached as write-back. Firmware sets the processor up so for RAM. A page-table entry keeps it if bits 3 and 4 are clear, and in the last entry bit 7 too, or bit 12 for a page of 2 MiB or 1 GiB, unless somebody has changed what those bits mean, in the PAT. All of it lies below 2^47, and none of it in the last page there or in the first page of memory, since compiled code uses neither.
+
+8. **Copy the file to an address that is a multiple of 4,096,** and leave the memory after it free, up to the size that the first page gives. The start code clears that, so it may hold anything.
+9. **Find a stack.** The program takes the `--stack-size` bytes below the first `rsp`, 64 KiB by default, and they are apart from the image. The link refuses a size of 4 GiB or more, and one below 4,176 bytes: the runtime keeps 4,112 of them, or `--foreign-stack` if that is more, and the start code may leave out 64. **With `--own-stack` there is nothing to find:** the stack is a block of the image's own memory, and the first `rsp` may be any number.
+10. **Put [the value](#a-value-from-the-loader), if the program takes one, outside the image and its stack.** It may lie in memory that it calls [usable](#memory-for-the-program-to-claim), since the start code copies it before the program can claim any.
+11. **Keep what is usable apart from the image and its stack.**
+12. **Map all of this at its own addresses,** for ring 0: the image to read, write and run, its stack and usable memory to read and write, and a value to read. The stack and usable memory need not be mapped to run, and it is safer if they aren't. Four things to know:
+    - These are supervisor pages: bit 2, the user's, is clear in the last entry. With `CR4.SMEP` or `CR4.SMAP` on, ring 0 can't run a user's page, or can't touch it.
+    - With `CR4.PKS`, bit 24, on, a page's key can shut ring 0 out as well. It is enough that the bit is clear.
+    - Bit 63 keeps a page from being run only if `EFER.NXE` is on. Otherwise it is reserved, and any use of the page faults.
+    - Pages of any size will do that the processor has, and global ones too.
+13. **T: keep the page tables in ordinary memory, and apart from everything in 8 to 11.** That is each table that the processor can get to from `CR3`, for any address, also where the image never goes. The processor marks their entries as it uses them, which would change those bytes. A loader knows this if it built the tables itself. One that runs on its firmware's has to walk them. Tables whose entries have the accessed and dirty bits set already aren't written to, but the theorem asks this of them too.
+
+**This processor's state.** Its segment registers, its GDT and IDT, its flags for arithmetic and its other registers may hold anything. The start code clears the direction flag and aligns the stack.
+
+14. **It is in 64-bit mode and ring 0.** What the control registers hold has to be something that the processor can hold, which hardware sees to by itself.
+15. **On AMD's processors, `CR4.FRED`, bit 32, is clear.** On Intel's it may be set. This is a limit of [the processor's model](../compiler/backend/refinement/metal/README.md), which follows FRED on Intel's only, and rules out no processor for having it.
+16. **T: caches are on:** `CR0.CD`, bit 30, is clear.
+17. **T: nothing makes an instruction trap or fault.** The low 8 bits of `DR7` are 0, `TF` in `rflags` is clear, and no debug trap is pending. `CR4.LASS`, bit 27, is clear, since it keeps ring 0 from the lower half of the addresses. No shadow stack or branch tracking is in use in ring 0, for which it is enough that `CR4.CET`, bit 23, is clear. On AMD's processors, `EFER.UAIE`, bit 20, is clear.
+18. **T: no processor runs a virtual machine.** On this one `CR4.VMXE`, bit 13, and `EFER.SVME`, bit 12, are clear, and on AMD's the global interrupt flag is set, as it is unless a `clgi` cleared it. To run in a virtual machine is fine.
+
+**Leaving.** Nothing is written to any of the memory in 8 to 13 after this.
+
+19. **Each store has reached memory, and nothing that the processor holds is out of date.** It may have fetched or read some of the image, a value or usable memory early, before the last write, and it may hold translations from before the page tables last changed. A write of `CR4` that changes `PGE` sees to all of this at once. `cpuid` does but for the translations.
+20. **T: nothing is on its way to a processor:** no interrupt, whoever sent it, and no request to drop a translation. After the wait in 7 no other processor is left to send one. A device may have sent an interrupt before 5 stopped it, and nothing shows that it has arrived. This processor sends none itself, and ends an `invlpgb` of its own with `tlbsync`.
+21. **`rsp` is the top of the stack,** or any number with `--own-stack`.
+22. **`rdi` and `rsi` are [the value's](#a-value-from-the-loader) address and size.** Without a value, `rsi` is 0. The start code reads neither then, so that is for the theorem only.
+23. **Jump or call to the first byte.** Not from the instruction after an `sti` or a `mov ss`.
+
+[`jump`](#routines) does 19 and 21 to 23. So a loader that is written in Rattle ends its own work with 13, and then calls it, with 0 as the size if it passes nothing.
 
 | Offset | In the first page |
 |---|---|
@@ -214,7 +256,7 @@ A program can also use `core`, and crates that need no more. There are no pages 
 
 ## What is proved of an image
 
-A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). No theorem joins the two for a whole program yet. The build tries that link for each program that has a verdict, and the list beside the image says which it was: `The proved link made the image`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
+A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). [A theorem joins the two](../compiler/backend/build/metal/specs/Proved.antt): what the verdict claims of `main` then holds of the image, if its loader and the machine are [as the steps above ask](#what-the-loader-does), and any axiom of its proofs that the list names holds. The image may still run out of stack or of room for tables, and nothing is said of what it writes to memory that isn't its own. The build tries that link for a program that calls no foreign code and takes nothing from its loader, on just the crates that antt accepted, and the list beside the image says which it was: `If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
 
 | Reason | |
 |---|---|
@@ -222,6 +264,7 @@ A verdict is about the program's MIR. Some images are made by a link with a theo
 | it is a PE image | Only a flat image is proved. |
 | the program calls foreign code, or a routine of the runtime by its symbol | Nothing proves those. |
 | its `main` takes what its loader passes | A value, or the two words. |
+| the program can start another image | It uses the crate `launch`. |
 | the program calls `NAME`, and only port calls are proved | Such as `read_tsc` or `halt`. |
 | a static of the program has a symbol that the runtime keeps for itself | |
 | its stack leaves room for foreign code | As `--foreign-stack` asks. |

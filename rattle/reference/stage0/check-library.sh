@@ -22,7 +22,7 @@ gaps() {
   done
   for name in $(grep -oE '\bMir\.[a-z_0-9]+' $lang | cut -d . -f 2 | sort -u); do
     # The backend leaves these out, so stage 1 mustn't run them.
-    [[ $name =~ ^(user_abort|heap_overflow|copy_sign|sqrt|to_whole)$ ]] && continue
+    [[ $name =~ ^(user_abort|heap_overflow|copy_sign|sqrt|to_whole|claim|release)$ ]] && continue
     grep -rqw "$name" $backend || echo "$backend lacks $name"
   done
 }
