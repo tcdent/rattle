@@ -1,0 +1,352 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two ways to write the value of a static, for the same value. The program starts with the same memory
+-- either way, and never looks at it again. So whatever is shown of the one holds of the other.
+--
+-- `tidy` leaves out the element of each empty array, of which no byte comes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleBehavior.Behavior use Behavior, Explanation, HangingCalls, MayAsk, Source, StartsIn
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage, usage_after
+from RattleBehavior.Proofs.Statics use holding, same_mover, same_run, same_steps, still_fair
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, bind, repeat
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, aggregate_constant, function_constant, next_constant,
+    no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use BlockId, Value, Values, aggregate, next_value, ptr, to_values, uninit
+from RattleMachine.Fairness use Run, in_calls
+from RattleMachine.Machine use State
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_memory, position_of, value_of_constant,
+    values_of_constants
+from RattleMemory.Memory use Memory, holds_static, pointer_into, set_aside
+from RattleMemory.Result use Result, done, require, required, ◌>>=◌
+from RattlePruning.Proofs.Machine.Statics use filling, laying, placing, same_after, same_if_found
+from RattlePruning.Proofs.Passed use are_tight, is_tight
+from RattlePruning.Pruned use MayReplace, context_in
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_map
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev mutual
+  pub tidy : Constant → Constant
+  tidy (aggregate_constant ty variant fields) = aggregate_constant ty variant (all_tidy fields)
+  tidy (repeat_constant ty zero _) = aggregate_constant ty 0 no_constants
+  tidy (repeat_constant ty (suc count) element) = repeat_constant ty (suc count) (tidy element)
+  tidy other = other
+
+  pub all_tidy : Constants → Constants
+  all_tidy no_constants = no_constants
+  all_tidy (next_constant first rest) = next_constant (tidy first) (all_tidy rest)
+
+-- It has no function, table or static in it.
+abbrev mutual
+  pub is_plain : Constant → Bool
+  is_plain (scalar_constant _ _) = true
+  is_plain (aggregate_constant _ _ fields) = are_plain fields
+  is_plain (repeat_constant _ _ element) = is_plain element
+  is_plain (function_constant _ _) = false
+  is_plain (table_constant _) = false
+  is_plain (static_constant _ _) = false
+
+  pub are_plain : Constants → Bool
+  are_plain no_constants = true
+  are_plain (next_constant first rest) = is_plain first && are_plain rest
+
+mutual
+  pub tidy_is_tight :
+      (constant : Constant) → is_plain constant ≡ true → is_tight (tidy constant) ≡ true
+  tidy_is_tight (scalar_constant _ _) _ = refl
+  tidy_is_tight (aggregate_constant _ _ fields) plain = all_tidy_are_tight fields plain
+  tidy_is_tight (repeat_constant _ zero _) _ = refl
+  tidy_is_tight (repeat_constant _ (suc _) element) plain = tidy_is_tight element plain
+  tidy_is_tight (function_constant _ _) never = absurd (false≢true never)
+  tidy_is_tight (table_constant _) never = absurd (false≢true never)
+  tidy_is_tight (static_constant _ _) never = absurd (false≢true never)
+
+  pub all_tidy_are_tight :
+      (constants : Constants) → are_plain constants ≡ true → are_tight (all_tidy constants) ≡ true
+  all_tidy_are_tight no_constants _ = refl
+  all_tidy_are_tight (next_constant first rest) plain =
+      let one = tidy_is_tight first (grind_qf only plain) in
+      let others = all_tidy_are_tight rest (grind_qf only plain) in grind_qf only (one, others)
+
+mutual
+  pub tidy_is_plain : (constant : Constant)
+      → is_plain constant ≡ true
+      → is_plain (tidy constant) ≡ true
+  tidy_is_plain (scalar_constant _ _) _ = refl
+  tidy_is_plain (aggregate_constant _ _ fields) plain = all_tidy_are_plain fields plain
+  tidy_is_plain (repeat_constant _ zero _) _ = refl
+  tidy_is_plain (repeat_constant _ (suc _) element) plain = tidy_is_plain element plain
+  tidy_is_plain (function_constant _ _) never = absurd (false≢true never)
+  tidy_is_plain (table_constant _) never = absurd (false≢true never)
+  tidy_is_plain (static_constant _ _) never = absurd (false≢true never)
+
+  all_tidy_are_plain : (constants : Constants)
+      → are_plain constants ≡ true
+      → are_plain (all_tidy constants) ≡ true
+  all_tidy_are_plain no_constants _ = refl
+  all_tidy_are_plain (next_constant first rest) plain =
+      let one = tidy_is_plain first (grind_qf only plain) in
+      let others = all_tidy_are_plain rest (grind_qf only plain) in
+      grind_qf only (one, others)
+
+mod _ (program : Program) (placement : Placement program.declarations.target) (inside : StaticId)
+    (context : Context) where
+  abbrev value_of : Constant → Option Value
+  value_of = value_of_constant program placement inside context
+
+  abbrev values_of : Constants → Option Values
+  values_of = values_of_constants program placement inside context
+
+  mutual
+    pub tidy_has_value : (constant : Constant) (value : Value)
+        → value_of constant ≡ some value
+        → value_of (tidy constant) ≡ some value
+    tidy_has_value (aggregate_constant ty variant fields) value found =
+        let (own, is, later) = bind_found (concrete context ty) _ found in
+        let (found_values, are, same) = bind_found (values_of fields) _ later in
+        rw (is, all_tidy_have_values fields found_values are) same
+    tidy_has_value (repeat_constant ty zero element) value found =
+        let (own, is, later) = bind_found (concrete context ty) _ found in
+        let (_, _, same) = bind_found (value_of element) _ later in rw is same
+    tidy_has_value (repeat_constant ty (suc count) element) value found =
+        let (own, is, later) = bind_found (concrete context ty) _ found in
+        let (one, is_one, same) = bind_found (value_of element) _ later in
+        rw (is, tidy_has_value element one is_one) same
+    tidy_has_value (scalar_constant _ _) _ found = found
+    tidy_has_value (function_constant _ _) _ found = found
+    tidy_has_value (table_constant _) _ found = found
+    tidy_has_value (static_constant _ _) _ found = found
+
+    pub all_tidy_have_values : (constants : Constants) (values : Values)
+        → values_of constants ≡ some values
+        → values_of (all_tidy constants) ≡ some values
+    all_tidy_have_values no_constants _ found = found
+    all_tidy_have_values (next_constant first rest) _ found =
+        let (one, is_one, later) = bind_found (value_of first) _ found in
+        let (others, are_others, same) = bind_found (values_of rest) _ later in
+        rw (tidy_has_value first one is_one, all_tidy_have_values rest others are_others) same
+
+-- ## The same memory at the start
+
+-- The static, with another first value.
+abbrev pub starting : Static → Constant → Static
+starting item initial = record item { initial = initial }
+
+abbrev pub respelled : Program → List Static → Static → Constant → Program
+respelled program front item initial = record program {
+  statics = front ++ [ starting item initial ];
+}
+
+mod _ (program : Program) (front : List Static) (item : Static) (one other : Constant) where
+  abbrev first_way : Program
+  first_way = respelled program front item one
+
+  abbrev second_way : Program
+  second_way = respelled program front item other
+
+  same_position : (id : StaticId) (list : List Static)
+      → position_of id (list ++ [ starting item one ])
+        ≡ position_of id (list ++ [ starting item other ])
+  same_position _ [] = refl
+  same_position id (first ∷ rest) =
+      ap (λ (it : Option ℕ). cond (eqb first.id id) (some 0) (bind it λ later. some (later + 1)))
+        (same_position id rest)
+
+  mod _ (placement : Placement program.declarations.target) where
+    mod _ (inside : StaticId) (context : Context) where
+      mutual
+        same_value : (constant : Constant)
+            → value_of_constant first_way placement inside context constant
+              ≡ value_of_constant second_way placement inside context constant
+        same_value (scalar_constant _ _) = refl
+        same_value (aggregate_constant ty variant fields) =
+            ap
+              (λ (it : Option Values).
+                bind (concrete context ty)
+                  λ own. bind it λ values. some (aggregate own variant values))
+              (same_values fields)
+        same_value (repeat_constant ty count element) =
+            ap
+              (λ (it : Option Value).
+                bind (concrete context ty)
+                  λ own. bind it λ value. some (aggregate own 0 (to_values (repeat count value))))
+              (same_value element)
+        same_value (function_constant _ _) = refl
+        same_value (table_constant _) = refl
+        same_value (static_constant id offset) =
+            ap
+              (λ (it : Option BlockId).
+                bind it
+                  λ position. some (ptr (pointer_into position (placement.of_static id + offset))))
+              (same_position id front)
+
+        same_values : (constants : Constants)
+            → values_of_constants first_way placement inside context constants
+              ≡ values_of_constants second_way placement inside context constants
+        same_values no_constants = refl
+        same_values (next_constant first rest) = λ i.
+            bind (same_value first i)
+              λ value. bind (same_values rest i) λ values. some (next_value value values)
+
+    abbrev Contents : Type 0
+    Contents = Static → Context → Layout → Option Bytes
+
+    mod _ (a b : Contents) where
+      -- What it adds depends on what it holds, and not on how that is spelled.
+      abbrev Alike : Static → (i j : Constant) → Type 0
+      Alike it i j =
+          (environment : Environment) (layout : Layout)
+          → instantiate program.declarations (record { parameter_count = 0; terms = it.terms }) []
+            ≡ some environment
+          → a (starting it i) (context_in program environment) layout
+            ≡ b (starting it j) (context_in program environment) layout
+
+      adds_same : (it : Static) (i j : Constant)
+          → Alike it i j
+          → (memory : Memory)
+          → add_static first_way placement a (starting it i) memory
+            ≡ add_static second_way placement b (starting it j) memory
+      adds_same it i j each memory =
+          same_after (require (all (λ old. not (holds_static it.id old)) memory)) _ _ λ _.
+            same_if_found _ _ (laying first_way placement (starting it i) memory a)
+              (laying second_way placement (starting it j) memory b) refl
+              λ environment has.
+                same_if_found _ _ (filling first_way placement (starting it i) memory a environment)
+                  (filling second_way placement (starting it j) memory b environment) refl
+                  λ layout _.
+                    ap
+                      (λ (found : Option Bytes).
+                        required found >>= placing first_way placement it memory layout)
+                      (each environment layout has)
+
+      add_same : (list : List Static)
+          → ((it : Static) → Alike it it.initial it.initial)
+          → Alike item one other
+          → (memory : Memory)
+          → add_statics first_way placement a (list ++ [ starting item one ]) memory
+            ≡ add_statics second_way placement b (list ++ [ starting item other ]) memory
+      add_same [] _ last memory =
+          ap (λ (it : Result Memory). it >>= λ larger. done larger)
+            (adds_same item one other last memory)
+      add_same (first ∷ rest) each last memory =
+          ap
+            (λ (it : Result Memory).
+              it >>= add_statics first_way placement a (rest ++ [ starting item one ]))
+            (adds_same first first.initial first.initial (each first) memory)
+          ∙ same_after (add_static second_way placement b first memory) _ _
+              (add_same rest each last)
+
+    abbrev holds_by : Program → Contents
+    holds_by way it context layout =
+        bind
+          (value_of_constant (record program { statics = way.statics }) placement it.id context
+            it.initial)
+          (layout.encode (placement.of_nans it.id))
+
+    -- Both have the value, or neither has.
+    pub same_first_memory :
+        ((environment : Environment)
+          → instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+            ≡ some environment
+          → value_of_constant first_way placement item.id (context_in program environment) one
+            ≡ value_of_constant first_way placement item.id (context_in program environment) other)
+        → initial_memory first_way placement ≡ initial_memory second_way placement
+    same_first_memory same =
+        ap (λ (it : Result Memory). it >>= set_aside program.declarations.target program.usable)
+          (ap
+              (λ (it : Result Memory). it >>= λ _.
+                add_statics first_way placement (holds_by first_way)
+                  (front ++ [ starting item one ]) [])
+              (add_same (λ _ _ _. some λ _. uninit) (λ _ _ _. some λ _. uninit) front
+                (λ _ _ _ _. refl) (λ _ _ _. refl) [])
+            ∙ same_after
+                (add_statics second_way placement (λ _ _ _. some λ _. uninit)
+                  (front ++ [ starting item other ]) [])
+                _ _
+                λ _.
+                  add_same (holds_by first_way) (holds_by second_way) front
+                    (λ it environment layout _.
+                      ap
+                        (λ (found : Option Value).
+                          bind found (layout.encode (placement.of_nans it.id)))
+                        (same_value it.id (context_in program environment) it.initial))
+                    (λ environment layout has.
+                      ap
+                        (λ (found : Option Value).
+                          bind found (layout.encode (placement.of_nans item.id)))
+                        (same environment has
+                          ∙ same_value item.id (context_in program environment) other))
+                    [])
+
+-- ## So the same runs
+
+mod _ {config : RuntimeConfig} {main : Invocation} (old : Program) (statics : List Static)
+    (usable : List Range)
+    (begins : (state : State)
+      → StartsIn
+          (record { program = holding old statics usable; main = main; config = config })
+          state
+      → StartsIn (record { program = old; main = main; config = config }) state) where
+  abbrev its_source : Program → Source
+  its_source program = record { program = program; main = main; config = config }
+
+  abbrev new_one : Source
+  new_one = its_source (holding old statics usable)
+
+  abbrev old_one : Source
+  old_one = its_source old
+
+  abbrev carried : Run new_one.program → Run old
+  carried = same_run (holding old statics usable) old.statics old.usable
+
+  same_usage : (run : Run new_one.program) (time : ℕ)
+      → usage config (carried run) time ≡ usage config run time
+  same_usage run zero = refl
+  same_usage run (suc time) = λ i.
+      usage_after config
+        (same_mover (holding old statics usable) old.statics old.usable (run.step time) i)
+        (same_usage run time i)
+
+  pub same_explanation : {may_hang : HangingCalls} {behavior : Behavior}
+      → Explanation new_one may_hang behavior
+      → Explanation old_one may_hang behavior
+  same_explanation {may_hang} {behavior} it = record {
+    run = carried it.run;
+    starts = begins (it.run.state 0) it.starts;
+    is_fair =
+        still_fair (holding old statics usable) old.statics old.usable (in_calls may_hang) it.run
+          it.is_fair;
+    clock = it.clock;
+    never_goes_back = it.never_goes_back;
+    never_stops = it.never_stops;
+    explains = λ time.
+        let was = it.explains time in
+        (was.0,
+          subst
+            (λ (used : Usage).
+              MayAsk config (it.run.state (it.clock time)) used (behavior time).ledger.asked)
+            (sym (same_usage it.run (it.clock time))) was.1,
+          was.2, was.3);
+  }
+
+  -- `new` may stand in for `old`.
+  pub respelling_composes : MayReplace new_one old_one
+  respelling_composes safe =
+      (λ outcome trace found.
+          let (first, starts, steps) = found in
+          safe outcome trace (first, begins first starts,
+            same_steps (holding old statics usable) old.statics old.usable steps),
+        λ _ _ why. ∥∥₁_map why same_explanation)

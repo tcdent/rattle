@@ -1,0 +1,119 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The size that the start code copies is that of the launch type, as the pruned program has it.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use code_of
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.layout.specs.Sources use Declares
+from Rattle.metal_build.specs.Built use given
+from Rattle.metal_build.specs.Launched use IsLaunchOf
+from Rattle.metal_build.specs.Lemmas.Pruning use type_of
+from Rattle.metal_build.specs.Lemmas.Roots use program, roots
+from Rattle.metal_program.specs.Image use AreForType
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.types use item-Declaration as Kinds
+from Rattle.pruned.specs.Lemmas.Closed use same_if_kept
+from Rattle.pruned.specs.Pruned use AreDistinct, goes, pruned_crate
+from Rattle.pruning.specs.Lemmas.Entries use same_ids
+from Rattle.pruning.specs.Lemmas.Showing use are_declared
+from Rattle.pruning.specs.Passed use IsLaidOut
+from Rattle.pruning.specs.Roots use PrunesFrom
+from Rattle.pruning.specs.Shown use AreDeclared, declarations_in
+from Rattle.runtime.types use bare-Launch as Launch
+from RattleBehavior.Budget use RuntimeConfig
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use without
+from RattleLanguage.Syntax use TypeId
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattleMirOptimizer.Proofs.Lists use gathered_from, gathers
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+in_without : {A : Type 0} (drops : A → Bool) (list : List A) (it : A)
+    → IsIn it (without drops list)
+    → IsIn it list × (drops it ≡ false)
+in_without _ [] _ never = absurd never
+in_without {A} drops (first ∷ rest) it found =
+    by_test (in_without drops rest it) (drops first) refl found
+  where
+    by_test : (IsIn it (without drops rest) → IsIn it rest × (drops it ≡ false))
+        → (test : Bool)
+        → drops first ≡ test
+        → IsIn it (cond test (without drops rest) (first ∷ without drops rest))
+        → IsIn it (first ∷ rest) × (drops it ≡ false)
+    by_test in_rest true _ later = let (there, stays) = in_rest later in (inr there, stays)
+    by_test _ false stays (inl same) = (inl same, subst⁻¹ (λ one. drops one ≡ false) same stays)
+    by_test in_rest false _ (inr later) =
+        let (there, stays) = in_rest later in (inr there, stays)
+
+from_map : {A B : Type 0} (f : A → B) (list : List A) (it : B)
+    → IsIn it (map f list)
+    → (one : A) × IsIn one list × (it ≡ f one)
+from_map _ [] _ never = absurd never
+from_map _ (first ∷ _) _ (inl same) = (first, inl refl, same)
+from_map f (_ ∷ rest) it (inr later) =
+    let (one, listed, same) = from_map f rest it later in (one, inr listed, same)
+
+mod _ (limits : CompilationConfig) {old new : List Crate} {main : ℕ} {others : List ℕ}
+    (it : PrunesFrom old main others new) where
+  -- An item that is kept was in the given crates, and is declared as it was.
+  declares_each : (own : Named Declaration)
+      → IsIn own (declarations_in (map (pruned_crate it.keeps) old))
+      → Declares (program limits it new).declarations own.id own.item
+  declares_each own listed =
+      let (pruned, is_pruned, inside) =
+        gathered_from (λ (one : Crate). one.declarations) own (map (pruned_crate it.keeps) old)
+          listed in
+      let (unit, is_unit, same) = from_map (pruned_crate it.keeps) old pruned is_pruned in
+      let (was_inside, stays) =
+        in_without (goes it.keeps) unit.declarations own
+          (subst (λ (one : Crate). IsIn own one.declarations) same inside) in
+      let declared =
+        (are_declared limits old (subst⁻¹ AreDistinct (same_ids old) it.distinct)).each own
+          (gathers (λ (one : Crate). one.declarations) own old unit is_unit was_inside) in
+      by_kind own.item stays declared
+    where
+      kept : not (it.keeps own.id) ≡ false → it.keeps own.id ≡ true
+      kept stays = grind_qf only stays
+
+      by_kind : (item : Declaration)
+          → goes it.keeps (record own { item = item }) ≡ false
+          → Declares (program limits it old).declarations own.id item
+          → Declares (program limits it new).declarations own.id item
+      by_kind (Kinds.«Type» _) stays was =
+          (same_if_kept x86_64_metal metal_calls limits (map code_of old) (map code_of new) main
+              (roots limits it main (inl refl)) own.id (kept stays)).type
+          ∙ was
+      by_kind (Kinds.Impl _) stays was =
+          (same_if_kept x86_64_metal metal_calls limits (map code_of old) (map code_of new) main
+              (roots limits it main (inl refl)) own.id (kept stays)).impl
+          ∙ was
+      by_kind (Kinds.Static _) _ _ = tt
+      by_kind (Kinds.ThreadLocal _) _ _ = tt
+
+  pub declares_new : AreDeclared (program limits it new).declarations (declarations_in new)
+  declares_new = record {
+    each = λ own listed.
+        declares_each own
+          (subst (λ crates. IsIn own (declarations_in crates)) it.is_filtered listed);
+  }
+
+  pub is_for_type : (config : RuntimeConfig) (passes : Option TypeId) (launch : Option Launch)
+      → IsLaunchOf new limits passes launch
+      → AreForType (given limits new main config).program.declarations (type_of passes) launch
+  is_for_type config none _ same =
+      subst⁻¹ (AreForType (given limits new main config).program.declarations none) same tt
+  is_for_type config (some id) _ (size, align, same, laid) =
+      subst⁻¹ (AreForType (given limits new main config).program.declarations (type_of (some id)))
+        same
+        (λ environment layout has_terms has_layout.
+          laid.each (program limits it new).declarations refl refl declares_new environment layout
+            has_terms has_layout)

@@ -15,22 +15,28 @@ from Rattle.runtime.types use bare-BareConfig as BareConfig
 from RattleBehavior.Budget use RuntimeConfig
 from RattleGuarantees.Crates use CrateCode, link
 from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Verified use Loader
 from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use TypeId
 from RattleMetal.Calls use metal_calls
 from RattleMetal.Target use x86_64_metal
-from RattleMetalInputs.Launch use no_launch
 from std.List use List, map
-from std.Option use none
+from std.Option use Option, none
 from std.Path use ◌≡◌
 
--- For a program that its loader passes nothing, and that starts no other image. `crates` is its MIR,
--- `main` the id of its `main`, and `claim` what its contract says.
+-- For a program that starts no other image. `crates` is its MIR, and `main` the id of its `main`.
+-- `loader` says what the program may be given, and `claim` what its contract says for each such
+-- input. For a program that takes nothing they are `no_launch` and one claim, and `passes` is
+-- `none`. For one whose `main` takes a value, `passes` is the id of that value's type, and the
+-- loader is `typed_loader` of the type, its invariant, and the memory that a value of it names. The
+-- claim then holds of each value that keeps the invariant, and the program may claim just the
+-- memory that its value names.
 --
 -- Whenever the build says of some bytes that they are an image of these crates, those bytes keep the
 -- claim, on the model of x86-64. They do so on each machine that `IsHost` describes and whose devices write
 -- no memory and send no interrupt, wherever a loader puts them that keeps to `IsLoaded`. The size of the
 -- image's memory is the one that its first page names. The README of `refinement/metal` lists all that
--- this assumes. One thing is easy to miss: the loader leaves 0 in `rsi`.
+-- this assumes. One thing is easy to miss: without a value, the loader leaves 0 in `rsi`.
 --
 -- What is claimed to hold always, and at the end, holds on every run. That the program ends holds on every
 -- fair one, where each processor that can go on does, and each device answers.
@@ -39,18 +45,19 @@ from std.Path use ◌≡◌
 -- enough. An image that ran out at once would keep any claim, and no theorem shows that it doesn't.
 -- `tools/stack-depth` can bound what it needs, but that tool has no proof.
 --
--- The image runs only its own code and never writes it. It stores only to the rest of its own memory, which
--- is the image's and the stack below its loader's pointer, and to what its loader calls usable, which here is
--- nothing. A processor also marks the entries of the loader's page tables as it uses them. That is no store of
--- the program's, and this leaves it out.
-abbrev pub Holds {κ μ} : CompilationConfig
-    → (crates : List CrateCode) (main : ℕ) (claim : Unit {0} → Claim {κ, μ})
+-- The image runs only its own code and never writes it. It stores only to the rest of its own
+-- memory, which is the image's and the stack below its loader's pointer, and to what its loader
+-- calls usable. A processor also marks the entries of the loader's page tables as it uses them.
+-- That is no store of the program's, and this leaves it out.
+abbrev pub Holds {κ μ} : {Input : Type 0} (loader : Loader Input) (passes : Option TypeId)
+    → CompilationConfig
+    → (crates : List CrateCode) (main : ℕ) (claim : Input → Claim {κ, μ})
     → Type (κ ⊔ μ)
-Holds limits crates main claim =
+Holds loader passes limits crates main claim =
     (units : List Crate) (config : RuntimeConfig) (bare : BareConfig) (bytes : List ℕ)
     → map code_of units ≡ crates
     → config.inputs ≡ none
-    → IsProvedImage limits units main config bare bytes
-    → FlatImageMeetsClaim no_launch bare.own_stack config
+    → IsProvedImage limits units main config bare passes bytes
+    → FlatImageMeetsClaim loader bare.own_stack config
         (link x86_64_metal limits metal_calls crates)
         main claim bytes

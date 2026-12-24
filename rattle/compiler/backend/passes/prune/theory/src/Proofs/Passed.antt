@@ -1,0 +1,270 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A static that a loader adds, after the crates are pruned. Its value is of a type that is kept, and
+-- so are all the types that the value names.
+--
+-- That isn't so of a value with an empty array that names an element, since nothing compares the type
+-- of that. The value `is_tight` if it has none.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Expressions use scalar_value
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, function_constant, next_constant,
+    no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use
+    Concrete, Environment, a_const, array_of, instance_of, maybe_uninit_of, scalar, simd_of,
+    witness_of
+from RattleLanguage.Value use Value, Values, any_bytes, uninit
+from RattleMachine.Statics use Placement, value_of_constant, values_of_constants
+from RattleMirOptimizer.Proofs.Lists use in_either
+from RattlePruning.Declared use main_is_root
+from RattlePruning.Names use Name, in_constant, in_constants, in_static, in_term, in_type
+from RattlePruning.Proofs.Code.Contexts use type_layouts_agree
+from RattlePruning.Proofs.Live use
+    AllLiveTypes, LiveLayout, LiveNames, LiveType, LiveTypes, Scene, old_context, only_main,
+    plain_scene
+from RattlePruning.Proofs.Options use cond_found, every_both, every_cons, found_holds, no_element
+from RattlePruning.Pruned use IsPruned, Items, context_in
+from RattlePruning.Reaching use
+    Reaches, from_function, from_impl, from_static, from_thread_local, from_type, is_main
+from RattleTables.Table use IsIn, gather
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+abbrev mutual
+  pub is_tight : Constant → Bool
+  is_tight (scalar_constant _ _) = true
+  is_tight (aggregate_constant _ _ fields) = are_tight fields
+  is_tight (repeat_constant _ zero _) = false
+  is_tight (repeat_constant _ (suc _) element) = is_tight element
+  is_tight (function_constant _ _) = false
+  is_tight (table_constant _) = false
+  is_tight (static_constant _ _) = false
+
+  pub are_tight : Constants → Bool
+  are_tight no_constants = true
+  are_tight (next_constant first rest) = is_tight first && are_tight rest
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both true false never = absurd (false≢true never)
+both false _ never = absurd (false≢true never)
+
+mod _ (scene : Scene) (terms : Environment) where
+  abbrev context : Context
+  context = old_context scene terms
+
+  -- A type is spelled with the names of what it is.
+  spelled : (ty : Ty) (own : Concrete)
+      → concrete context ty ≡ some own
+      → LiveType scene own
+      → LiveNames scene (in_type ty)
+  spelled (Ty.named id) own is live =
+      every_cons (subst (LiveType scene) (sym (some-injective _ _ is)) live).0 no_element
+  spelled (Ty.array ty count) own is live =
+      let (inner, has, same) = bind_found (concrete context ty) _ is in
+      spelled ty inner has (subst (LiveType scene) (sym (some-injective _ _ same)) live)
+  spelled (Ty.simd ty count) own is live =
+      let (inner, has, same) = bind_found (concrete context ty) _ is in
+      spelled ty inner has (subst (LiveType scene) (sym (some-injective _ _ same)) live)
+  spelled (Ty.maybe_uninit ty) own is live =
+      let (inner, has, same) = bind_found (concrete context ty) _ is in
+      spelled ty inner has (subst (LiveType scene) (sym (some-injective _ _ same)) live)
+  spelled _ _ _ _ = no_element
+
+  scalar_names_none :
+      (ty known : Ty) → concrete context ty ≡ some (scalar known) → LiveNames scene (in_type ty)
+  scalar_names_none (Ty.named _) _ never = absurd (cc only never)
+  scalar_names_none (Ty.array ty _) _ is =
+      let (_, _, never) = bind_found (concrete context ty) _ is in absurd (cc only never)
+  scalar_names_none (Ty.simd ty _) _ is =
+      let (_, _, never) = bind_found (concrete context ty) _ is in absurd (cc only never)
+  scalar_names_none (Ty.maybe_uninit ty) _ is =
+      let (_, _, never) = bind_found (concrete context ty) _ is in absurd (cc only never)
+  scalar_names_none _ _ _ = no_element
+
+  scalar_names : (ty : Ty) (bits : ℕ) (value : Value)
+      → scalar_value context ty bits ≡ some value
+      → LiveTypes scene value
+      → LiveNames scene (in_type ty)
+  scalar_names ty bits value found live =
+      let (made, is_made, passes) = bind_found (bind {B = Value} (concrete context ty) _) _ found in
+      let (own, is, of_own) = bind_found (concrete context ty) _ is_made in
+      by_type own is of_own (cond_found (has_type context made ty) _ passes).1
+    where
+      by_type : (own : Concrete) {made : Value}
+          → concrete context ty ≡ some own
+          → (elim own as (λ _. Option Value) [
+            | scalar known ↦ constant_value known bits
+            | maybe_uninit_of inner ↦
+                bind
+                  (type_layout context ty)
+                  λ layout. only_if (eqb bits 0) (any_bytes inner (repeat layout.size uninit))
+            | _ ↦ none
+          ])
+            ≡ some made
+          → some made ≡ some value
+          → LiveNames scene (in_type ty)
+      by_type (scalar known) is _ _ = scalar_names_none ty known is
+      by_type (maybe_uninit_of inner) {made} is of_own same =
+          let (layout, _, has) = bind_found (type_layout context ty) _ of_own in
+          let is_value : some (any_bytes inner (repeat layout.size uninit)) ≡ some value =
+            (cond_found (eqb bits 0) _ has).1 ∙ same in
+          spelled ty (maybe_uninit_of inner) is
+            (subst (LiveTypes scene) (sym (some-injective _ _ is_value)) live)
+      by_type (array_of _ _) _ never _ = absurd (none-ne-some _ never)
+      by_type (simd_of _ _) _ never _ = absurd (none-ne-some _ never)
+      by_type (instance_of _ _) _ never _ = absurd (none-ne-some _ never)
+      by_type (a_const _) _ never _ = absurd (none-ne-some _ never)
+      by_type (witness_of _ _) _ never _ = absurd (none-ne-some _ never)
+
+  mod _ (placement : Placement scene.source.declarations.target) (inside : StaticId) where
+    mutual
+      constant_names : (constant : Constant) (value : Value)
+          → is_tight constant ≡ true
+          → value_of_constant scene.source placement inside context constant ≡ some value
+          → LiveTypes scene value
+          → LiveNames scene (in_constant constant)
+      constant_names (scalar_constant ty bits) value _ found live =
+          scalar_names ty bits value found live
+      constant_names (aggregate_constant ty variant fields) value tight found live =
+          let (own, is, later) = bind_found (concrete context ty) _ found in
+          let (values, are, same) =
+            bind_found (values_of_constants scene.source placement inside context fields) _ later in
+          let made = subst (LiveTypes scene) (sym (some-injective _ _ same)) live in
+          every_both (in_type ty) (in_constants fields) (spelled ty own is made.0)
+            (all_names fields values tight are made.1)
+      constant_names (repeat_constant ty (suc count) element) value tight found live =
+          let (own, is, later) = bind_found (concrete context ty) _ found in
+          let (one, is_one, same) =
+            bind_found (value_of_constant scene.source placement inside context element) _ later in
+          let made = subst (LiveTypes scene) (sym (some-injective _ _ same)) live in
+          every_both (in_type ty) (in_constant element) (spelled ty own is made.0)
+            (constant_names element one tight is_one made.1.0)
+      constant_names (repeat_constant _ zero _) _ never _ _ = absurd (false≢true never)
+      constant_names (function_constant _ _) _ never _ _ = absurd (false≢true never)
+      constant_names (table_constant _) _ never _ _ = absurd (false≢true never)
+      constant_names (static_constant _ _) _ never _ _ = absurd (false≢true never)
+
+      all_names : (constants : Constants) (values : Values)
+          → are_tight constants ≡ true
+          → values_of_constants scene.source placement inside context constants ≡ some values
+          → AllLiveTypes scene values
+          → LiveNames scene (in_constants constants)
+      all_names no_constants _ _ _ _ = no_element
+      all_names (next_constant first rest) values tight found live =
+          let parts = both (is_tight first) (are_tight rest) tight in
+          let (one, is_one, later) =
+            bind_found (value_of_constant scene.source placement inside context first) _ found in
+          let (others, are_others, same) =
+            bind_found (values_of_constants scene.source placement inside context rest) _ later in
+          let made = subst (AllLiveTypes scene) (sym (some-injective _ _ same)) live in
+          every_both (in_constant first) (in_constants rest)
+            (constant_names first one parts.0 is_one made.0)
+            (all_names rest others parts.1 are_others made.1)
+
+-- ## The program that has one more static
+
+-- A value that a loader passes: of the type with this id, which has no parameters.
+pub record IsPassed (source : Program) (id : Name) (item : Static) : Type 0 where
+  pub no_terms : item.terms ≡ []
+  pub has_type : item.type ≡ Ty.named id
+  pub is_tight : is_tight item.initial ≡ true
+  pub placement : Placement source.declarations.target
+  pub inside : StaticId
+  pub value : Value
+  pub has_value :
+      value_of_constant source placement inside (context_in source []) item.initial ≡ some value
+  pub layout : Layout
+  pub has_layout : type_layout (context_in source []) (Ty.named id) ≡ some layout
+  pub nans : ℕ
+  pub bytes : Bytes
+  pub has_bytes : layout.encode nans value ≡ some bytes
+
+-- What it names is reached from its type.
+pub passed_names : {source : Program} {id : Name} {kept : Items} {item : Static}
+    → IsPruned source id kept
+    → IsPassed source id item
+    → (name : Name) → IsIn name (in_static item)
+    → Reaches source id name
+passed_names {source} {id} {item = item} pruned it name listed =
+    let scene = plain_scene pruned in
+    let is_live : LiveNames scene (in_type (Ty.named id)) =
+      every_cons (record { root = id; is_root = main_is_root; reaches = is_main }) no_element in
+    let laid : LiveLayout scene it.layout =
+      found_holds (LiveLayout scene) it.has_layout
+        (type_layouts_agree scene [] no_element (Ty.named id) is_live).holds in
+    let inner =
+      constant_names scene [] it.placement it.inside item.initial it.value it.is_tight it.has_value
+        (laid.has_types it.nans it.value it.bytes it.has_bytes) in
+    let all : LiveNames scene (in_static item) =
+      subst₂
+        (λ terms ty.
+          LiveNames scene (gather in_term terms ++ in_type ty ++ in_constant item.initial))
+        (sym it.no_terms) (sym it.has_type) (every_both _ _ is_live inner) in
+    let found = all.at name listed in
+    subst (λ root. Reaches source root name) (only_main found.is_root) found.reaches
+
+abbrev pub with_more : Program → Static → List Range → Program
+with_more source item usable = record source {
+  statics = source.statics ++ [ item ];
+  usable = usable;
+}
+
+pub reaches_no_more : {source : Program} {main id : Name} {item : Static} {usable : List Range}
+    → ((name : Name) → IsIn name (in_static item) → Reaches source id name)
+    → {name : Name} → Reaches (with_more source item usable) main name
+    → Reaches source main name ⊎ Reaches source id name
+reaches_no_more _ is_main = inl is_main
+reaches_no_more {source} {item} passed (from_static {name} own is_in named) =
+    elim (in_either own source.statics [ item ] is_in) [
+      | inl had ↦ inl (from_static own had named)
+      | inr (inl same) ↦ inr (passed name (subst (λ it. IsIn name (in_static it)) same named))
+      | inr (inr never) ↦ absurd never
+    ]
+reaches_no_more passed (from_function id it earlier found named) =
+    elim (reaches_no_more passed earlier) [
+      | inl was ↦ inl (from_function id it was found named)
+      | inr was ↦ inr (from_function id it was found named)
+    ]
+reaches_no_more passed (from_type id it earlier found named) =
+    elim (reaches_no_more passed earlier) [
+      | inl was ↦ inl (from_type id it was found named)
+      | inr was ↦ inr (from_type id it was found named)
+    ]
+reaches_no_more passed (from_impl id it earlier found named) =
+    elim (reaches_no_more passed earlier) [
+      | inl was ↦ inl (from_impl id it was found named)
+      | inr was ↦ inr (from_impl id it was found named)
+    ]
+reaches_no_more passed (from_thread_local id it earlier found named) =
+    elim (reaches_no_more passed earlier) [
+      | inl was ↦ inl (from_thread_local id it was found named)
+      | inr was ↦ inr (from_thread_local id it was found named)
+    ]
+
+-- So what is kept for `main` and for the type is enough for the program with the value.
+pub still_pruned :
+    {source : Program} {main id : Name} {kept : Items} {item : Static} (usable : List Range)
+    → IsPruned source main kept
+    → IsPruned source id kept
+    → IsPassed source id item
+    → IsPruned (with_more source item usable) main kept
+still_pruned _ for_main for_type passed = record {
+  is_tame = for_main.is_tame;
+  keeps = λ name reached. elim (reaches_no_more (passed_names for_type passed) reached) [
+    | inl was ↦ for_main.keeps name was
+    | inr was ↦ for_type.keeps name was
+  ];
+}

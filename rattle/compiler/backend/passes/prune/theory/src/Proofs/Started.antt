@@ -1,0 +1,188 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pruned program stands in for the one that was given, also as a loader starts them: with a
+-- value of the launch type, and memory that they may claim. The type has to be kept, as `main` is.
+
+from Prim.Native.Nat use ℕ
+from RattleBehavior.Behavior use Source, StartsIn
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Syntax use FunctionId, Static, StaticId, Ty
+from RattleLanguage.Types use Concrete, Environment, instantiate
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use State, start
+from RattleMachine.Statics use Placement, value_of_constant
+from RattleMirOptimizer.Inlined use plain_callee
+from RattlePruning.Names use Name
+from RattlePruning.Proofs.Passed use IsPassed, still_pruned, with_more
+from RattlePruning.Proofs.Spelling use
+    is_plain, respelling_composes, same_first_memory, tidy, tidy_has_value, tidy_is_tight
+from RattlePruning.Proofs.Theorem use pruning_composes
+from RattlePruning.Pruned use IsPruned, Items, MayReplace, context_in, starting_at, with_items
+from RattlePruning.Reaching use
+    Reaches, from_function, from_impl, from_static, from_thread_local, from_type, is_main
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- What a loader passes: a value of the type with this id, wherever the program's statics are.
+pub record Passes (source : Program) (id : Name) (item : Static) : Type 0 where
+  pub no_terms : item.terms ≡ []
+  pub has_type : item.type ≡ Ty.named id
+  pub is_plain : is_plain item.initial ≡ true
+  pub value : Value
+  pub has_value :
+      (statics : List Static) (placement : Placement source.declarations.target) (inside : StaticId)
+      → value_of_constant
+          (record source { statics = statics })
+          placement inside
+          (context_in source [])
+          item.initial
+        ≡ some value
+  pub layout : Layout
+  pub has_layout : type_layout (context_in source []) (Ty.named id) ≡ some layout
+  pub bytes : Bytes
+  pub has_bytes : layout.encode 0 value ≡ some bytes
+
+abbrev pub tidied : Static → Static
+tidied item = record item { initial = tidy item.initial }
+
+mod _ {source : Program} {id : Name} {item : Static} (passes : Passes source id item) where
+  is_passed : IsPassed source id (tidied item)
+  is_passed = record {
+    no_terms = passes.no_terms;
+    has_type = passes.has_type;
+    is_tight = tidy_is_tight item.initial passes.is_plain;
+    placement = nowhere;
+    inside = 0;
+    value = passes.value;
+    has_value =
+        tidy_has_value source nowhere 0 (context_in source []) item.initial passes.value
+          (passes.has_value source.statics nowhere 0);
+    layout = passes.layout;
+    has_layout = passes.has_layout;
+    nans = 0;
+    bytes = passes.bytes;
+    has_bytes = passes.has_bytes;
+  }
+    where
+      nowhere : Placement source.declarations.target
+      nowhere = record {
+        of_static = λ _. 0;
+        of_nans = λ _. 0;
+        of_function = λ _ _. (0, omega);
+        of_table = λ _ _. (0, omega);
+      }
+
+  pub tidied_is_pruned : {main : FunctionId} {kept : Items} (usable : List Range)
+      → IsPruned source main kept
+      → IsPruned source id kept
+      → IsPruned (with_more source (tidied item) usable) main kept
+  tidied_is_pruned usable for_main for_type = still_pruned usable for_main for_type is_passed
+
+  pub tidied_has_value :
+      (statics : List Static) (placement : Placement source.declarations.target) (inside : StaticId)
+      → value_of_constant (record source { statics = statics }) placement inside
+          (context_in source []) (tidy item.initial)
+        ≡ some passes.value
+  tidied_has_value statics placement inside =
+      tidy_has_value (record source { statics = statics }) placement inside (context_in source [])
+        item.initial passes.value (passes.has_value statics placement inside)
+
+  mod _ (config : RuntimeConfig) (usable : List Range) (main : FunctionId) (result : Concrete) where
+    -- With nothing from a Linux launch, a program starts as it stands.
+    begins : (state : State)
+        → StartsIn
+            (starting_at
+              (record config { inputs = none })
+              (with_more source (tidied item) usable)
+              main result)
+            state
+        → StartsIn
+            (starting_at
+              (record config { inputs = none })
+              (with_more source item usable)
+              main result)
+            state
+    begins state (placement, is_first) = (placement,
+        ap (start (call (plain_callee main) [] result)) (
+            same_first_memory (record source { usable = usable }) source.statics item item.initial
+              (tidy item.initial) placement
+              λ environment has.
+                let are_none : environment ≡ [] = no_environment environment has in
+                ap
+                  (λ terms.
+                    value_of_constant (with_more source item usable) placement item.id
+                      (context_in source terms) item.initial)
+                  are_none
+                ∙ passes.has_value _ placement item.id
+                ∙ sym (
+                    tidy_has_value (with_more source item usable) placement item.id
+                      (context_in source []) item.initial passes.value
+                      (passes.has_value _ placement item.id))
+                ∙ ap
+                    (λ terms.
+                      value_of_constant (with_more source item usable) placement item.id
+                        (context_in source terms) (tidy item.initial))
+                    (sym are_none))
+          ∙ is_first)
+      where
+        no_environment : (environment : Environment)
+            → instantiate source.declarations
+                (record { parameter_count = 0; terms = item.terms })
+                []
+              ≡ some environment
+            → environment ≡ []
+        no_environment environment has = let empty = rw passes.no_terms at has in cc only empty
+
+    abbrev pub passed_to : Program → Static → Source
+    passed_to program one =
+        starting_at (record config { inputs = none }) (with_more program one usable) main result
+
+    pub started_composes : {kept : Items}
+        → IsPruned source main kept
+        → IsPruned source id kept
+        → MayReplace (passed_to (with_items source kept) (tidied item)) (passed_to source item)
+    started_composes {kept} for_main for_type safe =
+        let respelled =
+          respelling_composes (with_more source item usable) (source.statics ++ [ tidied item ])
+            usable begins safe in
+        let pruned =
+          pruning_composes (record config { inputs = none }) (with_more source (tidied item) usable)
+            main kept result (tidied_is_pruned usable for_main for_type) respelled.0 in
+        (pruned.0,
+          λ may_hang behavior why. respelled.1 may_hang behavior (pruned.1 may_hang behavior why))
+
+-- Memory alone, for a program that takes no value. A list of ranges names nothing.
+pub memory_composes :
+    {source : Program} {kept : Items} (config : RuntimeConfig) (usable : List Range)
+    (main : FunctionId) (result : Concrete)
+    → IsPruned source main kept
+    → MayReplace
+        (starting_at config (with_items (record source { usable = usable }) kept) main result)
+        (starting_at config (record source { usable = usable }) main result)
+memory_composes {source} {kept} config usable main result it =
+    pruning_composes config (record source { usable = usable }) main kept result
+      (record {
+        is_tame = it.is_tame;
+        keeps = λ name reached. it.keeps name (still_reached reached);
+      })
+  where
+    still_reached : {name : Name}
+        → Reaches (record source { usable = usable }) main name
+        → Reaches source main name
+    still_reached is_main = is_main
+    still_reached (from_static own listed named) = from_static own listed named
+    still_reached (from_function id own earlier found named) =
+        from_function id own (still_reached earlier) found named
+    still_reached (from_type id own earlier found named) =
+        from_type id own (still_reached earlier) found named
+    still_reached (from_impl id own earlier found named) =
+        from_impl id own (still_reached earlier) found named
+    still_reached (from_thread_local id own earlier found named) =
+        from_thread_local id own (still_reached earlier) found named
