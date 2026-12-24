@@ -8,20 +8,21 @@
 from Prim.Native.Nat use ℕ
 from Rattle.codegen.specs.Closed use IsClosed
 from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Internal.Copies use AreListed
+from Rattle.codegen.specs.Internal.Definitions use IsPartOf
 from Rattle.codegen.specs.Internal.Fills use AreHolders, StartsHolders
 from Rattle.codegen.specs.Internal.Index use Every
 from Rattle.codegen.specs.Internal.Kept use CrateAvoids
 from Rattle.codegen.specs.Internal.SystemCalls use CrateAsksOnly, only_named
-from Rattle.codegen.specs.Internal.Unlinked use
-    HoldsBuilt, IsLinkedBare, IsUnlinked, Unlinked, program_on
+from Rattle.codegen.specs.Internal.Unlinked use HoldsBuilt, IsLinkedBare, IsUnlinked, Unlinked
 from Rattle.codegen.specs.Lemmas.Compiled use crates_ask_only, statics_avoid, still_has_routines
 from Rattle.codegen.specs.Lemmas.Theorem use in_objects
-from Rattle.codegen.specs.Program use code_of
 from Rattle.codegen.types use unit-Named as Named
 from Rattle.link.specs.Link use definitions_of
 from Rattle.metal_image.specs.Executable use IsExecutableOf
 from Rattle.metal_image.specs.Lemmas.Carried use StandsFor
 from Rattle.metal_image.specs.Loaded use Image
+from Rattle.metal_program.specs.Image use MakesImage, source_of
 from Rattle.metal_program.specs.Lemmas.Called use are_routines, asks_only_named
 from Rattle.metal_program.specs.Lemmas.Holding use HoldsBare
 from Rattle.metal_program.specs.Lemmas.Whole use is_executable
@@ -29,8 +30,10 @@ from Rattle.metal_runtime.specs.Lemmas.Whole use linked_image
 from Rattle.mir.specs.Types.Items.ItemFunction use Function
 from Rattle.object.specs.Object use Definition, Object
 from Rattle.runtime.specs.Bare use AreWantedPorts, HasPorts, IsBareRuntimeWith, kept_symbols
+from Rattle.runtime.specs.Lemmas.Lists use any_back, any_front
+from Rattle.runtime.specs.Object use wanted_by
 from Rattle.runtime.specs.Routines use Hole
-from Rattle.runtime.types use bare-BareConfig as BareConfig
+from Rattle.runtime.types use bare-BareConfig as BareConfig, wanted-Calls as Calls
 from Rattle.runtime_theory.specs.Built use entry_of
 from Rattle.x64_linking.specs.Fills use holes_of
 from Rattle.x64_linking.specs.Foreign use HoldsForeign
@@ -39,19 +42,20 @@ from Rattle.x64_linking.specs.Lemmas.Values use all_distinct, each_listed
 from Rattle.x64_refinement.specs.Convention use reserved_stack
 from RattleBehavior.Behavior use IsSafe, Source
 from RattleBehavior.Budget use RuntimeConfig
-from RattleGuarantees.Guarantee use main_call
 from RattleInstances.Declaring use declaring
+from RattleInstances.Program use Instances, no_instances
 from RattleInstances.Proofs.Calls.Trees use Foreign
 from RattleIntegers.Integer use pos
 from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.Syntax use Static
+from RattleLemmas.Quantifiers use Any
 from RattleMetal.Calls use metal_calls
 from RattleTables.Table use IsIn
 from std.Bool use Bool, false
-from std.List use List, [], map, ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use none
-from std.Path use refl, ◌∙◌, ◌≡◌
+from std.Path use refl, subst⁻¹, ◌∙◌, ◌≡◌
 
 is_empty : (ids : List ℕ) → ((id : ℕ) → ¬ IsIn id ids) → ids ≡ []
 is_empty [] _ = refl
@@ -78,11 +82,7 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
     (built : IsUnlinked limits crates copies more main it)
     (bare : IsLinkedBare it config none limits defaults reserve file) (foreign : Foreign) where
   abbrev pub source : Source
-  source = record {
-    program = program_on metal_calls foreign limits (map code_of crates);
-    main = main_call main;
-    config = defaults;
-  }
+  source = source_of foreign limits crates main defaults
 
   abbrev pub objects : List Object
   objects = bare.linked.objects
@@ -190,4 +190,71 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
         is_executable bare.linked.can_link bare.linked.has_image
           (as_indexed _ objects bare.linked.runtime.start.1) {value = none} source holds_bare
           has_runtime bare.linked.has_room (λ _ never. absurd (cc only never)) plain.same_reserve
-          old added same_usable stands λ _ _. tt
+          old added same_usable stands (λ _ _. tt) refl
+
+-- ## A build with no copies
+
+still_has : {P : Definition → Type 0} {part whole : List Definition}
+    → IsPartOf part whole
+    → Any P part
+    → Any P whole
+still_has {P} {part} has found =
+    rw has.is_whole (any_back P has.before (part ++ has.after) (any_front P part has.after found))
+
+still_has_ports : {wanted : ℕ → Bool} {part whole : List Definition}
+    → IsPartOf part whole
+    → HasPorts wanted part
+    → HasPorts wanted whole
+still_has_ports within has = record {
+  writes_byte = λ asked. still_has within (has.writes_byte asked);
+  writes_half = λ asked. still_has within (has.writes_half asked);
+  writes_word = λ asked. still_has within (has.writes_word asked);
+  reads_byte = λ asked. still_has within (has.reads_byte asked);
+  reads_half = λ asked. still_has within (has.reads_half asked);
+  reads_word = λ asked. still_has within (has.reads_word asked);
+}
+
+declares_none : (instances : Instances) → AreListed [] instances → instances ≡ no_instances
+declares_none instances listed =
+    λ i callee. is_empty (instances callee) (λ id is_in. (listed callee id is_in).1) i
+
+pub makes_image :
+    {limits : CompilationConfig} {crates : List Crate} {made : Calls} {main : ℕ} {it : Unlinked}
+    {config : BareConfig} {defaults : RuntimeConfig} {reserve : ℕ} {file : List ℕ}
+    (offered : List (List ℕ))
+    → IsLinkedBare it config none limits defaults reserve file
+    → reserve ≡ 4112
+    → it.copies ≡ [] × (holes_of it.definitions ≡ [])
+    → AreWantedPorts (wanted_by made) offered
+    → Every (CrateAsksOnly (only_named offered)) crates
+    → Every (CrateAvoids kept_symbols) crates
+    → MakesImage limits crates made main defaults it config file
+unfolding holds_bare
+makes_image {limits} {crates} {made} {main} {defaults = defaults} offered bare same_reserve
+      (no_copies, no_holes) are_wanted each_asks each_avoids more built has_ports no_inputs foreign
+      has_foreign closed =
+    let plain : IsPlain built bare foreign = record {
+      closed = closed;
+      no_copies = no_copies;
+      no_holes = no_holes;
+      has_foreign = has_foreign;
+      no_inputs = no_inputs;
+      wanted = wanted_by made;
+      has_ports = still_has_ports bare.linked.has_given (still_has_ports built.has_more has_ports);
+      offered = offered;
+      are_wanted = are_wanted;
+      each_asks = each_asks;
+      each_avoids = each_avoids;
+      same_reserve = same_reserve;
+    } in
+    let own = holds_built built bare foreign in
+    let same = (own.if_closed closed).same_copies ∙ declares_none own.instances own.are_listed in
+    record {
+      memory_size = _;
+      code_end = _;
+      is_executable = λ old added same_usable stands.
+          is_built built bare foreign plain old added same_usable λ safe.
+            subst⁻¹
+              (λ all. StandsFor (declaring (source_of foreign limits crates main defaults) all) old)
+              same (stands safe);
+    }
