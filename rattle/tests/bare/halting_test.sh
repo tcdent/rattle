@@ -34,6 +34,9 @@ check returns a 0 "" 1
 check total ! 0 "" 3
 # A routine that only an import's adapter calls is there too.
 check foreign "" 0 "" 7
+# `halt` leaves its status where a return from `main` does.
+check halts ! 0 "" 5
+check clock ! 0 "" 6
 check total/total.default ! 0 "" 3
 
 # The program takes no more below its loader's stack pointer than its size of stack, wherever that pointer is. It
