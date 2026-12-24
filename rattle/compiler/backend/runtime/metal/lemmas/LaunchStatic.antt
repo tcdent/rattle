@@ -1,0 +1,143 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The static that the loader adds for the value it passes, in memory at `main`. Its place in the file
+-- holds zeros, so it isn't as the link has it, but as the start code left it. A value that holds no pointer
+-- is the same wherever things are placed.
+--
+-- Open: no program with a launch value is shown to meet the premises yet. The example is to be
+-- `tests/bare/taken`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.metal_image.specs.Passed use IsEncoded
+from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.types use symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use Placed, items, place_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use IsHeld, MayHold
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Encodes
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use Byte, Provenance, Value, byte, no_provenance, uninit
+from RattleMachine.Statics use Placement, value_of_constant
+from RattleMemory.Memory use Memory
+from RattleMetalInputs.Launch use holds_no_pointer
+from RattleMetalInputs.Proofs use same_value
+from native.List use length
+from std.Bool use true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (placed : Placed) (program : Program) (placement : Placement program.declarations.target)
+    (Describes : Provenance → Type 0) (HasTables : Type 0) (item : Static) {passed : List ℕ}
+    (encoded : IsEncoded program item passed) (is_plain : holds_no_pointer item.initial ≡ true)
+    -- The loader may have picked any NaNs for the value, so the build has to pick the same.
+    (same_nans : placement.of_nans item.id ≡ encoded.nans)
+    -- Nor does a byte of it say that it came from a pointer.
+    (is_public : (offset number : ℕ) (origin : Provenance)
+      → encoded.bytes offset ≡ byte number origin
+      → origin ≡ no_provenance)
+    (own : Definition) (is_item : IsIn (items placed) own)
+    (has_symbol : symbol_of own ≡ Symbols.Static item.id)
+    (has_size : size_of own.contents ≡ length passed)
+    (may_hold : MayHold item.writable own.contents)
+    (has_align : (environment : Environment) (layout : Layout)
+      → instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+        ≡ some environment
+      → type_layout
+          (record { declarations = program.declarations; environment = environment })
+          item.type
+        ≡ some layout
+      → align_of own.contents ≡ layout.align)
+    (ram : ℕ → ℕ)
+    (has_value : (offset number : ℕ) (origin : Provenance)
+      → offset < length passed
+      → encoded.bytes offset ≡ byte number origin
+      → ram ((place_of placed own).start + offset) ≡ number) where
+  abbrev its_context : Environment → Context
+  its_context environment = record {
+    declarations = program.declarations;
+    environment = environment;
+  }
+
+  -- The parts of `laid_out`.
+  abbrev with_value : Layout → Value → Option (ℕ × Bytes)
+  with_value layout value =
+      bind (layout.encode encoded.nans value) λ bytes. some (layout.size, bytes)
+
+  abbrev with_layout : Context → Layout → Option (ℕ × Bytes)
+  with_layout context layout =
+      bind (value_of_constant program encoded.placement item.id context item.initial)
+        (with_value layout)
+
+  pub launch_is_held : IsHeld placed program placement Describes (λ _. ram) HasTables item
+  launch_is_held =
+      let (environment, is_there, laid) =
+        bind_found
+          (instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) [])
+          (λ environment.
+            bind (type_layout (its_context environment) item.type)
+              (with_layout (its_context environment)))
+          encoded.is_laid_out in
+      let context = its_context environment in
+      let (layout, has_layout, has_both) =
+        bind_found (type_layout context item.type) (with_layout context) laid in
+      let (value, has_value_there, encodes) =
+        bind_found (value_of_constant program encoded.placement item.id context item.initial)
+          (with_value layout) has_both in
+      let (bytes, has_bytes, both) =
+        bind_found (layout.encode encoded.nans value) (λ bytes. some (layout.size, bytes))
+          encodes in
+      let same_size : layout.size ≡ length passed =
+        ap (λ (pair : Option (ℕ × Bytes)). elim pair as (λ _. ℕ) [ some it ↦ it.0 | none ↦ 0 ])
+          both in
+      let same_bytes : bytes ≡ encoded.bytes =
+        ap
+          (λ (pair : Option (ℕ × Bytes)). elim pair as (λ _. Bytes) [
+            | some it ↦ it.1
+            | none ↦ bytes
+          ])
+          both in
+      let has_value_here : value_of_constant program placement item.id context item.initial
+          ≡ some value =
+        sym (same_value program placement item.id context item.initial is_plain)
+        ∙ same_value program encoded.placement item.id context item.initial is_plain
+        ∙ has_value_there in
+      record {
+        context = context;
+        layout = layout;
+        bytes = encoded.bytes;
+        has_context = (refl, is_there);
+        has_layout = has_layout;
+        has_bytes =
+            ap (λ (one : Option Value). bind one (layout.encode (placement.of_nans item.id)))
+              has_value_here
+            ∙ ap (λ nans. layout.encode nans value) same_nans
+            ∙ has_bytes
+            ∙ ap some same_bytes;
+        it = own;
+        is_item = is_item;
+        has_symbol = has_symbol;
+        has_shape =
+            (has_size ∙ sym same_size, has_align environment layout is_there has_layout, may_hold);
+        encodes = λ _ memory i _ inside.
+            each_encodes memory i (omega only (inside, same_size)) (encoded.bytes i) refl;
+      }
+    where
+      each_encodes : (memory : Memory) (i : ℕ)
+          → i < length passed
+          → (one : Byte) → encoded.bytes i ≡ one
+          → Encodes Describes memory one (ram ((place_of placed own).start + i))
+      each_encodes _ _ _ uninit _ = tt
+      each_encodes memory i inside (byte number origin) is =
+          subst
+            (λ from.
+              Encodes Describes memory (byte number from) (ram ((place_of placed own).start + i)))
+            (sym (is_public i number origin is)) (has_value i number origin inside is, tt)

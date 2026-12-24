@@ -12,24 +12,27 @@ from Rattle.codegen.specs.Files use Origin
 from Rattle.codegen.specs.Internal.Copies use IsPresent, with_foreign
 from Rattle.codegen.specs.Internal.Definitions use HasByteRoutines, HasEach
 from Rattle.codegen.specs.Internal.Index use Every, Indexes, declarations_of, functions_of
+from Rattle.codegen.specs.Internal.Kept use CrateAvoids
 from Rattle.codegen.specs.Internal.Parts use CopyPart, HasDeclarations, Startup
 from Rattle.codegen.specs.Internal.Pieces use HasOrigin
 from Rattle.codegen.specs.Internal.Sides use CoversCrate, HasAllCode, IsNotedIn
 from Rattle.codegen.specs.Internal.SystemCalls use CrateAsksOnly, SuitsBody, SuitsOrigin, by_name
 from Rattle.codegen.specs.Internal.Unlinked use HoldsCompiled, program_on
-from Rattle.codegen.specs.Lemmas.Closed.Lookups use all_code_of, code_for, found_is_in
+from Rattle.codegen.specs.Lemmas.Closed.Lookups use
+    all_code_of, code_for, found_is_in, from_selected
 from Rattle.codegen.specs.Lemmas.Lists use from_joined, from_mapped
 from Rattle.codegen.specs.Lemmas.Parts.Starting use IsCheckedCopy
 from Rattle.codegen.specs.Lemmas.Parts.SystemCalls use asks_function
 from Rattle.codegen.specs.Lemmas.Parts.Whole use
     Enters, IsOffered, as_same, covers_function, holds_program, was_compiled
-from Rattle.codegen.specs.Program use code_of, function_entry
+from Rattle.codegen.specs.Program use as_static, code_of, function_entry, selected, without_id
 from Rattle.codegen.specs.Types.CompareSides use Sides
 from Rattle.codegen.types use unit-Named as Named
 from Rattle.mir.specs.Bodies use body_of
 from Rattle.mir.specs.Types.Items.ItemFunction use Function
 from Rattle.object.specs.Object use Definition
-from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.object.types use
+    symbol-Runtime as Runtime, symbol-Symbol as Symbol, symbol-Symbol as Symbols
 from Rattle.tables.specs.Object use DefinesRuntime
 from Rattle.x64_linking.specs.Objects use DefinesRoutine
 from RattleDenotation.Platform use SystemCall
@@ -38,13 +41,14 @@ from RattleGuarantees.Crates use CrateCode, all_code, link, with_id
 from RattleInstances.Calls use CallOnly, Service, calls_only
 from RattleInstances.Proofs.Calls.Trees use Foreign
 from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Proofs.OnX86 use IsOnX86
 use RattleLanguage.Syntax as Mir
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use Target
 from RattleTables.Table use IsIn
 from std.Bool use Bool, true
 from std.List use List, map
 from std.Option use Option, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ {part whole : List Definition}
     (keeps : (it : Definition) → IsIn it part → IsIn it whole) where
@@ -70,11 +74,11 @@ mod _ {part whole : List Definition}
 
 -- A check of the crates is one of the program that they make up.
 pub crates_ask_only :
-    (limits : CompilationConfig) (calls : String → Option SystemCall) (foreign : Foreign)
-    (crates : List Crate) (may_ask : Service → Bool)
+    (target : Target) (limits : CompilationConfig) (calls : String → Option SystemCall)
+    (foreign : Foreign) (crates : List Crate) (may_ask : Service → Bool)
     → Every (CrateAsksOnly may_ask) crates
-    → CallOnly may_ask (program_on calls foreign limits (map code_of crates)).functions
-crates_ask_only _ _ _ crates may_ask each id f found =
+    → CallOnly may_ask (program_on target calls foreign limits (map code_of crates)).functions
+crates_ask_only _ _ _ _ crates may_ask each id f found =
     let all = functions_of crates in
     let same_code = ap (λ (it : CrateCode). with_id it.functions id) (all_code_of crates) in
     let (it, listed, same) =
@@ -85,10 +89,27 @@ crates_ask_only _ _ _ crates may_ask each id f found =
     subst (λ (entry : ℕ × Mir.Function). calls_only may_ask (entry.1).body ≡ true) (sym same)
       (asks_function may_ask it.item ((each.each unit is_crate).each it is_inside))
 
-mod _ (limits : CompilationConfig) (calls : String → Option SystemCall) (sides : Sides)
-    (foreign : Foreign) where
+pub statics_avoid :
+    (target : Target) (limits : CompilationConfig) (calls : String → Option SystemCall)
+    (foreign : Foreign) (crates : List Crate) (kept : List Symbol)
+    → Every (CrateAvoids kept) crates
+    → (own : Mir.Static)
+    → IsIn own (program_on target calls foreign limits (map code_of crates)).statics
+    → ¬ IsIn (Symbols.Static own.id) kept
+statics_avoid _ _ _ _ crates kept each own is_in =
+    let all = declarations_of crates in
+    let listed =
+      subst (IsIn own) (ap (λ (it : CrateCode). it.statics) (all_code_of crates)) is_in in
+    let (entry, is_picked, same) = from_mapped without_id (selected as_static all) listed in
+    let found = from_selected as_static all is_picked in
+    let (unit, is_crate, is_inside) =
+      from_joined (λ (unit : Crate). unit.declarations) found.it crates found.is_listed in
+    (each.each unit is_crate).each found.it is_inside own (found.is_picked ∙ ap some (sym same))
+
+mod _ (target : Target) (is_x86 : IsOnX86 target) (limits : CompilationConfig)
+    (calls : String → Option SystemCall) (sides : Sides) (foreign : Foreign) where
   abbrev pub the_program : Program
-  the_program = with_foreign (link x86_64 limits calls (map code_of sides.crates.now)) foreign
+  the_program = with_foreign (link target limits calls (map code_of sides.crates.now)) foreign
 
   abbrev own_code : CrateCode
   own_code = code_for (functions_of sides.crates.now) (declarations_of sides.crates.now)
@@ -101,7 +122,7 @@ mod _ (limits : CompilationConfig) (calls : String → Option SystemCall) (sides
 
   pub has_declarations : HasDeclarations the_program (declarations_of sides.crates.now)
   has_declarations = record {
-    is_x86 = refl;
+    is_x86 = is_x86;
     types = λ id. ap (λ (it : CrateCode). with_id it.types id) has_code;
     impls = λ id. ap (λ (it : CrateCode). with_id it.impls id) has_code;
     statics = ap (λ (it : CrateCode). it.statics) has_code;

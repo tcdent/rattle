@@ -26,13 +26,15 @@ from Rattle.metal_runtime.specs.Lemmas.Apart use stands
 from Rattle.metal_runtime.specs.Lemmas.Asked use AsksOnlyCalls, calls_are_served
 from Rattle.metal_runtime.specs.Lemmas.AtLaunch use HasRightSize
 from Rattle.metal_runtime.specs.Lemmas.Coded use are_named, has_code
+from Rattle.metal_runtime.specs.Lemmas.Given use
+    AreGiven, each_joined, given_are_held, isnt_own_stack, may_be_statics, stay_distinct
 from Rattle.metal_runtime.specs.Lemmas.Joining use stack_size_of
 from Rattle.metal_runtime.specs.Lemmas.Linked use is_linked as build_is_linked
 from Rattle.metal_runtime.specs.Lemmas.Linking use
     HasLaunchValue, is_base, is_linked_at, its_settings
 from Rattle.metal_runtime.specs.Lemmas.Loaded use
     IsTheProgramsOwn, MayBeStatic, compiled_are_held, fits_space, is_loaded, its_space,
-    static_isnt_usable
+    static_is_unused, static_isnt_usable
 from Rattle.metal_runtime.specs.Lemmas.Ports use
     in_bytes, in_row, out_bytes, out_row, serves_in, serves_out, width_of
 from Rattle.metal_runtime.specs.Lemmas.Program use
@@ -42,6 +44,7 @@ from Rattle.metal_runtime.specs.Lemmas.Reaching use has_extensions
 from Rattle.metal_runtime.specs.Lemmas.Stubs use IsServed, has_stubs
 from Rattle.metal_runtime.specs.Lemmas.Whole use
     begins, its_routines, linked_image, linked_is_executable, loaders_stack
+from Rattle.metal_runtime.specs.Lemmas.WithMore use all_are_held
 from Rattle.metal_runtime.specs.Lemmas.Zeros use memory_there
 from Rattle.object.specs.Object use Object
 from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
@@ -55,7 +58,8 @@ from Rattle.runtime_theory.specs.Lemmas.Memory.Own use own_memory
 from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
     FitsSpace, Placed, address_of, code_is_loaded, code_stays, image_has_bytes, image_has_code,
     image_of, linked_of
-from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use AreDistinct, Each, IsEmitted, each_weaken
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use
+    AreDistinct, Each, IsEmitted, IsHeld, linked_bytes
 from Rattle.runtime_theory.specs.Lemmas.Start use Space
 from Rattle.runtime_theory.specs.Lemmas.Theorem.Backend use with_cache
 from Rattle.x64_refinement.specs.Interface use Interface
@@ -93,7 +97,7 @@ from X86.Config.Config use Config
 from X86.Machine.Machine use X86Machine
 from X86.Std.Fin use Fin
 from std.Bool use Bool, true
-from std.List use List, []
+from std.List use List, [], ◌++◌
 from std.Option use Option, bind, none, some
 from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
@@ -153,7 +157,12 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
       pub is_empty : (space : Space) (fits : FitsSpace there_is space) (address : ℕ)
           → in_cache (image_of there_is space symbol_for) address ≡ true
           → (cache space fits).bytes (cache space fits).empty address ≡ 0
-      -- Its statics, each emitted at its place, and none with an id that the runtime keeps. What
+      -- Its statics: those that the compiler had, and after them what the loader adds for the value that
+      -- it passes.
+      pub own_statics : List Static
+      pub more : List Static
+      pub are_all : source.program.statics ≡ own_statics ++ more
+      -- The compiler's, each emitted at its place, and none with an id that the runtime keeps. What
       -- they hold may lead to a table, so it's per space too.
       pub placement :
           (space : Space) → FitsSpace there_is space → Placement source.program.declarations.target
@@ -163,14 +172,16 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
       pub has_tables : HasTables
       pub emitted : (space : Space) (fits : FitsSpace there_is space)
           → Each
-              (IsEmitted there_is source.program
+              (IsEmitted there_is
+                (record source.program { statics = own_statics })
                 (placement space fits)
                 ((cache space fits).Describes (cache space fits).empty)
                 [] HasTables)
-              source.program.statics
-      pub distinct : AreDistinct source.program.statics
-      pub suit :
-          Each (λ (item : Static). IsTheProgramsOwn (Symbols.Static item.id)) source.program.statics
+              own_statics
+      pub distinct : AreDistinct own_statics
+      pub suit : Each (λ (item : Static). IsTheProgramsOwn (Symbols.Static item.id)) own_statics
+      pub given : (space : Space) (fits : FitsSpace there_is space)
+          → AreGiven value launch source.program (placement space fits) more
       -- The code: each function's, and each routine's that the program calls.
       pub implements : (chip : Chip) (space : Space)
           → IsHosts chip
@@ -317,7 +328,7 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
         → GetsReady can_link it is_linked runtime has_room words instances interface symbol_for
             source way id names cfg boot launch start loaded
     unfolding is_linked_at
-    is_ready_there own last final chip hosts agrees sized there at_main =
+    is_ready_there own last final chip hosts agrees sized finds there at_main =
         let first = core_of (x86_chip (on_metal chip)) (seen_by last final) in
         let standing =
           stands_here can_link it is_linked runtime has_room words instances interface symbol_for
@@ -360,7 +371,11 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
             first there.bytes are_bytes enough standing in
         let cache = own.cache space fits in
         let placement = own.placement space fits in
-        let are_held =
+        let describes = cache.Describes cache.empty in
+        let held = λ (item : Static).
+          IsHeld there_is source.program placement describes (λ _. there.bytes) own.HasTables
+            item in
+        let its_own =
           compiled_are_held can_link it (loaders_stack can_link it is_linked runtime has_room)
             launch
             (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
@@ -378,14 +393,55 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
               source way id names cfg boot launch start loaded)
             (code can_link it is_linked runtime has_room words instances interface symbol_for source
               way id names cfg boot launch start loaded)
-            source (omega only names.same_reserve) source.program.statics (own.emitted space fits)
+            source (omega only names.same_reserve) own.own_statics
+            (all_are_held source.program own.own_statics own.more own.are_all placement there_is
+              describes (linked_bytes there_is []) own.HasTables own.own_statics
+              (own.emitted space fits))
             own.suit in
+        let the_loaders =
+          given_are_held can_link it (loaders_stack can_link it is_linked runtime has_room) launch
+            (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+              runtime has_room words instances cfg boot launch start loaded)
+            runtime.0.tables runtime.0.settings.1
+            (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+              is_linked runtime has_room words instances cfg boot launch start loaded)
+            instances cfg boot start loaded value words source.program placement describes
+            own.HasTables own.more (own.given space fits) first finds _ there.bytes has_memory
+            λ definition address owns is_launch is_shared.
+              static_is_unused can_link it (loaders_stack can_link it is_linked runtime has_room)
+                launch
+                (is_base can_link it (loaders_stack can_link it is_linked runtime has_room)
+                  is_linked runtime has_room words instances cfg boot launch start loaded)
+                runtime.0.tables runtime.0.settings.1
+                (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+                  is_linked runtime has_room words instances cfg boot launch start loaded)
+                instances cfg boot start loaded
+                (has_ending can_link it is_linked runtime has_room words instances interface
+                  symbol_for source way id names cfg boot launch start loaded)
+                source.program placement (cache.Describes cache.empty) (λ _. there.bytes)
+                own.HasTables (own.is_placed space fits) words first there.bytes are_bytes enough
+                standing has_memory agrees fits symbol_for chip
+                (its_abi (with_cache interface cache) chip)
+                (addresses can_link it is_linked runtime has_room words instances interface
+                  symbol_for source way id names cfg boot launch start loaded)
+                (code can_link it is_linked runtime has_room words instances interface symbol_for
+                  source way id names cfg boot launch start loaded)
+                source (omega only names.same_reserve) owns
+                (λ is_stack. isnt_own_stack (sym is_launch ∙ is_stack)) is_shared in
+        let are_held : Each held source.program.statics =
+          subst⁻¹ (Each held) own.are_all
+            (each_joined held own.own_statics own.more its_own the_loaders) in
         let (own_statics, statics, is_initial, adds, each, has_count) =
           own_memory there_is source.program placement (cache.Describes cache.empty)
             (λ _. there.bytes) own.HasTables
             (λ (item : Static). MayBeStatic (Symbols.Static item.id)) (own.is_placed space fits)
-            names.is_for_x86 are_held own.distinct
-            (each_weaken _ _ (λ _ is_own. (is_own.0, is_own.1)) source.program.statics own.suit)
+            names.is_for_x86 are_held
+            (subst⁻¹ AreDistinct own.are_all (
+              stay_distinct value launch source.program placement own.own_statics own.more
+                own.distinct own.suit (own.given space fits)))
+            (subst⁻¹ (Each λ (item : Static). MayBeStatic (Symbols.Static item.id)) own.are_all (
+              may_be_statics value launch source.program placement own.own_statics own.more own.suit
+                (own.given space fits)))
             (is_good own)
             λ block its_own address is_listed.
               static_isnt_usable can_link it (loaders_stack can_link it is_linked runtime has_room)
