@@ -35,9 +35,9 @@ The image is position independent, and fills in its own pointers. To run it, a l
 
 These are all the steps, in the order in which a loader meets them that firmware or another loader started. **T** marks what only the theorem asks. [`IsLoaded`](../compiler/backend/refinement/metal/specs/Loaded.antt) has the loader's part exactly. Two routines do much of it: [`stop_others`](../library/launch/src/lib.rt) and [`jump`](#routines).
 
-**A loader that is written in Rattle can only assume** 1, 5 and 14 to 18. No call or routine reads `cpuid`, a control register, `DR7` or a model-specific register. So these hold by what started the loader, and its verdict doesn't list them. Write them down.
+**A loader that is written in Rattle can ask its processor** about 1, 4 and 15 to 18, with `Processor::read` and `check` from [the crate `launch`](../library/launch/README.md). The check gives the first step that isn't so, and mends nothing. What it reads is of the processor that asks, at that moment, so ask right before you leave. The check's contract says which bits it compared. That the processor has what it answered is trusted. 14 needs no check, since a read of `CR0` faults outside ring 0.
 
-**Some of it nothing shows, whatever a loader reads:** 2 and 3; in 5, that no device is left; in 7, that the other processors have taken their INIT and that their last stores have landed; in 17, that no debug trap is pending; in 18, the global interrupt flag; and 20. These stay assumptions.
+**Some of it nothing shows, whatever a loader reads:** 2 and 3; in 5, that no device is left; in 7, that the other processors have taken their INIT and that their last stores have landed; in 17, that no debug trap is pending; in 18, the global interrupt flag; and 20. These stay assumptions, and so does the rest of 5 unless the loader sees to it. No verdict lists them, so write them down.
 
 **The machine.**
 
