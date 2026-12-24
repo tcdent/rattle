@@ -14,6 +14,8 @@ Assuming that the trusted base is correct, every run of a verified executable:
 
 A verified program can still abort by running out of a resource, such as stack, heap or threads, and the backend's theorem allows a stack overflow at any call. This means that a program that overflows its stack immediately satisfies any contract, so you still need to run it to know that it makes progress.
 
+For a program on Metal, with no operating system under it, the first two hold of its MIR, if what its verdict assumes is so. It terminates if `main` is total and its devices answer: such a program may make the calls that [the platform's table](../logic/metal/README.md) says return, such as a write to a port. All of this holds of its image only if the build says so. The list beside the image, `NAME.verdict.axioms` from Bazel, then says "If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says". Otherwise it gives [the reason why not](BARE.md#what-is-proved-of-an-image). [`Proved.antt`](../compiler/backend/build/metal/specs/Proved.antt) is the exact statement. It says nothing of what the image writes to memory that isn't its own.
+
 We make no claims about time, memory usage or side channels, and a contract about IO describes a program's system calls rather than what ends up on disk. Rattle makes no guarantees for a program that's built without proofs, where even safe code can corrupt memory.
 
 ## What is trusted
@@ -22,7 +24,7 @@ We make no claims about time, memory usage or side channels, and a contract abou
 - **The front end**: Proofs are about MIR, so a bug in lowering source to MIR or in reading a contract means that we verify the wrong program or statement.
 - **The definitions**: We trust the semantics of MIR, the program logic's definitions and the statements of our theorems, including [the backend's](../compiler/backend/refinement/README.md). We also trust the standard library's contracts, which are what rule out heap overflows, use after free, and double frees.
 - **The machine model**: We trust our models of x86 and Linux, whose Lean version is tested (often on an emulated processor) but not proven to match real systems.
-- **The driver**: We trust the code that invokes AnTT, acts on its answer and writes the executable.
+- **The driver**: We trust the code that invokes AnTT, acts on its answer and writes the executable. Part of that is proved: the function that writes the file only gets bytes that were built from the crates that AnTT accepted. On Metal that is so only of an image that [the proved link](BARE.md#what-is-proved-of-an-image) made. The steps around it are trusted, such as giving AnTT the right platform, opening and renaming the file, and writing the list beside an image.
 - **The** `rattle` **executable**: The backend's source is verified, but the executable that you run is not, so we also trust [its bootstrap](../bootstrap/README.md) and the AnTT and musl libraries it links.
 - **The build**: We trust Bazel, our build rules, their caches and SHA-256. If you tell Bazel to take prechecked proofs, you also trust whatever produced them.
 
@@ -39,6 +41,8 @@ We assume an x86-64-v3 processor that our model covers and a kernel that behaves
 - The process only receives certain signals, such as `SIGKILL` and the ones that it subscribes to.
 
 The model is known to miss some rare executions, and our theorems say nothing about those. We test its Lean version and assume that the AnTT version is equivalent. See [the details](THREAT_MODEL_DETAILS.md#the-machine) and `x86-model/x86-user/docs/CLAIM.md` for the rest.
+
+A program on Metal has no kernel to assume. Its loader takes that place, and nothing checks that it does [what the theorem asks](BARE.md#what-the-loader-does). We also assume that no device writes memory or interrupts the processor, and that no NMI or machine check comes. [The README of its theorem](../compiler/backend/refinement/metal/README.md#what-is-assumed) lists it all.
 
 ## With foreign code
 
