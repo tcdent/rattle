@@ -6,8 +6,8 @@
 -- something else for Linux fails here. After each comparison is a case off Linux where the two differ, which
 -- shows that the comparison can fail.
 --
--- Not compared: that no step of a program on Linux makes memory usable. The type checker refuses it `claim`,
--- since its target has none.
+-- Not compared: that no step of a program on Linux makes memory usable. The type checker refuses it `claim`
+-- and `release`, since its target has none.
 
 from Prim.Native.Nat use ℕ, ◌%◌
 from Prim.Native.String use String
@@ -20,15 +20,20 @@ from RattleGenerated.Logic.Special use MainCall, with_inputs
 use RattleGenerated.Source.Claims as Claims
 from RattleGuarantees.Guarantee use Claim, OfCalls, apart_from_reports, usual_assumptions
 from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, claim as claim_memory, expose, find_exposed,
+    find_static, free_stack, free_thread_local, load, map_pages, release, store, unmap_pages
 from RattleLanguage.Options use all
 from RattleLanguage.Target use Target, address_space, x86_64
 from RattleLanguage.Value use Pointer, uninit
 from RattleLinuxInputs.Inputs use Inputs, linux_loader
 use RattleLinuxSignatures.Signatures as Linux
+from RattleMachine.History use History, record_access
 from RattleMachine.Statics use Placement, initial_memory, initial_statics
+from RattleMachine.World use World, perform_plain, plain_access, refusals
 from RattleMemory.Memory use
-    Block, BlockKind, Memory, allocate, is_clear_of, is_outside, is_usable, new_block, pointer_into,
-    set_aside
+    Block, BlockKind, Memory, MemoryChoice, ThreadId, allocate, is_clear_of, is_outside, is_usable,
+    new_block, perform_memory, pointer_into, set_aside
 from RattleMemory.Result use Result, assume, done, impossible, undefined, ◌>>=◌, ◌>>◌
 from RattleOwnership.Model use Model
 use RattlePlatforms.Platforms as Platforms
@@ -192,3 +197,43 @@ none_of_linux_returns = refl
 
 one_of_the_others_returns : Platforms.is_returning "port_in8" ≡ true
 one_of_the_others_returns = refl
+
+-- ## A step that asks something of memory
+
+-- As it was. A claim asks more now, that its thread has seen the memory let go. `Claiming`, among the
+-- machine's own tests, has a case that this refuses.
+abbrev old_perform_plain :
+    Target
+    → (me : ThreadId) (o : MemoryOp) → MemoryChoice o
+    → World
+    → Result (MemoryAnswer o × World)
+old_perform_plain target me o choice world = do
+  result ← perform_memory target o choice world.memory
+  history ← elim (plain_access o result.0) as (λ _. Result History) [
+    | some new ↦ record_access me new world.history
+    | none ↦ done world.history
+  ]
+  let trace = refusals o result.0 world.trace
+  done (result.0, record world { memory = result.1; history = history; trace = trace })
+
+abbrev IsOnLinux : MemoryOp → Type 0
+IsOnLinux (claim_memory _ _) = ⊥
+IsOnLinux (release _ _) = ⊥
+IsOnLinux _ = Unit
+
+pub same_perform_plain :
+    (target : Target) (me : ThreadId) (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+    → IsOnLinux o
+    → perform_plain target me o choice world ≡ old_perform_plain target me o choice world
+same_perform_plain _ _ (load _ _ _) _ _ _ = refl
+same_perform_plain _ _ (store _ _ _ _) _ _ _ = refl
+same_perform_plain _ _ (allocate_stack _ _) _ _ _ = refl
+same_perform_plain _ _ (free_stack _ _) _ _ _ = refl
+same_perform_plain _ _ (free_thread_local _ _) _ _ _ = refl
+same_perform_plain _ _ (map_pages _) _ _ _ = refl
+same_perform_plain _ _ (unmap_pages _ _) _ _ _ = refl
+same_perform_plain _ _ (claim_memory _ _) _ _ never = absurd never
+same_perform_plain _ _ (release _ _) _ _ never = absurd never
+same_perform_plain _ _ (expose _) _ _ _ = refl
+same_perform_plain _ _ (find_exposed _) _ _ _ = refl
+same_perform_plain _ _ (find_static _) _ _ _ = refl
