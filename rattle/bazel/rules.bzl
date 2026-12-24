@@ -23,7 +23,7 @@ load(":dev.bzl", "dev_script")
 load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "foreign_info", "image_library", "link_image")
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
-load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "logic_for", "prove_and_compile", "prove_crate")
+load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "logic_for", "prove_and_compile", "prove_crate", "target_info", "target_of")
 load(":targets.bzl", "DEFAULT_TARGET", "PLATFORM_LOGIC", "TARGET_ATTRIBUTES", "UNCOVERED_TARGETS")
 
 CrateInfo = provider(
@@ -145,7 +145,7 @@ def _compile(ctx):
 
     # Nothing runs the steps for a target that no program asks for.
     code = {target: _code(ctx, target, below, bodies, bodies_below, exports_below) for target in PLATFORM_LOGIC}
-    own = code[ctx.attr.target or DEFAULT_TARGET]
+    own = code[target_of(ctx) or DEFAULT_TARGET]
 
     interface = _run_source_step(ctx, "interface", "rti", below, {"--codegen-output": layouts})
     named_interfaces = depset([(crate_name(ctx), interface)], transitive = [dep.named_interfaces for dep in deps])
@@ -239,7 +239,7 @@ def _library_impl(ctx):
     crate = _compile(ctx)
     beside = [crate.bodies, crate.dev_objects, crate.exports, crate.objects]
     code = depset([crate.interface, crate.codegen_interface], transitive = beside)
-    common = [crate, foreign_info(ctx)]
+    common = [crate, foreign_info(ctx), target_info(ctx)]
     if not ctx.attr.proved:
         return common + [DefaultInfo(files = code), OutputGroupInfo(code = code)]
 
@@ -262,6 +262,9 @@ def _build_whole(ctx, crate):
 def _binary_impl(ctx):
     if foreign_info(ctx).shims:
         fail("a crate below this program calls foreign code, so the program needs `cc_deps = []`")
+    below = target_info(ctx)
+    if below.only and not ctx.attr.target:
+        fail("this program depends on `%s`, which is for %s alone, so it needs `target = \"%s\"`" % (below.crate, below.only, below.only))
 
     crate, listed, checks = _compile(ctx), [], []
     if ctx.attr.proved:
@@ -276,7 +279,12 @@ def _binary_impl(ctx):
     else:
         executable = _link(ctx, "link", "unproved", _unproved_objects(ctx, crate))
     published = _publish(ctx, executable)
-    return [crate, DefaultInfo(executable = published, files = depset([published] + listed)), OutputGroupInfo(_validation = checks)]
+    return [
+        crate,
+        DefaultInfo(executable = published, files = depset([published] + listed)),
+        # Without the list of axioms, for a rule that reads the executable.
+        OutputGroupInfo(_validation = checks, executable = depset([published])),
+    ]
 
 def _test_impl(ctx):
     files = [ctx.file._runner, ctx.executable.harness, ctx.executable.io_harness, ctx.attr.crate[CrateInfo].test_list]
@@ -330,7 +338,8 @@ def _conditional_binary_impl(ctx):
         crate,
         DefaultInfo(executable = published, files = depset([published, listed])),
         # For a check of the verdict with antt alone, as bootstrap/recheck has for Linux.
-        OutputGroupInfo(_validation = proof.checks, proof = verdict.caches),
+        # And the executable without the list, for a rule that reads it.
+        OutputGroupInfo(_validation = proof.checks, executable = depset([published]), proof = verdict.caches),
     ]
 
 _STEP_ATTRIBUTES = LIMIT_ATTRIBUTES | TARGET_ATTRIBUTES | {
