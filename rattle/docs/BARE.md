@@ -257,14 +257,14 @@ A program can also use `core`, and crates that need no more. There are no pages 
 
 ## What is proved of an image
 
-A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). [A theorem joins the two](../compiler/backend/build/metal/specs/Proved.antt): what the verdict claims of `main` then holds of the image, if its loader and the machine are [as the steps above ask](#what-the-loader-does), and any axiom of its proofs that the list names holds. It also stores only to its own memory and its stack, on every run, and never to its code. The image may still run out of stack or of room for tables. The build tries that link for a program that calls no foreign code and takes nothing from its loader, on just the crates that antt accepted, and the list beside the image says which it was: `If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
+A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). [A theorem joins the two](../compiler/backend/build/metal/specs/Proved.antt): what the verdict claims of `main` then holds of the image, if its loader and the machine are [as the steps above ask](#what-the-loader-does), and any axiom of its proofs that the list names holds. It also stores only to its own memory, its stack and the memory that [its value](#a-value-from-the-loader) names, claimed or not, on every run, and never to its code. The image may still run out of stack or of room for tables. The build tries that link for a program that calls no foreign code and isn't called with words, on just the crates that antt accepted, and the list beside the image says which it was: `If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
 
 | Reason | |
 |---|---|
 | only a `--baseline` build is proved | The default build runs an optimizer. `baseline = True` in a rule leaves it out. |
 | it is a PE image | Only a flat image is proved. |
 | the program calls foreign code, or a routine of the runtime by its symbol | Nothing proves those. |
-| its `main` takes what its loader passes | A value, or the two words. |
+| its `main` takes what its loader passes | Two words, as an `extern "win64"` one does. [A value](#a-value-from-the-loader) is covered. |
 | the program can start another image | It uses the crate `launch`. |
 | the program calls `NAME`, which the theorem leaves out | It covers `halt`, `read_tsc`, the port calls and `report`, which a panic makes. |
 | a static of the program has a symbol that the runtime keeps for itself | |
