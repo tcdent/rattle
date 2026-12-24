@@ -49,7 +49,7 @@ The image is position independent, and fills in its own pointers.
 
 ### Memory for the program to claim
 
-No program can claim memory by its address yet. For one that will, the loader says which ranges are usable, and has to keep to this:
+The library has no function yet by which a program claims memory at an address. For one that will, [the loader's value](#a-value-from-the-loader) says which ranges are usable, and has to keep to this:
 
 - **None of it is the program's own**: not the image, up to the size in the first page, and not the stack below `rsp`. A map that calls all free memory usable has to leave those out.
 - No range is empty, and no two overlap.
@@ -119,6 +119,13 @@ fn main(machine: &'static Machine) -> u8 { .. }
 - **A program with a verdict has that type from another crate.** The type's own crate proves how it is read, and `main`'s crate can assume that only of others.
 - **The loader has to keep the type's layout and its invariants.** Nothing checks the invariants when the program starts. The program and its proofs rely on them.
 - **The example shows that the program can start at all.** It is a static of the type, and the program never sees it.
+- **The type can say which memory the program may claim,** as a list of ranges of the logic's:
+
+  ```rattle
+  ghost usable: { specs.pages_from start pages },
+  ```
+
+  In a struct that derives `Launch` this is no invariant. The list has to leave out [the program's own memory](#memory-for-the-program-to-claim), or the program could never start, and for the example the link checks that. `main`'s proof knows as `launched.names_memory` that the ranges are its value's. A type without this line names no memory, even if the type of one of its fields has it. In one crate that is an error at the field. In any other type, `usable` is an invariant like the rest.
 - **A PE image has no such value,** so the link refuses this `main` there.
 
 ## A PE image
