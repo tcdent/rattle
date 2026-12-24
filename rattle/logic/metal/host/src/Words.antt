@@ -4,21 +4,22 @@
 -- declarations.
 
 mod Words {𝓁} where
+from RattleContracts.Proofs.Loading {𝓁} use addresses_from, is_other
 from Prim.Native.Nat use ℕ
 from RattleDenotation.Context use Context, concrete, has_type
 from RattleDenotation.Expressions use scalar_value
 from RattleIntegers.Integer use pos
-from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Bytes use Bytes, end_of
 from RattleLanguage.Layout use Layout, layout_of
 from RattleLanguage.Operators use constant_value
 from RattleLanguage.Options use bind, is_some, only_if
 from RattleLanguage.Syntax use Ty, u64
-from RattleLanguage.Target use PointerSize, bits32, bits64, unsigned_word
+from RattleLanguage.Target use PointerSize, address_space, bits32, bits64, unsigned_word
 from RattleLanguage.Types use Concrete, Declarations, array_of, scalar
 from RattleLanguage.Value use Value, aggregate, fits, from_bits, int, next_value, no_values
 from RattleContracts.Proofs.Program {𝓁} use both_true
 from RattleDenotation.Program use Program
-from RattleDescriptions.Io.Started use entered_with
+from RattleDescriptions.Io.Started use entered_with, words_of
 from RattleDescriptions.Io.Words {𝓁} use EntryWords, entry_words_type, entry_words_uses
 from RattleLanguage.Syntax use Static
 from RattleMachine.Statics use Placement
@@ -26,7 +27,8 @@ from RattleMetal.Target use x86_64_metal
 from RattleMetalHost.Loading {𝓁} use example_starts, launch_fits, load_with_launch
 from RattleMetalHost.Starting {𝓁} use no_memory
 from RattleMetalInputs.Launch use
-    entry_words_id, launch_value_id, lays_out, two_words, words_type, words_value
+    AssumedStart, entry_words_id, launch_static, launch_value_id, lays_out, two_words, words_that,
+    words_type, words_value
 from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌
 from RattleOwnership.Meaning {𝓁} use mean
 from RattleOwnership.Model use nil
@@ -42,14 +44,14 @@ from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, update, ◌>>◌
 from RattleTypes.Tracking {𝓁} use ended_with
 from RattleStatements.Io.Words {𝓁} use words_start
 from RattleStatements.Linking.Launching {𝓁} use KnownLoader, LoadsWithInputs, load_before
-from RattleStatements.Linking.Loading {𝓁} use HaveOwnIds
+from RattleStatements.Linking.Loading {𝓁} use HaveOwnIds, have_room_from, has_room
 from RattleOwnership.Values use HasLayout, HasType, int_type
 from RattleSep.Places.Typing use
     aggregate_typed, array_variants, has_layout_if, int_typed, layout_found, stored_with,
     the_variant
 from native.Bool use ltb
 from std.Bool use Bool, false, true, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
@@ -154,15 +156,30 @@ words_fit P =
     && (is_wide_enough P.declarations.target.pointer_size
         && is_some (layout_of P.declarations (array_of (int_type u64) 2)))
 
--- The two loaders give the same to a program that this one fits.
-pub load_with_words : (P : Program)
+-- The room for them depends on their type alone.
+room_for_any : (D : Declarations) (from : ℕ) (items : List Static) (a b : ℕ × ℕ)
+    → have_room_from D from (items ++ [ launch_static words_type (words_value a) ])
+      ≡ have_room_from D from (items ++ [ launch_static words_type (words_value b) ])
+room_for_any _ _ [] _ _ = refl
+room_for_any D from (s ∷ rest) a b =
+    let r = addresses_from D from s in
+    ap ((ltb (end_of r) (address_space D.target) && has_room D r s) &&◌)
+      (room_for_any D (end_of r) rest a b)
+
+fits_any : (P : Program) (a b : ℕ × ℕ)
+    → launch_fits words_type (words_value a) [] P ≡ launch_fits words_type (words_value b) [] P
+fits_any P a b =
+    λ i. is_other launch_value_id P.statics && room_for_any P.declarations 1 P.statics a b i && true
+
+-- The two loaders give the same to a program that this one fits. It starts with the first words.
+pub load_with_words : (start : ℕ × ℕ) (gives : two_words.may_give start ≡ true) (P : Program)
     → P.usable ≡ []
     → HaveOwnIds P.statics
     → words_fit P ≡ true
     → ((more : List Static) (placement : Placement P.declarations.target)
         → load_before P more placement ≡ true)
     → LoadsWithInputs two_words P
-load_with_words P none_usable ids fit loads =
+load_with_words start gives P none_usable ids fit loads =
     let D = P.declarations in
     let rest =
       is_wide_enough D.target.pointer_size && is_some (layout_of D (array_of (int_type u64) 2)) in
@@ -177,15 +194,15 @@ load_with_words P none_usable ids fit loads =
         both_true (ltb w.0 0x1_0000_0000_0000_0000) (ltb w.1 0x1_0000_0000_0000_0000) given in
       words_lay_out D w is_wide laid_out both.0 both.1 in
     let it =
-      load_with_launch words_type words_value no_memory (0, 0) D (each (0, 0) refl) P none_usable
-        ids (λ i. (first.0 i, D)) loads in
+      load_with_launch words_type words_value no_memory start D (each start gives) P none_usable ids
+        (λ i. ((fits_any P start (0, 0) ∙ first.0) i, D)) loads in
     let begins =
-      example_starts words_type words_value no_memory (0, 0) D (each (0, 0) refl) P none_usable ids
-        (λ i. (first.0 i, D)) loads in
+      example_starts words_type words_value no_memory start D (each start gives) P none_usable ids
+        (λ i. ((fits_any P start (0, 0) ∙ first.0) i, D)) loads in
     record {
       are_free = it.are_free;
       alone = it.alone;
-      starts = λ main. ((0, 0), record { is_given = refl; starts = (begins main).starts });
+      starts = λ main. (start, record { is_given = gives; starts = (begins main).starts });
       given = λ main w started.
           it.given main w (record { is_given = each w started.is_given; starts = started.starts });
     }
@@ -217,10 +234,51 @@ known_two_words = record {
   fits = words_fit;
   names_memory = true;
   names_it = λ _ _. refl;
+  tells = none;
+  tells_it = λ _. tt;
   laid_out_by = λ P. P.declarations;
-  loads = λ P none_usable ids fit. load_with_words P none_usable ids λ i. (fit i).0;
+  needs = Unit {0};
+  loads = λ _ P none_usable ids fit. load_with_words (0, 0) refl P none_usable ids λ i. (fit i).0;
   starts = λ _ _ _ _ P placement words _ same_types sees.
       both_start (sees.defines refl) P placement same_types words;
   uses_hold = λ _ _ _ sees found. (sees.defines refl, (record { found = found.0 }, tt));
   uses_are_listed = λ it. (((((((it.built_in.1).1).1).1).1).1).0, (tt, tt));
+}
+
+pub load_with_assumed : (Assumes : ℕ × ℕ → Type 0) (start : AssumedStart Assumes) (P : Program)
+    → P.usable ≡ []
+    → HaveOwnIds P.statics
+    → words_fit P ≡ true
+    → ((more : List Static) (placement : Placement P.declarations.target)
+        → load_before P more placement ≡ true)
+    → LoadsWithInputs (words_that Assumes) P
+unfolding load_with_words
+load_with_assumed Assumes start P none_usable ids fit loads =
+    let it = load_with_words start.0.0 start.1 P none_usable ids fit loads in
+    record {
+      are_free = it.are_free;
+      alone = it.alone;
+      starts = λ main.
+          let first = (it.starts main).1 in
+          (start.0, record { is_given = start.1; starts = first.starts });
+      given = λ main given started.
+          it.given main given.0 (record { is_given = started.is_given; starts = started.starts });
+    }
+
+-- Of `words_that`. Nothing here can show that there are such words, so it needs some.
+abbrev pub known_words_that : (Assumes : ℕ × ℕ → Type 0) → KnownLoader
+known_words_that Assumes = record known_two_words {
+  launcher = record {
+    Input = (words : ℕ × ℕ) × Assumes words;
+    loader = words_that Assumes;
+    model = λ given. entered_with given.0;
+  };
+  needs = AssumedStart Assumes;
+  tells = some λ started. Assumes (words_of started);
+  tells_it = λ given. given.1;
+  names_it = λ _ _. refl;
+  loads = λ start P none_usable ids fit.
+      load_with_assumed Assumes start P none_usable ids λ i. (fit i).0;
+  starts = λ _ _ _ _ P placement given _ same_types sees.
+      both_start (sees.defines refl) P placement same_types given.0;
 }

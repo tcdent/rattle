@@ -87,7 +87,8 @@ pub struct Host {
     pub limits: CompilationConfig,
     /// If so, `program` gets `routines` later, and their stand-ins have a crate.
     pub has_routines: bool,
-    /// If so, the imports' stand-ins have that crate, and the proof stands under `foreign` and `axioms`.
+    /// If so, the imports' stand-ins have that crate, and the proof stands under `foreign` and `axioms`. A start that
+    /// it assumes stands around those.
     pub has_imports: bool,
 }
 
@@ -125,7 +126,7 @@ pub fn is_verified(
             lower: None,
         });
     }
-    if loads_a_value(host.platform) {
+    if host.platform.terms.told.is_some() {
         define_known_loader(program, main_crate, host);
     }
     check_headers(program, &crates, host);
@@ -156,7 +157,13 @@ fn from_headers(lemma: &str, crates: &[Place<'_>], host: &Host) -> Term {
 #[never_panics]
 fn loads(crates: &[Place<'_>], main_crate: &str, host: &Host) -> Term {
     let calls = || cited(host.platform.host.calls);
+    // Most loaders need nothing to start a program.
+    let needed = match host.platform.host.start {
+        Some(_) => Term::Innermost(if host.has_imports { 2 } else { 0 }),
+        None => Named::new().into_record(),
+    };
     let loads = from_headers("program_loads", crates, host)
+        .apply(needed)
         .apply(calls())
         .apply(linking("refl"));
     if !host.has_stand_ins() {
@@ -211,18 +218,12 @@ fn own(name: &str) -> Term {
     Term::global(&program_path(), name)
 }
 
-/// Whether the loader is the program's own, for a `main` that takes a value.
-#[never_panics]
-fn loads_a_value(platform: &Platform) -> bool {
-    matches!(platform.terms.told, Some(Told::Launched))
-}
-
-/// What the link knows of the host. Its record has the loader too, which for a `main` that takes a value is this
-/// program's own.
+/// What the link knows of the host. Its record has the loader too, which is this program's own if `main`'s crate
+/// says something of what it gives.
 #[never_panics]
 fn known_host(host: &Host) -> Term {
     let known = cited(host.platform.host.known_host).apply(quote_limits(host.limits));
-    if !loads_a_value(host.platform) {
+    if host.platform.terms.told.is_none() {
         return known;
     }
     let programs = ItemPath::root("RattleStatements").child("Linking").child("Programs");
@@ -262,7 +263,7 @@ fn of_typed_crates(name: &str, host: &Host) -> Term {
 
 #[never_panics]
 fn with_loader(name: &str, host: &Host) -> Term {
-    let known = if loads_a_value(host.platform) {
+    let known = if host.platform.terms.told.is_some() {
         own("known_loader")
     } else {
         cited(host.platform.host.known_loader)
@@ -271,7 +272,7 @@ fn with_loader(name: &str, host: &Host) -> Term {
 }
 
 /// The loader of a program that is made of this code. One that gives `main` a value lays it out by the
-/// program's own declarations, at the type that `main-launched` has.
+/// program's own declarations, at the type that `main-launched` has. One of assumed words takes `main-assumes`.
 #[never_panics]
 pub fn loader_of(
     platform: &Platform,
@@ -280,8 +281,10 @@ pub fn loader_of(
     code: Term,
 ) -> Term {
     let loader = cited(platform.host.loader);
-    if !loads_a_value(platform) {
-        return loader;
+    match platform.terms.told {
+        None => return loader,
+        Some(Told::Assumes) => return loader.apply(told_by(main_crate, Told::Assumes)),
+        Some(Told::Launched) => {}
     }
     // The memory that it names is of the value as it is read.
     let read = launched(main_crate, "read").apply(Term::Innermost(0));
@@ -297,11 +300,12 @@ pub fn loader_of(
     )
 }
 
-/// The same loader with what the link knows of it, which includes that it can give the program its example.
+/// The same loader with what the link knows of it, which for a value includes that it can give the program its example.
 #[never_panics]
 fn define_known_loader(program: &mut Module, main_crate: &str, host: &Host) {
-    let known = apply_all(
-        cited(host.platform.host.known_loader),
+    let arguments = if host.platform.terms.told == Some(Told::Assumes) {
+        vec![told_by(main_crate, Told::Assumes)]
+    } else {
         vec![
             declarations_of(host.platform, host.limits, linked_code(host)),
             launched(main_crate, "type"),
@@ -310,8 +314,9 @@ fn define_known_loader(program: &mut Module, main_crate: &str, host: &Host) {
             launched(main_crate, "usable"),
             own(EXAMPLE),
             linking("refl"),
-        ],
-    );
+        ]
+    };
+    let known = apply_all(cited(host.platform.host.known_loader), arguments);
     let launching = ItemPath::root("RattleStatements")
         .child("Linking")
         .child("Launching");
@@ -335,14 +340,14 @@ fn declarations_of(platform: &Platform, limits: CompilationConfig, code: Term) -
 
 #[never_panics]
 fn launched(main_crate: &str, part: &str) -> Term {
-    Term::project(launched_by(main_crate), part)
+    Term::project(told_by(main_crate, Told::Launched), part)
 }
 
-/// What the crate of such a `main` says of the value.
+/// What the crate of such a `main` says of what its loader gives.
 #[never_panics]
-fn launched_by(main_crate: &str) -> Term {
+pub fn told_by(main_crate: &str, told: Told) -> Term {
     let contracts = statements::Library::Contracts.path(main_crate);
-    Term::global(&contracts, "main-launched")
+    Term::global(&contracts, &format!("main-{}", told.name()))
 }
 
 /// Whether the crate has a `main` that takes a value from its loader. Only then does it keep that constant.
@@ -422,7 +427,7 @@ pub fn define_crates(program: &mut Module, theorems: &[Theorem], added: Vec<Adde
         if takes_launched(theorem) {
             let example = theorem.place().cite(Library::Link, EXAMPLE);
             let given = quote::cite("RattleGenerated", "Source", "GivenLaunch")
-                .apply(launched_by(theorem.krate.as_str()));
+                .apply(told_by(theorem.krate.as_str(), Told::Launched));
             program.define(EXAMPLE, given, with_all_parts(&linked, &known, example), None);
         }
         let mut body = with_all_parts(&linked, &known, staged_crate(theorem));

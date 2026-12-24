@@ -19,7 +19,8 @@ from RattleDescriptions.Io.Sessions use
     AlwaysInSessions, Log, Throughout, all_calls, no_calls, then_call
 from RattleDescriptions.Io.Tokens {𝓁} use is_claimed
 from RattleDescriptions.Linking.Main use
-    OnlyIf, allowed_to_main, also_within, effects_of_main, main_callable, main_is_confined
+    AndTold, OnlyIf, Telling, allowed_to_main, also_within, effects_of_main, main_callable,
+    main_is_confined, told_callable
 from RattleDescriptions.Mode {𝓁} use Effects
 from RattleDescriptions.Program use
     MainClauses, MainEnsures, MainMarks, about_io, unconfined, without_io
@@ -57,7 +58,7 @@ from RattleSpecs.Spec {𝓁} use AreGranted
 from RattleSpecs.Tables use AreCovered
 from RattleStatements.Linking.Executable {κ, μ, 𝓁} use
     executable_of, permissions_of, protocol_of, steps_of, wanted_of_main
-from RattleStatements.Linking.Launching {𝓁} use Launch
+from RattleStatements.Linking.Launching {𝓁} use HoldsIfAny, Launch
 from RattleStatements.Mode {𝓁} use all_but_panics, deepened
 from RattleStatements.Program {𝓁} use all_code
 from RattleStatements.Proofs.Effects {𝓁} use allowed_if_passed, lets_all_but_panics
@@ -68,7 +69,7 @@ from RattleTriples.Measure use Measure
 from RattleTriples.Memory {𝓁} use Granted
 from RattleTypes.Builtin.Owned {𝓁} use scalar_out
 from RattleTypes.Lifetime use ⊑_refl
-from RattleTypes.Observing use observed_always, observed_both, observed_mono, observed_possible
+from RattleTypes.Observing use observed_both, observed_mono, observed_possible
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use Lift, inr, ◌⊎◌
@@ -170,18 +171,26 @@ may_roam _ unconfined _ grant =
 may_roam _ (without_io _) _ _ = tt
 may_roam _ (about_io _ _) _ _ = tt
 
+told_of : (tells : Telling) (P : Type 𝓁) (started : Model)
+    → HoldsIfAny tells started
+    → P
+    → AndTold tells P started
+told_of none _ _ _ holds = holds
+told_of (some _) _ _ told holds = (holds, record { lower = told })
+
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (builtins : HasBuiltins) (host : Host)
     (valid : IsValidTarget host.target) (crates : List Crate) (globals : Globals) (id : ℕ)
     (wanted : MainMarks) (launch : Launch) (measure : Measure) (limit : ℕ) (may : Builtin → Bool)
-    (is_let : AreCovered (allowed_to_main {𝓁} wanted) may) where
+    (is_let : AreCovered (allowed_to_main {𝓁} wanted) may) (tells : Telling)
+    (tells_it : HoldsIfAny tells launch.started) where
   abbrev started : Model
   started = launch.started
 
   abbrev main_contract : MainClauses {κ, μ} → Contract
   main_contract clauses =
       contract_at
-        (header_at (main_callable wanted limit started clauses) (wanted_of_main wanted may)
-          (first_floor measure limit))
+        (header_at (told_callable tells (main_callable wanted limit started clauses))
+          (wanted_of_main wanted may) (first_floor measure limit))
         0
 
   abbrev needs : Needs
@@ -193,11 +202,14 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (builtins : HasBuiltins) (host : Hos
   may_call_main : MayCall (one_above needs.fold) needs.fold
   may_call_main = may_call_directly (affordable (λ m. m) needs.fold)
 
+  and_told : {P : Type 𝓁} {now : Model} → now ≡ started → P → AndTold tells P now
+  and_told {P} e holds = subst (AndTold tells P) (sym e) (told_of tells P started tells_it holds)
+
   pub runs_main : (clauses : MainClauses {κ, μ})
       → Declared
           (record { id = id; generic_args = [] })
           (row_at
-            (main_callable wanted limit started clauses)
+            (told_callable tells (main_callable wanted limit started clauses))
             (wanted_of_main wanted may)
             (first_floor measure limit))
       → RunsMain
@@ -216,9 +228,9 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (builtins : HasBuiltins) (host : Hos
           (first_floor measure limit).level home,
         may_call_main);
     pre = λ _ _. entailed (
-        forget
-        ⨾ observed_always (λ _.
-          (record { lower = (within_limit limit, has_all) }, when_true wanted.is_total, is_let, tt))
+        first _
+        ⨾ observed_mono (λ _ e. (and_told e (record { lower = (within_limit limit, has_all) }),
+            when_true wanted.is_total, is_let, tt))
         ⨾ add_emp);
     post = λ _ _ v ⦃typed⦄.
         forget
@@ -242,9 +254,9 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (builtins : HasBuiltins) (host : Hos
           (first_floor measure limit).level home,
         may_call_main);
     pre = λ _ _. entailed (
-        forget
-        ⨾ observed_always (λ _.
-          (record { lower = (within_limit limit, has_all) }, when_true wanted.is_total, is_let, tt))
+        first _
+        ⨾ observed_mono (λ _ e. (and_told e (record { lower = (within_limit limit, has_all) }),
+            when_true wanted.is_total, is_let, tt))
         ⨾ add_emp);
     post = λ _ _ v ⦃typed⦄. by do
       from [ "started", "post" ]
@@ -285,9 +297,10 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (builtins : HasBuiltins) (host : Hos
               (in_sessions (always started)))
       finish [ "started", "own" ] (
           mono
-            (observed_mono λ _ e. ((record { lower = (within_limit limit, refl, has_all) },
-                λ now kept. subst (λ it. steps_of it (about_io always ensures) now) e kept),
-              when_true wanted.is_total, is_let, tt))
+            (observed_mono λ _ e.
+              (and_told e (record { lower = (within_limit limit, refl, has_all) },
+                  λ now kept. subst (λ it. steps_of it (about_io always ensures) now) e kept),
+                when_true wanted.is_total, is_let, tt))
             itself
           ⨾ add_emp);
     post = λ _ _ v ⦃typed⦄ events. by do
