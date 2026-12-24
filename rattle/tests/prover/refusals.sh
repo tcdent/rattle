@@ -225,9 +225,10 @@ told 'trait S { fn put(&self); } impl S for u8 { #[unconfined] fn put(&self) {} 
     text(&x)
   }' "uses .*init., which may do any IO" "main.rt:4" "found 1 error"
 
-# It also names all that would be refused after that one is marked, up to `main`, but none that says what IO it does.
+# It also names all that would be refused after that one is marked, up to `main`, but none that says what IO it does. That
+# one never returns, since a return under clauses about IO needs a proof by hand.
 told '#[unconfined] fn init() {} fn a() { init() } fn b() { a() } fn d() { b(); a() } fn other() {}
-  #[unconfined] fn done() { a() } fn e() always io { io.log ≡ io.log } { a() }' \
+  #[unconfined] fn done() { a() } fn e() always io { io.log ≡ io.log } { a(); loop {} }' \
   "mark the function .#.unconfined.., and those that use it: .*::b., .*::d.$" "found 1 error"
 
 # An unconfined impl can't meet a bound under clauses about IO.
