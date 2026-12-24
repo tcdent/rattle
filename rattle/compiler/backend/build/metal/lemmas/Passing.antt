@@ -1,0 +1,133 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value that Metal's loader may give is one that pruning allows for.
+
+from Prim.Native.Nat use ℕ
+from Rattle.metal_image.specs.Passed use ArePassed, laid_out
+from RattleDenotation.Context use has_type, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Constant, Constants, FunctionId, Static, Ty, TypeId, aggregate_constant, function_constant,
+    next_constant, no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Value use Value
+from RattleMachine.Statics use Placement, value_of_constant
+from RattleMetalInputs.Launch use
+    hold_no_pointer, holds_no_pointer, launch_static, launch_value_id, lays_out, plain_value
+from RattleMetalInputs.Proofs use same_value as same_as_plain
+from RattleMirOptimizer.Proofs.Lists use in_right
+from RattlePruning.Proofs.Machine.Statics use pruning_keeps_statics
+from RattlePruning.Proofs.Passed use with_more
+from RattlePruning.Proofs.Spelling use are_plain, is_plain, tidy
+from RattlePruning.Proofs.Started use Passes, tidied, tidied_has_value, tidied_is_pruned
+from RattlePruning.Pruned use IsPruned, Items, context_in, with_items
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+mutual
+  same_test : (it : Constant) → is_plain it ≡ holds_no_pointer it
+  same_test (scalar_constant _ _) = refl
+  same_test (aggregate_constant _ _ fields) = same_tests fields
+  same_test (repeat_constant _ _ element) = same_test element
+  same_test (function_constant _ _) = refl
+  same_test (table_constant _) = refl
+  same_test (static_constant _ _) = refl
+
+  same_tests : (them : Constants) → are_plain them ≡ hold_no_pointer them
+  same_tests no_constants = refl
+  same_tests (next_constant first rest) = λ i. same_test first i && same_tests rest i
+
+is_there : {A : Type 0} (it : Option A) → is_some it ≡ true → (a : A) × (it ≡ some a)
+is_there (some a) _ = (a, refl)
+is_there none never = absurd (false≢true never)
+
+pub passes : (source : Program) (id : TypeId) (value : Constant)
+    → holds_no_pointer value ≡ true
+    → lays_out source.declarations (Ty.named id) value ≡ true
+    → Passes source id (launch_static (Ty.named id) value)
+passes source id value plain laid = by_value (plain_value (context_in source []) value) refl laid
+  where
+    by_value : (found : Option Value)
+        → plain_value (context_in source []) value ≡ found
+        → (elim found as (λ _. Bool) [
+            | some it ↦ has_type (context_in source []) it (Ty.named id)
+            | none ↦ false
+          ])
+          ≡ true
+        → Passes source id (launch_static (Ty.named id) value)
+    by_value none _ never = absurd (false≢true never)
+    by_value (some it) is typed =
+        let (bytes, encodes) = is_there _ typed in
+        let (layout, has_layout, has_bytes) =
+          bind_found (type_layout (context_in source []) (Ty.named id)) _ encodes in
+        record {
+          no_terms = refl;
+          has_type = refl;
+          is_plain = same_test value ∙ plain;
+          value = it;
+          has_value = λ statics placement inside.
+              sym
+                (same_as_plain (record source { statics = statics }) placement inside
+                  (context_in source []) value plain)
+              ∙ is;
+          layout = layout;
+          has_layout = has_layout;
+          bytes = bytes;
+          has_bytes = has_bytes;
+        }
+
+-- The bytes that a loader passes are the same value in the pruned program, as `tidy` writes it.
+mod _ {source : Program} {main : FunctionId} {id : TypeId} {kept : Items} (value : Constant)
+    (usable : List Range) (for_main : IsPruned source main kept)
+    (for_type : IsPruned source id kept)
+    (plain : holds_no_pointer value ≡ true)
+    (laid : lays_out source.declarations (Ty.named id) value ≡ true) where
+  abbrev item : Static
+  item = launch_static (Ty.named id) value
+
+  abbrev its : Passes source id item
+  its = passes source id value plain laid
+
+  abbrev given : Program
+  given = with_more source item usable
+
+  abbrev rewritten : Program
+  rewritten = with_more source (tidied item) usable
+
+  abbrev encoded : (nans : ℕ) → Option Layout → Option Value → Option (ℕ × Bytes)
+  encoded nans layout found =
+      bind layout
+        λ own. bind found λ value. bind (own.encode nans value) λ bytes. some (own.size, bytes)
+
+  same_bytes : (placement : Placement source.declarations.target) (nans : ℕ)
+      → laid_out (with_items rewritten kept) placement nans (tidied item)
+        ≡ laid_out given placement nans item
+  same_bytes placement nans =
+      let inside = in_right (tidied item) source.statics [ tidied item ] (inl refl) in
+      let pruned = tidied_is_pruned its usable for_main for_type in
+      let (same_layout, same_value) =
+        (pruning_keeps_statics rewritten main kept (tidied item) pruned inside).1 [] refl in
+      let is_that : value_of_constant (with_items rewritten kept) placement launch_value_id
+          (context_in (with_items rewritten kept) []) (tidy value)
+          ≡ value_of_constant given placement launch_value_id (context_in given []) value =
+        same_value placement
+        ∙ tidied_has_value its (source.statics ++ [ tidied item ]) placement launch_value_id
+        ∙ sym (its.has_value (source.statics ++ [ item ]) placement launch_value_id) in
+      λ i. encoded nans (same_layout i) (is_that i)
+
+  pub still_passed : (passed : List ℕ)
+      → ArePassed given [ item ] passed
+      → ArePassed (with_items rewritten kept) [ tidied item ] passed
+  still_passed _ was = record {
+    placement = was.placement;
+    nans = was.nans;
+    bytes = was.bytes;
+    is_laid_out = same_bytes was.placement was.nans ∙ was.is_laid_out;
+    agrees = was.agrees;
+  }

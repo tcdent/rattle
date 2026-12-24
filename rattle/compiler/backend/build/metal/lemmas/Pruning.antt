@@ -8,8 +8,9 @@ from Rattle.codegen.specs.Crate use Crate
 from Rattle.codegen.specs.Internal.Unlinked use IsUnlinked, Unlinked
 from Rattle.codegen.specs.Program use code_of
 from Rattle.metal_build.specs.Built use IsProvedImage, given
-from Rattle.metal_image.specs.Lemmas.Carried use changed_stands
-from Rattle.metal_image.specs.Standing use StandsFor
+from Rattle.metal_image.specs.Built use image_of
+from Rattle.metal_image.specs.Executable use IsExecutableOf
+from Rattle.metal_image.specs.Lemmas.Carried use is_image_of_old
 from Rattle.metal_program.specs.Image use MakesImage
 from Rattle.object.specs.Object use Definition
 from Rattle.pruned.specs.Lemmas.Closed use
@@ -20,20 +21,20 @@ from Rattle.runtime.specs.Bare use HasCallRoutines
 from Rattle.runtime.specs.Object use wanted_by
 from Rattle.runtime.types use bare-BareConfig as BareConfig, wanted-Calls as Calls
 from Rattle.x64_linking.specs.Lemmas.Foreign use holds_no_foreign
-from RattleBehavior.Behavior use IsSafe
+from RattleBehavior.Behavior use Allows, Behavior, HangingCalls, IsSafe
 from RattleBehavior.Budget use RuntimeConfig
 from RattleDenotation.Program use Program, no_foreign_code
-from RattleInstances.Declaring use plain_source
 from RattleLanguage.Limits use CompilationConfig
-from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Syntax use Static, Ty, u8
 from RattleLanguage.Types use scalar
 from RattleMetal.Calls use metal_calls
 from RattleMetal.Target use x86_64_metal
 from RattlePruning.Proofs.Theorem use pruning_composes
 from RattlePruning.Pruned use items_of, starting_at
 from RattlePruning.Reaching use is_main
-from std.List use List, [], map
-from std.Path use refl, subst⁻¹, ◌∙◌, ◌≡◌
+from std.List use List, [], append-nil, map
+from std.Option use none
+from std.Path use refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
 
 mod _ {limits : CompilationConfig} {old new : List Crate} {main : ℕ} (it : Prunes old main new)
     (config : RuntimeConfig) where
@@ -45,21 +46,25 @@ mod _ {limits : CompilationConfig} {old new : List Crate} {main : ℕ} (it : Pru
       → IsClosed (given limits new main config).program
   stays_closed = is_still_closed x86_64_metal metal_calls limits _ _ main roots
 
-  pub pruned_stands :
+  pub pruned_replaces :
       IsSafe (given limits old main config)
-      → StandsFor (plain_source (given limits new main config)) (given limits old main config)
-  pruned_stands safe =
+      → IsSafe (given limits new main config)
+        × ((may_hang : HangingCalls) (behavior : Behavior)
+            → Allows (given limits new main config) may_hang behavior
+            → Allows (given limits old main config) may_hang behavior)
+  pruned_replaces safe =
       let was = (given limits old main config).program in
       let kept = items_of (given limits new main config).program in
-      let (also_safe, explained) =
-        pruning_composes config was main kept (scalar (Ty.int u8))
-          (keeps_main x86_64_metal metal_calls limits _ _ main roots) safe in
       subst⁻¹
         (λ (program : Program).
-          StandsFor (plain_source (starting_at config program main (scalar (Ty.int u8))))
-            (given limits old main config))
+          let new_source = starting_at config program main (scalar (Ty.int u8)) in
+          IsSafe new_source
+          × ((may_hang : HangingCalls) (behavior : Behavior)
+              → Allows new_source may_hang behavior
+              → Allows (given limits old main config) may_hang behavior))
         (has_same_rest x86_64_metal metal_calls limits _ _ main roots)
-        (changed_stands also_safe explained)
+        (pruning_composes config was main kept (scalar (Ty.int u8))
+          (keeps_main x86_64_metal metal_calls limits _ _ main roots) safe)
 
 mod _ {limits : CompilationConfig} {old new : List Crate} {main : ℕ} (it : Prunes old main new)
     (config : RuntimeConfig) where
@@ -77,17 +82,27 @@ pub is_proved_image :
     → Prunes old main new
     → IsUnlinked limits new [] more main unlinked
     → HasCallRoutines (wanted_by made) more
-    → MakesImage limits new made main config unlinked bare bytes
+    → MakesImage limits new made main config unlinked bare none bytes
     → IsProvedImage limits old main config bare bytes
-is_proved_image {limits} {config = config} prunes built has_routines makes no_inputs closed =
+is_proved_image {limits} {new = new} {main} {config} {bare} {bytes = bytes} prunes built
+      has_routines makes no_inputs closed =
     let image =
-      makes _ built has_routines no_inputs no_foreign_code (holds_no_foreign _)
-        (stays_closed prunes config closed) in
+      makes _ built has_routines (λ _ never. absurd (cc only never)) no_inputs no_foreign_code
+        (holds_no_foreign _) (stays_closed prunes config closed) none tt in
+    let now = given limits new main config in
+    let is_executable =
+      subst
+        (λ (statics : List Static).
+          IsExecutableOf
+            (record now { program = record now.program { statics = statics; usable = [] } })
+            (image_of bare.own_stack config bytes image.memory_size image.code_end) [])
+        (append-nil now.program.statics) (image.is_executable [] [] refl) in
     record {
       has_signature = λ f found.
           built.has_signature x86_64_metal refl metal_calls no_foreign_code f
             (main_is_kept {limits = limits} prunes config ∙ found);
       memory_size = image.memory_size;
       code_end = image.code_end;
-      is_executable = image.is_executable _ [] refl (pruned_stands prunes config);
+      is_executable =
+          is_image_of_old (pruned_replaces prunes config) (λ _ passed. passed) refl is_executable;
     }
