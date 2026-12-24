@@ -176,6 +176,37 @@ stop_others = record {
   can_answer = λ _ _. (pos 0, refl, refl);
 }
 
+-- A root of page tables, as the register for it takes one: it starts a page, and has at most 52 bits.
+abbrev pub is_root : ℕ → Bool
+is_root root = ltb root 0x10_0000_0000_0000 && eqb (root % 4096) 0
+
+abbrev pub launch_operands : List Value → Option Footprint
+launch_operands
+    [ ptr image, int u64 (pos size), int u64 (pos stack), int u64 (pos value),
+      int u64 (pos value_size), int u64 (pos root) ] =
+    cond (is_root root)
+      (some (record {
+        arguments = [ size, stack, value, value_size, root ];
+        sent = [ record { start = image; size = size } ];
+        filled = [];
+      }))
+      none
+launch_operands _ = none
+
+-- It leaves for the first byte of the image, whose bytes the trace shows, with this stack, value and root
+-- of page tables. The processor never comes back. That isn't an exit, which has a status and sends nothing,
+-- so to MIR it is a call that may wait for ever, and that may answer 0.
+abbrev pub launch : SystemCall
+launch = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. launch_operands;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ call. is_below 1 call.result;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
 abbrev pub same_name : String → String → Bool
 same_name a b = elim (compare a b) [ Ordering.eq ↦ true | _ ↦ false ]
 
@@ -199,10 +230,10 @@ row_named (first ∷ rest) name = cond (same_name first.0 name) (some first.1) (
 abbrev pub metal_calls : (name : String) → Option SystemCall
 metal_calls = row_named rows
 
--- The table of an image that launches another. `metal_calls` lacks the last row, so the link refuses any
--- other program that reaches the call.
+-- The table of an image that launches another. `metal_calls` lacks the last two rows, so the link refuses
+-- any other program that reaches one of these calls.
 abbrev pub launching_rows : List (String × SystemCall)
-launching_rows = rows ++ [ ("stop_others", stop_others) ]
+launching_rows = rows ++ [ ("stop_others", stop_others), ("launch", launch) ]
 
 abbrev pub launching_calls : (name : String) → Option SystemCall
 launching_calls = row_named launching_rows
