@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes a flat image, to the path that it is given, that calls each routine for a read of the processor's state.
+//! It sends each answer to the first serial port, as eight bytes with the lowest first. `reads_test.sh` says in which
+//! order, and what each has to be.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use assembler::AluOp::{Cmp, Sub};
+use assembler::Instruction::{Alu, Mov, Ret};
+use assembler::Register::{R12, R13, Rax, Rbx, Rdi, Rsi};
+use assembler::RelativeOp::{Call, Jump, JumpIf};
+use assembler::Source::{Imm, Reg};
+use assembler::{Assembler, Condition, Register};
+use base::{ItemId, Name};
+use link::Flat;
+use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
+use pool::Pool;
+use runtime::{BareConfig, Calls, Fills, RuntimeConfig};
+use std::io::Write;
+
+const RESERVE: u32 = 4112;
+
+const SERIAL_PORT: i32 = 0x3f8;
+
+/// What `rbx` has when `cpuid` is called, whose routines have to keep it.
+const KEPT: i32 = 0x5a3c_7e12;
+
+/// The three leaves with the processor's name, and one with what AVX's state takes. Each of the first is negative as an
+/// `i32`, so the upper half of `rdi` is all ones, which the routine has to ignore.
+const LEAVES: [(u32, i32); 4] = [
+    (0x8000_0002, 0),
+    (0x8000_0003, 0),
+    (0x8000_0004, 0),
+    (0xd, 2),
+];
+
+/// Bits that a program may set: the carry, the parity, the zero and the direction. Bit 1 is always set, and bit 9 lets
+/// interrupts in.
+const FLAGS: [u16; 2] = [0x0647, 0x0402];
+
+const NAMES: [&str; 8] = [
+    "port_out8",
+    "cpuid_ax_bx",
+    "cpuid_cx_dx",
+    "read_cr0",
+    "read_cr4",
+    "read_efer",
+    "read_dr7",
+    "read_flags",
+];
+
+fn main() {
+    let path = std::env::args().nth(1).expect("a path");
+    let mut calls = Calls::none();
+    for name in NAMES {
+        calls.add(ItemId::root(name));
+    }
+    let main = Definition::new(declare_main(), Contents::Code(main_code()));
+    let objects = vec![
+        runtime::bare_object(
+            declare_main(),
+            &Fills::new(),
+            RuntimeConfig::new(RESERVE as u64)
+                .with_stack_size(limits::DEFAULT_BARE_STACK_BYTES)
+                .with_table_space(limits::DEFAULT_BARE_TABLE_SPACE_BYTES),
+            RESERVE,
+            link::ZEROS_START_OFFSET,
+            link::MEMORY_END_OFFSET,
+            BareConfig { own_stack: true },
+            None,
+        ),
+        runtime::bare_calls(&calls),
+        Object::new(vec![main], Vec::new()),
+    ];
+    let image = link::link_flat(
+        &objects,
+        Flat::Image,
+        runtime::ending_symbol(),
+        &Pool::new(1),
+    )
+    .expect("the image links");
+    let mut file = std::fs::File::create(&path).expect("the path can be written");
+    file.write_all(image.to_vec().as_slice())
+        .expect("there is room");
+}
+
+fn declare_main() -> Declaration {
+    Declaration::new(
+        Symbol::Function(ItemId::root("main")),
+        Name::new("main"),
+        Vec::new(),
+    )
+}
+
+fn main_code() -> Code {
+    let mut asm = Assembler::new();
+    for (leaf, subleaf) in LEAVES {
+        for half in ["cpuid_ax_bx", "cpuid_cx_dx"] {
+            asm.emit(Mov(Rbx, Imm(KEPT)));
+            asm.emit(Mov(Rdi, Imm(leaf as i32)));
+            asm.emit(Mov(Rsi, Imm(subleaf)));
+            call(&mut asm, half);
+            send(&mut asm, Rax);
+            send(&mut asm, Rbx);
+        }
+    }
+
+    // `mov eax, 0x700` and `mov dr7, rax`. No breakpoint is on, and it isn't what a processor starts with.
+    raw(&mut asm, vec![0xb8, 0x00, 0x07, 0, 0, 0x0f, 0x23, 0xf8]);
+    for name in ["read_cr0", "read_cr4", "read_efer", "read_dr7"] {
+        call(&mut asm, name);
+        send(&mut asm, Rax);
+    }
+
+    // Both interrupt controllers mask all, with `mov al, 0xff`, `out 0x21, al` and `out 0xa1, al`, as nothing here
+    // could take an interrupt.
+    raw(&mut asm, vec![0xb0, 0xff, 0xe6, 0x21, 0xe6, 0xa1]);
+    for flags in FLAGS {
+        // `push FLAGS` and `popfq`
+        let [low, high] = flags.to_le_bytes();
+        raw(&mut asm, vec![0x68, low, high, 0, 0, 0x9d]);
+        call(&mut asm, "read_flags");
+        // `cli` and `cld`
+        raw(&mut asm, vec![0xfa, 0xfc]);
+        send(&mut asm, Rax);
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn raw(asm: &mut Assembler, bytes: Vec<u8>) {
+    asm.append(&Code::new(bytes, Vec::new()));
+}
+
+fn call(asm: &mut Assembler, name: &str) {
+    asm.refer(
+        Call,
+        Symbol::Runtime(Runtime::SystemCall(ItemId::root(name))),
+    );
+}
+
+/// Sends the eight bytes of a register. It keeps `rbx`.
+fn send(asm: &mut Assembler, from: Register) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    asm.emit(Mov(R13, Reg(from)));
+    asm.emit(Mov(R12, Imm(8)));
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, R12, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Mov(Rdi, Imm(SERIAL_PORT)));
+    asm.emit(Mov(Rsi, Reg(R13)));
+    call(asm, "port_out8");
+    // `shr r13, 8`
+    raw(asm, vec![0x49, 0xc1, 0xed, 0x08]);
+    asm.emit(Alu(Sub, R12, Imm(1)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+}

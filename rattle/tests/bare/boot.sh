@@ -3,12 +3,13 @@
 
 # boot.sh IMAGE [SECONDS [FILE]]: boots a flat image under QEMU, and prints what it writes to the first serial
 # port. FILE gets the block that says why the program ended, as a debugger would read it, and FILE.registers gets
-# rax and rdx. With LAUNCH_SIZE set,
+# rax and rdx, and FILE.monitor all that QEMU's monitor says. With LAUNCH_SIZE set,
 # the loader passes a value, and says that it has that size. LAUNCH_VALUE names a file with the value, whose own
 # size it then says if LAUNCH_SIZE isn't set. With INTERRUPTED set, an interrupt arrives after each
 # of the image's instructions, and this says on stderr how many did. With CALLED set, the loader's stack ends that
 # many bytes lower, and this says on stderr what the program took as its stack's limit, and what is in the bytes
 # from the multiple of 16 below that end up to it, which are zeros if nobody wrote there. BOOT_SECONDS is another way to give the time.
+# QEMU_PROCESSOR has QEMU's options for the processor, which is `-cpu max` without it.
 #
 # After that time it asks QEMU's monitor about the processor, and fails unless that has halted with interrupts
 # off, as every image here does in the end. With -no-reboot QEMU exits when the machine resets, as a fault with
@@ -35,7 +36,7 @@ ending=$((0x200000 + $(od -An -tu8 -j32 -N8 "$1")))
 seconds=${2:-${BOOT_SECONDS:-3}}
 end=$((0x400000 - ${CALLED:-0}))
 { sleep "$seconds"; echo 'info registers'; [ $((end % 16)) = 0 ] || echo "xp /$((end % 16))xb $((end / 16 * 16))"; echo "xp /1gx 0x$(nm "$work/stub.elf" | sed -n 's/ [bB] taken$//p')"; echo "pmemsave $ending 1040 \"$work/ending\""; sleep 0.5; echo quit; } |
-  timeout "$((seconds + 20))" qemu-system-x86_64 -kernel "$work/stub.elf" -cpu max -m 64 -display none \
+  timeout "$((seconds + 20))" qemu-system-x86_64 -kernel "$work/stub.elf" ${QEMU_PROCESSOR:--cpu max} -m 64 -display none \
     -no-reboot -monitor stdio -serial "file:$work/serial" > "$work/monitor" 2> "$work/errors" || true
 cat "$work/serial"
 if [ -n "${INTERRUPTED:-}" ]; then
@@ -58,4 +59,5 @@ fi
 if [ -n "${3:-}" ]; then
   cp "$work/ending" "$3"
   sed -n 's/.*RAX=\([0-9a-f]*\).*RDX=\([0-9a-f]*\).*/\1 \2/p' "$work/monitor" > "$3.registers"
+  cp "$work/monitor" "$3.monitor"
 fi
