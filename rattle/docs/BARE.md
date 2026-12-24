@@ -96,7 +96,7 @@ These are all the steps, in the order in which a loader meets them that firmware
 | 24 | The size of the image in memory, as a `u64` |
 | 32 | Where [the block](#why-it-ended) is that says why the program ended, from the load address, as a `u64` |
 
-`--table-space` is part of that memory, and is 64 KiB by default. All of it counts, where Linux gives a page only once it is used.
+[`--table-space`](#the-room-for-tables) is part of that memory, and is 64 KiB by default. All of it counts, where Linux gives a page only once it is used.
 
 ### Memory for the program to claim
 
@@ -136,6 +136,12 @@ The block lies in the memory after the file, which the start code clears. So an 
 ## The stack
 
 A frame that doesn't fit below the stack's limit ends the program, so the size matters, and a dev build's frames differ from a baseline build's. [`tools/stack-depth`](../tools/stack-depth/README.md) bounds the deepest chain of calls of a proved program with `baseline = True`, and works on these. A loader's stack is seldom large enough for that bound, so give the image its own, with `own_stack = True` and a `stack_size` that the tool accepts. It takes off what the runtime and the start code keep of that size. The block is part of the image's memory, after the file.
+
+## The room for tables
+
+Generic code [is compiled once](REFERENCE.md#generic-code-is-compiled-once), and finds its types' sizes and methods in [tables](../compiler/backend/abi/tables/README.md) that a program builds as it first needs them. There is one for each generic function, type or impl with the types that it is used at, and none is ever freed. So what fills the room is how many such combinations a run meets, and not how often it calls or how much memory it claims: a kernel that claims a million frames by the same code needs no more than for one. Two things can make many combinations: a recursion whose types grow, and [a function that keeps values of several hidden types](../compiler/backend/abi/tables/README.md#limits) from `dyn`s.
+
+`table_space` in a rule sets the room, 64 KiB by default and at least a page. Too little ends the program with [a 2](#why-it-ended), as too little stack does. No tool bounds what a program needs, and nothing proves that it is enough. So run the image through all that it does, with a stack that `tools/stack-depth` accepts, and lower `table_space` until it ends with a 2, which is then for want of tables, or until it is a page. Then give it well more than that.
 
 ## Interrupts
 
