@@ -221,7 +221,7 @@ def _prove(ctx, is_program):
 
 def _verdict(ctx, options, bodies, listed):
     interfaces = [dep[CrateInfo].interface for dep in ctx.attr.deps] if is_io_harness(ctx) else []
-    return prove_and_compile(ctx, _prove(ctx, is_program = True), options + if_io_tests(ctx, interfaces), bodies, interfaces + _profile(ctx), listed)
+    return prove_and_compile(ctx, _prove(ctx, is_program = True), options + if_io_tests(ctx, interfaces), bodies, interfaces + _profile(ctx), listed).output
 
 def _publish(ctx, linked):
     executable = ctx.actions.declare_file(ctx.label.name)
@@ -319,9 +319,14 @@ def _conditional_binary_impl(ctx):
 
     listed = ctx.actions.declare_file(ctx.label.name + ".verdict.axioms")
     inputs = ([image] if image else []) + _profile(ctx)
-    executable = prove_and_compile(ctx, proof, options, _hints(ctx, crate), inputs, [listed])
-    published = _publish(ctx, executable)
-    return [crate, DefaultInfo(executable = published, files = depset([published, listed])), OutputGroupInfo(_validation = proof.checks)]
+    verdict = prove_and_compile(ctx, proof, options, _hints(ctx, crate), inputs, [listed])
+    published = _publish(ctx, verdict.output)
+    return [
+        crate,
+        DefaultInfo(executable = published, files = depset([published, listed])),
+        # For a check of the verdict with antt alone, as bootstrap/recheck has for Linux.
+        OutputGroupInfo(_validation = proof.checks, proof = verdict.caches),
+    ]
 
 _STEP_ATTRIBUTES = LIMIT_ATTRIBUTES | TARGET_ATTRIBUTES | {
     "large": attr.bool(doc = "Its proving steps reserve more memory. Outside the library and the compiler, its theorem also has fewer threads."),

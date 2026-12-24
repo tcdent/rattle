@@ -1,0 +1,61 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A verified program that its loader passes nothing, and what the build ensures of an image of it, are
+-- enough for the program's contract to hold of the image: on every host that the theorem covers, and
+-- wherever a loader puts it.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Lemmas.Closed use is_closed_on
+from Rattle.codegen.specs.Program use code_of
+from Rattle.metal_build.specs.Built use IsProvedImage, given
+from Rattle.metal_image.specs.Built use FlatImageMeetsClaim, IsFlatImageOf, image_of
+from Rattle.metal_image.specs.Executable use IsExecutableOf
+from Rattle.metal_image.specs.Lemmas.Claim use flat_image_meets_claim
+from Rattle.metal_image.specs.Lemmas.OfBuild use is_flat_image
+from Rattle.runtime.types use bare-BareConfig as BareConfig
+from RattleBehavior.Behavior use Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleGuarantees.Crates use link
+from RattleGuarantees.Guarantee use Claim, apart_from_reports
+from RattleGuarantees.Verified use IsVerified
+from RattleLanguage.Limits use CompilationConfig
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattleMetalInputs.Launch use no_launch
+from std.List use List, [], map
+from std.Option use none
+from std.Path use refl, subst, ◌≡◌
+
+mod _ {limits : CompilationConfig} {crates : List Crate} {main : ℕ} {config : RuntimeConfig}
+    {bare : BareConfig} {bytes : List ℕ} (no_inputs : config.inputs ≡ none)
+    (built : IsProvedImage limits crates main config bare bytes) where
+  pub is_flat_image_of_verified {κ μ} : {claim : Unit {0} → Claim {κ, μ}}
+      → IsVerified x86_64_metal limits metal_calls no_launch (map code_of crates) main claim
+      → IsFlatImageOf no_launch bare.own_stack config
+          (link x86_64_metal limits metal_calls (map code_of crates))
+          main bytes
+  is_flat_image_of_verified verified =
+      let closed =
+        is_closed_on limits metal_calls (map code_of crates) verified.typed refl verified.loads in
+      let image = built no_inputs closed in
+      let source : Source = given limits crates main config in
+      is_flat_image bare.own_stack config source.program main bytes image.memory_size image.code_end
+        (refl, refl) image.has_signature refl
+        (subst
+          (λ inputs.
+            IsExecutableOf
+              (record source { config = record config { inputs = inputs } })
+              (image_of bare.own_stack config bytes image.memory_size image.code_end)
+              [])
+          no_inputs image.is_executable)
+
+  -- The verdict's claim is apart from a panic's report already, as the compiler writes each.
+  pub image_meets_claim {κ μ} : {claim : Unit {0} → Claim {κ, μ}}
+      → IsVerified x86_64_metal limits metal_calls no_launch (map code_of crates) main
+          (λ input. apart_from_reports (claim input))
+      → FlatImageMeetsClaim no_launch bare.own_stack config
+          (link x86_64_metal limits metal_calls (map code_of crates))
+          main claim bytes
+  image_meets_claim verified =
+      flat_image_meets_claim verified (is_flat_image_of_verified verified)

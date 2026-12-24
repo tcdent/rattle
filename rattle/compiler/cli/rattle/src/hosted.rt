@@ -10,13 +10,14 @@ use crate::ids::Ids;
 use crate::{axioms, bodies, config, proved};
 use backend::Program;
 use base::ItemId;
-use cli::arguments::Arguments;
+use cli::arguments::{Arguments, Level};
 use cli::steps::{bare_link_error, image_error, link_error};
 use cli::{disk, messages};
 use codegen::{Unit, Unlinked};
 use foreign::Crossing;
 use hosted::{Boundary, Image};
 use layout::{ItemMap, Types};
+use metal_build::{Attempt, Reason, Wanted};
 use mir::{AllStatements, FunctionRef, Statement};
 use object::{Definition, Object, Rope, foreign_id};
 use pool::Pool;
@@ -35,7 +36,7 @@ pub fn write_executable(
     pool: &Pool,
 ) -> Result<(), String> {
     axioms::check(&arguments.axioms, verdict.imports())?;
-    let bytes = executable(arguments, verdict, pool)?;
+    let (bytes, trusts) = executable(arguments, verdict, pool)?;
     ids.with_own()?;
 
     // No executable is left without its list.
@@ -43,7 +44,7 @@ pub fn write_executable(
         verdict.imports(),
         logic_axioms,
         platform,
-        arguments.format().trusts,
+        trusts.as_str(),
     );
     disk::note(list.trim_end())?;
     disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
@@ -60,7 +61,7 @@ fn executable(
     arguments: &Arguments<'_>,
     verdict: &ConditionalVerdict,
     pool: &Pool,
-) -> Result<Rope, String> {
+) -> Result<(Rope, String), String> {
     if arguments.format().linked == Linked::Bare {
         return bare_image(arguments, verdict, pool);
     }
@@ -86,20 +87,23 @@ fn executable(
             pool,
         )
         .map_err(|error| link_error(arguments, &error))?;
-    image
-        .join(program)
-        .map_err(|error| image_error(path, &error))
+    match image.join(program) {
+        Ok(joined) => Ok((joined, String::from(arguments.format().trusts))),
+        Err(error) => Err(image_error(path, &error)),
+    }
 }
 
 /// The same for a program with nothing under it. Its imports are routines of the runtime, which
 /// take the place of an image's stubs.
+///
+/// If a build can prove the image to do what the MIR says, this is that one. Otherwise the text says why it isn't.
 #[never_panics]
 #[unconfined]
 fn bare_image(
     arguments: &Arguments<'_>,
     verdict: &ConditionalVerdict,
     pool: &Pool,
-) -> Result<Rope, String> {
+) -> Result<(Rope, String), String> {
     let call = verdict.imports().iter().find(|it| it.symbol().is_none());
     cli::steps::check_foreign_has_room(arguments, call.map(|it| it.function().name().clone()))?;
     let mut imported = Vec::new();
@@ -114,13 +118,25 @@ fn bare_image(
         verdict.crates().iter().any(|it| is_entered(it, verdict.main())),
         launched_in(verdict),
     )?;
+    let mut trusts = String::new();
+    if let Some(proved) = arguments.format().trusts_if_proved {
+        match proved_image(arguments, verdict, launch, pool)? {
+            Attempt::Proved(image) => return Ok((image, String::from(proved))),
+            Attempt::NotCovered(reason) => trusts = format!(
+                "No theorem covers the image, because {}. ",
+                uncovered(&reason)
+            ),
+        }
+    }
+    trusts.push_str(arguments.format().trusts);
+
     // The proved build links for Linux first, whose runtime lacks this machine's calls.
     let calls = runtime::bare_calls(&codegen::system_calls_in(verdict.crates()));
     let mut stubs = vec![routines, calls];
     if let Some(value) = launch {
         stubs.push(runtime::launch_object(value));
     }
-    compile(arguments, verdict, &stubs, pool)?
+    let image = compile(arguments, verdict, &stubs, pool)?
         .link_bare(
             cli::steps::flat_format(arguments),
             verdict.limits(),
@@ -130,7 +146,52 @@ fn bare_image(
             arguments.stack()?,
             pool,
         )
-        .map_err(|error| bare_link_error(arguments, &error))
+        .map_err(|error| bare_link_error(arguments, &error))?;
+    Ok((image, trusts))
+}
+
+/// An error is the build's own, which any other way of building the program would have too.
+#[never_panics]
+#[unconfined]
+fn proved_image(
+    arguments: &Arguments<'_>,
+    verdict: &ConditionalVerdict,
+    launch: Option<runtime::Launch>,
+    pool: &Pool,
+) -> Result<Attempt, String> {
+    let wanted = Wanted {
+        baseline: matches!(arguments.level(), Level::Baseline),
+        format: cli::steps::flat_format(arguments),
+        foreign: !verdict.imports().is_empty(),
+        launch,
+        bare: arguments.bare(),
+        stack: arguments.stack()?,
+    };
+    metal_build::image(
+        verdict.crates(),
+        verdict.main(),
+        verdict.limits(),
+        arguments.runtime(),
+        wanted,
+        pool,
+    )
+    .map_err(|error| bare_link_error(arguments, &error))
+}
+
+/// Together these are what the theorem about an image leaves out. docs/BARE.md lists them.
+#[never_panics]
+fn uncovered(reason: &Reason) -> String {
+    match reason {
+        Reason::Optimized => String::from(
+            "only a `--baseline` build is proved; in Bazel, `baseline = True`",
+        ),
+        Reason::Format => String::from("it is a PE image"),
+        Reason::Foreign => String::from("the program calls foreign code, or a routine of the runtime by its symbol"),
+        Reason::TakesValue => String::from("its `main` takes what its loader passes"),
+        Reason::AsksForMore(name) => format!("the program calls `{name}`, and only port calls are proved"),
+        Reason::TakesKept => String::from("a static of the program has a symbol that the runtime keeps for itself"),
+        Reason::OtherReserve => String::from("its stack leaves room for foreign code"),
+    }
 }
 
 #[never_panics]
