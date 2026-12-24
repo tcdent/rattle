@@ -1,0 +1,179 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rule for a call that sends the bytes of one shared slice, and fills nothing. `std` has it for any number of
+-- slices of both kinds, in proofs of its own.
+mod Sending {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use step_to
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use Share
+from RattleDenotation.Operations use system_call
+from RattleDenotation.Platform use Buffer, Event, Exchange, Footprint, SystemRequest
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Target use signed_word
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, fits, uninit
+from RattleMetalSignatures.Signatures use named
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Builtin {𝓁} use HasBuiltins
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use own
+from RattleOwnership.Model use Model
+from RattleOwnership.References use numbers_of
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Slice {𝓁} use RefSlice, U8
+from RattleOwnership.Stored.World {𝓁} use world, ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use pointer_of, slice_length, slice_start
+from RattleSep.Operations.SystemCalls {𝓁} use CanCall, Sent, Spells, asking, by_call, called_with, post_with
+from RattleSep.Script {𝓁} use in_left, resuming, ◌▸◌
+from RattleSep.State.Buffers {𝓁} use outgoing
+from RattleSep.State.Calls {𝓁} use Callable, HasFootprint, MayGive, call_made
+from RattleSep.Triple {𝓁} use after_shift
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use alone, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing
+from RattleSpecs.Proofs.SepRule {𝓁} use shifts
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepTriple {𝓁} use for_any₀, frame_shift, strengthen
+from RattleSpecs.SystemCalls use
+    Argument, HasForms, IsAnswer, MayLend, footprint_of, is_defined, operands_of, parameter_of,
+    parameters_of
+from RattleStatements.Proofs.Sessions {𝓁} use Right, by_right
+from RattleTriples.Fold use Allows
+from RattleTriples.Memory {𝓁} use bytes_at
+from RattleTriples.Rule {𝓁} use Claim, rests_in_call, shift
+from RattleTriples.Triple {𝓁} use Triple
+from RattleTypes.Slice {𝓁} use HasSlices
+from RattleTypes.Slice.Buffers {𝓁} use open_bytes
+from RattleTypes.Slice.References {𝓁} use ref_slice_out
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, subst, ◌≡◌
+
+abbrev pub sending_one : (name : String) (numbers : List ℕ) (bytes : List ℕ) → SystemRequest
+sending_one name numbers bytes = record { name = name; arguments = numbers; sent = [ bytes ] }
+
+abbrev pub IsReply : SystemRequest → Exchange → Type 0
+IsReply asked call = (call.request ≡ asked) × IsAnswer (named asked.name) call call.result
+
+abbrev pub bytes_in : Model → Value → Buffer
+bytes_in m v = record { start = pointer_of (slice_start v); size = length (numbers_of m) }
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  abbrev pub answered : SystemRequest → (received : List (List ℕ)) → ℤ → Exchange
+  answered asked received answer =
+      record { request = asked; received = received; result = answer }
+
+  abbrev pub Reply : SystemRequest → ℤ → Type 0
+  Reply asked answer =
+      (received : List (List ℕ))
+      × (fits (signed_word S.declarations.target) answer ≡ true)
+      × IsReply asked (answered asked received answer)
+
+  abbrev pub replied {ℓ} : Token → Right {ℓ} → SystemRequest → Assertion → ℤ → Assertion
+  replied τ why asked F answer = exists λ (z : Reply asked answer).
+      why.after (answered asked z.0 answer) ∗ alive τ ∗ F
+
+  shifted : {P Q : Assertion} → P ⇛ Q → P ⊢ shift Q
+  shifted step = shifts _ _ λ _ _. in_left _ (in_left _ step)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃builtins : HasBuiltins⦄ ⦃slices : HasSlices⦄ where
+  -- What the caller keeps while the bytes are lent.
+  abbrev held : Token → Buffer → Sent → Assertion
+  held τ b sent =
+      step_to (world emp) (bytes_at sent.share b.start b.size sent.bytes) (alive τ)
+
+  record Opened (numbers : List ℕ) : Type 0 where
+    share : Share
+    bytes : Bytes
+    spells : Spells numbers bytes
+
+  abbrev as_sent : {numbers : List ℕ} → Opened numbers → Sent
+  as_sent {numbers} it = record { share = it.share; bytes = it.bytes; numbers = numbers }
+
+  opening : {c : Concrete} {κ : Lifetime} (τ : Token) (m : Model) (v : Value) (P F : Assertion)
+      → τ.lifetime ⊑ κ
+      → own (RefSlice c κ U8) m v ∗ P ∗ alive τ ∗ F
+        ⇛ exists λ (z : Opened (numbers_of m)).
+            let b = bytes_in m v in
+            ((((bytes_at z.share b.start b.size z.bytes ∗ emp) ∗ emp) ∗ P ∗ emp) ∗ F)
+            ∗ held τ b (as_sent z)
+  opening {c} {κ} τ m v _ _ lasts = by do
+    begin [ "slice", "permit", "alive", "rest" ]
+    update [ "slice", "alive" ] [ "bytes" ] (
+        entailed (mono (ref_slice_out c κ U8 m v) itself)
+        ▸ open_bytes τ _ (slice_length v) m lasts)
+    z ← obtain "bytes" itself
+    have [ "bytes" ] [ "bytes", "held" ] itself
+    have [ "bytes" ] [ "bytes" ] (alone ⨾ mono alone itself)
+    have [ "bytes" ] [ "bytes" ] itself
+    have [ "permit" ] [ "permit" ] alone
+    have [ "bytes", "permit" ] [ "ready" ] itself
+    have [ "ready", "rest" ] [ "ready" ] itself
+    finish [ "ready", "held" ]
+        (choosing _ (record { share = z.0; bytes = z.1; spells = z.2 }) itself)
+
+  pub sending_slice {ℓ} : {c : Claim} {name : String} {F : Assertion} {concrete : Concrete}
+      {κ : Lifetime}
+      (can : CanCall name (named name)) (τ : Token) (why : Right {ℓ}) (arguments : List Argument)
+      ⦃allowed : Allows c.fold (system_call name (operands_of S.declarations.target arguments))⦄
+      (numbers : List ℕ) (m : Model) (v : Value)
+      → map parameter_of arguments ≡ parameters_of (named name)
+      → MayLend arguments
+      → is_defined (named name) (footprint_of arguments) ≡ true
+      → can.row.exits ≡ false
+      → F ⊢ rests_in_call c
+      → footprint_of arguments
+        ≡ record { arguments = numbers; sent = [ bytes_in m v ]; filled = [] }
+      → τ.lifetime ⊑ κ
+      → HasForms (parameters_of (named name)) [ numbers_of m ]
+      → let asked = sending_one name numbers (numbers_of m) in
+        ((call : Exchange) → IsReply asked call → why.MayHear call)
+        → Triple c (own (RefSlice concrete κ U8) m v ∗ why.before ∗ alive τ ∗ F)
+            (asking name (operands_of S.declarations.target arguments)) (replied τ why asked F)
+  sending_slice {c} {name} {F} can τ why arguments numbers m v same sized defined returns rests spans
+        lasts forms may =
+      let operands = operands_of S.declarations.target arguments in
+      let b = bytes_in m v in
+      let asked = sending_one name numbers (numbers_of m) in
+      let own_call = called_with can arguments same sized defined in
+      let it : Callable name operands (record { arguments = numbers; sent = [ b ]; filled = [] }) =
+        let Has = λ (f : Footprint). HasFootprint can.row operands f own_call.list in
+        record {
+          row = can.row;
+          listed = can.listed;
+          kind = can.kind;
+          list = own_call.list;
+          has_footprint = subst Has spans own_call.has_footprint;
+        } in
+      strengthen (shifted (opening τ m v why.before F lasts)) (after_shift (for_any₀ λ opened.
+        let z = opened.lower in
+        let sent = λ (_ : ℕ). as_sent z in
+        frame_shift (held τ b (as_sent z))
+          ((by_call it sent (λ _ _. uninit) c
+              (by_right it sent c.thread why returns
+                λ earlier _ _ h. may _ (refl, can.answers earlier _ h.2))
+              none (refl, z.spells, tt) (can.accepts _ forms)).beside
+            F λ _. second _ ⨾ rests)
+          λ answer.
+            let closing : (post_with it sent (outgoing [ b ] sent) (λ _ _. uninit) why.after none answer ∗ F)
+                ∗ held τ b (as_sent z)
+                ⇛ replied τ why asked F answer = by do
+              begin [ "after", "held" ]
+              have [ "after" ] [ "after", "rest" ] itself
+              r ← obtain "after" itself
+              have [ "after" ] [ "bytes", "permit", "_" ] itself
+              have [ "bytes" ] [ "bytes", "_" ] itself
+              have [ "bytes" ] [ "bytes", "_" ] itself
+              update [ "held", "bytes" ] [ "alive" ] (resuming _)
+              finish [ "permit", "alive", "rest" ]
+                  (choosing _ (r.0, r.2.1, (refl, can.answers r.1 _ r.2.2)) itself)
+            in shifted closing))

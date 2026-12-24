@@ -7,14 +7,26 @@
 
 #![targets("x86_64-metal")]
 
-/// Tells every other processor to stop, until something starts it again. Only the answer 1 says that the
-/// message was sent:
-///
-/// - 0: it can't be sent from here, and nothing has changed. This isn't the processor that the machine
-///   started with, or the machine has no x2APIC.
-/// - 1: it was sent.
-/// - 2: this processor's own timer didn't go quiet, so it wasn't sent. The interrupt controller is in x2APIC
-///   mode by then, with its timer masked.
+use core::marker::Launch;
+use core::mem;
+
+/// An INIT was sent to every other processor. That they have stopped isn't shown: it takes a while, so a caller has
+/// to wait before it relies on that. Only [`stop_others`] makes one.
+#[derive(Drop)]
+pub struct InitSent(());
+
+/// Why no INIT was sent.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum NotSent {
+    /// It can't be sent from here, and nothing has changed. This isn't the processor that the machine started
+    /// with, or the machine has no x2APIC.
+    NotFromHere,
+    /// This processor's own timer didn't go quiet. The interrupt controller is in x2APIC mode by then, with its
+    /// timer masked.
+    TimerIsBusy,
+}
+
+/// Tells every other processor to stop, until something starts it again.
 ///
 /// An interrupt that the timer had already asked for may still stand requested, and arrives once a program
 /// turns interrupts on.
@@ -26,26 +38,172 @@
 /// sequence for starting processors waits 10 milliseconds after the same message.
 #[total]
 #[unconfined]
-pub fn stop_others() -> usize
-    ensures { result < 3 }
-
+pub fn stop_others() -> Result<InitSent, NotSent>
     always io { specs.Own (specs.Appends "stop_others" [] io.old) io.log }
-    ensures io { (it : specs.Appends "stop_others" [] io.old io.new) × (it.call.result ≡ specs.pos result) }
+    ensures io {
+        (it : specs.Appends "stop_others" [] io.old io.new)
+        × (it.call.result ≡ specs.pos 1 ↔ (sent : _) × (result ≡ Ok sent))
+    }
 {
-    word() as usize
+    match calls::stop_others() {
+        1 => Ok(InitSent(())),
+        2 => Err(NotSent::TimerIsBusy),
+        _ => Err(NotSent::NotFromHere),
+    }
 }
 
-/// The call as the platform has it.
+/// The image doesn't start on a page, or has no bytes.
+#[derive(Clone, Copy, Drop)]
+pub struct NotOnAPage;
+
+/// Leaves for the first byte of `image`, with `stack` as the stack pointer, the value for its `main`, and new page
+/// tables. It comes back only if the image doesn't start on a page or has no bytes, and then nothing has changed.
+///
+/// `root` is the address of the first page table. An image with a stack of its own ignores `stack`.
+///
+/// # Safety
+///
+/// No contract can say what the page tables map or what the machine does, so this is the caller's to see to:
+///
+/// - **The new tables also map the code of this image that runs on them,** at its present address, to run. These
+///   are the pages of the two addresses that [`runs_on_new_tables`] gives.
+/// - They map the image, its stack and the value at their present addresses, as docs/BARE.md says. The value may be
+///   a local variable of `main`.
+/// - They have as many levels as the present ones, since `CR4.LA57` can't change.
+/// - They and the root lie in memory that the machine has. An address beyond what the processor can use faults.
+/// - The other processors have had the time to stop, and the other steps in docs/BARE.md are done.
+#[partial]
+#[unconfined]
+pub unsafe fn launch<T: Launch>(
+    image: &[u8],
+    stack: usize,
+    value: &T,
+    root: usize,
+    _sent: InitSent,
+) -> NotOnAPage
+    requires { specs.IsRoot root }
+    panics_only_if { ⊥ }
+    always io { specs.Own (specs.Leaves image.now io.old) io.log }
+    ensures io { io.new ≡ io.old }
+{
+    leave_if_placed(image, stack, value as *const T as usize, mem::size_of::<T>(), root)
+}
+
+/// The same for an image whose `main` takes nothing.
+///
+/// # Safety
+///
+/// As for [`launch`].
+#[partial]
+#[unconfined]
+pub unsafe fn launch_alone(image: &[u8], stack: usize, root: usize, _sent: InitSent) -> NotOnAPage
+    requires { specs.IsRoot root }
+    panics_only_if { ⊥ }
+    always io { specs.Own (specs.Leaves image.now io.old) io.log }
+    ensures io { io.new ≡ io.old }
+{
+    leave_if_placed(image, stack, 0, 0, root)
+}
+
+/// The first and the last byte of this image that [`launch`] runs on the new page tables. They are fewer than 16
+/// bytes apart, so they lie in one page or in two that are neighbors.
 #[total]
 #[unconfined]
-fn word() -> isize
-    ensures { specs.Made "stop_others" [] result }
-
-    always io { specs.Own (specs.Appends "stop_others" [] io.old) io.log }
-    ensures io { (it : specs.Appends "stop_others" [] io.old io.new) × (it.call.result ≡ result) }
+pub fn runs_on_new_tables() -> (usize, usize)
+    always io { specs.Own (specs.Appends "launch_address" [] io.old) io.log }
+    ensures io { specs.Appends "launch_address" [] io.old io.new }
 {
-    unsafe { raw_stop_others() }
+    let first = calls::launch_address().cast_unsigned();
+    (first, first.wrapping_add(15))
 }
 
-#[system_call = "stop_others"]
-unsafe fn raw_stop_others() -> isize;
+#[partial]
+#[unconfined]
+fn leave_if_placed(
+    image: &[u8],
+    stack: usize,
+    value: usize,
+    value_size: usize,
+    root: usize,
+) -> NotOnAPage
+    requires { specs.IsRoot root }
+    panics_only_if { ⊥ }
+    always io { specs.Own (specs.Leaves image.now io.old) io.log }
+    ensures io { io.new ≡ io.old }
+{
+    if image.is_empty() || image.as_ptr().addr() % 4096 != 0 {
+        return NotOnAPage;
+    }
+    calls::launch(image, stack, value, value_size, root);
+    // The processor doesn't come back.
+    loop {}
+}
+
+mod raw {
+    #[system_call = "stop_others"]
+    pub unsafe fn stop_others() -> isize;
+
+    #[system_call = "launch_address"]
+    pub unsafe fn launch_address() -> isize;
+
+    #[system_call = "launch"]
+    pub unsafe fn launch(
+        image: *const u8,
+        size: usize,
+        stack: usize,
+        value: usize,
+        value_size: usize,
+        root: usize,
+    ) -> isize;
+}
+
+/// The calls as the platform has them.
+mod calls {
+    use super::raw;
+
+    #[total]
+    #[unconfined]
+    pub(super) fn stop_others() -> isize
+        ensures { specs.Made "stop_others" [] result }
+
+        always io { specs.Own (specs.Appends "stop_others" [] io.old) io.log }
+        ensures io { (it : specs.Appends "stop_others" [] io.old io.new) × (it.call.result ≡ result) }
+    {
+        unsafe { raw::stop_others() }
+    }
+
+    #[total]
+    #[unconfined]
+    pub(super) fn launch_address() -> isize
+        ensures { specs.Made "launch_address" [] result }
+
+        always io { specs.Own (specs.Appends "launch_address" [] io.old) io.log }
+        ensures io { (it : specs.Appends "launch_address" [] io.old io.new) × (it.call.result ≡ result) }
+    {
+        unsafe { raw::launch_address() }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub(super) fn launch(
+        image: &[u8],
+        stack: usize,
+        value: usize,
+        value_size: usize,
+        root: usize,
+    ) -> isize
+        requires has_bytes { 0 < length image.now }
+        requires passes {
+            specs.may_pass "launch" [ length image.now, stack, value, value_size, root ] ≡ true
+        }
+        panics_only_if { ⊥ }
+        ensures { specs.Answered (specs.leaving image.now [ stack, value, value_size, root ]) result }
+
+        always io { specs.Own (specs.Leaves image.now io.old) io.log }
+        ensures io { specs.Leaves image.now io.old io.new }
+    {
+        let start = image.as_ptr();
+        let size = image.len();
+        unsafe { raw::launch(start, size, stack, value, value_size, root) }
+    }
+}

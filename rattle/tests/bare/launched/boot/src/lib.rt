@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A boot program for UEFI in small. It asks firmware for memory, ends its services, puts a kernel, a value and
+//! page tables there, stops the other processors and launches the kernel on those tables.
+
+#![targets("x86_64-metal")]
+
+use bare::EntryRegister;
+use core::slice::from_raw_parts_mut;
+use given::Given;
+use image::KERNEL;
+
+const COM1: u16 = 0x3f8;
+
+/// Offsets in the system table, and in the table of boot services that it points to.
+const BOOT_SERVICES: usize = 96;
+
+const ALLOCATE_PAGES: usize = 40;
+
+const GET_MEMORY_MAP: usize = 56;
+
+const EXIT_BOOT_SERVICES: usize = 232;
+
+const MAP_BYTES: usize = 32768;
+
+/// Memory that firmware leaves to who asked for it.
+const LOADER_DATA: u32 = 2;
+
+/// 2 MiB, which one entry of a table of the third level maps.
+const LARGE: usize = 0x20_0000;
+
+/// Where the parts are, from the second large page on. The first is the kernel's, and its stack ends this one.
+const ROOT: usize = 0;
+
+const LOW: usize = 0x1000;
+
+const LOW_PAGES: usize = 0x2000;
+
+const HIGH: usize = 0x3000;
+
+const HIGH_PAGES: usize = 0x4000;
+
+const VALUE: usize = 0x5000;
+
+const MARK: usize = 0x6000;
+
+/// 512 GiB. The new tables lead it to the second large page. The machine has no memory at that address, so no
+/// other tables make it show what is there.
+const PLACE: usize = 1 << 39;
+
+/// Bits of an entry: it is present and can be written, and it maps a large page.
+const TABLE: usize = 0x3;
+
+const PAGE: usize = 0x83;
+
+unsafe extern "win64" {
+    /// Assumed: `function` is firmware's `AllocatePages`, which writes only the address.
+    unsafe fn allocate_pages(
+        function: usize,
+        anywhere: u32,
+        kind: u32,
+        pages: usize,
+        address: &mut usize,
+    ) -> usize
+        requires { ⊤ };
+
+    /// Assumed: `function` is firmware's `GetMemoryMap`, which writes only these five.
+    unsafe fn get_memory_map(
+        function: usize,
+        size: &mut usize,
+        map: &mut [u8; 32768],
+        key: &mut usize,
+        stride: &mut usize,
+        version: &mut u32,
+    ) -> usize
+        requires { ⊤ };
+
+    /// Assumed: `function` is firmware's `ExitBootServices`.
+    unsafe fn exit_boot_services(function: usize, image: usize, key: usize) -> usize
+        requires { ⊤ };
+}
+
+unsafe fn word_at(address: usize) -> usize {
+    unsafe { *(address as *const usize) }
+}
+
+unsafe fn set(address: usize, word: usize) {
+    unsafe { *(address as *mut usize) = word }
+}
+
+fn put(text: &[u8]) {
+    for &byte in text {
+        while metal::port_in8(COM1 + 5) & 0x20 == 0 {}
+        metal::port_out8(COM1, byte);
+    }
+}
+
+fn put_hex(name: &[u8], value: usize) {
+    put(name);
+    let digits = b"0123456789abcdef";
+    let mut shift = 64u32;
+    while shift > 0 {
+        shift -= 4;
+        put(&[digits[(value >> shift) & 15]]);
+    }
+    put(b"\n");
+}
+
+/// Two large pages below 1 GiB, from three.
+fn allocate(services: usize) -> usize {
+    let mut address = 0;
+    let function = unsafe { word_at(services + ALLOCATE_PAGES) };
+    let status = unsafe {
+        allocate_pages(function, 0, LOADER_DATA, 3 * LARGE / 4096, &mut address)
+    };
+    assert!(status == 0 && address + 3 * LARGE <= 1 << 30);
+    (address + LARGE - 1) / LARGE * LARGE
+}
+
+/// The map may change between the two calls, and then the key is refused.
+fn leave_firmware(services: usize) {
+    let get_map = unsafe { word_at(services + GET_MEMORY_MAP) };
+    let exit = unsafe { word_at(services + EXIT_BOOT_SERVICES) };
+    let image = bare::entry_register(EntryRegister::Rcx);
+    let mut map = [0u8; MAP_BYTES];
+    loop {
+        let (mut size, mut key, mut stride, mut version) = (MAP_BYTES, 0usize, 0usize, 0u32);
+        let status = unsafe {
+            get_memory_map(
+                get_map,
+                &mut size,
+                &mut map,
+                &mut key,
+                &mut stride,
+                &mut version,
+            )
+        };
+        if status == 0 && unsafe { exit_boot_services(exit, image, key) } == 0 {
+            break;
+        }
+    }
+}
+
+/// Each address is itself, for the kernel's two large pages alone, and `PLACE` is the second.
+fn write_tables(kernel: usize) {
+    let parts = kernel + LARGE;
+    for index in 0..5 * 512 {
+        unsafe { set(parts + 8 * index, 0) };
+    }
+    unsafe {
+        set(parts + ROOT, (parts + LOW) | TABLE);
+        set(parts + LOW, (parts + LOW_PAGES) | TABLE);
+        set(parts + LOW_PAGES + 8 * (kernel / LARGE), kernel | PAGE);
+        set(parts + LOW_PAGES + 8 * (parts / LARGE), parts | PAGE);
+        set(parts + ROOT + 8 * (PLACE >> 39), (parts + HIGH) | TABLE);
+        set(parts + HIGH, (parts + HIGH_PAGES) | TABLE);
+        set(parts + HIGH_PAGES, parts | PAGE);
+    }
+}
+
+/// The large pages with the code that `launch` runs on the new tables. Each address is itself.
+fn map_launch(parts: usize) {
+    let (first, last) = launch::runs_on_new_tables();
+    for address in [first, last] {
+        assert!(address < 1 << 30);
+        let page = address / LARGE;
+        unsafe { set(parts + LOW_PAGES + 8 * page, (page * LARGE) | PAGE) };
+    }
+}
+
+/// Far more than the 10 milliseconds that Intel's sequence waits, on any clock below 10 GHz.
+fn wait() {
+    let start = metal::read_tsc();
+    while metal::read_tsc() - start < 1 << 28 {}
+}
+
+/// With `is_mapped`, the new tables map the end of `launch` too, as they have to.
+pub fn start(is_mapped: bool) -> ! {
+    let table = bare::entry_register(EntryRegister::Rdx);
+    let services = unsafe { word_at(table + BOOT_SERVICES) };
+    let kernel = allocate(services);
+    let parts = kernel + LARGE;
+    leave_firmware(services);
+
+    let copy = unsafe { from_raw_parts_mut(kernel as *mut u8, KERNEL.len()) };
+    copy.copy_from_slice(&KERNEL);
+    write_tables(kernel);
+    if is_mapped {
+        map_launch(parts);
+    }
+    let mark = metal::read_tsc();
+    let given = Given {
+        place: (PLACE + MARK) as u64,
+        mark,
+    };
+    let value = unsafe {
+        set(parts + MARK, mark as usize);
+        let value = (parts + VALUE) as *mut Given;
+        *value = given;
+        &*value
+    };
+
+    let Ok(sent) = launch::stop_others() else {
+        panic!("the others weren't stopped")
+    };
+    wait();
+    put_hex(b"root ", parts + ROOT);
+    unsafe { launch::launch(copy, parts + LARGE, value, parts + ROOT, sent) };
+    put(b"the image isn't on a page\n");
+    metal::halt(0)
+}
