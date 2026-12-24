@@ -1,0 +1,133 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's memory as `ClaimingSource` goes through it: it claims a page, writes a 7 at its start,
+-- releases the second half and claims that again. The later claim lies in the hole of the earlier
+-- one, which is still live: as ranges the two overlap, but no byte is in both. Then it copies the 7
+-- from the one to the other.
+
+from Prim.Native.Nat use ℕ
+from RattleFunction.Agreement use has_byte
+from RattleLanguage.Bytes use Bytes, from_offset, overlap, overwrite, range
+from RattleLanguage.MemoryOp use claim, load, release, store
+from RattleLanguage.Value use byte, no_provenance, uninit
+from RattleMemory.Memory use
+    Block, Memory, granted, new_block, perform_memory, pointer_into, set_aside, usable
+from RattleMemory.Result use done, undefined
+from RattleMetal.Target use x86_64_metal
+from std.Bool use false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev free_page : Block
+free_page = record (new_block usable (range 0x8000 4096) λ _. uninit) { live = false }
+
+abbrev at_start : Memory
+at_start = [ free_page ]
+
+a_loader_gives_it : set_aside x86_64_metal [ range 0x8000 4096 ] [] ≡ done at_start
+a_loader_gives_it = refl
+
+abbrev whole_page : Block
+whole_page = new_block granted (range 0x8000 4096) λ _. uninit
+
+it_claims :
+    perform_memory x86_64_metal (claim 0x8000 4096) tt at_start
+    ≡ done (pointer_into 1 0x8000, [ free_page, whole_page ])
+it_claims = refl
+
+abbrev seven : Bytes
+seven _ = byte 7 no_provenance
+
+abbrev written : Block
+written = record whole_page { contents = overwrite (range 0x8000 1) seven λ _. uninit }
+
+it_stores :
+    perform_memory x86_64_metal
+      (store (pointer_into 1 0x8000) 1 1 seven)
+      tt
+      [ free_page, whole_page ]
+    ≡ done (tt, [ free_page, written ])
+it_stores = refl
+
+abbrev half_left : Block
+half_left = record written { holes = [ range 0x8800 2048 ] }
+
+it_releases :
+    perform_memory x86_64_metal (release (pointer_into 1 0x8800) 2048) tt [ free_page, written ]
+    ≡ done (tt, [ free_page, half_left ])
+it_releases = refl
+
+abbrev half_again : Block
+half_again = new_block granted (range 0x8800 2048) λ _. uninit
+
+it_claims_the_hole :
+    perform_memory x86_64_metal (claim 0x8800 2048) tt [ free_page, half_left ]
+    ≡ done (pointer_into 2 0x8800, [ free_page, half_left, half_again ])
+it_claims_the_hole = refl
+
+the_ranges_overlap : overlap half_left.addresses half_again.addresses ≡ true
+the_ranges_overlap = refl
+
+no_byte_is_in_both :
+    (address : ℕ) → has_byte address half_left && has_byte address half_again ≡ false
+no_byte_is_in_both address = grind_qf only tt
+
+-- The older claim still has what was written before the release.
+abbrev loaded : Bytes
+loaded = overwrite (range 0 1) (from_offset 0x8000 half_left.contents) λ _. uninit
+
+it_loads :
+    perform_memory x86_64_metal
+      (load (pointer_into 1 0x8000) 1 1)
+      tt
+      [ free_page, half_left, half_again ]
+    ≡ done (loaded, [ free_page, half_left, half_again ])
+it_loads = refl
+
+it_reads_the_seven : loaded 0 ≡ byte 7 no_provenance
+it_reads_the_seven = refl
+
+-- The hole is written by its new pointer.
+abbrev copied : Block
+copied = record half_again { contents = overwrite (range 0x8800 1) loaded λ _. uninit }
+
+it_copies :
+    perform_memory x86_64_metal
+      (store (pointer_into 2 0x8800) 1 1 loaded)
+      tt
+      [ free_page, half_left, half_again ]
+    ≡ done (tt, [ free_page, half_left, copied ])
+it_copies = refl
+
+-- ## What isn't defined
+
+-- A byte that is claimed can't be claimed again, be it the whole range or one byte of it.
+claiming_twice :
+    perform_memory x86_64_metal (claim 0x8800 2048) tt [ free_page, whole_page ] ≡ undefined
+claiming_twice = refl
+
+overlapping_the_rest :
+    perform_memory x86_64_metal (claim 0x87FF 2) tt [ free_page, half_left ] ≡ undefined
+overlapping_the_rest = refl
+
+-- Nor can one past the usable range.
+claiming_too_much :
+    perform_memory x86_64_metal (claim 0x8800 2049) tt [ free_page, half_left ] ≡ undefined
+claiming_too_much = refl
+
+-- The older pointer no longer reaches what was released, before or after that is claimed again.
+writing_what_was_released :
+    perform_memory x86_64_metal
+      (store (pointer_into 1 0x8800) 1 1 seven)
+      tt
+      [ free_page, half_left ]
+    ≡ undefined
+writing_what_was_released = refl
+
+writing_another_claim :
+    perform_memory x86_64_metal
+      (store (pointer_into 1 0x8800) 1 1 seven)
+      tt
+      [ free_page, half_left, half_again ]
+    ≡ undefined
+writing_another_claim = refl

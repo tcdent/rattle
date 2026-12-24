@@ -1,0 +1,487 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `ClaimingSource` by the code of `ClaimingCode`, on Metal's host. MIR goes first at each step,
+-- since the code may touch a claimed byte only once MIR has. A claim is no instruction, and counts
+-- as a write. The call of `halt` finds in `rdx` what MIR has read.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌
+from Prim.Native.String use String
+from Rattle.metal_example.specs.Lemmas.ClaimingBlocks use
+    Holds, claim_keeps, claims_it, is_shared, loads_it, may_follow, may_read, may_write,
+    release_keeps, stores_it
+from Rattle.metal_example.specs.Lemmas.ClaimingCode use code
+use Rattle.metal_example.specs.Lemmas.ClaimingSource as Source
+from Rattle.metal_example.specs.Lemmas.ClaimingSource use
+    claiming, claims, claims_again, copies, halts_with, loads, loads_again, one_byte, program,
+    releases, second_half, status, stores
+use Rattle.metal_example.specs.Lemmas.ClaimingSteps as Steps
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from Rattle.x86_processor.specs.Lemmas.Execute use core_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleDenotation.Operations use for_frame, on_memory
+from RattleFunction.Agreement use Encodes, IsWellFormed, lies_on
+from RattleFunction.Function use CallSite, Implements, IsEntry
+from RattleFunction.Operations use IsRoutine, resumed, touched_after
+from RattleFunction.Processor use Cpu, Processor, Routine, Setting, program_in
+from RattleFunction.Proofs.Blocks use
+    claim_is_possible, load_is_possible, release_is_possible, store_is_possible, unknown_block
+from RattleFunction.Proofs.Frame use InFrame, Start, frame_at_start, no_slots
+from RattleFunction.Proofs.Moves use frame_after_claim, frame_after_release, frame_after_store
+from RattleFunction.Simulation use
+    Reaches, State, after_instruction, after_step, assumes, by_instruction, by_memory, by_routine,
+    by_step
+from RattleInstances.Thread use ThreadStep, reserves
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, range
+from RattleLanguage.MemoryOp use claim, load, release, store
+from RattleLanguage.Options use any, repeat
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Byte, Pointer, Provenance, Value, byte, int, no_provenance, uninit
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMachine.World use access_at, plain_access
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, root
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr, Gpr-ofNumber
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## How it is called
+
+rax_is : Gpr-ofNumber 0 ≡ Gpr.rax
+unfolding X86.Proofs.Unfold.all
+rax_is = refl
+
+rdx_is : Gpr-ofNumber 2 ≡ Gpr.rdx
+unfolding X86.Proofs.Unfold.all
+rdx_is = refl
+
+-- `halt` takes its status where the end is to have it, with a zero beside it.
+abbrev pub PassesStatus : String → List Value → Cpu Registers → Type 0
+PassesStatus name arguments cpu =
+    (name ≡ "halt")
+    × (code : ℕ) × code < 256
+    × (arguments ≡ [ int u8 (pos code) ])
+    × (toNat (Table.get cpu.registers.gpr Gpr.rax) ≡ 0)
+    × (toNat (Table.get cpu.registers.gpr Gpr.rdx) ≡ code)
+
+abbrev pub Passes : Routine → List Value → Cpu Registers → Type 0
+Passes (Routine.system_call name) arguments cpu = PassesStatus name arguments cpu
+Passes _ _ _ = Unit
+
+-- `main` gets nothing, and neither it nor `halt` returns.
+abbrev pub abi : Abi
+abi = record {
+  Tables = Unit {0};
+  Passes = λ _ _ _ _ routine arguments cpu. Passes routine arguments cpu;
+  Returns = λ _ _ _ _ _ _ _. ⊥;
+  frame_top = λ _ _ _ _. 0;
+  is_lent = λ _ _ _ _ _. false;
+  cache = λ _ _. record {
+    empty = tt;
+    bytes = λ _ _. 0;
+    Update = λ _ _ _. ⊥;
+    is_fixed = λ _ _. false;
+    Describes = λ _ _. Unit;
+    stays_fixed = λ _ _ _ _ never. absurd never;
+    stays_described = λ _ _ _ _ never. absurd never;
+  };
+}
+
+-- ## What the thread has written since it began
+
+abbrev writes_at : ℕ → History.Access → Bool
+writes_at place it = it.writes && in_range it.location.addresses place
+
+still_touched : (place : ℕ) (new : Option History.Access) (touched : List History.Access)
+    → any (writes_at place) touched ≡ true
+    → any (writes_at place) (touched_after new touched) ≡ true
+still_touched _ none _ before = before
+still_touched place (some new) touched before = grind_qf only before
+
+touches :
+    (pointer : Pointer) (place : ℕ) {memory : Memory} {what : Byte} (touched : List History.Access)
+    → Holds memory pointer place what
+    → pointer.address ≡ place
+    → any (writes_at place) (touched_after (access_at pointer 1 true false) touched) ≡ true
+touches pointer place touched held is_at = rw (held.is_named, is_at) grind_qf
+
+mod _ (chip : Chip) (stack : Range) (thread_pointer : ℕ) where
+  abbrev pub processor : Processor
+  processor = x86 (on_metal chip) abi
+
+  abbrev pub setting : Setting
+  setting = record {
+    program = program;
+    image = code;
+    stack = stack;
+    thread_pointer = thread_pointer;
+  }
+
+  abbrev Describes : Provenance → Type 0
+  Describes _ = Unit
+
+  mod _ (Goal : State processor → Type 0) (start : Start setting) (from_bottom : start.top ≡ 0)
+      (callers : List Caller) where
+    abbrev Goes : State processor → Type 0
+    Goes = Reaches processor setting Goal
+
+    abbrev Frame : Memory → (ℕ → ℕ) → Type 0
+    Frame = InFrame start Describes no_slots
+
+    -- MIR is about to do this, the code is there, and nothing outside has changed.
+    record Stands (now : State processor) (top : Source.Top) (pc : ℕ) : Type 0 where
+      is_about : now.thread ≡ at_node top callers
+      is_at : toNat now.cpu.registers.rip ≡ pc
+      frame : Frame now.memory now.cpu.bytes
+
+    abbrev gpr : State processor → ℕ → ℕ
+    gpr now = (core_of now.cpu).gpr
+
+    -- ## From the end
+
+    halts : (now : State processor) (found : Bytes)
+        → Stands now (halts_with found) 0x1_601E
+        → found 0 ≡ byte 7 no_provenance
+        → gpr now 0 ≡ 0
+        → gpr now 2 ≡ 7
+        → Goes now
+    halts now found at has rax rdx =
+        by_routine at.is_about IsRoutine.calls_system
+          (record {
+            is_at = ap some (sym at.is_at);
+            in_sync = at.frame.agree;
+            passes = (refl, 7, omega, ap (λ it. [ status it ]) has,
+                ap (λ name. toNat (Table.get now.cpu.registers.gpr name)) (sym rax_is) ∙ rax,
+                ap (λ name. toNat (Table.get now.cpu.registers.gpr name)) (sym rdx_is) ∙ rdx);
+            stack_is_free = λ id block own.
+                subst (λ top. lies_on (range top (end_of stack - top)) block.addresses ≡ true)
+                  from_bottom (start.stack_is_free id block (sym (at.frame.blocks id) ∙ own));
+          })
+          λ _ later returned. absurd returned.returns
+
+    moved : {top : Source.Top} {pc next : ℕ} (now : State processor) (cpu : Cpu Registers)
+        → Stands now top pc
+        → toNat cpu.registers.rip ≡ next
+        → ((address : ℕ) → cpu.bytes address ≡ now.cpu.bytes address)
+        → Stands (after_instruction processor setting now cpu) top next
+    moved now cpu at is_there same = record {
+      is_about = at.is_about;
+      is_at = is_there;
+      frame = subst (Frame now.memory) (λ i address. sym (same address) i) at.frame;
+    }
+
+    -- The code has what MIR has.
+    has_seven : (now : State processor) {top : Source.Top} {pc : ℕ} {pointer : Pointer} (place : ℕ)
+        → Stands now top pc
+        → Holds now.memory pointer place (byte 7 no_provenance)
+        → now.cpu.bytes place ≡ 7
+    has_seven now place at held =
+        (subst (λ it. Encodes Describes now.memory it (now.cpu.bytes place)) held.contains
+          (at.frame.agree held.id held.block place held.is_found held.is_there)).0
+
+    abbrev IsTouched : (now : State processor) (place : ℕ) → Type 0
+    IsTouched now place = any (writes_at place) now.touched ≡ true
+
+    -- MIR has read the byte in the second half, and the code does so now. Then it has its status.
+    reads_status : (now : State processor) (found : Bytes) (half : Pointer)
+        → Stands now (halts_with found) 0x1_6016
+        → found 0 ≡ byte 7 no_provenance
+        → Holds now.memory half 0x8800 (byte 7 no_provenance)
+        → IsTouched now 0x8800
+        → gpr now 7 ≡ 0x8800
+        → Goes now
+    reads_status now found half at has held touched rdi =
+        let can_read = may_read held setting now.touched touched in
+        let can_write = may_write held setting now.touched touched in
+        let one =
+          Steps.seventh chip _ _ now.cpu at.is_at rdi (grind_qf only can_read)
+            (grind_qf only can_write) in
+        by_instruction one.0 λ cpu step.
+          let it = one.1 cpu step in
+          let next = after_instruction processor setting now cpu in
+          let at_next = moved now cpu at it.is_at it.same_bytes in
+          let two = Steps.eighth chip _ _ cpu it.is_at in
+          by_instruction two.0 λ last later.
+            let end = two.1 last later in
+            halts (after_instruction processor setting next last) found
+              (moved next last at_next end.is_at end.same_bytes) has end.gives
+              (end.keeps 2 omega omega
+                ∙ it.gives
+                ∙ ap (λ n. n % 256) (has_seven now 0x8800 at held))
+
+    -- MIR goes on to what comes next.
+    goes_on :
+        {before after : Source.Top} {pc : ℕ} (now : State processor) (rest : Computation)
+        (memory : Memory)
+        → rest ≡ node after
+        → Stands now before pc
+        → Frame memory now.cpu.bytes
+        → {touched : List History.Access}
+        → Stands
+            (record (after_step processor setting now (resumed rest callers) memory) {
+              touched = touched;
+            })
+            after pc
+    goes_on now rest memory is_next at frame = record {
+      is_about = ap (λ top. at_node top callers) (ap root is_next ∙ root-node _);
+      is_at = at.is_at;
+      frame = frame;
+    }
+
+    loads_status : (now : State processor) (half : Pointer)
+        → Stands now (loads_again half) 0x1_6016
+        → half.address ≡ 0x8800
+        → Holds now.memory half 0x8800 (byte 7 no_provenance)
+        → IsTouched now 0x8800
+        → gpr now 7 ≡ 0x8800
+        → Goes now
+    loads_status now half at is_there held touched rdi =
+        by_memory at.is_about tt (may_follow held setting)
+          (λ _. load_is_possible now.memory half 1 1)
+          λ _ found memory went.
+            let (same, has) = loads_it held found memory is_there went in
+            reads_status _ found half
+              (goes_on now _ memory refl at (subst (λ it. Frame it now.cpu.bytes) same at.frame))
+              has (subst (λ it. Holds it half 0x8800 (byte 7 no_provenance)) same held)
+              (still_touched 0x8800 (plain_access (load half 1 1) found) now.touched touched) rdi
+
+    abbrev IsValidNow : State processor → Type 0
+    IsValidNow now = IsWellFormed setting now.memory now.cpu.bytes
+
+    -- MIR stores a 7 through a pointer to claimed memory, and the code does so after it.
+    stores_seven :
+        {after : Source.Top} {pc next : ℕ} (now : State processor) (pointer : Pointer) (place : ℕ)
+        (what : Byte) (bytes : Bytes)
+        → Stands now (op (inl (on_memory (store pointer 1 1 bytes))) λ _. node after) pc
+        → IsValidNow now
+        → pointer.address ≡ place
+        → bytes 0 ≡ byte 7 no_provenance
+        → Holds now.memory pointer place what
+        → ((readable writable : ℕ → Bool)
+            → writable place ≡ true
+            → Steps.Runs chip readable writable now.cpu
+                (Steps.HasStored chip readable writable next place 7 now.cpu))
+        → ((last : State processor)
+            → Stands last after next
+            → Holds last.memory pointer place (byte 7 no_provenance)
+            → IsTouched last place
+            → ((n : ℕ) → n < 16 → gpr last n ≡ gpr now n)
+            → Goes last)
+        → Goes now
+    stores_seven {after} {next} now pointer place what bytes at valid is_there seven held step
+          rest =
+        by_memory at.is_about tt (may_follow held setting)
+          (λ _. store_is_possible now.memory pointer 1 1 bytes)
+          λ _ answer memory went.
+            let still : Holds memory pointer place (byte 7 no_provenance) =
+              subst (Holds memory pointer place) seven
+                (stores_it held bytes answer memory is_there went) in
+            let touched = touches pointer place now.touched held is_there in
+            let can_write =
+              may_write still setting (touched_after (access_at pointer 1 true false) now.touched)
+                touched in
+            let one = step _ _ (grind_qf only can_write) in
+            by_instruction one.0 λ cpu later.
+              let it = one.1 cpu later in
+              let framed =
+                frame_after_store at.frame valid pointer 1 1 bytes memory cpu.bytes (is_shared held)
+                  omega (grind_qf only went)
+                  (λ address is_in.
+                    let here : address ≡ place = grind_qf only (is_in, is_there) in
+                    let first : address - pointer.address ≡ 0 = omega only (here, is_there) in
+                    subst (λ it. Encodes Describes now.memory it (cpu.bytes address))
+                      (sym (ap bytes first ∙ seven)) (ap cpu.bytes here ∙ it.has_byte, tt))
+                  λ address is_out. it.same_others address (grind_qf only (is_out, is_there)) in
+              rest _
+                (record {
+                  is_about = ap (λ top. at_node top callers) (root-node after);
+                  is_at = it.is_at;
+                  frame = framed.0;
+                })
+                still touched it.same_registers
+
+    -- MIR copies what it read, by the new pointer.
+    copies_it : (now : State processor) (half : Pointer) (found : Bytes)
+        → Stands now (copies half found) 0x1_6014
+        → half.address ≡ 0x8800
+        → found 0 ≡ byte 7 no_provenance
+        → Holds now.memory half 0x8800 uninit
+        → gpr now 7 ≡ 0x8800
+        → gpr now 0 ≡ 7
+        → Goes now
+    copies_it now half found at is_there has held rdi rax = assumes λ valid.
+        stores_seven now half 0x8800 uninit found at valid.0 is_there has held
+          (λ readable writable can. Steps.sixth chip readable writable now.cpu at.is_at rdi rax can)
+          λ last at_last still touched same.
+            loads_status last half at_last is_there still touched (same 7 omega ∙ rdi)
+
+    -- The code reads the first byte, and turns to the second half.
+    reads_first : (now : State processor) (page half : Pointer) (found : Bytes)
+        → Stands now (copies half found) 0x1_600C
+        → half.address ≡ 0x8800
+        → found 0 ≡ byte 7 no_provenance
+        → Holds now.memory page 0x8000 (byte 7 no_provenance)
+        → Holds now.memory half 0x8800 uninit
+        → IsTouched now 0x8000
+        → gpr now 7 ≡ 0x8000
+        → Goes now
+    reads_first now page half found at is_there has held new touched rdi =
+        let can_read = may_read held setting now.touched touched in
+        let can_write = may_write held setting now.touched touched in
+        let one =
+          Steps.fourth chip _ _ now.cpu at.is_at rdi (grind_qf only can_read)
+            (grind_qf only can_write) in
+        by_instruction one.0 λ cpu step.
+          let it = one.1 cpu step in
+          let next = after_instruction processor setting now cpu in
+          let at_next = moved now cpu at it.is_at it.same_bytes in
+          let two = Steps.fifth chip _ _ cpu it.is_at in
+          by_instruction two.0 λ last later.
+            let end = two.1 last later in
+            copies_it (after_instruction processor setting next last) half found
+              (moved next last at_next end.is_at end.same_bytes) is_there has new end.gives
+              (end.keeps 0 omega omega
+                ∙ it.gives
+                ∙ ap (λ n. n % 256) (has_seven now 0x8000 at held))
+
+    loads_first : (now : State processor) (page half : Pointer)
+        → Stands now (loads page half) 0x1_600C
+        → page.address ≡ 0x8000
+        → half.address ≡ 0x8800
+        → Holds now.memory page 0x8000 (byte 7 no_provenance)
+        → Holds now.memory half 0x8800 uninit
+        → IsTouched now 0x8000
+        → gpr now 7 ≡ 0x8000
+        → Goes now
+    loads_first now page half at is_page is_half held new touched rdi =
+        by_memory at.is_about tt (may_follow held setting)
+          (λ _. load_is_possible now.memory page 1 1)
+          λ _ found memory went.
+            let (same, has) = loads_it held found memory is_page went in
+            reads_first _ page half found
+              (goes_on now _ memory refl at (subst (λ it. Frame it now.cpu.bytes) same at.frame))
+              is_half has (subst (λ it. Holds it page 0x8000 (byte 7 no_provenance)) same held)
+              (subst (λ it. Holds it half 0x8800 uninit) same new)
+              (still_touched 0x8000 (plain_access (load page 1 1) found) now.touched touched) rdi
+
+    -- MIR releases the second half and claims it again. The code does nothing for either.
+    claims_the_hole : (now : State processor) (page : Pointer)
+        → Stands now (claims_again page) 0x1_600C
+        → page.address ≡ 0x8000
+        → Holds now.memory page 0x8000 (byte 7 no_provenance)
+        → IsTouched now 0x8000
+        → gpr now 7 ≡ 0x8000
+        → Goes now
+    claims_the_hole now page at is_page held touched rdi = assumes λ valid.
+        by_memory at.is_about tt tt
+          (λ skipped.
+            claim_is_possible (now.memory ++ repeat skipped unknown_block) page 2048 0x8800)
+          λ skipped half memory went.
+            let framed = frame_after_claim at.frame valid.0 0x8800 2048 skipped half memory went in
+            let new = claims_it now.memory 0x8800 2048 skipped half memory went 0x8800 refl in
+            loads_first _ page half (goes_on now _ memory refl at framed.2) is_page new.0
+              (claim_keeps now.memory 0x8800 2048 skipped half memory went held) new.1
+              (still_touched 0x8000 (plain_access (claim 0x8800 2048) half) now.touched touched) rdi
+
+    releases_half : (now : State processor) (page : Pointer)
+        → Stands now (releases page) 0x1_600C
+        → page.address ≡ 0x8000
+        → Holds now.memory page 0x8000 (byte 7 no_provenance)
+        → IsTouched now 0x8000
+        → gpr now 7 ≡ 0x8000
+        → Goes now
+    releases_half now page at is_page held touched rdi =
+        by_memory at.is_about tt (is_shared held)
+          (λ _. release_is_possible now.memory (second_half page) 2048)
+          λ _ answer memory went.
+            let framed =
+              frame_after_release at.frame (second_half page) 2048 memory (grind_qf only went) in
+            claims_the_hole _ page (goes_on now _ memory refl at framed.0) is_page
+              (release_keeps held 0x8800 2048 answer memory omega went)
+              (still_touched 0x8000 (plain_access (release (second_half page) 2048) answer)
+                now.touched touched)
+              rdi
+
+    -- ## From the start
+
+    claims_the_page : (now : State processor) → Stands now claims 0x1_6000 → Goes now
+    claims_the_page now at = assumes λ valid.
+        by_memory at.is_about tt tt
+          (λ skipped.
+            claim_is_possible (now.memory ++ repeat skipped unknown_block)
+              (record { address = 0; provenance = no_provenance }) 4096 0x8000)
+          λ skipped page memory went.
+            let framed = frame_after_claim at.frame valid.0 0x8000 4096 skipped page memory went in
+            let new = claims_it now.memory 0x8000 4096 skipped page memory went 0x8000 refl in
+            writes_it _ page (goes_on now _ memory refl at framed.2) new.0 new.1
+      where
+        writes_it : (now : State processor) (page : Pointer)
+            → Stands now (stores page) 0x1_6000
+            → page.address ≡ 0x8000
+            → Holds now.memory page 0x8000 uninit
+            → Goes now
+        writes_it now page at is_page held =
+            let one = Steps.first chip _ _ now.cpu at.is_at in
+            by_instruction one.0 λ cpu step.
+              let it = one.1 cpu step in
+              let next = after_instruction processor setting now cpu in
+              let at_next = moved now cpu at it.is_at it.same_bytes in
+              let two = Steps.second chip _ _ cpu it.is_at in
+              by_instruction two.0 λ last later.
+                let end = two.1 last later in
+                let rdi = end.keeps 7 omega omega ∙ it.gives in
+                assumes λ valid.
+                  stores_seven (after_instruction processor setting next last) page 0x8000 uninit
+                    one_byte (moved next last at_next end.is_at end.same_bytes) valid.0 is_page refl
+                    held
+                    (λ readable writable can.
+                      Steps.third chip readable writable last end.is_at rdi end.gives can)
+                    λ then at_then still touched same.
+                      releases_half then page at_then is_page still touched (same 7 omega ∙ rdi)
+
+  -- ## What the compiler owes
+
+  is_main : (f : ℕ) (site : CallSite) (start : State processor)
+      → site.callee.id ≡ f
+      → IsEntry processor setting site start
+      → f ≡ 0
+  is_main zero _ _ _ _ = refl
+  is_main (suc _) site _ same entered =
+      absurd let is_at = entered.is_call.is_at in grind_qf only (is_at, same)
+
+  -- It has nothing to come back to, so there is no loop and no other function's code to speak of.
+  pub implements : (f : ℕ) → Implements processor setting f
+  implements f site start same entered = record {
+    Invariant = λ now. start ≡ now;
+    at_start = refl;
+    is_kept = λ now is_start.
+        let from : Start setting = record {
+          top = 0;
+          is_lent = λ _. false;
+          memory = start.memory;
+          bytes = start.cpu.bytes;
+          stack_is_free = entered.is_call.stack_is_free;
+        } in
+        let main : site.callee.id ≡ 0 = same ∙ is_main f site start same entered in
+        let is_at : toNat start.cpu.registers.rip ≡ 0x1_6000 =
+          let there = entered.is_call.is_at in grind_qf only (there, main) in
+        subst (Reaches processor setting _) is_start (
+          by_step
+            (subst (λ it. ThreadStep (program_in setting) it _)
+              (sym (entered.has_entered ∙ ap (λ top. at_node top site.callers) (root-node _)))
+              (reserves for_frame (λ _. claiming) site.callers))
+            (claims_the_page _ from refl site.callers _ (record {
+              is_about = ap (λ top. at_node top site.callers) (root-node claims);
+              is_at = is_at;
+              frame = frame_at_start entered.is_call.in_sync;
+            })));
+  }

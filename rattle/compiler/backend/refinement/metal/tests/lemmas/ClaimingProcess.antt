@@ -1,0 +1,296 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process on Metal's host that uses the memory that its loader calls usable. It follows its
+-- source by the theorem about processes, with all that this asks of the compiler, the link and the
+-- first state. So the premises about usable memory can be met by a program that has some, and
+-- claims it.
+--
+-- It ends at the process. The image isn't a linked one, no loader is shown to start it, and nothing
+-- here is about the machine under the process. Nor does the source ask for these accesses: an image
+-- that halts with a constant 7 follows it too. It is the proof of this one that goes through the
+-- memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.metal_example.specs.Lemmas.ClaimingCode use addresses, code, its_code
+use Rattle.metal_example.specs.Lemmas.ClaimingOnMetal as OnMetal
+from Rattle.metal_example.specs.Lemmas.ClaimingOnMetal use PassesStatus, abi
+use Rattle.metal_example.specs.Lemmas.ClaimingSource as Source
+from Rattle.metal_example.specs.Lemmas.InRingZero use host
+use Rattle.metal_example.specs.Lemmas.OneImage
+from Rattle.metal_example.specs.Lemmas.OneImage use boot
+from Rattle.metal_image.specs.Lemmas.Handing use process_at
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.ItsCalls use rows_ignore_trace
+from Rattle.metal_image.specs.Lemmas.NoService use no_service
+from Rattle.metal_image.specs.Lemmas.Services use service_at
+use Rattle.metal_image.specs.Loaded as Loaded
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, registers_of
+from RattleBehavior.Behavior use overflowed
+from RattleBehavior.Budget use bytes_for
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Platform use calls_in
+from RattleFunction.Agreement use has_byte
+from RattleFunction.Cache use no_updates
+from RattleFunction.Operations use
+    IsRoutine, calls_system, calls_system_with_six, maps, spawns, unmaps, waits, wakes
+from RattleFunction.Processor use Cpu, Processor, Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Proofs.ToMir use was_safe
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Value, int
+from RattleMemory.Memory use Block, holds_static
+from RattleMetal.Calls use halt
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Kernel use ends_process
+from RattleThreads.Machine use Process
+from RattleThreads.Proofs.Prepared use IsReadyToRun, it_follows_source
+from RattleThreads.Runs use FollowsSource
+from RattleThreads.Stubs use Does, DoesCall, DoesNamed, IsCalled, Knowledge, has_run
+from RattleThreads.Theorem use IsLinked
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr
+from X86.Std.BitVec use toNat_ofNat
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, take
+from std.Bool use cond, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev chip : Chip
+chip = host.toChip
+
+-- The program's own memory is two pages from its first byte on, and the page below 0x3000 is its
+-- stack. The page at 0x8000 is usable.
+abbrev image : Loaded.Image
+image = record { file = []; memory_size = 0x2000; code_end = 288; stack_size = 4096 }
+
+abbrev launch : Loaded.Launch
+launch = record OneImage.launch { base = 0x1_6000 }
+
+abbrev processor : Processor
+processor = OnMetal.processor chip (range 0 0) 0
+
+abbrev pub build : Build processor
+build = record {
+  source = Source.source;
+  host = metal_host image launch 0x1_7000 chip abi addresses code;
+  region_size = λ asked. cond (eqb (bytes_for asked) 0) (2 ^ 47) 4096;
+  least_region_size = 4096;
+  locals_size = 4096;
+  locals_align = 4096;
+  thread_pointer_offset = 0;
+  slots = 0x1_6800;
+}
+
+abbrev main_region : Region
+main_region = record { stack = range 0x2000 0; locals = 0x2000; first_local = 0x2000 }
+
+-- ## The runtime's part
+
+overflows : (registers : Registers)
+    → toNat registers.rip ≡ 0x1_6020
+    → service_at addresses code registers ≡ some (ends_process overflowed)
+unfolding service_at
+overflows registers is_at = rw is_at refl
+
+mod _ (region : Region) (known : Knowledge build) (start : Cpu Registers)
+    (is_at : toNat start.registers.rip ≡ 0x1_601E) where
+  -- The routine is the request itself, a `cli` with a `hlt` after it.
+  halts : (values operands : List Value) (status : ℕ)
+      → operands ≡ [ int u8 (pos status) ]
+      → status < 256
+      → toNat (Table.get start.registers.gpr Gpr.rax) ≡ 0
+      → toNat (Table.get start.registers.gpr Gpr.rdx) ≡ status
+      → DoesNamed build region known (Routine.system_call "halt") values start "halt" operands
+  unfolding service_at
+  halts values operands status are small rax rdx row found =
+      subst
+        (λ row.
+          DoesCall build region known (Routine.system_call "halt") values start "halt" operands row)
+        (some-injective halt row found)
+        (subst⁻¹
+          (λ operands.
+            DoesCall build region known (Routine.system_call "halt") values start "halt" operands
+              halt)
+          are (λ _ never. absurd (none-ne-some _ never),
+            λ _ _ _. (λ _ never. absurd (none-ne-some _ never),
+              λ _ footprint _ is_it. inl (refl, (refl, status, sym (some-injective _ _ is_it),
+                λ _ _ _ _. has_run (λ _ _. refl,
+                  (let same : status % 256 ≡ status = omega in rw (is_at, rax, rdx, same) refl,
+                  tt)))))))
+
+  does_halt : (name : String) (values operands : List Value)
+      → PassesStatus name values start
+      → operands ≡ values
+      → DoesNamed build region known (Routine.system_call name) values start name operands
+  does_halt name values operands (is_halt, code, small, are, rax, rdx) same =
+      subst⁻¹
+        (λ name. DoesNamed build region known (Routine.system_call name) values start name operands)
+        is_halt (halts values operands code (same ∙ are) small rax rdx)
+
+-- Of one operand, the first six are that one.
+only_one : (operands : List Value) (value : Value)
+    → take 6 operands ≡ [ value ]
+    → operands ≡ take 6 operands
+only_one [] _ _ = refl
+only_one [ _ ] _ _ = refl
+only_one (_ ∷ _ ∷ _) _ never = absurd (cc only never)
+
+does_routines :
+    (region : Region) (known : Knowledge build) (o : Builtin) (routine : Routine)
+    (arguments : List Value) (start : Cpu Registers)
+    → IsRoutine o routine arguments
+    → IsCalled build (setting_of build region) known routine arguments start
+    → Does build region known routine arguments start o
+does_routines region known _ _ arguments start (calls_system {name} {operands}) (is_at, passes) =
+    does_halt region known start (sym (some-injective _ _ is_at)) name arguments operands passes
+      refl
+does_routines region known _ _ arguments start (calls_system_with_six {name} {operands})
+      (is_at, passes) =
+    does_halt region known start (sym (some-injective _ _ is_at)) name arguments operands passes
+      (only_one operands _ passes.3)
+does_routines _ _ _ _ _ _ maps (never, _) = absurd (none-ne-some _ never)
+does_routines _ _ _ _ _ _ unmaps (never, _) = absurd (none-ne-some _ never)
+does_routines _ _ _ _ _ _ IsRoutine.remaps (never, _) = absurd (none-ne-some _ never)
+does_routines _ _ _ _ _ _ spawns (never, _) = absurd (none-ne-some _ never)
+does_routines _ _ _ _ _ _ waits (never, _) = absurd (none-ne-some _ never)
+does_routines _ _ _ _ _ _ wakes (never, _) = absurd (none-ne-some _ never)
+
+-- ## What the compiler and the link owe
+
+pub is_linked : IsLinked build
+is_linked = record {
+  implements = λ region _. OnMetal.implements chip region.stack (region.first_local + 0);
+  stubs = record {
+    are_not_run = λ rights cpu may. no_service addresses (on_metal chip) code rights cpu may;
+    do_overflow = λ registers found. overflows registers (sym (some-injective _ _ found));
+    do_panic = λ _ never. absurd (none-ne-some _ never);
+    do_routines = λ region known o routine arguments start _ is_routine called.
+        inl (does_routines region known o routine arguments start is_routine called);
+  };
+  is_laid_out = record {
+    has_locals = omega;
+    has_align = omega;
+    locals_fit = λ _ _ _ _ never. absurd (none-ne-some _ never);
+    locals_are_apart = λ _ _ _ _ _ _ _ _ never. absurd (none-ne-some _ never);
+    is_in_user_space = λ a h. grind_qf only h;
+    writable_is_loaded = λ a h. grind_qf only h;
+    image_is_loaded = λ a h. grind_qf only h;
+    cache_is_loaded = λ a h. grind_qf only h;
+    slots_are_loaded = λ a h. grind_qf only h;
+  };
+  region_fits = λ may_spawn. absurd (Source.starts_no_thread may_spawn);
+  is_x86 = refl;
+  gives_usable = λ a h. grind_qf only h;
+  claims_alone = inr Source.starts_no_thread;
+  same_calls = λ _. refl;
+  ignores_refusals =
+      λ name row trace it found. rows_ignore_trace name row trace (calls_in trace) it found;
+}
+
+-- ## Where the process begins
+
+top_is : toNat launch.stack_top ≡ 0x3000
+unfolding X86.Proofs.Unfold.all
+top_is = refl
+
+-- The code, and zeros.
+abbrev ram : ℕ → ℕ
+ram address = cond (in_range code.code address) (get_or its_code (address - 0x1_6000) 0) 0
+
+abbrev first : Process processor
+first = process_at chip abi (record {
+  registers = record (registers_of (Table.get OneImage.start.processors boot).regs.user) {
+    rip = ofNat 64 0x1_6000;
+  };
+  bytes = ram;
+})
+
+is_at_main : toNat (ofNat 64 0x1_6000) ≡ 0x1_6000
+is_at_main = let small : 0x1_6000 % 2 ^ 64 ≡ 0x1_6000 = omega in toNat_ofNat 64 0x1_6000 ∙ small
+
+is_byte : (address : ℕ) → ram address < 256
+is_byte address =
+    by_test (in_range code.code address)
+      (λ inside. rw inside (all_bytes its_code refl (address - 0x1_6000)))
+      λ outside. rw outside omega
+  where
+    all_bytes : (list : List ℕ) → all (λ n. ltb n 256) list ≡ true → (i : ℕ) → get_or list i 0 < 256
+    all_bytes [] _ _ = omega
+    all_bytes (_ ∷ _) are zero = grind_qf only are
+    all_bytes (_ ∷ rest) are (suc i) = all_bytes rest (grind_qf only are) i
+
+pub is_ready : IsReadyToRun build first
+is_ready = record {
+  registers = _;
+  is_new = record {
+    one_task = refl;
+    no_others = λ _. refl;
+    no_other_stores = λ _. refl;
+    no_trace = refl;
+    is_running = refl;
+    asks_nothing = λ _. refl;
+  };
+  is_ready = refl;
+  no_stores = refl;
+  nothing_mapped = λ _. refl;
+  is_set_up = (refl, refl, refl);
+  main_region = main_region;
+  placement = Source.starts.0;
+  statics = Source.at_first.memory;
+  is_initial = refl;
+  is_prepared = (_, no_updates,
+      record {
+        has_bytes = is_byte;
+        has_image = λ a n found. has_code_bytes a n found;
+        has_cache = λ a h. grind_qf only h;
+        has_statics = λ id block item found holds. absurd (none_static id block item found holds);
+        statics_agree = λ id block a found has. absurd (none_live id block a found has);
+        statics_are_loaded = λ id block a found has. absurd (none_live id block a found has);
+        is_region = record {
+          has_stack = omega;
+          has_room = omega;
+          has_locals = omega;
+          has_first_local = omega;
+          are_apart = omega;
+        };
+        main_has_region = λ a h. (grind_qf only (h, top_is), grind_qf only h);
+        main_is_not_usable = λ a h. grind_qf only h;
+        slots_are_empty = λ a h. (grind_qf only h, grind_qf only h);
+        main_locals_are_zero = λ a h. grind_qf only h;
+      },
+      λ _ _ _ _ _ _.
+        has_run (λ _ _. refl, (0, ((ap some (sym is_at_main), tt), λ _ _ _ never. absurd never))));
+}
+  where
+    has_code_bytes : (address n : ℕ) → code.bytes address ≡ some n → ram address ≡ n
+    has_code_bytes address n found = grind_qf only found
+
+    -- The usable page is the only block, and it isn't live until something claims it.
+    none_live : (id : ℕ) (block : Block) (address : ℕ)
+        → get_elem? Source.at_first.memory id ≡ some block
+        → has_byte address block ≡ true
+        → ⊥
+    none_live zero block address found has =
+        false≢true (ap (has_byte address) (some-injective _ _ found) ∙ has)
+    none_live (suc _) block _ never _ = none-ne-some block never
+
+    none_static : (id : ℕ) (block : Block) (item : ℕ)
+        → get_elem? Source.at_first.memory id ≡ some block
+        → holds_static item block ≡ true
+        → ⊥
+    none_static zero block item found has =
+        false≢true (ap (holds_static item) (some-injective _ _ found) ∙ has)
+    none_static (suc _) block _ never _ = none-ne-some block never
+
+pub follows : FollowsSource build.host (plain_source Source.source) first
+follows = it_follows_source build first is_linked is_ready (was_safe Source.source Source.is_safe)
