@@ -17,8 +17,8 @@ use super::{
 };
 use crate::Theorem;
 use crate::instances::Added;
-use crate::layers::imports_of;
-use crate::layouts::typing::{header_lists, with_keys};
+use crate::layers::{Need, imports_of};
+use crate::layouts::typing::{Defined, header_lists, with_keys};
 use crate::select::among;
 use crate::verdict::staged::{by_refl, check_in_parts, list_type, with_parts_of};
 use antt::{Module, Project, Term};
@@ -73,8 +73,37 @@ fn add_edges(items: &[Needs], edges: &mut BTreeMap<ItemId, Vec<ItemId>>) {
     }
 }
 
+/// Every item that the MIR or the proofs of these crates name, as they are once the sliced ones are cut.
 #[never_panics]
-fn cut(theorem: &mut Theorem, reached: &BTreeSet<ItemId>) {
+pub fn named_once_cut(theorems: &[Theorem]) -> BTreeSet<ItemId> {
+    let (reached, mut named) = (reached_in(theorems), BTreeSet::new());
+    'crates: for theorem in theorems {
+        if theorem.is_sliced {
+            let slice = slice_of(theorem, &reached);
+            named.extend(slice.mir.ids());
+            named.extend(slice.named.iter().copied());
+            named.extend(slice.used.iter().map(|it| it.0));
+        } else {
+            named.extend(theorem.mir.ids());
+            named.extend(theorem.named.as_slice().iter().copied());
+            named.extend(theorem.used.as_slice().iter().map(|it| it.0));
+        }
+    }
+    named
+}
+
+/// The parts of a sliced crate's theorem that a cut makes smaller.
+#[derive(Drop)]
+struct Slice {
+    mir: Unit,
+    headers: Vec<Defined>,
+    named: Vec<ItemId>,
+    items: Vec<Needs>,
+    used: Vec<Need>,
+}
+
+#[never_panics]
+fn slice_of(theorem: &Theorem, reached: &BTreeSet<ItemId>) -> Slice {
     let mir = Unit::new(
         among(theorem.mir.functions(), reached),
         among(theorem.mir.declarations(), reached),
@@ -82,15 +111,23 @@ fn cut(theorem: &mut Theorem, reached: &BTreeSet<ItemId>) {
     let headers = among(theorem.headers.as_slice(), reached);
     let (_, named) = header_lists(theorem.krate.as_str(), &mir, &headers);
 
-    theorem.items = IdVec::from_vec(among(theorem.items.as_slice(), reached));
+    let items = among(theorem.items.as_slice(), reached);
     let mut edges = BTreeMap::new();
-    add_edges(theorem.items.as_slice(), &mut edges);
+    add_edges(items.as_slice(), &mut edges);
     let own = BTreeSet::from_iter(edges.keys().copied());
-    theorem.used = IdVec::from_vec(imports_of(&edges, &own));
+    let used = imports_of(&edges, &own);
+    Slice { mir, headers, named, items, used }
+}
+
+#[never_panics]
+fn cut(theorem: &mut Theorem, reached: &BTreeSet<ItemId>) {
+    let Slice { mir, headers, named, items, used } = slice_of(theorem, reached);
     theorem.leveled.ask_only_for(reached);
     theorem.mir = mir;
     theorem.headers = IdVec::from_vec(headers);
     theorem.named = IdVec::from_vec(named);
+    theorem.items = IdVec::from_vec(items);
+    theorem.used = IdVec::from_vec(used);
 }
 
 /// Adds the libraries that a whole crate's theorem step would have exported.
