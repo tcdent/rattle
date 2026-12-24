@@ -75,6 +75,8 @@ The theorem also depends on:
 
 The theorem names only the contracts that the crate exports. Any other is stated by its function's goal, `GoalOf` in `generated/src/Linking.antt`, and by what `ranked` in `glue/src/Linking.antt` makes of the goal's proof.
 
+**Two platforms share this text, and Linux's meaning stays what it was.** `generated/tests/src/SameOnLinux.antt` has the definitions of the first release that a second platform changed, and proves that they say the same for a program on Linux. The backend has its own part in `behavior/tests` and `x86/tests`. They cover what has changed so far: whoever changes another shared definition adds it there.
+
 The compiler refuses any other text of the logic, so editing it rebuilds the compiler. The exceptions are `checker`, `reordering`, `linux/descriptors`, `linux/host` and AnTT's `text`, which a build may replace, along with what a spec cites from them. `//bazel:stated_logic` has the list.
 
 Adequacy ties the triple to the machine through `main`, and through each call whose every row gives a total row's precondition (`contracts/src/Returning.antt`), or that of a row within a limit (`contracts/src/Limits.antt`).

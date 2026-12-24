@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For a program on Linux, the text that both platforms share says what it said before there was a second
+-- platform. Each `old_` is a definition of the first release, copied. So a change to that text that means
+-- something else for Linux fails here. After each comparison is a case off Linux where the two differ, which
+-- shows that the comparison can fail.
+--
+-- Not compared: that no step of a program on Linux makes memory usable. The type checker refuses it `claim`,
+-- since its target has none.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+use RattleDescriptions.Program as Now
+from RattleDescriptions.Program use MainAlways, MainContract, MainEnsures, none_returns
+from RattleGenerated.Logic.Special use MainCall, with_inputs
+use RattleGenerated.Source.Claims as Claims
+from RattleGuarantees.Guarantee use Claim, OfCalls, apart_from_reports, usual_assumptions
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.Options use all
+from RattleLanguage.Target use Target, address_space, x86_64
+from RattleLanguage.Value use Pointer, uninit
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+use RattleLinuxSignatures.Signatures as Linux
+from RattleMachine.Statics use Placement, initial_memory, initial_statics
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, allocate, is_clear_of, is_outside, is_usable, new_block, pointer_into,
+    set_aside
+from RattleMemory.Result use Result, assume, done, impossible, undefined, ◌>>=◌, ◌>>◌
+from RattleOwnership.Model use Model
+use RattlePlatforms.Platforms as Platforms
+from RattleSpecs.SystemCalls use CallSignature
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, and-false, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## What `main` claims
+
+-- Whether a claim takes this call to return.
+abbrev relies_on {κ μ} : Claim {κ, μ} → (name : String) → Bool
+relies_on claim name = elim claim.total [ some it ↦ it.returns name [] | none ↦ false ]
+
+abbrev old_claim_of {κ μ} : MainContract {κ, μ} → (started : Model) → Claim {κ, κ ⊔ μ}
+old_claim_of main started = apart_from_reports (record {
+  always = MainAlways started main.clauses;
+  ensures = OfCalls (MainEnsures started main.clauses);
+  may_panic = main.wanted.may_panic;
+  total = cond main.wanted.is_total (some usual_assumptions) none;
+  detaches = not main.wanted.is_total;
+  limit = main.wanted.limit;
+})
+
+-- The compiler gives a program on Linux `none_returns`.
+same_claim_of {κ μ} : (main : MainContract {κ, μ}) (started : Model)
+    → main.wanted.returns ≡ none_returns
+    → Now.claim_of main started ≡ old_claim_of main started
+same_claim_of main started linux =
+    ap
+      (λ returns.
+        Now.claim_of (record main { wanted = record main.wanted { returns = returns } }) started)
+      linux
+
+-- With a platform whose calls return, a total claim says something else.
+other_claim_of {κ μ} : (main : MainContract {κ, μ}) (started : Model)
+    → main.wanted.returns ≡ (λ _ _. true)
+    → main.wanted.is_total ≡ true
+    → Now.claim_of main started ≡ old_claim_of main started
+    → ⊥
+other_claim_of main started returns is_total same =
+    let now_does : relies_on (Now.claim_of main started) "write" ≡ true =
+      rw (is_total, returns) refl in
+    let it_did_not : relies_on (old_claim_of main started) "write" ≡ false =
+      rw is_total (and-false _) in
+    absurd (cc only (now_does, it_did_not, ap (λ claim. relies_on claim "write") same))
+
+mod _ {κ μ} (is_total never_panics : Bool) (always : MainCall {0} → List Event → Type κ)
+    (ensures : MainCall {0} → (status : ℕ) → List Event → Type μ)
+    (limit : Option (Builtin → Type 0)) where
+  abbrev old_claim_for : Inputs → Claim {κ, μ}
+  old_claim_for inputs = apart_from_reports (record {
+    always = always (record { inputs = inputs });
+    ensures = ensures (record { inputs = inputs });
+    may_panic = not never_panics;
+    total = cond is_total (some usual_assumptions) none;
+    detaches = not is_total;
+    limit = limit;
+  })
+
+  abbrev claim_with : (returns : String → List ℕ → Bool) → Inputs → Claim {κ, μ}
+  claim_with returns =
+      Claims.claim_for {0, κ, μ} (with_inputs {0}) returns is_total never_panics always ensures
+        limit
+
+  same_claim_for : claim_with none_returns ≡ old_claim_for
+  same_claim_for = refl
+
+  other_claim_for : is_total ≡ true → claim_with (λ _ _. true) ≡ old_claim_for → ⊥
+  other_claim_for total same =
+      let inputs : Inputs = record { arguments = []; environment = [] } in
+      let now_does : relies_on (claim_with (λ _ _. true) inputs) "write" ≡ true = rw total refl in
+      let it_did_not : relies_on (old_claim_for inputs) "write" ≡ false = rw total (and-false _) in
+      absurd (
+        cc only (now_does, it_did_not,
+          ap (λ (claim : Inputs → Claim {κ, μ}). relies_on (claim inputs) "write") same))
+
+-- ## Where a program starts
+
+gives_none : (inputs : Inputs) → linux_loader.usable inputs ≡ []
+gives_none _ = refl
+
+then_done : {A : Type 0} (it : Result A) → (it >>= done) ≡ it
+then_done (done _) = refl
+then_done undefined = refl
+then_done impossible = refl
+
+-- `initial_statics` is what `initial_memory` was.
+same_start : (program : Program) (placement : Placement program.declarations.target)
+    → program.usable ≡ []
+    → initial_memory program placement ≡ initial_statics program placement
+same_start program placement no_usable =
+    ap
+      (λ usable. initial_statics program placement >>= set_aside program.declarations.target usable)
+      no_usable
+    ∙ then_done (initial_statics program placement)
+
+other_start : set_aside x86_64 [ range 0x1000 0x1000 ] [] ≡ done [] → ⊥
+other_start = cc
+
+-- ## Where a block may go
+
+abbrev old_allocate : Target → Block → (align : ℕ) → Memory → Result (Pointer × Memory)
+old_allocate target new align memory = do
+  assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+  assume (ltb (end_of new.addresses) (address_space target))
+  assume (all (is_clear_of new.addresses) memory)
+  done (pointer_into (length memory) new.addresses.start, memory ++ [ new ])
+
+abbrev HasNoUsable : Memory → Type 0
+HasNoUsable memory = all (λ block. not (is_usable block.kind)) memory ≡ true
+
+none_in_the_way : (new : Block) (memory : Memory)
+    → HasNoUsable memory
+    → all (is_outside new.addresses) memory ≡ true
+none_in_the_way _ [] _ = refl
+none_in_the_way new (first ∷ rest) none_usable =
+    grind_qf only (none_usable, none_in_the_way new rest (grind_qf only none_usable))
+
+same_allocate : (target : Target) (new : Block) (align : ℕ) (memory : Memory)
+    → HasNoUsable memory
+    → allocate target new align memory ≡ old_allocate target new align memory
+same_allocate target new align memory none_usable = rw (none_in_the_way new memory none_usable) refl
+
+-- A page that a platform calls usable, and a block that would go into it.
+abbrev one_usable : Memory
+one_usable =
+    [ record (new_block BlockKind.usable (range 0x1000 0x1000) λ _. uninit) { live = false } ]
+
+abbrev inside_it : Block
+inside_it = new_block BlockKind.pages (range 0x1000 0x1000) λ _. uninit
+
+other_allocate :
+    (allocate x86_64 inside_it 1 one_usable ≡ impossible)
+    × (old_allocate x86_64 inside_it 1 one_usable
+        ≡ done (pointer_into 1 0x1000, one_usable ++ [ inside_it ]))
+other_allocate = (refl, refl)
+
+-- ## The names of calls
+
+same_signature : (name : String) (it : CallSignature)
+    → Linux.signature_of name ≡ some it
+    → Platforms.signature_of name ≡ some it
+same_signature name it found = rw found refl
+
+abbrev is_there : Option CallSignature → Bool
+is_there it = elim it [ some _ ↦ true | none ↦ false ]
+
+-- A name that only the other platform has is known now. A link to Linux's table refuses it.
+other_signature :
+    (is_there (Linux.signature_of "port_in8") ≡ false)
+    × (is_there (Platforms.signature_of "port_in8") ≡ true)
+other_signature = (refl, refl)
+
+none_of_linux_returns :
+    all (λ (one : String × _). not (Platforms.is_returning one.0)) Linux.all_shapes ≡ true
+none_of_linux_returns = refl
+
+one_of_the_others_returns : Platforms.is_returning "port_in8" ≡ true
+one_of_the_others_returns = refl

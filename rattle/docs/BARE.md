@@ -78,7 +78,7 @@ A debugger can read why a halted program stopped. The first page says where the 
 | 8 | The message, in 1,024 bytes, which is the most that `core` sends |
 | 1,032 | As a `u32`: 1 for a panic, 2 if the program ran out of something, such as stack, 3 if its loader passed [a value](#a-value-from-the-loader) of another size, and otherwise 0 |
 
-`rax` holds a 1 or a 2 then too. If `main` returned or the program halted itself, the block and `rax` have a 0, and `rdx` has the status, from 0 to 255.
+`rax` holds the 1, 2 or 3 then too. If `main` returned or the program halted itself, the block and `rax` have a 0, and `rdx` has the status, from 0 to 255.
 
 The block lies in the memory after the file, which the start code clears. So an image that starts again loses it, and nothing here says that memory survives a reset. The runtime writes it, which no theorem covers.
 
@@ -160,7 +160,7 @@ What a program asks of the machine is a call of the platform, as a system call i
 - **They return, all but `halt`,** so total code can make them.
 - **A function that makes one says what it does,** with `io` clauses, or it is `#[unconfined]`, as with Linux's calls.
 - **A port of 2 or 4 bytes has to be a multiple of that,** which is a `requires` of those functions.
-- **A program with the crate `launch` gets its verdict against a larger table of calls,** and a note says so. No other program's proof accepts `stop_others`.
+- **A program with the crate `launch` gets its verdict against a larger table of calls,** and a note says so. No other program's proof accepts `stop_others`. [The theorem about images](../compiler/backend/refinement/metal/README.md#limits) is stated for the smaller table, so it won't cover a program that starts another image, and a PE image isn't covered in any case.
 - **[The table](../logic/metal/calls/src/Calls.antt) says what each may answer.** What a device does with a write, such as with memory, is in no contract.
 
 ## Routines
