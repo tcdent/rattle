@@ -1,0 +1,166 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is shown of a compiled program's static holds in the program that a loader starts, which has
+-- more statics after it. A static that a constant names keeps its place among them.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.object.specs.Object use Definition
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use Placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, IsHeld
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Program use Program
+from RattleGuarantees.Verified use with_statics
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use bind, repeat
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, aggregate_constant, function_constant, next_constant,
+    no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    BlockId, Provenance, Value, Values, aggregate, next_value, ptr, to_values
+from RattleMachine.Statics use Placement, position_of, value_of_constant, values_of_constants
+from RattleMemory.Memory use pointer_into
+from native.Bool use eqb
+from native.List use length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- A search that found something finds the same in a longer list.
+found_first : (is_it : Bool) (here : BlockId) (rest longer : Option BlockId) (position : BlockId)
+    → ((later : BlockId) → rest ≡ some later → longer ≡ some later)
+    → cond is_it (some here) (bind rest λ later. some (later + 1)) ≡ some position
+    → cond is_it (some here) (bind longer λ later. some (later + 1)) ≡ some position
+found_first true _ _ _ _ _ is = is
+found_first false _ rest longer position goes is =
+    let (later, has, same) = bind_found rest (λ later. some (later + 1)) is in
+    ap (λ found. bind found λ later. some (later + 1)) (goes later has) ∙ same
+
+keeps_position : (id : StaticId) (statics more : List Static) (position : BlockId)
+    → position_of id statics ≡ some position
+    → position_of id (statics ++ more) ≡ some position
+keeps_position _ [] _ _ never = absurd (cc only never)
+keeps_position id (first ∷ rest) more position is =
+    found_first (eqb first.id id) 0 (position_of id rest) (position_of id (rest ++ more)) position
+      (keeps_position id rest more) is
+
+mod _ (program : Program) (more : List Static) (usable : List Range)
+    (placement : Placement program.declarations.target) where
+  abbrev pub started : Program
+  started = record (with_statics more program) { usable = usable }
+
+  mod _ (inside : StaticId) (context : Context) where
+    mutual
+      keeps_value : (it : Constant) (value : Value)
+          → value_of_constant program placement inside context it ≡ some value
+          → value_of_constant started placement inside context it ≡ some value
+      keeps_value (scalar_constant _ _) _ is = is
+      keeps_value (aggregate_constant ty variant fields) _ is =
+          let (own, has_own, rest) =
+            bind_found (concrete context ty)
+              (λ own.
+                bind (values_of_constants program placement inside context fields)
+                  λ all. some (aggregate own variant all))
+              is in
+          let (all, has_all, same) =
+            bind_found (values_of_constants program placement inside context fields)
+              (λ all. some (aggregate own variant all)) rest in
+          ap
+            (λ (one : Option Concrete). bind one λ own.
+              bind (values_of_constants started placement inside context fields)
+                λ all. some (aggregate own variant all))
+            has_own
+          ∙ ap (λ (one : Option Values). bind one λ all. some (aggregate own variant all))
+              (keep_values fields all has_all)
+          ∙ same
+      keeps_value (repeat_constant ty count element) _ is =
+          let (own, has_own, rest) =
+            bind_found (concrete context ty)
+              (λ own.
+                bind (value_of_constant program placement inside context element)
+                  λ value. some (aggregate own 0 (to_values (repeat count value))))
+              is in
+          let (value, has_value, same) =
+            bind_found (value_of_constant program placement inside context element)
+              (λ value. some (aggregate own 0 (to_values (repeat count value)))) rest in
+          ap
+            (λ (one : Option Concrete). bind one λ own.
+              bind (value_of_constant started placement inside context element)
+                λ value. some (aggregate own 0 (to_values (repeat count value))))
+            has_own
+          ∙ ap
+              (λ (one : Option Value).
+                bind one λ value. some (aggregate own 0 (to_values (repeat count value))))
+              (keeps_value element value has_value)
+          ∙ same
+      keeps_value (function_constant _ _) _ is = is
+      keeps_value (table_constant _) _ is = is
+      keeps_value (static_constant id offset) _ is =
+          let to = λ (position : BlockId).
+            some (ptr (pointer_into position (placement.of_static id + offset))) in
+          let (position, has, same) = bind_found (position_of id program.statics) to is in
+          ap (λ (one : Option BlockId). bind one to)
+            (keeps_position id program.statics more position has)
+          ∙ same
+
+      keep_values : (them : Constants) (values : Values)
+          → values_of_constants program placement inside context them ≡ some values
+          → values_of_constants started placement inside context them ≡ some values
+      keep_values no_constants _ is = is
+      keep_values (next_constant first rest) _ is =
+          let (value, has_value, others) =
+            bind_found (value_of_constant program placement inside context first)
+              (λ value.
+                bind (values_of_constants program placement inside context rest)
+                  λ values. some (next_value value values))
+              is in
+          let (values, has_values, same) =
+            bind_found (values_of_constants program placement inside context rest)
+              (λ values. some (next_value value values)) others in
+          ap
+            (λ (one : Option Value). bind one λ value.
+              bind (values_of_constants started placement inside context rest)
+                λ values. some (next_value value values))
+            (keeps_value first value has_value)
+          ∙ ap (λ (one : Option Values). bind one λ values. some (next_value value values))
+              (keep_values rest values has_values)
+          ∙ same
+
+  mod _ (placed : Placed) (Describes : Provenance → Type 0) (holds : Definition → ℕ → ℕ)
+      (HasTables : Type 0) where
+    pub held_when_started : (item : Static)
+        → IsHeld placed program placement Describes holds HasTables item
+        → IsHeld placed started placement Describes holds HasTables item
+    held_when_started item it =
+        let encode = λ (value : Value). it.layout.encode (placement.of_nans item.id) value in
+        let (value, has_value, encodes) =
+          bind_found (value_of_constant program placement item.id it.context item.initial) encode
+            it.has_bytes in
+        record {
+          context = it.context;
+          layout = it.layout;
+          bytes = it.bytes;
+          has_context = it.has_context;
+          has_layout = it.has_layout;
+          has_bytes =
+              ap (λ (one : Option Value). bind one encode)
+                (keeps_value item.id it.context item.initial value has_value)
+              ∙ encodes;
+          it = it.it;
+          is_item = it.is_item;
+          has_symbol = it.has_symbol;
+          has_shape = it.has_shape;
+          encodes = λ has_tables memory i are_real inside.
+              it.encodes has_tables memory i
+                (λ id is_one. are_real id (omega only (is_one, length-append program.statics more)))
+                inside;
+        }
+
+    pub all_held_when_started : (items : List Static)
+        → Each (IsHeld placed program placement Describes holds HasTables) items
+        → Each (IsHeld placed started placement Describes holds HasTables) items
+    all_held_when_started [] _ = tt
+    all_held_when_started (item ∷ rest) (it, others) =
+        (held_when_started item it, all_held_when_started rest others)
