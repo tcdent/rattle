@@ -35,7 +35,7 @@ The image is position independent, and fills in its own pointers. To run it, a l
 
 These are all the steps, in the order in which a loader meets them that firmware or another loader started. **T** marks what only the theorem asks. [`IsLoaded`](../compiler/backend/refinement/metal/specs/Loaded.antt) has the loader's part exactly. Two routines do much of it: [`stop_others`](../library/launch/src/lib.rt) and [`jump`](#routines).
 
-**A loader that is written in Rattle can only assume** 1, 5 and 14 to 18. No call or routine reads `cpuid`, a control register, `DR7` or a model-specific register. So these hold by what started the loader, and its verdict doesn't list them. Write them down.
+**A loader that is written in Rattle can check** 1, 4 and 15 to 18, as far as a processor shows them, with `Processor::read().check()` from [the crate `launch`](../library/launch/src/lib.rt). It gives the first step that isn't so, and changes nothing. Call it right before you leave. Two things it can't tell: a processor without XSAVE or AVX never gets to `main`, since the start code of the loader's own image faults there, and one that lacks something else of 1 may fault before the check, as the loader is compiled code too. **A loader can only assume** 5 and 14. They hold by what started it, and its verdict doesn't list them. Write them down.
 
 **Some of it nothing shows, whatever a loader reads:** 2 and 3; in 5, that no device is left; in 7, that the other processors have taken their INIT and that their last stores have landed; in 17, that no debug trap is pending; in 18, the global interrupt flag; and 20. These stay assumptions.
 
@@ -251,7 +251,7 @@ What a program asks of the machine is a call of the platform, as a system call i
 | Crate | Calls |
 |---|---|
 | [`metal`](../library/metal/src/lib.rt) | `port_in8`, `port_in16`, `port_in32`, `port_out8`, `port_out16` and `port_out32` read and write I/O ports, `read_tsc` reads the time-stamp counter, and `halt` stops the processor for good |
-| [`launch`](../library/launch/src/lib.rt) | `stop_others` stops the other processors, for an image that starts another one |
+| [`launch`](../library/launch/src/lib.rt) | `stop_others` stops the other processors, `launch` leaves for another image, and the rest read the processor's state, all for an image that starts another one |
 
 - **They return, all but `halt`,** so total code can make them.
 - **A function that makes one says what it does,** with `io` clauses, or it is `#[unconfined]`, as with Linux's calls.
@@ -320,7 +320,7 @@ An image that another link made also rests on the backend, the link, the start c
 ## What is missing
 
 - [A theorem about most images](#what-is-proved-of-an-image).
-- Interrupt handlers, control registers and model-specific registers.
+- Interrupt handlers, and calls that write a control register or a model-specific one.
 - A way for a PE image to return to its caller.
 - A way for a program to show a panic's message. `core` gives it to the call `report`, which only keeps it for a debugger here.
 - Formatting. `fmt` and `derive(Debug)` are in `std`.
