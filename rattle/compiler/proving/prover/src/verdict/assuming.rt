@@ -33,13 +33,14 @@ use statements::list;
 use std::collections::BTreeSet;
 use targets::Platform;
 
-/// MIR that meets `main`'s contract, if each import meets its own.
+/// MIR that meets `main`'s contract, if each import meets its own. If `main` has a `requires`, that is assumed too.
 #[derive(Drop)]
 pub struct ConditionalVerdict {
     crates: Vec<Unit>,
     main: ItemId,
     limits: CompilationConfig,
     imports: Vec<Import>,
+    assumes: Option<Name>,
     axioms: Vec<String>,
 }
 
@@ -83,6 +84,13 @@ impl ConditionalVerdict {
     #[total]
     pub fn imports(&self) -> &[Import] {
         self.imports.as_slice()
+    }
+
+    /// The header of a `main` with a `requires`, as written. The theorem is about the starts that meet it, and it
+    /// assumes that there is one. So a verdict that has this assumes something, even with no import.
+    #[total]
+    pub fn assumes(&self) -> Option<&Name> {
+        self.assumes.as_ref()
     }
 
     /// Those of the logic that the proofs may use.
@@ -132,6 +140,7 @@ impl Prover {
         owners::check_program(&theorems)?;
         cut_to_slices(&mut theorems);
         let imports = find_imports(&theorems, platform)?;
+        let assumes = find_assumed(&theorems, main_crate, platform)?;
 
         let mut missing = find_missing(&theorems, main_crate);
         missing.retain(|error| !is_for_an_import(error, &imports));
@@ -178,6 +187,7 @@ impl Prover {
             main: main_of(main_crate),
             limits,
             imports,
+            assumes,
             axioms,
         })
     }
@@ -193,6 +203,23 @@ fn named_in(theorems: &[Theorem]) -> BTreeSet<ItemId> {
         named.extend(theorem.used.as_slice().iter().map(|it| it.0));
     }
     named
+}
+
+/// The header of `main` if it asks something of its loader, or why no verdict can assume it.
+#[never_panics]
+fn find_assumed(
+    theorems: &[Theorem],
+    main_crate: &str,
+    platform: &Platform,
+) -> Result<Option<Name>, Vec<Error>> {
+    if platform.host.start.is_none() {
+        return Ok(None);
+    }
+    match theorems.iter().find_map(|it| it.assumed_by_main(main_crate)) {
+        Some((true, header)) => Ok(Some(header.clone())),
+        Some((false, reason)) => Err(vec![Error::NoAssumption(reason.clone())]),
+        None => Err(vec![Error::NoAssumption(Name::new("its crate keeps no `requires`"))]),
+    }
 }
 
 /// Whether a program of these crates calls no foreign code and no `asm fn`, and its `main` asks nothing of its
@@ -218,7 +245,8 @@ fn find_imports(theorems: &[Theorem], platform: &Platform) -> Result<Vec<Import>
 
     'crates: for theorem in theorems {
         'foreign: for it in theorem.foreign.as_slice() {
-            if !named.contains(&it.id()) {
+            // Nothing calls a `main`, and [`find_assumed`] reads the program's.
+            if !named.contains(&it.id()) || it.id() == main_of(theorem.krate()) {
                 continue;
             }
             let (linkage, text) = it.item();
@@ -358,7 +386,11 @@ fn program_theorem(
     if has_imports {
         proof = Term::lambda("foreign", Term::lambda("axioms", proof));
     }
-    let depth = if has_imports { 2 } else { 0 };
+    if platform.host.start.is_some() {
+        proof = Term::lambda("start", proof);
+    }
+    let given = if has_imports { 2 } else { 0 };
+    let depth = given + if platform.host.start.is_some() { 1 } else { 0 };
     let loader = staged::loader_of(platform, limits, main_crate, Term::Innermost(depth));
     let about = statement(has_imports, loader, Term::Innermost(depth), main_crate, platform, limits);
     let about = Term::lambda("code", about);
@@ -452,7 +484,8 @@ fn define_axioms(
 }
 
 /// `(foreign : ForeignCode) → Axioms foreign → IsVerifiedBeside foreign`, of `IsVerified`'s arguments. With no
-/// import it is just `IsVerified` of them.
+/// import it is just `IsVerified` of them. If nothing shows that the loader can start the program, the theorem first
+/// takes such a start.
 #[never_panics]
 fn statement(
     has_imports: bool,
@@ -476,15 +509,21 @@ fn statement(
         .apply(code)
         .apply(quote_id(main_of(main_crate)))
         .apply(Term::global(&contracts, "main-guarantee"));
-    if !has_imports {
-        return is_verified;
+    let stated = if has_imports {
+        let given = Term::pi(
+            "axioms",
+            own("Axioms").apply(Term::Innermost(0)),
+            is_verified,
+        );
+        Term::pi("foreign", verified("ForeignCode"), given)
+    } else {
+        is_verified
+    };
+    match (platform.host.start, platform.terms.told) {
+        (Some(start), Some(told)) =>
+            Term::pi("start", cited(start).apply(staged::told_by(main_crate, told)), stated),
+        _ => stated,
     }
-    let given = Term::pi(
-        "axioms",
-        own("Axioms").apply(Term::Innermost(0)),
-        is_verified,
-    );
-    Term::pi("foreign", verified("ForeignCode"), given)
 }
 
 #[never_panics]

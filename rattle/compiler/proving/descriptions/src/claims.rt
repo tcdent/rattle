@@ -568,7 +568,11 @@ impl<'a> Described<'a> {
         } else {
             &["ensures", "always io", "ensures io", LIMIT, BESIDE]
         };
-        clauses.allow_only(allowed)?;
+        let mut allowed = allowed.to_vec();
+        if written.platform.told == Some(targets::Told::Assumes) {
+            allowed.push("requires");
+        }
+        clauses.allow_only(&allowed)?;
         if clauses.has_io() && !clauses.has(&["always io"]) {
             return Err(Error::NoPlace);
         }
@@ -628,11 +632,25 @@ impl<'a> Described<'a> {
         };
         let platform = written.platform;
         // What the platform gives a program, as `this-call` shows it, and the calls that it says return.
-        let given = |it: targets::Cite| {
-            match platform.told {
-                Some(told) => cited(it).apply(generated(item, &["contracts"], told.name())),
-                None => cited(it),
-            }
+        // A `requires` is here as it is written, so what the generated claim assumes has to be that.
+        let told = || {
+            platform.told.map(|told| match told {
+                targets::Told::Launched => generated(item, &["contracts"], told.name()),
+                targets::Told::Assumes => {
+                    let shown = word("with_words").apply(variable("words"));
+                    let clause = with_parameters(written, clauses.all_of("requires"));
+                    Term::lambda("words", Term::let_in("this-call", shown, clause))
+                }
+            })
+        };
+        let given = |it: targets::Cite| match told() {
+            Some(told) => cited(it).apply(told),
+            None => cited(it),
+        };
+        let tells = match (platform.told, told()) {
+            (Some(targets::Told::Assumes), Some(clause)) =>
+                word("TellsWords").apply(clause),
+            _ => word("none"),
         };
         parts.insert(0, given(platform.seen));
         parts.insert(1, cited(platform.returns));
@@ -642,6 +660,7 @@ impl<'a> Described<'a> {
         let own = |part: &str| generated(item, &["contracts"], part);
         let proved = vec![
             given(platform.model),
+            tells,
             Term::Number(item.id().to_bits()),
             own("guarantee"),
             own("claim"),
