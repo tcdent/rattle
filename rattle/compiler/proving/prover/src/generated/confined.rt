@@ -8,6 +8,7 @@ use crate::generated::Debt;
 use antt::Location;
 use base::{ItemId, Name};
 use goals::{Callee, Offer, Plan};
+use std::collections::BTreeSet;
 
 /// A confined function that uses an unconfined one has no proof, so that isn't the generator's fault.
 #[never_panics]
@@ -66,10 +67,39 @@ fn confinement_error(
                     return Some(Error::UnspecifiedIo(location, Name::new(path)));
                 }
                 if !does_io && !own.is_unconfined {
-                    return Some(Error::Confined(location, Name::new(path)));
+                    let callers = confined_above(plan, function.id());
+                    return Some(Error::Confined(location, Name::new(path), callers));
                 }
             }
         }
     }
     None
+}
+
+/// The crate's other functions that would be refused next, if this one were marked: those that use it, and those that
+/// use them, for as long as none says anything about IO.
+#[never_panics]
+fn confined_above(plan: &Plan<'_>, function: ItemId) -> Vec<Name> {
+    let (mut marked, mut paths) = (BTreeSet::new(), Vec::new());
+    marked.insert(function);
+    let mut has_more = true;
+    while has_more {
+        has_more = false;
+        'functions: for it in plan.functions().values() {
+            let Some(Callee { function: own, summary }) = plan.callee(it.id()) else {
+                continue;
+            };
+            if summary.is_unconfined
+                || summary.has_io
+                || marked.contains(&it.id())
+                || !it.uses().iter().any(|used| marked.contains(&used.id()))
+            {
+                continue;
+            }
+            marked.insert(it.id());
+            paths.push(Name::new(own.item().get().path().as_str()));
+            has_more = true;
+        }
+    }
+    paths
 }

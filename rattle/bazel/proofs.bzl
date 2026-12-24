@@ -13,14 +13,14 @@ load(":checked.bzl", "CHECKED_ATTRIBUTES", "actions_for")
 load(":limits.bzl", "limit_words")
 load(":logic.bzl", "LogicInfo", unchecked_logic = "logic")
 load(":malloc.bzl", "MALLOC_TUNING")
-load(":targets.bzl", "DEFAULT_TARGET", "PLATFORM_LOGIC", "TARGET_ATTRIBUTES")
+load(":targets.bzl", "DEFAULT_TARGET", "OWN_CRATES", "PLATFORM_LOGIC", "TARGET_ATTRIBUTES")
 
 ProofInfo = provider(
     doc = "A proved crate.",
     fields = {
         "all_contracts": "A depset of its contracts and those of all the crates below it, for type checks.",
         "all_records": "A depset of what the contracts steps of it and of all the crates below it read, for trials.",
-        "caches": "A depset of the caches that its steps left and those of all the crates below it, each after those that it uses. Only a check of a verdict from outside the compiler reads them. It leaves out a sliced crate's typing step: a verdict checks a slice of its own, which has the same name there, and antt-core refuses two versions of one module.",
+        "caches": "A depset of the caches that its steps left and those of all the crates below it, each after those that it uses. Only a check of a verdict from outside the compiler reads them. It leaves out the typing steps, which are in `typings`.",
         "checks": "A depset of its theorem, its tests' and those of all the crates below it, which a proved build needs.",
         "contract_caches": "Of `caches`, those of the contracts steps, which have all specs and lemmas.",
         "contracts": "The File that its direct dependents' proofs read.",
@@ -30,6 +30,7 @@ ProofInfo = provider(
         "passed_on": "The File beside its contracts, of what its interface reaches in the crates below it.",
         "theorem": "The File of its theorem, or for a sliced crate one that says that its types check.",
         "theorems": "A depset of what a verdict reads of it and of all the crates below it, in link order.",
+        "typings": "A depset of a struct for each typing step whose crate isn't sliced: its cache, and the target that it ran for. A verdict for another target checks the crate's types itself, as each does for a slice. Its own module has the same name, and antt-core refuses two versions of one, so a check needs just the steps for the verdict's target.",
     },
 )
 
@@ -75,6 +76,32 @@ def is_library(ctx):
     library = Label("//library")
     return ctx.label.repo_name == library.repo_name and ctx.label.package == "%s/%s" % (library.package, crate_name(ctx))
 
+TargetInfo = provider(
+    doc = "Which target a crate is bound to by what it depends on.",
+    fields = {
+        "crate": "The name of the platform's own crate that binds it, or None.",
+        "only": "The one target that it can be for, or None.",
+    },
+)
+
+def target_info(ctx):
+    """A crate's source also says what it is for, but Bazel can't read that before it plans the steps."""
+    if is_library(ctx):
+        for target, crates in OWN_CRATES.items():
+            if crate_name(ctx) in crates:
+                return TargetInfo(crate = crate_name(ctx), only = target)
+    for dep in getattr(ctx.attr, "deps", []):
+        if TargetInfo in dep and dep[TargetInfo].only:
+            return dep[TargetInfo]
+    return TargetInfo(crate = None, only = None)
+
+def target_of(ctx):
+    """The target of a crate's steps: what its rule says, or else what a crate below it says, or else None."""
+    own, below = getattr(ctx.attr, "target", ""), target_info(ctx)
+    if own and below.only and own != below.only:
+        fail("%s has `target = \"%s\"`, but it depends on `%s`, which is for %s alone" % (ctx.label, own, below.crate, below.only))
+    return own or below.only
+
 def _library_below(ctx):
     return {name: it for dep in ctx.attr.deps for name, it in dep[ProofInfo].library.items()}
 
@@ -99,8 +126,8 @@ def crate_words(ctx, library_below = []):
         words += ["--edition", "%s/%s" % (name, ctx.attr.crate_edition)]
     for variable, value in getattr(ctx.attr, "crate_env", {}).items():
         words += ["--env", "%s/%s=%s" % (name, variable, value)]
-    if getattr(ctx.attr, "target", ""):
-        words += ["--target", ctx.attr.target]
+    if target_of(ctx):
+        words += ["--target", target_of(ctx)]
     return words + (["--tests"] if getattr(ctx.attr, "keeps_tests", False) else [])
 
 def axiom_words(ctx):
@@ -256,6 +283,7 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
     specs, proofs = read_by_contracts(ctx), ctx.files.proofs
     contracts_step = _run_crate_step(ctx, "contracts", interfaces, codegen_interfaces, direct, _antt_files(ctx, "--antt", "specs", specs), passed + specs, [layouts, passed_on, records])
     contracts, caches = contracts_step.output, [contracts_step.cache]
+    typings = []
 
     # The contracts and typing steps are for other crates to share, so a program skips both. Its theorem
     # checks its contracts, and its verdict checks its types. A crate with its tests does the same.
@@ -283,7 +311,7 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         # A verdict type checks its own slice, so it needn't wait for the whole crate's check.
         linked = untyped if ctx.attr.sliced else theorem
         if not ctx.attr.sliced:
-            caches.append(typing.cache)
+            typings.append(struct(cache = typing.cache, target = target_of(ctx) or DEFAULT_TARGET))
 
     if is_library(ctx):
         library[crate_name(ctx)] = struct(contracts = contracts, passed_on = passed_on)
@@ -301,6 +329,7 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         library = library,
         theorem = theorem,
         theorems = depset([linked], transitive = [dep.theorems for dep in deps], order = "postorder"),
+        typings = depset(typings, transitive = [dep.typings for dep in deps], order = "postorder"),
     )
 
 def prove_and_compile(ctx, proof, options, bodies, other_inputs = [], other_outputs = []):
@@ -311,7 +340,9 @@ def prove_and_compile(ctx, proof, options, bodies, other_inputs = [], other_outp
     hints = [word for file in bodies for word in ["--bodies", file.path]]
     verdict = _run_step(ctx, "verdict", options + _processor(ctx) + hints + [file.path for file in theorems], bodies + theorems + other_inputs, other_outputs)
     logic = depset([logic_for(ctx, "verdict").checked])
-    caches = depset([verdict.cache], transitive = [logic, proof.caches], order = "postorder")
+    own = target_of(ctx) or DEFAULT_TARGET
+    typings = depset([it.cache for it in proof.typings.to_list() if it.target == own], order = "postorder")
+    caches = depset([verdict.cache], transitive = [logic, proof.caches, typings], order = "postorder")
     return struct(caches = caches, output = verdict.output)
 
 PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | TARGET_ATTRIBUTES | {

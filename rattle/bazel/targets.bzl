@@ -13,6 +13,11 @@ UNCOVERED_TARGETS = ["x86_64-metal"]
 
 DEFAULT_TARGET = "x86_64-linux"
 
+# The library's crates whose source lists one target alone. What depends on one can't be for another either.
+OWN_CRATES = {
+    "x86_64-metal": ["bare", "launch", "metal"],
+}
+
 TARGET_ATTRIBUTES = {
-    "target": attr.string(doc = "What the program runs on, if not Linux. The crate has to list it in `#![targets(..)]`.", values = [""] + PLATFORM_LOGIC.keys()),
+    "target": attr.string(doc = "What the program runs on, if not Linux. The crate has to list it in `#![targets(..)]`. A library that depends on a crate for one target alone, such as `metal`, needs no line for it.", values = [""] + PLATFORM_LOGIC.keys()),
 }

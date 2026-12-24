@@ -1,6 +1,6 @@
 # Programs with nothing under them
 
-A program for the target `x86_64-metal` runs on the processor itself, with no operating system, such as a kernel. The link writes it as a flat image. What such a program asks of the machine is [a call of the platform](#calls-of-the-platform), such as a write to an I/O port. What it assumes beside that, it imports as [routines](#routines), each with a contract. Its verdict is about the program's MIR, and lists each of those contracts as an axiom. No theorem covers the image, its start code or the routines.
+A program for the target `x86_64-metal` runs on the processor itself, with no operating system, such as a kernel. The link writes it as a flat image. What such a program asks of the machine is [a call of the platform](#calls-of-the-platform), such as a write to an I/O port. What it assumes beside that, it imports as [routines](#routines), each with a contract. Its verdict is about the program's MIR, and lists each of those contracts as an axiom. No theorem covers the routines. The image of a program that imports none [can be proved too](#what-is-proved-of-an-image).
 
 ```starlark
 rattle_binary(name = "kernel", target = "x86_64-metal", own_stack = True, stack_size = 1 << 20, deps = ["@rattle//library/metal"])
@@ -17,9 +17,15 @@ fn main() -> u8 {
 }
 ```
 
-Each crate of the program has to list the target in `#![targets(..)]`, down to `core`. One that also runs on Linux lists both.
+Each crate of the program has to list the target in `#![targets(..)]`, down to `core`. One that also runs on Linux lists both. A program's rule needs the `target`. So does the rule of a library that lists only this one, unless it depends on `metal`, `bare` or `launch`, or on a library that does: then the rule knows.
 
-Building it prints the axioms, or that there is none, and writes that to `kernel.verdict.axioms` beside the image. So the target has two files, and a rule that wants the image has to pick it. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --target x86_64-metal`, with `--axiom` for each crate or function whose imports it may assume, or `rattle build --unproved --target x86_64-metal`, or `rattle link --unproved --target x86_64-metal` over the crates' objects. `build` takes no `-O3` for this target yet. [`tests/bare`](../tests/bare) boots such programs under QEMU.
+Building it prints the axioms, or that there is none, and writes that to `kernel.verdict.axioms` beside the image. So the target has two files. A rule that wants only the image takes it from the output group `executable`:
+
+```starlark
+filegroup(name = "kernel.image", srcs = [":kernel"], output_group = "executable")
+```
+
+With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --target x86_64-metal`, with `--axiom` for each crate or function whose imports it may assume, or `rattle build --unproved --target x86_64-metal`, or `rattle link --unproved --target x86_64-metal` over the crates' objects. `build` takes no `-O3` for this target yet. [`tests/bare`](../tests/bare) boots such programs under QEMU.
 
 With `format = "pe"`, or `--format pe` by hand, the same program is [a PE32+ image](#a-pe-image).
 
@@ -96,7 +102,7 @@ These are all the steps, in the order in which a loader meets them that firmware
 | 24 | The size of the image in memory, as a `u64` |
 | 32 | Where [the block](#why-it-ended) is that says why the program ended, from the load address, as a `u64` |
 
-`--table-space` is part of that memory, and is 64 KiB by default. All of it counts, where Linux gives a page only once it is used.
+[`--table-space`](#the-room-for-tables) is part of that memory, and is 64 KiB by default. All of it counts, where Linux gives a page only once it is used.
 
 ### Memory for the program to claim
 
@@ -131,11 +137,17 @@ A debugger can read why a halted program stopped. The first page says where the 
 
 `rax` holds the 1, 2 or 3 then too. If `main` returned or the program halted itself, the block and `rax` have a 0, and `rdx` has the status, from 0 to 255.
 
-The block lies in the memory after the file, which the start code clears. So an image that starts again loses it, and nothing here says that memory survives a reset. The runtime writes it, which no theorem covers.
+The block lies in the memory after the file, which the start code clears. So an image that starts again loses it, and nothing here says that memory survives a reset. The runtime writes it, and no theorem says what it holds.
 
 ## The stack
 
 A frame that doesn't fit below the stack's limit ends the program, so the size matters, and a dev build's frames differ from a baseline build's. [`tools/stack-depth`](../tools/stack-depth/README.md) bounds the deepest chain of calls of a proved program with `baseline = True`, and works on these. A loader's stack is seldom large enough for that bound, so give the image its own, with `own_stack = True` and a `stack_size` that the tool accepts. It takes off what the runtime and the start code keep of that size. The block is part of the image's memory, after the file.
+
+## The room for tables
+
+Generic code [is compiled once](REFERENCE.md#generic-code-is-compiled-once), and finds its types' sizes and methods in [tables](../compiler/backend/abi/tables/README.md) that a program builds as it first needs them. There is one for each generic function, type or impl with the types that it is used at, and none is ever freed. So what fills the room is how many such combinations a run meets, and not how often it calls or how much memory it claims: a kernel that claims a million frames by the same code needs no more than for one. Two things can make many combinations: a recursion whose types grow, and [a function that keeps values of several hidden types](../compiler/backend/abi/tables/README.md#limits) from `dyn`s.
+
+`table_space` in a rule sets the room, 64 KiB by default and at least a page. Too little ends the program with [a 2](#why-it-ended), as too little stack does. No tool bounds what a program needs, and nothing proves that it is enough. So run the image through all that it does, with a stack that `tools/stack-depth` accepts, and lower `table_space` until it ends with a 2, which is then for want of tables, or until it is a page. Then give it well more than that.
 
 ## Interrupts
 
@@ -166,10 +178,35 @@ fn main(machine: &'static Machine) -> u8 { .. }
 ```
 
 - **The loader passes the value's address in `rdi` and its size in `rsi`.** The start code copies it into the image before `main` runs. If the size isn't the type's, the program ends before `main`, with a 3 at byte 1,032 of [the block](#why-it-ended).
-- **The type has `#[derive(Launch)]`,** and so does each type in its fields, but for integers, `bool` and arrays. No impl can be written by hand. A type with a pointer or a reference can't have it, since the value comes from another image.
+- **The type has `#[derive(Launch)]`,** which needs no import, and so does each type in its fields, but for integers, `bool` and arrays. No impl can be written by hand. A type with a pointer or a reference can't have it, since the value comes from another image.
 - **A program with a verdict has that type from another crate.** The type's own crate proves how it is read, and `main`'s crate can assume that only of others.
 - **The loader has to keep the type's layout and its invariants.** Nothing checks the invariants when the program starts. The program and its proofs rely on them.
-- **The example shows that the program can start at all.** It is a static of the type, and the program never sees it.
+- **The example shows that the program can start at all.** It is a static of the type, and the program never sees it. A function can build a larger one, and its crate's rule then needs `const_eval = True`. [`tests/bare/listed`](../tests/bare/listed/machine/src/lib.rt) has this one:
+
+  ```rattle
+  #[repr(C)]
+  #[derive(Drop, Launch)]
+  pub struct Machine {
+      count: usize,
+      starts: [u64; MOST],
+      ends: [u64; MOST],
+      ghost has_some: { 0 < count },
+      ghost has_room: { count ≤ 64 },
+  }
+
+  pub static SMALLEST: Machine = Machine::of_one(0x10_0000, 0x4000_0000);
+
+  impl Machine {
+      #[total]
+      const fn of_one(start: u64, end: u64) -> Machine {
+          let (mut starts, mut ends) = ([0; MOST], [0; MOST]);
+          starts[0] = start;
+          ends[0] = end;
+          Machine { count: 1, starts, ends }
+      }
+  }
+  ```
+
 - **The type can say which memory the program may claim,** as a list of ranges of the logic's:
 
   ```rattle
@@ -265,14 +302,14 @@ A program can also use `core`, and crates that need no more. There are no pages 
 
 ## What is proved of an image
 
-A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). [A theorem joins the two](../compiler/backend/build/metal/specs/Proved.antt): what the verdict claims of `main` then holds of the image, if its loader and the machine are [as the steps above ask](#what-the-loader-does), and any axiom of its proofs that the list names holds. It also stores only to its own memory and its stack, on every run, and never to its code. The image may still run out of stack or of room for tables. The build tries that link for a program that calls no foreign code and takes nothing from its loader, on just the crates that antt accepted, and the list beside the image says which it was: `If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
+A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). [A theorem joins the two](../compiler/backend/build/metal/specs/Proved.antt): what the verdict claims of `main` then holds of the image, if its loader and the machine are [as the steps above ask](#what-the-loader-does), and any axiom of its proofs that the list names holds. It also stores only to its own memory, its stack and the memory that [its value](#a-value-from-the-loader) names, claimed or not, on every run, and never to its code. The image may still run out of stack or of room for tables. The build tries that link for a program that calls no foreign code and isn't called with words, on just the crates that antt accepted, and the list beside the image says which it was: `If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
 
 | Reason | |
 |---|---|
 | only a `--baseline` build is proved | The default build runs an optimizer. `baseline = True` in a rule leaves it out. |
 | it is a PE image | Only a flat image is proved. |
 | the program calls foreign code, or a routine of the runtime by its symbol | Nothing proves those. |
-| its `main` takes what its loader passes | A value, or the two words. |
+| its `main` takes what its loader passes | Two words, as an `extern "win64"` one does. [A value](#a-value-from-the-loader) is covered. |
 | the program can start another image | It uses the crate `launch`. |
 | the program calls `NAME`, which the theorem leaves out | It covers `halt`, `read_tsc`, the port calls and `report`, which a panic makes. |
 | a static of the program has a symbol that the runtime keeps for itself | |

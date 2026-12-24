@@ -225,6 +225,11 @@ told 'trait S { fn put(&self); } impl S for u8 { #[unconfined] fn put(&self) {} 
     text(&x)
   }' "uses .*init., which may do any IO" "main.rt:4" "found 1 error"
 
+# It also names all that would be refused after that one is marked, up to `main`, but none that says what IO it does.
+told '#[unconfined] fn init() {} fn a() { init() } fn b() { a() } fn d() { b(); a() } fn other() {}
+  #[unconfined] fn done() { a() } fn e() always io { io.log ≡ io.log } { a() }' \
+  "mark the function .#.unconfined.., and those that use it: .*::b., .*::d.$" "found 1 error"
+
 # An unconfined impl can't meet a bound under clauses about IO.
 told 'trait T { fn a(&self); } impl T for u8 { #[unconfined] fn a(&self) {} } fn keep<X: T>(_: &X) {}
   #[unconfined] fn f(x: u8) always io { io.log ≡ io.log } { keep(&x) }' "under clauses about IO" "found 1 error"
