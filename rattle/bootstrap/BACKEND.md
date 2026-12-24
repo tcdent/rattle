@@ -37,6 +37,7 @@ A function with any of these overflows as it starts, which the theorem allows. `
 - A constant that is reached through a `dyn`, and C function pointers.
 - An atomic `fetch` other than adding and subtracting, and an atomic of 16 bytes.
 - Bit deposit and extract, carryless products, and widening products and funnel shifts of 128 bits.
+- Claims of memory by its address, which Linux has none of.
 - A value that is written in several steps to one of its own operands.
 - A type that the program lacks, a frame of 1 GiB or more, or MIR too ill formed to compile.
 
