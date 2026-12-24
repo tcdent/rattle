@@ -206,7 +206,7 @@ A program can also use `core`, and crates that need no more. There are no pages 
 
 ## What is proved of an image
 
-A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). No theorem joins the two for a whole program yet. The build tries that link for each program that has a verdict, and the list beside the image says which it was: `The proved link made the image`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
+A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). No theorem joins the two for a whole program yet. The build tries that link for a program whose verdict assumes nothing, on just the crates that antt accepted, and the list beside the image says which it was: `The proved link made the image`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
 
 | Reason | |
 |---|---|
@@ -214,6 +214,7 @@ A verdict is about the program's MIR. Some images are made by a link with a theo
 | it is a PE image | Only a flat image is proved. |
 | the program calls foreign code, or a routine of the runtime by its symbol | Nothing proves those. |
 | its `main` takes what its loader passes | A value, or the two words. |
+| the program can start another image, or a crate of it names foreign code | It uses the crate `launch`, or a `sliced` crate that has an import, even one that the program never calls. |
 | the program calls `NAME`, and only port calls are proved | Such as `read_tsc` or `halt`. |
 | a static of the program has a symbol that the runtime keeps for itself | |
 | its stack leaves room for foreign code | As `--foreign-stack` asks. |
