@@ -19,3 +19,11 @@ says() {
 
 says total/total.default 'only a `--baseline` build is proved'
 says taken/taken 'only a `--baseline` build is proved'
+
+# An axiom of the logic comes first, and the image is proved all the same.
+list=tests/bare/classical/classical.verdict.axioms
+if ! head -1 "$list" | grep -q 'keeps `main`.s contract if the axioms of the logic below hold$' ||
+  grep -q 'assumes no axiom' "$list" || ! grep -q 'Prim.Axiom.lem' "$list" || ! grep -q "$covered" "$list"; then
+  cat "$list"
+  exit 1
+fi
