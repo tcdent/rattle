@@ -8,6 +8,7 @@ load("//bazel:rules.bzl", "CrateInfo")
 _LevelInfo = provider(doc = "How a program is built.", fields = {
     "is_all_baseline": "Whether all of its code is baseline code.",
     "kept_stack": "How many bytes of its `stack_size` its frames can't have.",
+    "stack_size": "The one in its rule, or 0.",
 })
 
 # On x86_64-metal the runtime's reserve comes out of the stack's size, and so does `foreign_stack` if that is
@@ -27,6 +28,7 @@ def _level_impl(_target, ctx):
     return [_LevelInfo(
         is_all_baseline = getattr(attributes, "baseline", False) and getattr(attributes, "proved", False),
         kept_stack = _kept_stack(attributes),
+        stack_size = int(getattr(attributes, "stack_size", None) or "0"),
     )]
 
 _level = aspect(implementation = _level_impl)
@@ -37,7 +39,10 @@ def _stack_test_impl(ctx):
 
     crate = ctx.attr.program[CrateInfo]
     mir, objects = crate.mir.to_list(), crate.unoptimized_objects.to_list()
-    left = max(ctx.attr.stack_size - ctx.attr.program[_LevelInfo].kept_stack, 0)
+    size = ctx.attr.stack_size or ctx.attr.program[_LevelInfo].stack_size
+    if not size:
+        fail("%s has no `stack_size` in its rule, so this test needs one" % ctx.attr.program.label)
+    left = max(size - ctx.attr.program[_LevelInfo].kept_stack, 0)
     words = [ctx.executable._tool.short_path, ctx.attr.program.label.name, str(left)]
     words += [file.short_path for file in [ctx.file.recursion] + mir] + ["--"] + [file.short_path for file in objects]
 
@@ -57,7 +62,7 @@ _stack_test = rule(
         "error": attr.string(doc = "If set, the check has to fail with an error that starts with this text."),
         "program": attr.label(providers = [CrateInfo], aspects = [_level], mandatory = True),
         "recursion": attr.label(doc = "The list of its cycles.", allow_single_file = True, mandatory = True),
-        "stack_size": attr.int(doc = "In bytes.", mandatory = True),
+        "stack_size": attr.int(doc = "In bytes. Without it, the size in the program's own rule."),
         "_tool": attr.label(default = "//tools/stack-depth:stack_depth", executable = True, cfg = "target"),
     },
     test = True,

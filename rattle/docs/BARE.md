@@ -17,9 +17,15 @@ fn main() -> u8 {
 }
 ```
 
-Each crate of the program has to list the target in `#![targets(..)]`, down to `core`. One that also runs on Linux lists both.
+Each crate of the program has to list the target in `#![targets(..)]`, down to `core`. One that also runs on Linux lists both. A program's rule needs the `target`. So does the rule of a library that lists only this one, unless it depends on `metal`, `bare` or `launch`, or on a library that does: then the rule knows.
 
-Building it prints the axioms, or that there is none, and writes that to `kernel.verdict.axioms` beside the image. So the target has two files, and a rule that wants the image has to pick it. With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --target x86_64-metal`, with `--axiom` for each crate or function whose imports it may assume, or `rattle build --unproved --target x86_64-metal`, or `rattle link --unproved --target x86_64-metal` over the crates' objects. `build` takes no `-O3` for this target yet. [`tests/bare`](../tests/bare) boots such programs under QEMU.
+Building it prints the axioms, or that there is none, and writes that to `kernel.verdict.axioms` beside the image. So the target has two files. A rule that wants only the image takes it from the output group `executable`:
+
+```starlark
+filegroup(name = "kernel.image", srcs = [":kernel"], output_group = "executable")
+```
+
+With `proved = False` it is built with no proofs and no list. By hand, the steps are `rattle verdict --target x86_64-metal`, with `--axiom` for each crate or function whose imports it may assume, or `rattle build --unproved --target x86_64-metal`, or `rattle link --unproved --target x86_64-metal` over the crates' objects. `build` takes no `-O3` for this target yet. [`tests/bare`](../tests/bare) boots such programs under QEMU.
 
 With `format = "pe"`, or `--format pe` by hand, the same program is [a PE32+ image](#a-pe-image).
 
@@ -158,10 +164,35 @@ fn main(machine: &'static Machine) -> u8 { .. }
 ```
 
 - **The loader passes the value's address in `rdi` and its size in `rsi`.** The start code copies it into the image before `main` runs. If the size isn't the type's, the program ends before `main`, with a 3 at byte 1,032 of [the block](#why-it-ended).
-- **The type has `#[derive(Launch)]`,** and so does each type in its fields, but for integers, `bool` and arrays. No impl can be written by hand. A type with a pointer or a reference can't have it, since the value comes from another image.
+- **The type has `#[derive(Launch)]`,** which needs no import, and so does each type in its fields, but for integers, `bool` and arrays. No impl can be written by hand. A type with a pointer or a reference can't have it, since the value comes from another image.
 - **A program with a verdict has that type from another crate.** The type's own crate proves how it is read, and `main`'s crate can assume that only of others.
 - **The loader has to keep the type's layout and its invariants.** Nothing checks the invariants when the program starts. The program and its proofs rely on them.
-- **The example shows that the program can start at all.** It is a static of the type, and the program never sees it.
+- **The example shows that the program can start at all.** It is a static of the type, and the program never sees it. A function can build a larger one, and its crate's rule then needs `const_eval = True`. [`tests/bare/listed`](../tests/bare/listed/machine/src/lib.rt) has this one:
+
+  ```rattle
+  #[repr(C)]
+  #[derive(Drop, Launch)]
+  pub struct Machine {
+      count: usize,
+      starts: [u64; MOST],
+      ends: [u64; MOST],
+      ghost has_some: { 0 < count },
+      ghost has_room: { count ≤ 64 },
+  }
+
+  pub static SMALLEST: Machine = Machine::of_one(0x10_0000, 0x4000_0000);
+
+  impl Machine {
+      #[total]
+      const fn of_one(start: u64, end: u64) -> Machine {
+          let (mut starts, mut ends) = ([0; MOST], [0; MOST]);
+          starts[0] = start;
+          ends[0] = end;
+          Machine { count: 1, starts, ends }
+      }
+  }
+  ```
+
 - **The type can say which memory the program may claim,** as a list of ranges of the logic's:
 
   ```rattle
