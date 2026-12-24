@@ -150,7 +150,7 @@ _recheck_test = rule(
 )
 
 def recheck_test(name, program, source = None, lemmas = [], theorem = "Program.theorem", tags = [], **kwargs):
-    """Checks a verdict, or a theorem that `source` proves from it, and that it rests on no axiom. Only a kernel of antt's runs, and no part of this compiler. It takes 3 GB."""
+    """Checks a verdict, or a theorem that `source` proves from it, and that it rests on no axiom. Only a kernel of antt's runs, and no part of this compiler. It takes 3 GB. With `lemmas`, no crate of the program can have the name of a crate that those need."""
     _recheck_test(name = name, program = program, source = source, lemmas = lemmas, theorem = theorem, size = "medium", tags = tags + ["cpu:%d" % _RECHECK_THREADS], **kwargs)
 
 def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, **kwargs):

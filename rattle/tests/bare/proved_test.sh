@@ -5,7 +5,7 @@
 set -euo pipefail
 
 covered='^If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says, '
-for program in total halts clock unreached refuses claiming; do
+for program in total halts clock unreached refuses claiming taken; do
   grep -q "$covered" tests/bare/$program/$program.verdict.axioms || { cat tests/bare/$program/$program.verdict.axioms; exit 1; }
 done
 
@@ -20,7 +20,6 @@ says() {
 }
 
 says total/total.default 'only a `--baseline` build is proved'
-says taken/taken 'only a `--baseline` build is proved'
 
 # An axiom of the logic comes first, and the image is proved all the same.
 list=tests/bare/classical/classical.verdict.axioms
