@@ -37,6 +37,9 @@ check foreign "" 0 "" 7
 # `halt` leaves its status where a return from `main` does.
 check halts ! 0 "" 5
 check clock ! 0 "" 6
+# One has a panic that it never reaches, and the other panics.
+check unreached 7 0 "" 8
+check refuses ! 1 "panicked: there is nothing to start"
 check total/total.default ! 0 "" 3
 
 # The program takes no more below its loader's stack pointer than its size of stack, wherever that pointer is. It
