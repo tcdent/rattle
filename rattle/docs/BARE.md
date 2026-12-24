@@ -181,6 +181,7 @@ extern "win64" fn main(first: usize, second: usize) -> u8 { .. }
 
 Its verdict then holds for any two words, and its clauses can name them. A flat image has none, so the link refuses such a `main` there. `entry_register` gives them too, with nothing said of their values. The program runs on its caller's stack, and takes the `--stack-size` bytes below. With `--own-stack`, the program and what it calls run on the image's block instead.
 
+- **Such a `main` can have a `requires` over its two words,** for what the program relies on, and its proof has that as any function's does. No other `main` can have one. The verdict is then about the words that meet the clause, and nothing checks that the loader's do. The list beside the image gives the clause as an assumption. If no words meet it, the verdict says nothing of any run.
 - **An `extern "win64"` block declares functions that follow that convention.** Each is called by its address, which is its first parameter, a `usize`, and then come the function's own. The link writes [an adapter](../compiler/backend/abi/ffi/README.md#microsofts-convention) for each, as it does for an `extern "C"` block. The callee may turn interrupts on while it runs, and they are off again when the call returns.
 
   ```rattle

@@ -6,11 +6,12 @@
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
 
-use super::misread::{empty_comparison, misreading};
+use super::misread::{empty_comparison, misreading, open_pattern};
 use super::spelling::{spell, spell_definition};
 use crate::Crate;
 use crate::code::antt_name;
 use crate::hiding::Hiding;
+use crate::verdict::main_of;
 use antt::{Module, Project};
 use base::{IdVec, ItemId, ItemPath, Name, Span};
 use codegen::{Named, Unit};
@@ -20,6 +21,7 @@ use goals::{Offer, Plan};
 use mir::PackedFunction;
 use statements::{Scope, Sort};
 use std::collections::{BTreeMap, BTreeSet};
+use targets::Told;
 use types::{
     DataRef, Definition, FunctionRef, Head, HeadRef, Implementation, Item, ItemKind, KindRef,
     LangItem, Origin, Owner, ProofView, Signature, TypeRef,
@@ -31,7 +33,7 @@ pub type Foreign = Named<(Option<Linkage>, Name)>;
 type Linkage = (PackedFunction, IdVec<(), u8>);
 
 /// Each foreign function's file, where it is written there, the text of its clauses, and whether those may use an
-/// import's terms.
+/// import's terms. The header of a `main` that asks something of its loader is here too.
 pub type Declarations = BTreeMap<ItemId, (u32, Span, Vec<String>, bool)>;
 
 const HAS_A_CLAIM: &str =
@@ -65,6 +67,18 @@ pub fn find_declarations(all: &BTreeMap<ItemId, Written<'_>>) -> Declarations {
             found.insert(written.item.id(), declaration);
         }
 
+        if written.platform.told == Some(Told::Assumes)
+            && statements::is_main(written.item.get())
+            && let syntax::ItemKind::Function(main) = written.syntax.kind()
+            && let Some(body) = main.body()
+        {
+            let start = written.syntax.span().start();
+            let header = Span::new(start, body.span().start().saturating_sub(start));
+            let has_terms = !terms_around(*written).is_empty();
+            let declaration = (written.file, header, requires_of(main), has_terms);
+            found.insert(written.item.id(), declaration);
+        }
+
         let invariants = invariants_of(*written);
         if !invariants.is_empty() {
             let has_terms = !terms_around(*written).is_empty();
@@ -73,6 +87,19 @@ pub fn find_declarations(all: &BTreeMap<ItemId, Written<'_>>) -> Declarations {
         }
     }
     found
+}
+
+/// Nothing assumes a function's other clauses.
+#[never_panics]
+fn requires_of(function: syntax::Function<'_>) -> Vec<String> {
+    let (clauses, mut texts) = (function.clauses(), Vec::new());
+    for index in 0..clauses.len() {
+        let clause = clauses.element(index);
+        if clause.keyword().as_str() == "requires" {
+            texts.push(String::from(clause.text().as_str()));
+        }
+    }
+    texts
 }
 
 /// The ghost fields of a struct, each as `ghost name: { text }`. An enum's would need its variants'
@@ -147,6 +174,8 @@ fn find_all(
         }
     }
 
+    all.extend(assumed_by_main(plan, source, whole, declarations));
+
     // It owns no more than a `&()`, so an axiom that took one would cover an address with no code.
     if let Some(id) = plan.items().lang(LangItem::ExternFn)
         && let Some(it) = whole.declaration(id)
@@ -155,6 +184,31 @@ fn find_all(
         all.push(Named::new(id, it.name().clone(), (None, reason)));
     }
     all
+}
+
+/// The header of a `main` that asks something of its loader, which a verdict assumes as it does an import's contract.
+/// It has a function too, but no crossing.
+#[never_panics]
+fn assumed_by_main(
+    plan: &Plan<'_>,
+    source: &Crate<'_>,
+    whole: &Unit,
+    declarations: &Declarations,
+) -> Option<Foreign> {
+    let id = main_of(plan.krate());
+    if !declarations.contains_key(&id) {
+        return None;
+    }
+    let main = whole.functions().iter().find(|it| it.id() == id)?;
+    let kept = if let Some(reason) = misreading_of(plan, declarations, id) {
+        (None, Name::from_string(reason))
+    } else if let Some(text) = text_of(source, declarations, id) {
+        let function = Some((main.item().clone(), IdVec::new()));
+        (function, Name::new(text.trim_end()))
+    } else {
+        (None, Name::new("a macro wrote it"))
+    };
+    Some(Named::new(id, main.name().clone(), kept))
 }
 
 /// Comments with what the axiom assumes beyond its declaration's text. Or why it can't be an axiom.
@@ -220,7 +274,15 @@ fn misreading_of(plan: &Plan<'_>, declarations: &Declarations, id: ItemId) -> Op
         return Some(String::from(HAS_TERMS));
     }
 
+    // A `main` has its parameters only by their names.
     let parameters = &plan.callee(id)?.summary.parameters;
+    let mut names = vec!["result"];
+    names.extend(parameters.iter().map(|it| it.as_str()));
+    for clause in clauses {
+        if let Some(problem) = open_pattern(clause, &names) {
+            return Some(problem);
+        }
+    }
     if let Some(KindRef::Function(function)) = plan.closed().find(id).map(|it| it.kind()) {
         let values = values_of(function, parameters);
         for clause in clauses {
@@ -479,7 +541,8 @@ fn text_of(source: &Crate<'_>, declarations: &Declarations, id: ItemId) -> Optio
 fn state_contracts(plan: &Plan<'_>, all: &[Foreign]) -> Option<(ItemPath, Module)> {
     let (mut contracts, mut has_any) = (statements::module_for_any_target(), false);
     for it in all {
-        if it.item().0.is_some()
+        if it.id() != main_of(plan.krate())
+            && it.item().0.is_some()
             && let Some(contract) = plan.contract(it.id(), Offer::Plain)
         {
             let ty = statements::logic("FunctionContract");

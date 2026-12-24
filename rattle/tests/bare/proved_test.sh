@@ -29,3 +29,18 @@ if ! head -1 "$list" | grep -q 'keeps `main`.s contract if the axioms of the log
   cat "$list"
   exit 1
 fi
+
+# assumes NAME END: its `main` has a `requires`, which its list gives as an assumption, and the first line ends so.
+assumes() {
+  local list=tests/bare/$1.verdict.axioms
+  if ! head -1 "$list" | grep -q "that its .requires. allows, keeps .main..s contract$2\$" ||
+    ! grep -q 'says nothing of any run' "$list" || ! grep -q '^    *requires {' "$list" ||
+    grep -q 'assumes no axiom' "$list" || grep -q "$covered" "$list"; then
+    echo "$1:"
+    cat "$list"
+    exit 1
+  fi
+}
+
+assumes assuming/assuming ''
+assumes assuming/calling/calling ' if these axioms hold'
