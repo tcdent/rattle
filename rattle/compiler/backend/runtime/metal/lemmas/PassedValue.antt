@@ -1,0 +1,253 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the statement about an image says of the bytes that a loader passes is what the proof asks of the
+-- static that the logic's loader adds for them, `IsGiven`. The build owes one thing: that the size and
+-- alignment that the start code was made with are those of the launch type.
+--
+-- The premises are met below by a program that takes a `u64`, and is passed a 7. No image is shown to
+-- meet them yet: that is to be the one of `tests/bare/taken`.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.metal_image.specs.Loaded use Launch
+from Rattle.metal_image.specs.Passed use ArePassed, laid_out
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use HasRightSize
+from Rattle.metal_runtime.specs.Lemmas.Given use AreGiven
+from Rattle.metal_runtime.specs.Lemmas.NoPointer use constant_free, stores_free
+from Rattle.runtime.types use bare-Launch as Launches
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, number_bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Constant, Static, Ty, scalar_constant, u64
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use Declarations, Environment, instantiate
+from RattleLanguage.Value use Provenance, Value, byte, no_provenance
+from RattleMachine.Statics use Placement
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattleMetalInputs.Launch use holds_no_pointer, launch_static, launch_value_id, plain_value
+from RattleMetalInputs.Proofs use same_value
+from RattleTrees.Node use fault
+from RattleTrees.Tree use node
+from X86.Base.Bits use ofNat
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev context_in : Declarations → Environment → Context
+context_in declarations environment = record {
+  declarations = declarations;
+  environment = environment;
+}
+
+-- What the build owes: these are the launch type's size and alignment.
+abbrev pub IsLayoutOf : Declarations → (launch : Ty) (size align : ℕ) → Type 0
+IsLayoutOf declarations launch size align =
+    (environment : Environment) (layout : Layout)
+    → instantiate declarations (record { parameter_count = 0; terms = [] }) [] ≡ some environment
+    → type_layout (context_in declarations environment) launch ≡ some layout
+    → (size ≡ layout.size) × (align ≡ layout.align)
+
+mod _ (declarations : Declarations) (launch : Ty) (value : Constant) where
+  abbrev item : Static
+  item = launch_static launch value
+
+  -- `laid_out` of a value without pointers. No placement matters to it.
+  abbrev as_bytes : (nans : ℕ) → Layout → Value → Option (ℕ × Bytes)
+  as_bytes nans layout it = bind (layout.encode nans it) λ bytes. some (layout.size, bytes)
+
+  abbrev at_layout : (nans : ℕ) → Context → Layout → Option (ℕ × Bytes)
+  at_layout nans context layout = bind (plain_value context value) (as_bytes nans layout)
+
+  abbrev in_context : (nans : ℕ) → Context → Option (ℕ × Bytes)
+  in_context nans context = bind (type_layout context launch) (at_layout nans context)
+
+  abbrev plainly_laid_out : (nans : ℕ) → Option (ℕ × Bytes)
+  plainly_laid_out nans =
+      bind (instantiate declarations (record { parameter_count = 0; terms = [] }) [])
+        λ environment. in_context nans (context_in declarations environment)
+
+  record Parts (nans size : ℕ) (bytes : Bytes) : Type 0 where
+    environment : Environment
+    layout : Layout
+    it : Value
+    is_there :
+        instantiate declarations (record { parameter_count = 0; terms = [] }) [] ≡ some environment
+    has_layout : type_layout (context_in declarations environment) launch ≡ some layout
+    has_value : plain_value (context_in declarations environment) value ≡ some it
+    is_stored : layout.encode nans it ≡ some bytes
+    same_size : layout.size ≡ size
+
+  parts : (nans size : ℕ) (bytes : Bytes)
+      → plainly_laid_out nans ≡ some (size, bytes)
+      → Parts nans size bytes
+  parts nans size bytes laid =
+      let (environment, is_there, more) =
+        bind_found (instantiate declarations (record { parameter_count = 0; terms = [] }) [])
+          (λ environment. in_context nans (context_in declarations environment)) laid in
+      let context = context_in declarations environment in
+      let (layout, has_layout, rest) =
+        bind_found (type_layout context launch) (at_layout nans context) more in
+      let (it, has_value, stores) =
+        bind_found (plain_value context value) (as_bytes nans layout) rest in
+      let (stored, is_stored, both) =
+        bind_found (layout.encode nans it) (λ bytes. some (layout.size, bytes)) stores in
+      let same : (layout.size, stored) ≡ (size, bytes) = some-injective _ _ both in
+      record {
+        environment = environment;
+        layout = layout;
+        it = it;
+        is_there = is_there;
+        has_layout = has_layout;
+        has_value = has_value;
+        is_stored = is_stored ∙ ap some λ i. (same i).1;
+        same_size = λ i. (same i).0;
+      }
+
+  pub public : (nans size : ℕ) (bytes : Bytes)
+      → plainly_laid_out nans ≡ some (size, bytes)
+      → (offset number : ℕ) (origin : Provenance) → bytes offset ≡ byte number origin
+      → origin ≡ no_provenance
+  public nans size bytes laid offset number origin is_byte =
+      let it = parts nans size bytes laid in
+      let context = context_in declarations it.environment in
+      let (own, _, is_layout) =
+        bind_found (concrete context launch) (layout_of declarations) it.has_layout in
+      let free =
+        stores_free declarations own it.layout is_layout nans it.it
+          (constant_free context value it.it it.has_value) bytes it.is_stored offset in
+      subst (λ one. elim one as (λ _. Type 0) [ byte _ from ↦ from ≡ no_provenance | _ ↦ Unit ])
+        is_byte free
+
+  mod _ (is_plain : holds_no_pointer value ≡ true) where
+    is_plainly :
+        (program : Program) (same : program.declarations ≡ declarations)
+        (placement : Placement program.declarations.target) (nans : ℕ)
+        → laid_out program placement nans item ≡ plainly_laid_out nans
+    is_plainly program same placement nans =
+        (λ i.
+          bind (instantiate program.declarations (record { parameter_count = 0; terms = [] }) [])
+            λ environment.
+              let context = context_in program.declarations environment in
+              bind (type_layout context launch) λ layout.
+                bind (sym (same_value program placement item.id context value is_plain) i)
+                  λ value. bind (layout.encode nans value) λ bytes. some (layout.size, bytes))
+        ∙ λ i.
+            bind (instantiate (same i) (record { parameter_count = 0; terms = [] }) [])
+              λ environment.
+                let context = context_in (same i) environment in
+                bind (type_layout context launch) λ layout.
+                  bind (plain_value context value)
+                    λ value. bind (layout.encode nans value) λ bytes. some (layout.size, bytes)
+
+    mod _ {size align : ℕ} (is_layout : IsLayoutOf declarations launch size align) (old : Program)
+        (same_old : old.declarations ≡ declarations) (passes : Launch)
+        (passed : ArePassed old [ item ] passes.input) where
+      laid : plainly_laid_out passed.nans ≡ some (length passes.input, passed.bytes)
+      laid = sym (is_plainly old same_old passed.placement passed.nans) ∙ passed.is_laid_out
+
+      -- The value has the size that the start code copies.
+      pub right_size : HasRightSize (some (Launches.Copied size align)) passes
+      right_size =
+          let it = parts passed.nans _ passed.bytes laid in
+          sym it.same_size ∙ sym (is_layout it.environment it.layout it.is_there it.has_layout).0
+
+      -- And it is given to the program that is started, `new`, with the NaNs that the loader picked.
+      pub is_given : (new : Program) (same_new : new.declarations ≡ declarations)
+          → (nans : ℕ) × ((placement : Placement new.declarations.target)
+              → placement.of_nans launch_value_id ≡ nans
+              → AreGiven (some (Launches.Copied size align)) passes new placement [ item ])
+      is_given new same_new = (passed.nans,
+          λ placement same_nans. record {
+            item = item;
+            is_it = refl;
+            has_id = refl;
+            encoded = record {
+              placement = placement;
+              nans = passed.nans;
+              bytes = passed.bytes;
+              is_laid_out = is_plainly new same_new placement passed.nans ∙ laid;
+              agrees = passed.agrees;
+            };
+            same_size = right_size;
+            has_align = λ environment layout is_there has_layout.
+                (subst (λ declarations. IsLayoutOf declarations launch size align) (sym same_new)
+                  is_layout environment layout is_there has_layout).1;
+            is_plain = is_plain;
+            same_nans = same_nans;
+            is_public = public passed.nans _ passed.bytes laid;
+          })
+
+-- ## An example: a 7 for a `u64`
+
+abbrev takes_a_word : Program
+takes_a_word = record {
+  declarations = record {
+    target = x86_64_metal;
+    limits = record { max_type_depth = 0 };
+    types = λ _. none;
+    impls = λ _. none;
+    thread_locals = λ _. none;
+    any_trait = 0;
+  };
+  functions = λ _. none;
+  statics = [];
+  system_calls = metal_calls;
+  foreign = λ _ _ _. node fault;
+  usable = [];
+}
+
+abbrev seven : Constant
+seven = scalar_constant (Ty.int u64) 7
+
+abbrev anywhere : Placement x86_64_metal
+anywhere = record {
+  of_static = λ _. 0;
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, omega);
+  of_table = λ _ _. (0, omega);
+}
+
+its_layout : IsLayoutOf takes_a_word.declarations (Ty.int u64) 8 8
+its_layout environment layout is_there has_layout =
+    let same = some-injective _ layout has_layout in (λ i. (same i).size, λ i. (same i).align)
+
+abbrev passes_seven : Launch
+passes_seven = record {
+  base = 0x1000;
+  stack_top = ofNat 64 0x3000;
+  input = [ 7, 0, 0, 0, 0, 0, 0, 0 ];
+  input_start = 0x5000;
+  usable = [];
+}
+
+seven_is_passed : ArePassed takes_a_word [ launch_static (Ty.int u64) seven ] passes_seven.input
+seven_is_passed = record {
+  placement = anywhere;
+  nans = 0;
+  bytes = number_bytes little_endian 8 7 no_provenance;
+  is_laid_out = refl;
+  agrees = its_bytes;
+}
+  where
+    its_bytes : (offset number : ℕ) (origin : Provenance)
+        → offset < 8
+        → number_bytes little_endian 8 7 no_provenance offset ≡ byte number origin
+        → get_elem? passes_seven.input offset ≡ some number
+    its_bytes offset number origin inside is = grind_qf
+
+seven_is_given :
+    (nans : ℕ) × ((placement : Placement x86_64_metal)
+      → placement.of_nans launch_value_id ≡ nans
+      → AreGiven
+          (some (Launches.Copied 8 8))
+          passes_seven takes_a_word placement
+          [ launch_static (Ty.int u64) seven ])
+seven_is_given =
+    is_given takes_a_word.declarations (Ty.int u64) seven refl its_layout takes_a_word refl
+      passes_seven seven_is_passed takes_a_word refl
