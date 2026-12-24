@@ -311,7 +311,7 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         # A verdict type checks its own slice, so it needn't wait for the whole crate's check.
         linked = untyped if ctx.attr.sliced else theorem
         if not ctx.attr.sliced:
-            typings.append(struct(cache = typing.cache, target = ctx.attr.target or DEFAULT_TARGET))
+            typings.append(struct(cache = typing.cache, target = target_of(ctx) or DEFAULT_TARGET))
 
     if is_library(ctx):
         library[crate_name(ctx)] = struct(contracts = contracts, passed_on = passed_on)
@@ -340,7 +340,7 @@ def prove_and_compile(ctx, proof, options, bodies, other_inputs = [], other_outp
     hints = [word for file in bodies for word in ["--bodies", file.path]]
     verdict = _run_step(ctx, "verdict", options + _processor(ctx) + hints + [file.path for file in theorems], bodies + theorems + other_inputs, other_outputs)
     logic = depset([logic_for(ctx, "verdict").checked])
-    own = ctx.attr.target or DEFAULT_TARGET
+    own = target_of(ctx) or DEFAULT_TARGET
     typings = depset([it.cache for it in proof.typings.to_list() if it.target == own], order = "postorder")
     caches = depset([verdict.cache], transitive = [logic, proof.caches, typings], order = "postorder")
     return struct(caches = caches, output = verdict.output)
