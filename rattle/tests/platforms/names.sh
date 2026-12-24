@@ -7,7 +7,10 @@ set -euo pipefail
 
 # The list; the descriptions; and the runtimes, each of which is a platform's own code.
 own='^compiler/(resolve/src/collect/options\.rt|targets/|backend/runtime/)'
-name='\bX64(Linux|Metal)\b|x86_64-[a-z]+|\b[Mm][Ee][Tt][Aa][Ll]\b|\bLINUX\b|\b(fn|mod|use) linux\b|\blinux::|::linux\b'
+list=compiler/resolve/src/collect/options.rt
+variants=$(sed -n '/^pub enum BuildTarget {/,/^}/s/^    \([A-Z][A-Za-z0-9]*\),$/\1/p' $list | paste -sd '|')
+[[ $variants == *'|'* ]] || { echo "no list of targets in $list"; exit 1; }
+name="\\b($variants)\\b"'|x86_64-[a-z]+|\b[Mm][Ee][Tt][Aa][Ll]\b|\bLINUX\b|\b(fn|mod|use) linux\b|\blinux::|::linux\b'
 
 # leaks FILE..: the lines with such a name, without comments and without a crate's own list of its targets.
 leaks() {
