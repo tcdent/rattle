@@ -26,6 +26,7 @@ from RattleSep.State.Accessing {𝓁} use Found, find_bytes, get_set, shapes_wit
 from RattleSep.State.Allocating {𝓁} use heap_apart, heap_together, same_labels
 from RattleSep.State.Blocks {𝓁} use layout_apart, layout_expose, layout_exposed
 from RattleSep.State.Bytes {𝓁} use state_contains
+from RattleSep.State.Quiet {𝓁} use KeepsQuiet, quiet_changed
 from RattleSep.State.Spans {𝓁} use span_open
 from RattleSep.State.Steps {𝓁} use heap_step, plain_done
 from RattleSpecs.Proofs.SepAssertion {𝓁} use
@@ -40,9 +41,9 @@ from RattleTriples.Locations use located
 from RattleTriples.Memory {𝓁} use Machine, byte_at, exposed
 from RattleTriples.State {𝓁} use heap_state
 from RattleTriples.State.Blocks {𝓁} use
-    is_exposed, label_by, label_of, lasting_state, layout_state, occupies
+    in_usable, is_exposed, label_by, label_of, lasting_state, layout_state, occupies
 from RattleTriples.State.Bytes {𝓁} use
-    Contents, bytes_state, contents_of, shape, shape_of, shapes, stored_in
+    Contents, Shapes, bytes_state, contents_of, shape, shape_of, shapes, stored_in
 from native.Bool use eqb
 from native.List use get_elem?, set
 from std.Bool use Bool, cond, false, true
@@ -167,14 +168,26 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
         let kept : ◌≡◌ {A = Contents} (contents_of memory) (contents_of later) =
             unnoticed stored_in (get_elem? memory) b it (ap stored_in got) ∙ λ i j.
             stored_in (sym (changed j) i)
-        have [ "heap" ] [ "bytes", "layout", "lasting" ] (heap_apart _ _ ⨾ assoc _ _ _)
+        have [ "heap" ] [ "bytes", "layout", "lasting", "quiet" ] (heap_apart _ _ ⨾ assoc _ _ _)
         update [ "layout" ] [ "layout", "known" ]
             (layout_expose (shapes memory) b (shape old) (ap shape_of got))
-        have [ "bytes", "layout", "lasting" ] [ "heap" ] (
+        let same : (f : Option Block → ℕ → Bool)
+              → f (some (shape old)) ≡ f (some (shape it))
+              → (j : BlockId) → f (shapes later j) ≡ f (shapes memory j) =
+            λ f alike j. sym (
+              ap (λ (g : BlockId → ℕ → Bool). g j)
+                (unnoticed f (shapes memory) b (shape it) (ap f (ap shape_of got) ∙ alike))
+              ∙ ap f (ap (λ (s : Shapes). s j) (shapes_with memory later b it changed)))
+        let keeps : KeepsQuiet (shapes memory) (shapes later) = λ x j a usable gone.
+            (sym (ap (λ (f : ℕ → Bool). f a) (same in_usable refl j)) ∙ usable,
+              sym (ap (λ (f : ℕ → Bool). f a) (same occupies refl x)) ∙ gone)
+        have [ "bytes", "layout", "lasting", "quiet" ] [ "heap" ] (
             mono (along (λ c. bytes_state c h) kept) (
               mono (along layout_state (shapes_with memory later b it changed)) (
-                along lasting_state
-                  (same_labels memory later b it changed (ap (λ y. label_of (shape_of y)) got))))
+                mono
+                  (along lasting_state
+                    (same_labels memory later b it changed (ap (λ y. label_of (shape_of y)) got)))
+                  (quiet_changed (shapes memory) (shapes later) h.accesses keeps)))
             ⨾ assoc' _ _ _
             ⨾ heap_together later h)
         finish [ "heap", "known" ] (
@@ -244,7 +257,7 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
                       found.2
                     ∙ ap (λ r. succeeds {A = Pointer × Memory} (r, w.memory))
                         (ap (λ b. pointer_into b p.address) sum ∙ pointer_in p z.1))
-                  refl refl))
+                  refl refl refl))
       where
         exposed_inside :
             (it : Block) (a : ℕ) → has_address it a ≡ true → it.exposed ≡ true → exposes a it ≡ true
@@ -260,6 +273,7 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
     heap_find_static id p is =
         heap_apart _ _
         ⨾ second _
+        ⨾ first _
         ⨾ for_each λ placed.
           let there = (placed id p is).0 in
           let one = labeled_static id there.1 (get_elem? w.memory there.0) there.2 in
@@ -278,4 +292,4 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
                     found.2
                   ∙ ap (λ r. succeeds {A = Pointer × Memory} (r, w.memory))
                       (ap (λ b. pointer_into b found.1.addresses.start) sum ∙ same_pointer))
-                refl refl)
+                refl refl refl)

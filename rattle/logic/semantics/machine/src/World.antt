@@ -23,7 +23,7 @@ from RattleLanguage.Target use Endianness, Target, signed_word
 from RattleLanguage.Value use Pointer, Value, byte, fits, no_provenance, uninit
 from RattleMachine.History use
     Access, History, Message, after_fence, after_wake, insert_message, join, learn, message_at_age,
-    messages_at, publish, record_access, set_messages, view_if
+    messages_at, publish, record_access, sees_all_of, set_messages, view_if
 from RattleMemory.Memory use
     Memory, MemoryChoice, ThreadId, block_id, load_bytes, perform_memory, store_bytes
 from RattleMemory.Result use Result, assume, assumed, done, require, required, ◌>>=◌, ◌>>◌
@@ -65,6 +65,14 @@ plain_access (unmap_pages pointer size) _ = access_at pointer size true false
 plain_access (claim _ size) pointer = access_at pointer size true false
 plain_access (release pointer size) _ = access_at pointer size true false
 plain_access _ _ = none
+
+-- A claim makes a new block, of bytes that may have been in others. So its thread has to have seen
+-- all that was done to them, their release above all. In a program of one thread it always has. A
+-- stack is one thread's own, and for a mapping the platform sees to that.
+abbrev pub has_seen_it_free : ThreadId → MemoryOp → History → Bool
+has_seen_it_free me (claim start size) history =
+    sees_all_of (history.views me) (range start size) 0 history.accesses
+has_seen_it_free _ _ _ = true
 
 abbrev pub refusals : (o : MemoryOp) → MemoryAnswer o → List Event → List Event
 refusals (map_pages size) none trace = trace ++ [ map_refused size ]
@@ -137,6 +145,7 @@ mod _ (target : Target) (me : ThreadId) where
       (o : MemoryOp) → MemoryChoice o → World → Result (MemoryAnswer o × World)
   perform_plain o choice world = do
     result ← perform_memory target o choice world.memory
+    require (has_seen_it_free me o world.history)
     history ← elim (plain_access o result.0) as (λ _. Result History) [
       | some new ↦ record_access me new world.history
       | none ↦ done world.history

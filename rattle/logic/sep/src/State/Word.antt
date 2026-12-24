@@ -10,7 +10,7 @@ from RattleAssertions.Quantifiers use exists, truth
 from RattleAssertions.Shares use whole
 from RattleAssertions.Views use no_accesses, ⊆_trans, ◌⊆◌
 from RattleDenotation.Operations use AtomicOp
-from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.Bytes use Bytes, in_range, read_number
 from RattleLanguage.Options use bind, is_some
 from RattleLanguage.Proofs.Options use All
 from RattleLanguage.Types use Declarations
@@ -38,6 +38,7 @@ from RattleSep.State.Log {𝓁} use accessed, log_add, snapshots_later
 from RattleSep.State.Messages {𝓁} use
     AtomicStep, HoldNumbers, Position, after_writing, is_claimed, messages_after, same_passed,
     stored_by, take_or_first, take_passed
+from RattleSep.State.Quiet {𝓁} use are_there, quiet_accessed
 from RattleSep.State.Spans {𝓁} use
     by_address, bytes_have_block, bytes_to_span, span_to_bytes, values_at_alike
 from RattleSep.State.Steps {𝓁} use heap_step, stepped, with_heap
@@ -55,7 +56,7 @@ from RattleTriples.Locations use located
 from RattleTriples.Memory {𝓁} use
     Machine, bytes_at, snapshot, span_at, untouched, values_at, word_at
 from RattleTriples.State {𝓁} use heap_state
-from RattleTriples.State.Blocks {𝓁} use addresses_at, blocks_state
+from RattleTriples.State.Blocks {𝓁} use addresses_at, blocks_state, occupies, quiet_state
 from RattleTriples.State.Bytes {𝓁} use Bounded, Coherent, Contents, bytes_state, contents_of, shapes
 from RattleTriples.State.Messages use
     SameMessages, WordHistory, WordShape, first_message, latest_of, same_newer
@@ -529,13 +530,19 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
                 and_next (assume (not b)) (succeeds (r.position.passed ++ new ∷ r.found ∷ r.older)))
               e
 
+      there : (a : ℕ)
+          → in_range (word_location z).addresses a ≡ true
+          → occupies (shapes w.memory (word_location z).block) a ≡ true
+      there = are_there w.memory whole _ _ has
+
       by_written : (new : Option Bytes)
           → stored_by o size r.found.bytes ≡ new
           → (t : Bool) → is_claimed false r.position.passed ≡ t
           → Update emp
               (bytes_state (contents_of w.memory) acquired
                 ∗ word_parts z
-                ∗ blocks_state (shapes w.memory))
+                ∗ blocks_state (shapes w.memory)
+                ∗ quiet_state (shapes w.memory) w.history.accesses)
               (heap_step me w word_after (
                 with_written me o p size w age
                   (latest_of messages).bytes
@@ -551,6 +558,7 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
             absurd (cc only clash)
         update [ "state", "parts" ] [ "state", "word" ]
             (word_read (contents_of w.memory) me (parted_acquiring z me gained))
+        have [ "blocks" ] [ "blocks" ] (mono itself (quiet_accessed _ _ _ there))
         finish [ "state", "blocks", "word" ] (
             assoc' _ _ _
             ⨾ mono itself (leaves s r.found.bytes same_bytes r.counted none writes)
@@ -600,8 +608,10 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
               (coherent_write me z.form.block p size current kept new r.found r.position.passed
                 r.older z.form.sized refl refl r.parts holds coherent))
         have [ "state", "blocks" ] [ "heap" ] (
-            mono (along (λ d. bytes_state d (set_messages l inserted h)) result.contents)
-              (along blocks_state result.alike))
+            mono (along (λ d. bytes_state d (set_messages l inserted h)) result.contents) (
+              mono (along blocks_state result.alike) (
+                quiet_accessed _ _ (atomically l true) there
+                ⨾ along (λ s. quiet_state s h.accesses) result.alike)))
         let recorded = λ (later : History).
             with_message me o p size w age current l r.found xs later
               (insert_message (written_by me o p size w xs later) age theirs)
@@ -629,7 +639,8 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
           Update emp
             (bytes_state (contents_of w.memory) w.history
               ∗ word_parts z
-              ∗ blocks_state (shapes w.memory))
+              ∗ blocks_state (shapes w.memory)
+              ∗ quiet_state (shapes w.memory) w.history.accesses)
             (heap_step me w word_after
               (with_found me o p size w age (latest_of messages).bytes (word_location z) r.found))
       by_found =

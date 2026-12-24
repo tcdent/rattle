@@ -1,0 +1,117 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- That a claim is the only operation that asks what its thread has seen, and that the only thread of
+-- a program has always seen it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleLanguage.Bytes use Range, overlap, range
+from RattleLanguage.MemoryOp use MemoryOp, claim
+from RattleMachine.History use
+    Access, History, View, collide, learn, record_access, sees_all_of, sees_conflicts
+from RattleMachine.World use has_seen_it_free
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, done, require, ◌>>◌
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, not, or-true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, ◌≡◌
+
+pub only_a_claim_asks : (me : ThreadId) (o : MemoryOp) (history : History)
+    → ((start size : ℕ) → o ≡ claim start size → ⊥)
+    → has_seen_it_free me o history ≡ true
+only_a_claim_asks _ (claim start size) _ never = absurd (never start size refl)
+only_a_claim_asks _ _ _ _ = refl
+
+by_test : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by_test true holds _ = holds refl
+by_test false _ fails = fails refl
+
+done_is : {A : Type 0} {a b : A} → ◌≡◌ {A = Result A} (done a) (done b) → a ≡ b
+done_is same = cc only same
+
+-- Every access so far is in the thread's view.
+abbrev pub HasSeenAll : ThreadId → History → Type 0
+HasSeenAll me history =
+    (number : ℕ) → number < length history.accesses → history.views me number ≡ true
+
+-- So it is at the start, and after each access of its own. With one thread there are no others.
+pub still_seen : (me : ThreadId) (new : Access) (before after : History)
+    → HasSeenAll me before
+    → record_access me new before ≡ done after
+    → HasSeenAll me after
+still_seen me new before after seen = by (sees_conflicts (before.views me) new 0 before.accesses)
+  where
+    by : (sees : Bool)
+        → (require sees
+            >> done (
+                learn me (eqb (length before.accesses)) (record before {
+                  accesses = before.accesses ++ [ new ];
+                  messages = λ other.
+                      cond (new.writes && collide other new.location) [] (before.messages other);
+                })))
+          ≡ done after
+        → HasSeenAll me after
+    by true went = λ number below.
+        let same = done_is went in
+        let views = λ (it : History). it.views me number ≡ true in
+        let is_me : eqb me me ≡ true = grind_qf in
+        let among : number < length before.accesses + 1 = omega only (below,
+          ap (λ (it : History). length it.accesses) same, length-append before.accesses [ new ]) in
+        subst views same (
+          rw is_me (
+            by_test (eqb (length before.accesses) number) (λ is_new. rw is_new)
+              λ is_old. rw is_old (seen number (grind_qf only (among, is_old)))))
+    by false never = absurd (cc only never)
+
+pub alone_it_is_free : (me : ThreadId) (o : MemoryOp) (history : History)
+    → HasSeenAll me history
+    → has_seen_it_free me o history ≡ true
+alone_it_is_free me (claim start size) history seen =
+    by_each history.accesses 0
+      λ number below. subst (λ n. history.views me n ≡ true) omega (seen number below)
+  where
+    by_each : (left : List Access) (first : ℕ)
+        → ((number : ℕ) → number < length left → history.views me (first + number) ≡ true)
+        → sees_all_of (history.views me) (range start size) first left ≡ true
+    by_each [] _ _ = refl
+    by_each (old ∷ rest) first each =
+        let here : history.views me first ≡ true =
+          subst (λ n. history.views me n ≡ true) omega (each 0 omega) in
+        rw (here, or-true (not (overlap old.location.addresses (range start size))))
+          (by_each rest (first + 1) λ number below.
+            subst (λ n. history.views me n ≡ true) omega (each (suc number) (omega only below)))
+alone_it_is_free _ _ _ _ = refl
+
+-- One access at a time, as `sees_conflicts_iff` has it for a race.
+pub sees_all_of_iff : (view : View) (bytes : Range) (first : ℕ) (accesses : List Access)
+    → (sees_all_of view bytes first accesses ≡ true
+        → (i : ℕ) (old : Access) → get_elem? accesses i ≡ some old
+        → overlap old.location.addresses bytes ≡ true
+        → view (first + i) ≡ true)
+      × (((i : ℕ) (old : Access)
+            → get_elem? accesses i ≡ some old
+            → overlap old.location.addresses bytes ≡ true
+            → view (first + i) ≡ true)
+          → sees_all_of view bytes first accesses ≡ true)
+sees_all_of_iff _ _ _ [] = (λ _ i old found _. absurd (cc only found), λ _. refl)
+sees_all_of_iff view bytes first (head ∷ rest) =
+    let later = sees_all_of_iff view bytes (first + 1) rest in
+    let next =
+      λ (i : ℕ). subst (λ n. view n ≡ true) {x = first + 1 + i} {y = first + suc i} omega in
+    let back =
+      λ (i : ℕ). subst (λ n. view n ≡ true) {x = first + suc i} {y = first + 1 + i} omega in
+    let start = subst (λ n. view n ≡ true) {x = first + 0} {y = first} omega in
+    (λ sees. elim [
+      | zero ↦ λ old found clash.
+          let is : head ≡ old = cc only found in
+          subst (λ n. view n ≡ true) {x = first} {y = first + 0} omega
+            (grind_qf only (sees, clash, ap (λ (it : Access). it.location.addresses) is))
+      | suc i ↦ λ old found clash. next i (later.0 (grind_qf only sees) i old found clash)
+    ],
+      λ each.
+        let rest_seen = later.1 λ i old found clash. back i (each (suc i) old found clash) in
+        by_test (overlap head.location.addresses bytes)
+          (λ clash. rw (clash, start (each 0 head refl clash)) rest_seen)
+          λ apart. rw apart rest_seen)
