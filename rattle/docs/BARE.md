@@ -204,9 +204,25 @@ unsafe extern "C" {
 
 A program can also use `core`, and crates that need no more. There are no pages to map, no threads and no futex, so one that reaches those through `alloc`, `os` or `std` doesn't link.
 
+## What is proved of an image
+
+A verdict is about the program's MIR. For some programs the build also proves that the image does what that MIR says, on [a model of the processor](../compiler/backend/refinement/metal/README.md). It tries for each program that has a verdict, and the list beside the image says which it is: `The image is proved to do what that MIR says`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
+
+| Reason | |
+|---|---|
+| only a `--baseline` build is proved | The default build runs an optimizer. `baseline = True` in a rule leaves it out. |
+| it is a PE image | Only a flat image is proved. |
+| the program calls foreign code, or a routine of the runtime by its symbol | Nothing proves those. |
+| its `main` takes what its loader passes | A value, or the two words. |
+| the program calls `NAME`, and only port calls are proved | Such as `read_tsc` or `halt`. |
+| a static of the program has a symbol that the runtime keeps for itself | |
+| its stack leaves room for foreign code | As `--foreign-stack` asks. |
+
+An image that isn't proved also rests on the backend, the link, the start code, the routines and the code that keeps why a program ended.
+
 ## What is missing
 
-- A theorem about the image. The verdict stops at MIR, as it does for a program that calls C, and the start code, the routines, the code that keeps why a program ended, and the two link steps are trusted.
+- [A theorem about most images](#what-is-proved-of-an-image).
 - Interrupt handlers, control registers and model-specific registers.
 - A way for a PE image to return to its caller.
 - A way for a program to show a panic's message. `core` gives it to the call `report`, which only keeps it for a debugger here.
