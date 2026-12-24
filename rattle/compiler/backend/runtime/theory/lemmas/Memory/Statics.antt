@@ -12,7 +12,7 @@ from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbols
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
 from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
-    Placed, address_of, final_bytes, has_item, items, place_is_real, place_of, same_or_apart
+    Owns, Placed, address_of, final_bytes, has_item, items, place_is_real, place_of, same_or_apart
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, filled_in
 from RattleDenotation.Context use Context, type_layout
 from RattleDenotation.Program use Program
@@ -96,9 +96,10 @@ MayHold is_writable (Kinds.Constant _) = is_writable ≡ false
 MayHold _ _ = ⊥
 
 mod _ (placed : Placed) (program : Program) (placement : Placement program.declarations.target)
-    (Describes : Provenance → Type 0) (late : List Entry) (HasTables : Type 0) where
-  -- What the backend has to show of a static's definition. `late` has the tables' addresses, once there are tables.
-  pub record IsEmitted (item : Static) : Type 0 where
+    (Describes : Provenance → Type 0) (holds : Definition → ℕ → ℕ) (HasTables : Type 0) where
+  -- What there is to show of a static, whoever wrote its first bytes. `holds` says what memory has in
+  -- a definition's place, at each address.
+  pub record IsHeld (item : Static) : Type 0 where
     pub context : Context
     pub layout : Layout
     pub bytes : Bytes
@@ -124,33 +125,32 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
         → (memory : Memory) (i : ℕ)
         → ((id : BlockId) → id < length program.statics → block_is is_real memory id ≡ true)
         → i < layout.size
-        → Encodes Describes memory
-            (bytes i)
-            (filled_in 0 late (final_bytes placed it) ((place_of placed it).start + i))
+        → Encodes Describes memory (bytes i) (holds it ((place_of placed it).start + i))
 
-  abbrev pub block_of : (item : Static) → IsEmitted item → Bytes → Block
+  abbrev pub block_of : (item : Static) → IsHeld item → Bytes → Block
   block_of item emitted bytes =
       let addresses = place_of placed emitted.it in
       record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
         writable = item.writable;
       }
 
-  -- The block is a static's, which comes before the rest.
-  pub record IsStatic (fill : Bytes → Bytes) (rest : List Static) (block : Block) : Type 0 where
+  -- The block is a static's, which comes before the rest. `Suits` is what is known of the program's own.
+  pub record IsStatic (Suits : Static → Type 0) (fill : Bytes → Bytes) (rest : List Static)
+      (block : Block) : Type 0 where
     pub item : Static
-    pub emitted : IsEmitted item
+    pub emitted : IsHeld item
     pub is_block : block ≡ block_of item emitted (fill emitted.bytes)
     pub differs : Each (λ (other : Static). ¬ (item.id ≡ other.id)) rest
+    pub suits : Suits item
 
-  mod _
+  mod _ (Suits : Static → Type 0)
       (is_placed : (id : StaticId) → placement.of_static id ≡ address_of placed (Symbols.Static id))
       (is_for_x86 : IsOnX86 program.declarations.target) where
     mod _ (contents : Static → Context → Layout → Option Bytes) (fill : Bytes → Bytes)
-        (has_contents : (item : Static) (emitted : IsEmitted item)
+        (has_contents : (item : Static) (emitted : IsHeld item)
           → contents item emitted.context emitted.layout ≡ some (fill emitted.bytes)) where
-      adds_static :
-          (item : Static) (emitted : IsEmitted item) (rest : List Static) (memory : Memory)
-          → Each (IsStatic fill (item ∷ rest)) memory
+      adds_static : (item : Static) (emitted : IsHeld item) (rest : List Static) (memory : Memory)
+          → Each (IsStatic Suits fill (item ∷ rest)) memory
           → add_static program placement contents item memory
             ≡ done (memory ++ [ block_of item emitted (fill emitted.bytes) ])
       adds_static item emitted rest memory earlier =
@@ -165,10 +165,10 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
               emitted.context =
             rw (← emitted.has_context.0) in
           let is_new =
-            each_passes (IsStatic fill (item ∷ rest)) (λ old. not (holds_static item.id old))
+            each_passes (IsStatic Suits fill (item ∷ rest)) (λ old. not (holds_static item.id old))
               (λ _ old. rw old.is_block (grind_qf only old.differs.0)) memory earlier in
           let is_clear =
-            each_passes (IsStatic fill (item ∷ rest)) (is_clear_of addresses)
+            each_passes (IsStatic Suits fill (item ∷ rest)) (is_clear_of addresses)
               (λ _ old. elim (same_or_apart placed old.emitted.is_item emitted.is_item) [
                 | inl same ↦ absurd (old.differs.0 (
                       cc only
@@ -180,7 +180,7 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
               ])
               memory earlier in
           let is_apart =
-            each_passes (IsStatic fill (item ∷ rest)) (is_outside addresses)
+            each_passes (IsStatic Suits fill (item ∷ rest)) (is_outside addresses)
               (λ _ old. rw old.is_block) memory earlier in
           let is_aligned : addresses.start % emitted.layout.align ≡ 0 =
             let has = has_item placed emitted.is_item in
@@ -217,27 +217,73 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
                       allocates)))
 
       pub adds_statics : (rest : List Static)
-          → Each IsEmitted rest
+          → Each IsHeld rest
           → AreDistinct rest
-          → (memory : Memory) → Each (IsStatic fill rest) memory
+          → Each Suits rest
+          → (memory : Memory) → Each (IsStatic Suits fill rest) memory
           → (larger : Memory) × (add_statics program placement contents rest memory ≡ done larger)
-            × Each (IsStatic fill []) larger
+            × Each (IsStatic Suits fill []) larger
             × (length larger ≡ length memory + length rest)
-      adds_statics [] _ _ memory earlier = (memory, refl, earlier, omega)
-      adds_statics (item ∷ rest) (emitted, others) (differs, distinct) memory earlier =
+      adds_statics [] _ _ _ memory earlier = (memory, refl, earlier, omega)
+      adds_statics (item ∷ rest) (emitted, others) (differs, distinct) (suits, others_suit) memory
+            earlier =
           let block = block_of item emitted (fill emitted.bytes) in
           let still =
-            each_weaken (IsStatic fill (item ∷ rest)) (IsStatic fill rest)
+            each_weaken (IsStatic Suits fill (item ∷ rest)) (IsStatic Suits fill rest)
               (λ _ old. record {
                 item = old.item;
                 emitted = old.emitted;
                 is_block = old.is_block;
                 differs = old.differs.1;
+                suits = old.suits;
               })
               memory earlier in
           let (larger, is_done, are_statics, has_count) =
-            adds_statics rest others distinct (memory ++ [ block ]) (
-              each_with_last (IsStatic fill rest) memory block still
-                (record { item = item; emitted = emitted; is_block = refl; differs = differs })) in
+            adds_statics rest others distinct others_suit (memory ++ [ block ]) (
+              each_with_last (IsStatic Suits fill rest) memory block still (record {
+                item = item;
+                emitted = emitted;
+                is_block = refl;
+                differs = differs;
+                suits = suits;
+              })) in
           (larger, rw (adds_static item emitted rest memory earlier) is_done, are_statics,
             omega only (has_count, length-append memory [ block ]))
+
+-- What memory holds once the link's bytes are there and the pointers in `late` are filled in, which
+-- are the tables' addresses, once there are tables.
+abbrev pub linked_bytes : Placed → (late : List Entry) → Definition → ℕ → ℕ
+linked_bytes placed late it = filled_in 0 late (final_bytes placed it)
+
+-- What the backend has to show of a static's definition.
+abbrev pub IsEmitted : (placed : Placed) (program : Program)
+    → Placement program.declarations.target
+    → (Describes : Provenance → Type 0) (late : List Entry) (HasTables : Type 0) → Static
+    → Type 0
+IsEmitted placed program placement Describes late HasTables =
+    IsHeld placed program placement Describes (linked_bytes placed late) HasTables
+
+-- It is enough that memory holds the same in the static's own place.
+pub held_alike :
+    (placed : Placed) (program : Program) (placement : Placement program.declarations.target)
+    (Describes : Provenance → Type 0) (one other : Definition → ℕ → ℕ) (HasTables : Type 0)
+    (item : Static) (it : IsHeld placed program placement Describes one HasTables item)
+    → ((address : ℕ) → Owns placed it.it address → one it.it address ≡ other it.it address)
+    → IsHeld placed program placement Describes other HasTables item
+held_alike placed _ _ Describes one other _ item it same = record {
+  context = it.context;
+  layout = it.layout;
+  bytes = it.bytes;
+  has_context = it.has_context;
+  has_layout = it.has_layout;
+  has_bytes = it.has_bytes;
+  it = it.it;
+  is_item = it.is_item;
+  has_symbol = it.has_symbol;
+  has_shape = it.has_shape;
+  encodes = λ has_tables memory i are_real inside.
+      subst (Encodes Describes memory (it.bytes i))
+        (same ((place_of placed it.it).start + i)
+          (record { is_item = it.is_item; is_inside = omega only (inside, it.has_shape.0) }))
+        (it.encodes has_tables memory i are_real inside);
+}

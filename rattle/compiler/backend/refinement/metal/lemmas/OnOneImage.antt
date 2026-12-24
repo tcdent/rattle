@@ -1,0 +1,107 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The compiler's image has the settings as constants, and the start code writes them. So a process
+-- is shown to follow its source with the image that has them, and the image that was linked has
+-- nothing of them yet. Both have the same code, and that is all of an image that a process on
+-- Metal's host depends on.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.metal_image.specs.Lemmas.Handing use process_at
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Loaded use Image, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from Rattle.x86_processor.specs.Lemmas.SameCode use has_same_code
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Cache use Cache
+use RattleFunction.Processor as Compiled
+from RattleFunction.Processor use Cpu
+from RattleInstances.Behavior use IsSafe
+from RattleLanguage.Bytes use in_range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Build use Build, source_in
+from RattleThreads.Machine use Host, Process, code_bytes
+use RattleThreads.Proofs.Endless.Explain
+from RattleThreads.Proofs.Forward use Forward
+from RattleThreads.Proofs.Prepared use IsReadyToRun, it_goes_forward
+from RattleThreads.Proofs.Rehost use ViewOf, converted, rehosted, viewed
+from RattleThreads.Runs use FollowsSource
+from RattleThreads.Start use no_pages, with_pages
+from RattleThreads.Theorem use IsLinked
+from std.Bool use Bool, false, not, ◌&&◌, ◌||◌
+from std.Path use fun_ext, refl, sym, transport, ◌∙◌, ◌≡◌
+
+-- The tables' cache is at a place of its own in each launch, and only once the settings are there.
+abbrev pub with_one_cache : (abi : Abi) → Cache abi.Tables → Abi
+with_one_cache abi cache = record abi { cache = λ _ _. cache }
+
+mod _ (image : Image) (launch : Launch) (block : ℕ) (chip : Chip) (abi : Abi)
+    (cache : Cache abi.Tables) (addresses : Addresses) (code settled : Compiled.Image)
+    (same_code : code_bytes settled ≡ code_bytes code) where
+  abbrev its_abi : Abi
+  its_abi = with_one_cache abi cache
+
+  abbrev host : Host (x86 (on_metal chip) abi)
+  host = metal_host image launch block chip abi addresses code
+
+  -- The same host with the other image and cache.
+  abbrev pub settled_host : Host (x86 (on_metal chip) its_abi)
+  settled_host = record (metal_host image launch block chip its_abi addresses code) {
+    image = settled;
+  }
+
+  no_more : (own : Bool) (address : ℕ) → own || in_range no_pages address ≡ own
+  no_more own address = grind_qf
+
+  same_host : with_pages host cache settled no_pages ≡ settled_host
+  same_host = λ i. record settled_host {
+    is_loaded = fun_ext (λ address. no_more (host.is_loaded address) address) i;
+    is_loaded_writable = fun_ext (λ address. no_more (host.is_loaded_writable address) address) i;
+  }
+
+  mod _ (cpu : Cpu Registers) where
+    abbrev first : Process (x86 (on_metal chip) abi)
+    first = process_at chip abi cpu
+
+    abbrev inner : Process (x86 (on_metal chip) its_abi)
+    inner = process_at chip its_abi cpu
+
+    same_task : (id : ThreadId) → converted cache (first.tasks id) ≡ inner.tasks id
+    same_task zero = refl
+    same_task (suc _) = refl
+
+    view : ViewOf cache no_pages first
+    view = record {
+      own_tasks = inner.tasks;
+      own_mapped = λ _. false;
+      own_stable = λ _ _. false;
+      same_tasks = same_task;
+      has_pages = λ address. grind_qf;
+      are_apart = λ _ never. cc only never;
+      are_stable = λ _ address _ never. absurd (cc only (never, no_more false address));
+    }
+
+    none_leaves : (address : ℕ) → not (in_range no_pages address) && false ≡ false
+    none_leaves address = grind_qf
+
+    same_process : viewed cache no_pages first view ≡ inner
+    unfolding view
+    same_process = λ i. record inner { leaving = fun_ext none_leaves i }
+
+    -- So what the theorem about compiled programs says of the settled image, it says of the linked
+    -- one.
+    pub follows_on : (build : Build (x86 (on_metal chip) its_abi))
+        → settled_host ≡ build.host
+        → IsLinked build
+        → IsReadyToRun build inner
+        → IsSafe (source_in build)
+        → FollowsSource host (source_in build) first
+    follows_on build is_its linked ready safe =
+        let hosts = sym (same_host ∙ is_its) in
+        let processes = sym same_process in
+        Explain.follows_source (
+          rehosted host cache settled no_pages
+            (has_same_code (on_metal chip) abi code settled same_code) first view (λ _. refl)
+            (transport (λ i. Forward (hosts i) (source_in build) (processes i))
+              (it_goes_forward build inner linked ready safe)))

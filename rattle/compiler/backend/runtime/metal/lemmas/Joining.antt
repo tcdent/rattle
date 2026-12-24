@@ -7,9 +7,10 @@
 -- Open: no linked image meets the two records yet, so this isn't yet a theorem about any program.
 -- The example is to be rattle.codegen's linked image.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Follows use core_of
-from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.assembler.types use R12, Rdi
 from Rattle.assembler_theory.specs.Chip use x86_chip
 from Rattle.metal_image.specs.Executable use IsHost
 from Rattle.metal_image.specs.Lemmas.EachLaunch use
@@ -21,18 +22,18 @@ from Rattle.metal_image.specs.Lemmas.ItsChip use IsHosts
 from Rattle.metal_image.specs.Lemmas.LinkedRoutines use AreNamed, Routines, placed_at
 from Rattle.metal_image.specs.Lemmas.Preparing use Places
 from Rattle.metal_image.specs.Lemmas.Stretching use StretchOf, is_readable_at, is_writable_at
-from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.metal_image.specs.Loaded use Image, IsInput, IsLoaded, Launch
 from Rattle.metal_image.specs.RingZero use on_metal
 from Rattle.metal_runtime.specs.Lemmas.Arriving use began_as
-from Rattle.metal_runtime.specs.Lemmas.AtLaunch use IsPlacedAt, words_to_clear
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use HasRightSize, IsPlacedAt, words_to_clear
 from Rattle.metal_runtime.specs.Lemmas.Calling use ReturnsDirectly
 from Rattle.metal_runtime.specs.Lemmas.GetsThere use gets_there_on_its_own, gets_there_on_loaders
 from Rattle.metal_runtime.specs.Lemmas.Reaching use Reaches
-from Rattle.metal_runtime.specs.Lemmas.Standing use stack_from
+from Rattle.metal_runtime.specs.Lemmas.Standing use on_its_own_stack, on_loaders_stack, stack_from
 from Rattle.object.types use symbol-Symbol as Symbol
 use Rattle.runtime.specs.Bare
 from Rattle.runtime.specs.Routines use FillsTables
-from Rattle.runtime.types use bare-Launch as Launches
+from Rattle.runtime.types use bare-Launch as LaunchValue
 from Rattle.runtime_theory.specs.Built use first_local
 from Rattle.runtime_theory.specs.Lemmas.Runs use Site
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, HasEntries
@@ -50,14 +51,14 @@ from X86.Base.Bits use ofNat, toNat
 use X86.Base.Table
 from X86.Config.Config use Config
 from X86.Machine.Machine use X86Machine
-from X86.State.Regs use Regs
+from X86.State.Regs use Gpr, Regs
 from X86.Std.BitVec use toNat_ofNat
 from X86.Std.Fin use Fin
 from native.List use get_elem?, get_or, length
-from std.Bool use Bool, cond, false, true
-from std.List use List, []
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
-from std.Option use none, some
+from std.Option use Option, some
 from std.Path use ap, sym, ◌∙◌, ◌≡◌
 
 -- ## The start code's kind
@@ -84,6 +85,19 @@ abbrev pub StartsPast : {image : Image} → StartCode image → (zeros_start : �
 StartsPast (on_loaders _ _) _ = Unit
 StartsPast (on_its_own _ bottom _ _ _) zeros_start = zeros_start ≤ bottom
 
+-- Where it is.
+abbrev pub HasBottom : {image : Image} → StartCode image → (offset : ℕ) → Type 0
+HasBottom (on_loaders _ _) _ = Unit
+HasBottom (on_its_own _ bottom _ _ _) offset = bottom ≡ offset
+
+-- What the loader passed is still where it said. The start code writes none of that memory, and keeps
+-- the registers that say where it is.
+pub record FindsInput (launch : Launch) (first : Core) : Type 0 where
+  pub is_from : 0 < length launch.input → first.register Rdi ≡ launch.input_start
+  pub as_passed : (offset number : ℕ)
+      → get_elem? launch.input offset ≡ some number
+      → first.bytes (launch.input_start + offset) ≡ number
+
 -- ## What the link owes
 
 mod _ (image : Image) (launch : Launch) (starts : StartCode image) where
@@ -105,7 +119,7 @@ mod _ (image : Image) (launch : Launch) (starts : StartCode image) where
     pub site : Site
     pub main : Symbol
     pub tables : ℕ
-    pub has_words : Bool
+    pub value : Option LaunchValue
     pub reserve : ℕ
     pub entries : List Entry
     pub own : Range
@@ -113,7 +127,7 @@ mod _ (image : Image) (launch : Launch) (starts : StartCode image) where
     pub placed :
         IsPlacedAt site.at.image launch.base image.code_end
           (length file)
-          image.memory_size tables has_words
+          image.memory_size tables value
     pub is_small : site.at.image.end < site.at.image.start + 2 ^ 31
     pub direct : ReturnsDirectly site.at
     pub has_bytes : (address n : ℕ) → site.image.bytes address ≡ some n → n < 256
@@ -132,7 +146,7 @@ mod _ (image : Image) (launch : Launch) (starts : StartCode image) where
     pub has_start :
         Bare.StartCode
           (is_own starts)
-          (cond has_words (some Launches.Words) none)
+          value
           (pos 16)
           (pos 24)
           main
@@ -156,7 +170,7 @@ mod _ (image : Image) (launch : Launch) (starts : StartCode image) where
         (stack_from (top_of starts launch) (stack_size_of starts) linked.reserve
           (first_local linked.site.at.image))
         linked.own linked.used
-        (began_as linked.site.at.image linked.has_words linked.tables
+        (began_as linked.site.at.image linked.value linked.tables
           (words_to_clear (length linked.file) image.memory_size) (length linked.file)
           linked.entries (core_of (x86_chip (on_metal chip)) (seen_by last final)))
 
@@ -170,6 +184,10 @@ mod _ (image : Image) (launch : Launch) (starts : StartCode image) where
     pub follows : {last : Regs} {final : Contents} (chip : Chip)
         → IsHosts chip
         → AgreesWith linked.file (λ address. toNat (Table.get final address))
+        -- The start code leaves the stack's size there for the runtime.
+        → (core_of (x86_chip (on_metal chip)) (seen_by last final)).register R12
+          ≡ stack_size_of starts
+        → FindsInput launch (core_of (x86_chip (on_metal chip)) (seen_by last final))
         → (there : Cpu Registers) → AtMain linked chip last final there
         → FollowsSource
             (metal_host image launch
@@ -199,7 +217,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       ∙ omega only small
 
   -- The start code's calls write only the stack, which is no part of the file.
-  still_agrees : (code : StartCode image) {last : Regs} {final : Contents}
+  pub still_agrees : (code : StartCode image) {last : Regs} {final : Contents}
       → StartsPast code (length linked.file)
       → Leaves code launch (Table.get start.processors boot).regs last start.mem.contents final
       → AgreesWith image launch starts linked.file λ address. toNat (Table.get final address)
@@ -215,33 +233,99 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       ap toNat (left.same_rest address λ stack. absurd (omega only (past, stack.0, until)))
       ∙ loaded_agrees address from until
 
+-- Either start code leaves its stack's size in `r12`.
+sizes_stack :
+    {image : Image} {launch : Launch} (chip : Chip) (starts : StartCode image) {one last : Regs}
+    {seen final : Contents}
+    → stack_size_of starts < 2 ^ 32
+    → Leaves starts launch one last seen final
+    → (core_of (x86_chip (on_metal chip)) (seen_by last final)).register R12 ≡ stack_size_of starts
+sizes_stack {image} chip (on_loaders _ _) {one} {last} {final} fits left =
+    ap (λ words. get_or words 7 0)
+      (on_loaders_stack chip image.stack_size one last final fits left.same_gpr)
+sizes_stack chip (on_its_own size _ _ _ _) {one} {last} {final} fits left =
+    ap (λ words. get_or words 7 0) (on_its_own_stack chip size one last final fits _ left.same_gpr)
+
+is_in_list : {A : Type 0} (items : List A) (index : ℕ) {item : A}
+    → get_elem? items index ≡ some item
+    → index < length items
+is_in_list [] _ never = absurd (cc only never)
+is_in_list (_ ∷ _) zero _ = omega
+is_in_list (_ ∷ rest) (suc index) found =
+    let within = is_in_list rest index found in omega only within
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start) where
+  abbrev before : Regs
+  before = (Table.get start.processors boot).regs
+
+  is_input : (offset number : ℕ)
+      → get_elem? launch.input offset ≡ some number
+      → IsInput launch (launch.input_start + offset)
+  is_input offset number found =
+      let within = is_in_list launch.input offset found in omega only within
+
+  names_input : 0 < length launch.input → toNat (Table.get before.gpr Gpr.rdi) ≡ launch.input_start
+  names_input some_input =
+      ap toNat loaded.passes_input.0
+      ∙ toNat_ofNat 64 launch.input_start
+      ∙ omega only (loaded.input_is_inside some_input)
+
+  pub finds_input : (starts : StartCode image) (chip : Chip) {last : Regs} {final : Contents}
+      → stack_size_of starts < 2 ^ 32
+      → Leaves starts launch before last start.mem.contents final
+      → FindsInput launch (core_of (x86_chip (on_metal chip)) (seen_by last final))
+  finds_input (on_loaders _ _) chip {last} {final} fits left = record {
+    is_from = λ some_input.
+        ap (λ words. get_or words 0 0)
+          (on_loaders_stack chip image.stack_size before last final fits left.same_gpr)
+        ∙ names_input some_input;
+    as_passed = λ offset number found.
+        ap toNat (
+          left.same_rest _
+            λ stack. loaded.input_isnt_own _ (is_input offset number found) (inr stack))
+        ∙ loaded.holds_input offset number found;
+  }
+  finds_input (on_its_own size _ _ _ code) chip {last} {final} fits left = record {
+    is_from = λ some_input.
+        ap (λ words. get_or words 0 0)
+          (on_its_own_stack chip size before last final fits _ left.same_gpr)
+        ∙ names_input some_input;
+    as_passed = λ offset number found.
+        ap toNat (
+          left.same_rest _ λ stack.
+            loaded.input_isnt_own _ (is_input offset number found)
+              (inl (omega only stack, omega only (stack, code.is_inside))))
+        ∙ loaded.holds_input offset number found;
+  }
+
 -- Each kind of start code gets there by its own theorem.
 pub gets_to_main :
     {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch) (start : X86Machine n)
     (loaded : IsLoaded cfg boot image launch start) (starts : StartCode image)
-    (linked : IsLinkedAt image launch starts) (chip : Chip) (its : IsHosts chip) (last : Regs)
-    (final : Contents)
+    (linked : IsLinkedAt image launch starts) (right_size : HasRightSize linked.value launch)
+    (chip : Chip) (its : IsHosts chip) (last : Regs) (final : Contents)
     → Leaves starts launch (Table.get start.processors boot).regs last start.mem.contents final
     → AgreesWith image launch starts linked.file (λ address. toNat (Table.get final address))
     → StretchOf image launch chip linked.site.image
         (AtMain image launch starts linked chip last final)
         (seen_by last final)
-gets_to_main cfg boot image launch start loaded (on_loaders places _) linked chip its last final
-      left agrees =
+gets_to_main cfg boot image launch start loaded (on_loaders places _) linked right_size chip its
+      last final left agrees =
     gets_there_on_loaders cfg boot image launch start loaded linked.site linked.main linked.placed
-      linked.is_small linked.direct linked.has_bytes linked.reserve linked.entries linked.own
-      linked.used chip its last final places linked.has_start linked.has_room left
+      right_size linked.is_small linked.direct linked.has_bytes linked.reserve linked.entries
+      linked.own linked.used chip its last final places linked.has_start linked.has_room left
       (record {
         says = linked.says _ agrees;
         lists = λ bytes same.
             linked.lists bytes λ address from until. same address until ∙ agrees address from until;
       })
       linked.holds_push
-gets_to_main cfg boot image launch start loaded (on_its_own size bottom _ places code) linked chip
-      its last final left agrees =
+gets_to_main cfg boot image launch start loaded (on_its_own size bottom _ places code) linked
+      right_size chip its last final left agrees =
     gets_there_on_its_own cfg boot image launch start loaded linked.site linked.main linked.placed
-      linked.is_small linked.direct linked.has_bytes linked.reserve linked.entries linked.own
-      linked.used chip its last final size bottom places linked.has_start linked.has_room
+      right_size linked.is_small linked.direct linked.has_bytes linked.reserve linked.entries
+      linked.own linked.used chip its last final size bottom places linked.has_start linked.has_room
       (code.is_past_code, code.is_inside) left
       (record {
         says = linked.says _ agrees;
@@ -254,6 +338,7 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
     (code_fits : image.code_end ≤ image.memory_size) (host : IsHost cfg) (starts : StartCode image)
     (it : Routines) (source : Source) (linked : IsLinkedAt image launch starts)
+    (right_size : HasRightSize linked.value launch)
     (program : IsProgramAt image launch starts it source linked) where
   agrees_after : {last : Regs} {final : Contents}
       → Leaves starts launch (Table.get start.processors boot).regs last start.mem.contents final
@@ -269,8 +354,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
     holds_code = program.holds_code _ (loaded_agrees cfg boot image launch start loaded linked);
     IsAtMain = AtMain image launch starts linked;
     gets_there = λ {last} {final} chip its _ left.
-        gets_to_main cfg boot image launch start loaded starts linked chip its last final left
-          (agrees_after left);
+        gets_to_main cfg boot image launch start loaded starts linked right_size chip its last final
+          left (agrees_after left);
     follows = λ {last} {final} chip its _ left there is_there.
-        program.follows {last = last} {final = final} chip its (agrees_after left) there is_there;
+        program.follows {last = last} {final = final} chip its (agrees_after left)
+          (sizes_stack chip starts linked.has_room.1 left)
+          (finds_input cfg boot image launch start loaded starts chip linked.has_room.1 left) there
+          is_there;
   }

@@ -1,0 +1,64 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a program's text says of the services that it asks for. On Metal it may only make calls, and
+-- only those that the runtime has a routine for: no pages to map, no threads, no waiting.
+--
+-- Open: no linked image is shown to meet the premises yet. `Supplied` collects what is left.
+
+from Prim.Native.String use String
+from Rattle.metal_runtime.specs.Lemmas.Stubs use CallsAreServed, IsServed
+from RattleDenotation.Operations use Builtin
+from RattleFunction.Operations use IsRoutine
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Behavior use MayReach, Source
+from RattleInstances.Calls use CallOnly, Service, calls, may_use
+from RattleInstances.Proofs.Calls use asks_only
+from RattleInstances.Proofs.Calls.Trees use ForeignKeeps, asked_by
+from RattleThreads.Build use Build, source_in
+from RattleThreads.Needs use MaySpawn
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+-- Of the services, only calls, and of those only some.
+abbrev pub only_calls : (has_routine : (name : String) → Bool) → Service → Bool
+only_calls has_routine (calls name) = has_routine name
+only_calls _ _ = false
+
+-- A check of the text: nothing else is named in any function of the program.
+pub record AsksOnlyCalls (has_routine : (name : String) → Bool) (source : Source) : Type 0 where
+  pub by_text : CallOnly (only_calls has_routine) source.program.functions
+  pub by_foreign : ForeignKeeps (only_calls has_routine) source.program.foreign
+
+mod _ (has_routine : (name : String) → Bool) {source : Source}
+    (asks : AsksOnlyCalls has_routine source) where
+  pub never_spawns : ¬ MaySpawn source
+  never_spawns (_, _, reached) =
+      cc only (asks_only (only_calls has_routine) asks.by_text asks.by_foreign reached)
+
+pub calls_are_served :
+    {processor : Processor} (build : Build processor) (has_routine : (name : String) → Bool)
+    → AsksOnlyCalls has_routine (source_in build)
+    → ((name : String) → has_routine name ≡ true → IsServed build name)
+    → CallsAreServed build
+calls_are_served build has_routine asks serves = by_routine
+  where
+    from_text : (o : Builtin)
+        → MayReach (source_in build) o
+        → may_use (only_calls has_routine) (asked_by o) ≡ true
+    from_text o = asks_only (only_calls has_routine) asks.by_text asks.by_foreign
+
+    by_routine : CallsAreServed build
+    by_routine _ _ _ IsRoutine.maps = inr λ reached. cc only (from_text _ reached)
+    by_routine _ _ _ IsRoutine.unmaps = inr λ reached. cc only (from_text _ reached)
+    by_routine _ _ _ IsRoutine.remaps = inr λ reached. cc only (from_text _ reached)
+    by_routine _ _ _ IsRoutine.spawns = inr λ reached. cc only (from_text _ reached)
+    by_routine _ _ _ IsRoutine.waits = inr λ reached. cc only (from_text _ reached)
+    by_routine _ _ _ IsRoutine.wakes = inr λ reached. cc only (from_text _ reached)
+    by_routine _ _ _ (IsRoutine.calls_system {name} {operands}) =
+        by_test (has_routine name) (λ has. inl (name, operands, refl, serves name has))
+          λ has_not. inr λ reached. cc only (has_not, from_text _ reached)
+    by_routine _ _ _ (IsRoutine.calls_system_with_six {name} {operands}) =
+        by_test (has_routine name) (λ has. inl (name, operands, refl, serves name has))
+          λ has_not. inr λ reached. cc only (has_not, from_text _ reached)

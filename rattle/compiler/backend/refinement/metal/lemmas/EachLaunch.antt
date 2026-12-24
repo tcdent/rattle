@@ -152,24 +152,27 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Metal.Image) (launch : 
             (process_at chip (abi chip) there)
 
   -- The start code writes only its stack, which is no code.
-  code_stays :
+  pub keeps_code : (starts : StartCode image) {last : Regs} {final : Contents}
+      → Leaves starts launch regs last start.mem.contents final
+      → (place : PAddr) → IsCode image launch place
+      → Table.get final place ≡ Table.get start.mem.contents place
+  keeps_code (on_loaders _ _) left place is_code = left.same_rest place λ stack.
+      absurd (elim (loaded.stack_is_apart place stack) [
+        | inl below ↦ omega only (below, is_code.0)
+        | inr above ↦ omega only (above, is_code.1, code_fits)
+      ])
+  keeps_code (on_its_own _ _ _ _ linked) left place is_code =
+      let past = linked.is_past_code in
+      left.same_rest place λ stack. absurd (omega only (past, stack.0, is_code.1))
+
+  pub code_stays :
       (starts : StartCode image) {last : Regs} {final : Contents} {code : Image} {block : ℕ}
       → HasItsCode image launch block code
       → Leaves starts launch regs last start.mem.contents final
       → Holds (λ address. toNat (Table.get start.mem.contents address)) (code_bytes code)
       → Holds (λ address. toNat (Table.get final address)) (code_bytes code)
-  code_stays (on_loaders _ _) has_code left holds address byte found =
-      let is_code = has_code.is_code address (ap is_some found) in
-      ap toNat (
-        left.same_rest address λ stack. absurd (elim (loaded.stack_is_apart address stack) [
-          | inl below ↦ omega only (below, is_code.0)
-          | inr above ↦ omega only (above, is_code.1, code_fits)
-        ]))
-      ∙ holds address byte found
-  code_stays (on_its_own _ _ _ _ linked) has_code left holds address byte found =
-      let is_code = has_code.is_code address (ap is_some found) in
-      let past = linked.is_past_code in
-      ap toNat (left.same_rest address λ stack. absurd (omega only (past, stack.0, is_code.1)))
+  code_stays starts has_code left holds address byte found =
+      ap toNat (keeps_code starts left address (has_code.is_code address (ap is_some found)))
       ∙ holds address byte found
 
   mod _ (starts : StartCode image) (it : Routines) (linked : IsLinkedRoutines image it)
@@ -230,9 +233,11 @@ is_executable {image = image} old added starts it new in_file in_memory names_si
       built =
     let code_fits = fits_too in_file in_memory in
     record {
-      code_is_in_file = in_file;
-      file_is_in_memory = in_memory;
-      names_its_size = names_size;
+      has_file = record {
+        code_is_in_file = in_file;
+        file_is_in_memory = in_memory;
+        names_its_size = names_size;
+      };
       runs = λ cfg boot launch may_hang start passed usable safe host loaded.
           runs_here cfg boot image launch start loaded code_fits host starts it linked new
             (built _ cfg boot launch start code_fits host loaded passed usable

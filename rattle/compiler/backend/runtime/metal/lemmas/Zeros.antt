@@ -1,0 +1,228 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is zero at `main`: the compiled code's cache and the space for its tables, the two slots for
+-- the regions of finished threads, and the main thread's own variables. The start code clears them
+-- all, and writes nothing there afterwards.
+--
+-- Open: no linked image is shown to meet the premises yet. That is to be rattle.codegen's.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use Core
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.link.specs.Link use definitions_of, is_cache
+from Rattle.metal_runtime.specs.Lemmas.Arriving use began_as
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use words_to_clear
+from Rattle.metal_runtime.specs.Lemmas.AtMain use Began, memory_at_main, with_zeros
+from Rattle.metal_runtime.specs.Lemmas.Holding use IsNoLaunchValue, holds_final
+from Rattle.metal_runtime.specs.Lemmas.Linking use HasLaunchValue, block_of_value
+from Rattle.metal_runtime.specs.Lemmas.Reaching use Reaches
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbol
+from Rattle.runtime.specs.Bare use launch_symbol
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime.types use bare-Launch as LaunchValue
+from Rattle.runtime_theory.specs.Lemmas.Flat.Given use settings_are_zeros
+from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, past_end, placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    FitsSpace, Owns, Placed, address_of, all_entries, cache_range, has_no_pointer, image_of,
+    is_outside_cache, is_outside_locals, is_per_thread, linked_of, locals_range, owns_settings,
+    owns_slots, same_owner, settings_range, slots_range, tables_are_owned
+from Rattle.runtime_theory.specs.Lemmas.Regions use Stack
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from RattleFunction.Processor use Cpu, Image, Routine, in_cache
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Program use Instances
+from RattleLanguage.Bytes use Range, in_range, range
+from native.List use length
+from std.Bool use false, true
+from std.List use List, []
+from std.Option use Option
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Neither kind of item has a pointer for the start code to fill in.
+of_cache : (contents : Contents) → is_cache contents ≡ true → pointers_of contents ≡ []
+of_cache (Kinds.Cache _ _) _ = refl
+of_cache (Kinds.Code _) _ = refl
+of_cache (Kinds.Constant _) never = cc only never
+of_cache (Kinds.Variable _) never = cc only never
+of_cache (Kinds.Zeroed _ _) _ = refl
+of_cache (Kinds.ThreadLocal _ _) _ = refl
+
+of_thread : (contents : Contents) → is_per_thread contents ≡ true → pointers_of contents ≡ []
+of_thread (Kinds.ThreadLocal _ _) _ = refl
+of_thread (Kinds.Code _) _ = refl
+of_thread (Kinds.Constant _) never = cc only never
+of_thread (Kinds.Variable _) never = cc only never
+of_thread (Kinds.Zeroed _ _) _ = refl
+of_thread (Kinds.Cache _ _) _ = refl
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) {base : ℕ} (is_base : IsBase base it.memory_size)
+    (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) {value : Option LaunchValue} (words : HasLaunchValue value objects)
+    (first : Core) where
+  abbrev its : Placed
+  its = placed can_link it is_base tables settings has_settings instances
+
+  -- As the start code began, in the words of `IsLinkedAt`.
+  abbrev began : Began
+  began =
+      began_as (linked_of its) value tables (words_to_clear (length file) it.memory_size)
+        (length file) (all_entries its) first
+
+  -- No place of an item that isn't the launch value is among the launch value's.
+  is_no_launch_value : (address : ℕ)
+      → ((own : Definition)
+          → Owns its own address
+          → symbol_of own ≡ launch_symbol
+          → is_cache own.contents ≡ false
+          → is_per_thread own.contents ≡ false
+          → ⊥)
+      → IsNoLaunchValue (linked_of its) began.passed address
+  is_no_launch_value address differs has =
+      let (own, is_item, has_symbol, fits, (no_cache, no_variable, _)) =
+        block_of_value {objects = objects} value first words has in
+      let block = range ((linked_of its).address launch_symbol) began.passed.size in
+      let never : ¬ (in_range block address ≡ true) = λ inside.
+        differs own
+          (record {
+            is_item = is_item;
+            is_inside = grind_qf only (inside, ap (address_of its) has_symbol, fits);
+          })
+          has_symbol no_cache no_variable in
+      grind_qf only never
+
+  -- Memory at `main` is the premise of what follows.
+  pub memory_there :
+      {chip : Chip} {code : Image} {main : Symbol} {stack : Stack} {used : Range}
+      {cpu : Cpu Registers}
+      → Reaches chip code (linked_of its) main stack (range base it.memory_size) used began cpu
+      → (address : ℕ) → in_range (range base it.memory_size) address ≡ true
+      → in_range used address ≡ false
+      → cpu.bytes address ≡ memory_at_main (linked_of its) began address
+  memory_there reached address inside unused =
+      ap (λ (bytes : ℕ → ℕ). bytes address) reached.same_bytes
+      ∙ reached.is_at_main.has_memory address inside unused
+
+  mod _ (used : Range) (ram : ℕ → ℕ)
+      (has_memory : (address : ℕ)
+        → in_range (range base it.memory_size) address ≡ true
+        → in_range used address ≡ false
+        → ram address ≡ memory_at_main (linked_of its) began address) where
+    -- What the start code cleared and nobody wrote since.
+    stays_zero : (address : ℕ)
+        → (base + it.zeros_start ≤ address) × (address < base + it.memory_size)
+        → in_range used address ≡ false
+        → in_range (settings_range its) address ≡ false
+        → IsNoLaunchValue (linked_of its) began.passed address
+        → ((own : Definition) → Owns its own address → pointers_of own.contents ≡ [])
+        → ram address ≡ 0
+    stays_zero address inside unused outside apart no_pointers =
+        let is_past : length file ≤ address - base = omega only (inside, it.file_ends) in
+        let raw_is_zero : its.raw address ≡ 0 = past_end can_link it is_base file _ is_past in
+        let is_cleared : in_range began.zeros address ≡ true =
+          grind_qf only (inside, it.file_ends, it.are_pages, it.first) in
+        let same_raw : with_zeros began.zeros began.loaded address ≡ its.raw address =
+          rw is_cleared (sym raw_is_zero) in
+        has_memory address (grind_qf only inside) unused
+        ∙ holds_final its began address (omega only it.first) refl same_raw outside apart
+        ∙ has_no_pointer its address no_pointers its.raw
+        ∙ raw_is_zero
+
+    -- The rest of the settings' item, past what the start code records.
+    rest_is_zero : (address : ℕ)
+        → Owns its settings address
+        → in_range (settings_range its) address ≡ false
+        → in_range used address ≡ false
+        → ram address ≡ 0
+    rest_is_zero address owns outside unused =
+        let zeros = settings_are_zeros can_link it is_base tables settings has_settings instances in
+        let (has_symbol, has_contents) = has_settings.1 in
+        stays_zero address
+          (omega only
+            (zeros, owns.is_inside, ap (address_of its) has_symbol, ap size_of has_contents))
+          unused outside
+          (is_no_launch_value address λ own also is_launch _ _.
+            cc only (is_launch, ap symbol_of (same_owner its also owns), has_symbol))
+          λ own also.
+            ap (λ (it : Definition). pointers_of it.contents) (same_owner its also owns)
+            ∙ ap pointers_of has_contents
+
+    pub slots_are_zero : (address : ℕ)
+        → in_range (slots_range its) address ≡ true
+        → in_range used address ≡ false
+        → ram address ≡ 0
+    slots_are_zero address inside =
+        rest_is_zero address (owns_slots its address inside) (grind_qf only inside)
+
+    -- Only the cache's own items lie among its words, and only variables of threads among those.
+    in_cache_only : {own : Definition} {address : ℕ}
+        → Owns its own address
+        → in_range (cache_range its) address ≡ true
+        → is_cache own.contents ≡ true
+    in_cache_only {own} owns inside =
+        by_test (is_cache own.contents) (λ is. is)
+          λ is_not. cc only (inside, is_outside_cache its owns is_not)
+
+    in_locals_only : {own : Definition} {address : ℕ}
+        → Owns its own address
+        → in_range (locals_range its) address ≡ true
+        → is_per_thread own.contents ≡ true
+    in_locals_only {own} owns inside =
+        by_test (is_per_thread own.contents) (λ is. is)
+          λ is_not. cc only (inside, is_outside_locals its owns is_not)
+
+    cache_words_are_zero : (address : ℕ)
+        → in_range (cache_range its) address ≡ true
+        → in_range used address ≡ false
+        → ram address ≡ 0
+    cache_words_are_zero address inside unused =
+        let bounds : (base + it.zeros_start ≤ address) × (address < base + it.memory_size) =
+          grind_qf only
+            (inside, it.ranges_are_zeros, it.has_cache.is_in_range, it.has_locals, it.ends) in
+        let outside : in_range (settings_range its) address ≡ false =
+          by_test (in_range (settings_range its) address)
+            (λ among. cc only (in_cache_only (owns_settings its address among) inside,
+              ap is_cache has_settings.1.1))
+            λ is_not. is_not in
+        stays_zero address bounds unused outside
+          (is_no_launch_value address
+            λ _ owns _ is_other _. cc only (in_cache_only owns inside, is_other))
+          λ own owns. of_cache own.contents (in_cache_only owns inside)
+
+    -- What compiled code keeps of its tables: nothing yet.
+    pub cache_is_zero : (space : Space) (symbol_for : Routine → Option Symbol) (address : ℕ)
+        → FitsSpace its space
+        → in_cache (image_of its space symbol_for) address ≡ true
+        → in_range used address ≡ false
+        → ram address ≡ 0
+    cache_is_zero space symbol_for address fits inside unused =
+        by_test (in_range (cache_range its) address)
+          (λ among. cache_words_are_zero address among unused)
+          λ is_not.
+            let among : in_range (range space.start space.table_size) address ≡ true =
+              grind_qf only (inside, is_not) in
+            let (owns, outside) = tables_are_owned its space fits address among in
+            rest_is_zero address owns outside unused
+
+    pub locals_are_zero : (address : ℕ)
+        → in_range (locals_range its) address ≡ true
+        → in_range used address ≡ false
+        → ram address ≡ 0
+    locals_are_zero address inside unused =
+        let bounds : (base + it.zeros_start ≤ address) × (address < base + it.memory_size) =
+          grind_qf only (inside, it.ranges_are_zeros, it.has_locals, it.ends) in
+        let outside : in_range (settings_range its) address ≡ false =
+          by_test (in_range (settings_range its) address)
+            (λ among. cc only (in_locals_only (owns_settings its address among) inside,
+              ap is_per_thread has_settings.1.1))
+            λ is_not. is_not in
+        stays_zero address bounds unused outside
+          (is_no_launch_value address
+            λ _ owns _ _ is_other. cc only (in_locals_only owns inside, is_other))
+          λ own owns. of_thread own.contents (in_locals_only owns inside)

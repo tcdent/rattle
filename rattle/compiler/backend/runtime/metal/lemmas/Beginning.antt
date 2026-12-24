@@ -1,0 +1,317 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the start code leaves off, the main thread begins: `main` is called as the convention wants
+-- it, and what it returns ends the program. It is what `IsReadyToRun` asks of the processor.
+--
+-- Open: no linked image is shown to meet the premises yet. That is to be rattle.codegen's.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Follows use HasCode, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use HasText, Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use Rax
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.metal_image.specs.Lemmas.Handing use process_at
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use AreNamed, Holds, Routines, placed_at
+from Rattle.metal_image.specs.Lemmas.Returned use asks_to_end, its_bytes
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, service_at
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.AtMain use Began, Returns
+from Rattle.metal_runtime.specs.Lemmas.Reaching use Reaches
+from Rattle.metal_runtime.specs.Lemmas.Stubs use number_there
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.parts.specs.Lay use little
+from Rattle.runtime.specs.Bare use own_routine, returned
+from Rattle.runtime_theory.specs.Built use first_local
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, before_run
+from Rattle.runtime_theory.specs.Lemmas.Regions use IsFirstCall, IsStack, Stack
+from Rattle.runtime_theory.specs.Lemmas.Runs use stops
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Chip, Registers, has_byte
+from Rattle.x86_processor.specs.Processor use Abi
+from RattleBehavior.Behavior use exited
+from RattleDenotation.Operations use call
+from RattleFunction.Cache use Updates
+from RattleFunction.Processor use Cpu, Image, Processor, Rights
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Behavior use as_loaded
+from RattleInstances.Program use initial_memory
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Syntax use FunctionId, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleMachine.Statics use Placement
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleThreads.Build use Build, Region, source_in
+from RattleThreads.Kernel use ends_process
+from RattleThreads.Loaded use IsLoaded
+from RattleThreads.Machine use ready
+from RattleThreads.Proofs.Prepared use IsReadyToRun
+from RattleThreads.Proofs.Steps.Invariant use IsSetUp
+from RattleThreads.Start use IsNew
+from RattleThreads.Stubs use
+    Begins, Condition, Knowledge, Requests, RunsTo, has_run, knows_image, runs_one
+from X86.Base.Bits use Byte, ofNat, toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr, Gpr-ofBits, Gpr-ofNumber
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_ofNat
+from native.Bool use eqb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The region
+
+abbrev pub region_of : Stack → (locals : ℕ) → Region
+region_of it locals = record {
+  stack = range it.base (it.top - it.base);
+  locals = locals;
+  first_local = it.locals;
+}
+
+-- ## The process there
+
+-- It is new, and nothing of it is mapped, stored or asked for.
+pub stands_new : (chip : Chip) (abi : Abi) (cpu : Cpu Registers)
+    → let first = process_at chip abi cpu in
+      IsNew first
+      × (first.tasks 0 ≡ ready cpu.registers)
+      × (first.memory.buffers 0 ≡ [])
+      × ((address : ℕ) → first.mapped address ≡ false)
+      × IsSetUp first
+stands_new _ _ _ =
+    (record {
+      one_task = refl;
+      no_others = λ _. refl;
+      no_other_stores = λ _. refl;
+      no_trace = refl;
+      is_running = refl;
+      asks_nothing = λ _. refl;
+    },
+      refl, refl, λ _. refl, (refl, refl, refl))
+
+-- ## Once `main` has returned
+
+shows_more :
+    {processor : Processor} {build : Build processor} {rights : Rights}
+    {One Other : Condition build} {cpu : Cpu processor.Registers}
+    → RunsTo build rights One cpu
+    → ((last : Cpu processor.Registers) → One last → Other last)
+    → RunsTo build rights Other cpu
+shows_more (has_run holds) more = has_run (more _ holds)
+shows_more (knows_image next) more = knows_image λ has. shows_more (next has) more
+shows_more (runs_one may next) more = runs_one may λ after step. shows_more (next after step) more
+
+first_seven : (index : ℕ) → index < 7 → get_or returned index 0 ≡ get_or its_bytes index 0
+first_seven zero _ = refl
+first_seven (suc zero) _ = refl
+first_seven (suc (suc zero)) _ = refl
+first_seven (suc (suc (suc zero))) _ = refl
+first_seven (suc (suc (suc (suc zero)))) _ = refl
+first_seven (suc (suc (suc (suc (suc zero))))) _ = refl
+first_seven (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+first_seven (suc (suc (suc (suc (suc (suc (suc _))))))) never = absurd (omega only never)
+
+unchanged : {old new : ℕ} → (new ≡ old) ⊎ ((false ≡ true) × (new < 256)) → new ≡ old
+unchanged (inl same) = same
+unchanged (inr (never, _)) = absurd (cc only never)
+
+mod _ {chip : Chip} {interface : Interface}
+    {build : Build
+      (processor_of (x86_chip (on_metal chip)) (abi_for (x86_chip (on_metal chip)) interface))}
+    (can : IsRunnable (x86_chip (on_metal chip)) interface build) (addresses : Addresses)
+    (serves : build.host.kernel.service_at ≡ service_at addresses build.host.image)
+    (linked : Linked) (has_code : HasCode build.host.image linked)
+    (has_pointer : build.thread_pointer_offset ≡ 2 ^ 64 - first_local linked)
+    (has_end : HasText linked.text (linked.address (own_routine "returned")) returned)
+    (is_no_routine : let at = linked.address (own_routine "returned") + 5 in
+      (eqb at addresses.report ≡ false)
+      × (eqb at addresses.panic ≡ false)
+      × (eqb at addresses.overflow ≡ false)) where
+  from Rattle.runtime_theory.specs.Lemmas.Entering can linked has_pointer use
+      IsUsable, main_routine, once_called, same_call, stack_of
+
+  abbrev place : ℕ
+  place = linked.address (own_routine "returned")
+
+  abbrev its_abi : Abi
+  its_abi =
+      let own = abi_for (x86_chip (on_metal chip)) interface in
+      record {
+        Tables = own.Tables;
+        Passes = own.Passes;
+        Returns = own.Returns;
+        frame_top = own.frame_top;
+        is_lent = own.is_lent;
+        cache = own.cache;
+      }
+
+  has_seven : (index : ℕ)
+      → index < 7
+      → (build.host.image.bytes (place + index) ≡ some (get_or its_bytes index 0))
+        × (in_range build.host.image.code (place + index) ≡ true)
+  has_seven index inside =
+      let (found, is_code) = has_code (place + index) _ (has_end.byte index (omega only inside)) in
+      (found ∙ ap some (first_seven index inside), is_code)
+
+  held_in_rax : (registers : Registers)
+      → (x86_chip (on_metal chip)).register registers Rax ≡ toNat (Table.get registers.gpr Gpr.rax)
+  unfolding Gpr-ofNumber Gpr-ofBits BitVec.toNat BitVec.ofNat
+  held_in_rax _ = refl
+
+  ends_it : (scratch : ℕ → Bool) (code pc : ℕ) (s : Core)
+      → Returns build.host.image linked pc s
+      → s.register Rax % 2 ^ 8 ≡ code
+      → At
+          (x86_chip (on_metal chip))
+          (Requests build scratch (ends_process (exited code)) λ _. Unit {0})
+          pc s
+  ends_it scratch code pc s returns is_code registers shows readable writable may_write may_read =
+      knows_image λ has_image.
+        before_run can.follows build.host.image can.has_bytes (λ _. false) (λ _. false) readable
+          writable (λ _ never. cc only never) (λ _ never. cc only never) _
+          (λ _ may_run next. runs_one may_run next) (returns _ _) has_image.0
+          (λ end last (is_there, same_rax) changes now shows_last.
+            let in_rax : toNat (Table.get now.gpr Gpr.rax) % 256 ≡ code =
+              ap (λ held. held % 256)
+                (sym (held_in_rax now) ∙ (λ i. shows_last.register i Rax) ∙ same_rax)
+              ∙ is_code in
+            shows_more
+              (asks_to_end chip addresses build.host.image place (omega only has_end.in_user_space)
+                has_seven is_no_routine {abi = its_abi} build scratch refl (λ now i. serves i now)
+                code (shows_last.is_at ∙ is_there) in_rax readable writable may_write may_read)
+              λ _ (same, shown).
+                (λ address outside. same address outside ∙ unchanged (changes address), shown))
+          registers shows
+
+  -- `main` was called on this stack, so the main thread begins there as the source says.
+  mod _ (way : ℕ) (id : FunctionId) (entry : Symbol) (known : Knowledge build) {stack : Stack}
+      (is_stack : IsStack stack) (is_aligned : stack.top % 16 ≡ 0)
+      (same_reserve : stack.reserve ≡ reserved_stack build.source.program) (locals : ℕ)
+      (has_main : build.source.main ≡ call
+          (record { id = id; generic_args = [] })
+          []
+          (scalar (Ty.int u8)))
+      (is_entry : build.host.image.entry (main_routine way id) ≡ some (linked.address entry)) where
+    abbrev main_region : Region
+    main_region = region_of stack locals
+
+    has_top : stack.base + (stack.top - stack.base) ≡ stack.top
+    has_top = omega only is_stack
+
+    same_stack : stack ≡ stack_of main_region
+    same_stack = λ i. record {
+      base = stack.base;
+      reserve = same_reserve i;
+      top = sym has_top i;
+      locals = stack.locals;
+    }
+
+    is_usable : IsUsable main_region
+    is_usable = (subst IsStack same_stack is_stack, omega only (is_aligned, has_top))
+
+    pub main_begins : {own used : Range} {began : Began} {cpu : Cpu Registers}
+        → Reaches chip build.host.image linked entry stack own used began cpu
+        → Begins build 0 main_region known build.source.main cpu
+    main_begins {cpu} reached =
+        let Called = λ (stack : Stack) (s : Core).
+          IsFirstCall linked stack (linked.address entry) (Returns build.host.image linked)
+            (toNat cpu.registers.rip) s in
+        let there = same_call reached.shows reached.is_at_main.calls in
+        let here : Called stack (core_of (x86_chip (on_metal chip)) cpu) =
+          subst
+            (λ bytes. Called stack (
+              core_of (x86_chip (on_metal chip))
+                (record { registers = cpu.registers; bytes = bytes })))
+            (sym reached.same_bytes) there in
+        subst⁻¹ (λ main. Begins build 0 main_region known main cpu) has_main
+          (once_called (Returns build.host.image linked) way id (linked.address entry) known cpu
+            main_region is_entry is_usable
+            (λ _ _ _. stops (
+              subst (λ stack. Called stack (core_of (x86_chip (on_metal chip)) cpu)) same_stack
+                here))
+            ends_it)
+
+    -- With memory as the program begins with it, the process is ready to run.
+    pub is_ready :
+        {own used : Range} {began : Began} {cpu : Cpu Registers}
+        (placement : Placement (source_in build).program.declarations.target) (statics : Memory)
+        (tables : interface.Tables)
+        → Reaches chip build.host.image linked entry stack own used began cpu
+        → initial_memory (as_loaded (source_in build).config (source_in build).program) placement
+          ≡ done statics
+        → Updates interface.cache (λ _. true) interface.cache.empty tables
+        → IsLoaded build main_region statics tables cpu.bytes
+        → known ≡ record { memory = statics; tables = tables }
+        → IsReadyToRun build (process_at chip its_abi cpu)
+    is_ready {cpu} placement statics tables reached is_initial were_built loaded is_known =
+        let (is_new, is_task, no_stores, nothing_mapped, is_set_up) = stands_new chip its_abi cpu in
+        record {
+          registers = cpu.registers;
+          is_new = is_new;
+          is_ready = is_task;
+          no_stores = no_stores;
+          nothing_mapped = nothing_mapped;
+          is_set_up = is_set_up;
+          main_region = main_region;
+          placement = placement;
+          statics = statics;
+          is_initial = is_initial;
+          is_prepared = (tables, were_built, loaded,
+              subst (λ known. Begins build 0 main_region known build.source.main cpu) is_known
+                (main_begins reached));
+        }
+
+-- ## The ending is none of the routines that the link names
+
+is_same_byte : (n m : ℕ) → n < 256 → m < 256 → ofNat 8 n ≡ ofNat 8 m → n ≡ m
+is_same_byte n m small other same =
+    let is_n : toNat (ofNat 8 n) ≡ n = toNat_ofNat 8 n ∙ omega only small in
+    let is_m : toNat (ofNat 8 m) ≡ m = toNat_ofNat 8 m ∙ omega only other in
+    sym is_n ∙ ap toNat same ∙ is_m
+
+mod _ (code : Image) (are_bytes : (address n : ℕ) → code.bytes address ≡ some n → n < 256)
+    (linked : Linked) (has_code : HasCode code linked)
+    (has_end : HasText linked.text (linked.address (own_routine "returned")) returned) where
+  abbrev ending : ℕ
+  ending = linked.address (own_routine "returned")
+
+  is_hlt : has_byte code (ending + 6) 0xF4 ≡ true
+  is_hlt = grind_qf only (has_code (ending + 6) 0xF4 (has_end.byte 6 omega))
+
+  -- Its `cli` has a `hlt` after it, and theirs don't.
+  apart : {address : ℕ} {bytes : List Byte} (second : ℕ)
+      → second < 256
+      → eqb second 0xF4 ≡ false
+      → Holds code address bytes
+      → get_elem? bytes 1 ≡ some (ofNat 8 second)
+      → eqb (ending + 5) address ≡ false
+  apart {address} second small differs has found =
+      let (n, there, is_byte) =
+        number_there code address has.numbers 1 has.has_them
+          (ap (λ bytes. get_elem? bytes 1) has.are_these ∙ found) in
+      let low : n < 256 = are_bytes (address + 1) n (grind_qf only there) in
+      let is_second = is_same_byte n second low small is_byte in
+      by_test (eqb (ending + 5) address)
+        (λ same.
+          let next : ending + 6 ≡ address + 1 = grind_qf only same in
+          let also = subst (λ at. has_byte code at 0xF4 ≡ true) next is_hlt in
+          absurd (grind_qf only (also, there, is_second, differs)))
+        λ is_not. is_not
+
+  pub ends_apart : {base : ℕ} {it : Routines}
+      → AreNamed code base it
+      → let addresses = placed_at base it in
+        (eqb (ending + 5) addresses.report ≡ false)
+        × (eqb (ending + 5) addresses.panic ≡ false)
+        × (eqb (ending + 5) addresses.overflow ≡ false)
+  unfolding little
+  ends_apart named = (apart 0x48 omega refl named.holds_report refl,
+      apart 0xB8 omega refl named.holds_panic refl, apart 0xB8 omega refl named.holds_overflow refl)

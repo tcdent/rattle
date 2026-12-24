@@ -3,28 +3,33 @@
 
 -- Collecting the system calls that some MIR names.
 
+from Prim.Native.Nat use ℕ
 from Rattle.codegen.specs.Files use Origin
 from Rattle.codegen.specs.Internal.Index use Every
 from Rattle.codegen.specs.Internal.SystemCalls use
-    Gains, HasCalls, IsWithin, SuitsBody, SuitsOrigin, Wanted, by_name, suits_statement
+    Gains, HasCalls, IsWithin, SuitsOrigin, Wanted, asks_statement, only_named
 from Rattle.mir.specs.Bodies use body_of
 from Rattle.mir.specs.Items use enter, function_of, written_function_of
+from Rattle.mir.specs.Meaning use name_of
 from Rattle.mir.specs.Types.Items.ItemEntry use Entry
 from Rattle.mir.specs.Types.Items.ItemFunction use Function
 from Rattle.mir.specs.Walks use all_in_arms, all_in_body, all_in_statement
 from Rattle.mir.types use item-Entry as Entry-variants
 from Rattle.runtime.specs.Object use wanted_by
 from Rattle.runtime.types use wanted-Calls as Calls
-from RattleInstances.Calls use arms_call_only, calls_only, statement_calls_only
+from RattleInstances.Calls use Service, arms_call_only, calls, calls_only, statement_calls_only
 from RattleInstances.Proofs.Calls.Text use entries_call_only
 from RattleLanguage.Options use all
 use RattleLanguage.Syntax as Mir
 from RattleLanguage.Syntax use Arms, Body, Statement, skip, ◌⨾◌
 from RattleLemmas.Quantifiers use AllZip
-from std.Bool use ◌&&◌
+from RattleTables.Table use IsIn
+from std.Bool use Bool, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, sym, ◌≡◌
+from text.Text use ◌==◌
+from text.TextEquality use eq_iff
 
 pub gains_nothing :
     {now : Calls} {Then : Wanted → Type 0} → ((last : Wanted) → Then last) → Gains now now Then
@@ -42,18 +47,18 @@ gains_both first second both = record {
         (second.adds last within);
 }
 
-mod _ (wanted : Wanted) where
+mod _ (may_ask : Service → Bool) where
   mutual
     pub suits_all : (body : Body) (after : List Statement)
-        → all (suits_statement wanted) (all_in_body body after)
-          ≡ (calls_only (by_name wanted) body && all (suits_statement wanted) after)
+        → all (asks_statement may_ask) (all_in_body body after)
+          ≡ (calls_only may_ask body && all (asks_statement may_ask) after)
     suits_all skip _ = refl
     suits_all (first ⨾ rest) after =
         grind_qf only (in_statement first (all_in_body rest after), suits_all rest after)
 
     in_statement : (it : Statement) (after : List Statement)
-        → all (suits_statement wanted) (it ∷ all_in_statement it after)
-          ≡ (statement_calls_only (by_name wanted) it && all (suits_statement wanted) after)
+        → all (asks_statement may_ask) (it ∷ all_in_statement it after)
+          ≡ (statement_calls_only may_ask it && all (asks_statement may_ask) after)
     in_statement (Mir.with_storage _ _ body) after = suits_all body after
     in_statement (Mir.with_witness _ _ _ _ body) after = suits_all body after
     in_statement (Statement.cond _ on_true on_false) after =
@@ -64,22 +69,45 @@ mod _ (wanted : Wanted) where
     in_statement _ _ = refl
 
     in_arms : (arms : Arms) (after : List Statement)
-        → all (suits_statement wanted) (all_in_arms arms after)
-          ≡ (arms_call_only (by_name wanted) arms && all (suits_statement wanted) after)
+        → all (asks_statement may_ask) (all_in_arms arms after)
+          ≡ (arms_call_only may_ask arms && all (asks_statement may_ask) after)
     in_arms (Mir.arm _ body rest) after =
         grind_qf only (suits_all body (all_in_arms rest after), in_arms rest after)
     in_arms (Mir.otherwise body) after = suits_all body after
 
-  suits_entered : (entry : Entry) (f : Mir.Function)
-      → SuitsBody f.body wanted
-      → SuitsBody (enter entry f).body wanted
-  suits_entered Entry-variants.Start _ suits = suits
-  suits_entered (Entry-variants.Resume _ _ count) f suits =
-      grind_qf only (entries_call_only (by_name wanted) f.body count suits)
+  asks_entered : (entry : Entry) (f : Mir.Function)
+      → calls_only may_ask f.body ≡ true
+      → calls_only may_ask (enter entry f).body ≡ true
+  asks_entered Entry-variants.Start _ asks = asks
+  asks_entered (Entry-variants.Resume _ _ count) f asks =
+      grind_qf only (entries_call_only may_ask f.body count asks)
 
-  pub suits_function :
-      (it : Function) → SuitsBody (body_of it.body) wanted → SuitsBody (function_of it).body wanted
-  suits_function it = suits_entered it.entry (written_function_of it)
+  pub asks_function : (it : Function)
+      → calls_only may_ask (body_of it.body) ≡ true
+      → calls_only may_ask (function_of it).body ≡ true
+  asks_function it = asks_entered it.entry (written_function_of it)
+
+-- The same name's bytes are among those offered.
+pub is_offered : (offered : List (List ℕ)) (name : List ℕ)
+    → IsIn name offered
+    → only_named offered (calls (name_of name)) ≡ true
+is_offered [] _ never = absurd never
+is_offered (first ∷ rest) name (inl same) =
+    let equal : (name_of first == name_of name) ≡ true =
+      (eq_iff (name_of first) (name_of name)).1 (ap name_of (sym same)) in
+    grind_qf only equal
+is_offered (first ∷ rest) name (inr later) = grind_qf only (is_offered rest name later)
+
+pub every_first : {A : Type 0} {Property : A → Type 0} {first : A} {rest : List A}
+    → Property first
+    → Every Property rest
+    → Every Property (first ∷ rest)
+every_first own later = record {
+  each = λ it. elim [ inl here ↦ rw here own | inr listed ↦ later.each it listed ];
+}
+
+pub every_none : {A : Type 0} {Property : A → Type 0} → Every Property []
+every_none = record { each = λ _ never. absurd never }
 
 pub all_suit : (last : Wanted) (origins : List Origin) (found : List Calls)
     → AllZip HasCalls origins found

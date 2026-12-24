@@ -1,0 +1,560 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a write to a port and a read of one do for the program, at each width, whichever program it
+-- is. The routines' code is `WritesPort` and `ReadsPort` of the runtime's contract.
+--
+-- Open: no linked image is shown to have the routines yet. `HasPorts` says it of the runtime's
+-- object; that the link keeps them is to be rattle.codegen's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment, Is, ◌▹◌
+from Rattle.assembler.specs.Follows use HasCode, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use HasText, Linked
+from Rattle.assembler.specs.Machine use Core, bit_count, set_register
+from Rattle.assembler.types use
+    Bits16, Bits32, Bits8, Imm, Mov, Rax, Rdi, Rdx, Ret, Rsi, Rsp, ZeroExtend,
+    instruction-Register as Register, instruction-Width as Width
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.metal_image.specs.Lemmas.PortWrite use byte_is_aligned
+from Rattle.metal_image.specs.Lemmas.Services use
+    Addresses, Asked, Resumes, asked_at, past, port_of, service_at, size_of
+from Rattle.metal_image.specs.Lemmas.Special use in_rax
+from Rattle.metal_image.specs.Observe use in_name, out_name
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Once use
+    AsksOnce, IsAsking, all_there, does_call, find, numbers, quiet
+from Rattle.metal_runtime.specs.Lemmas.Stubs use IsServed
+from Rattle.runtime.specs.Bare use ReadsPort, WritesPort
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable
+from Rattle.runtime_theory.specs.Lemmas.Requests use IsIntact, returns_last, task_of
+from Rattle.runtime_theory.specs.Lemmas.Routines.Passed use Described, has_u32
+from Rattle.runtime_theory.specs.Lemmas.Runs use Performs, Site, plainly, stops, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Threads use site_of
+from Rattle.runtime_theory.specs.Lemmas.Words use read_u8
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from RattleDenotation.Platform use Footprint, SystemCall
+from RattleFunction.Processor use Cpu, Routine
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use IntTy, u32, u8
+from RattleLanguage.Value use Value, int
+from RattleMetal.Calls use port_in16, port_in32, port_in8, port_out16, port_out32, port_out8
+from RattleThreads.Build use Build, IsRegion, Region, setting_of
+from RattleThreads.Kernel use finds_transfer
+from RattleThreads.Stubs use DoesCall, IsCalled, Knowledge
+from RattleX86Words.Proofs.Bits use toNat-splice_low
+from RattleX86Words.Proofs.Words use toNat-zext
+from X86.Base.Bits use Bits, ofNat, toNat
+use X86.Base.Size
+from X86.Base.Size use Size32Down, Size32Down-size, bits
+use X86.Base.Table
+use X86.Insn.General.PortInstr as Ports
+from X86.State.Regs use Gpr, Gpr-ofBits, Gpr-ofNumber, eqGpr
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+from native.List use length, take
+from std.Bool use Bool, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The code
+
+abbrev pub Gives0 : Fragment
+Gives0 = Is (Mov Rax (Imm (pos 0))) ▹ Is Ret
+
+abbrev pub Extends : Width → Fragment
+Extends width = Is (ZeroExtend Rax width) ▹ Is Ret
+
+abbrev pub out_bytes : Size32Down → List ℕ
+out_bytes Size32Down.b8 = [ 0xEE ]
+out_bytes Size32Down.b16 = [ 0x66, 0xEF ]
+out_bytes Size32Down.b32 = [ 0xEF ]
+
+abbrev pub in_bytes : Size32Down → List ℕ
+in_bytes Size32Down.b8 = [ 0xEC ]
+in_bytes Size32Down.b16 = [ 0x66, 0xED ]
+in_bytes Size32Down.b32 = [ 0xED ]
+
+abbrev pub width_of : Size32Down → Width
+width_of Size32Down.b8 = Bits8
+width_of Size32Down.b16 = Bits16
+width_of Size32Down.b32 = Bits32
+
+mod _ (site : Site) (addresses : Addresses) where
+  asks_to_write : (width : Size32Down) {pc : ℕ}
+      → HasText site.at.image.text pc (out_bytes width)
+      → asked_at addresses site.image pc ≡ some (Asked.writes_port width)
+  asks_to_write Size32Down.b8 {pc} text =
+      let same : pc + 0 ≡ pc = omega in
+      let one = site.has_code pc 0xEE (ap site.at.image.text (sym same) ∙ text.byte 0 omega) in
+      grind_qf only one
+  asks_to_write Size32Down.b16 {pc} text =
+      let same : pc + 0 ≡ pc = omega in
+      let one = site.has_code pc 0x66 (ap site.at.image.text (sym same) ∙ text.byte 0 omega) in
+      let two = site.has_code (pc + 1) 0xEF (text.byte 1 omega) in grind_qf only (one, two)
+  asks_to_write Size32Down.b32 {pc} text =
+      let same : pc + 0 ≡ pc = omega in
+      let one = site.has_code pc 0xEF (ap site.at.image.text (sym same) ∙ text.byte 0 omega) in
+      grind_qf only one
+
+  asks_to_read : (width : Size32Down) {pc : ℕ}
+      → HasText site.at.image.text pc (in_bytes width)
+      → asked_at addresses site.image pc ≡ some (Asked.reads_port width)
+  asks_to_read Size32Down.b8 {pc} text =
+      let same : pc + 0 ≡ pc = omega in
+      let one = site.has_code pc 0xEC (ap site.at.image.text (sym same) ∙ text.byte 0 omega) in
+      grind_qf only one
+  asks_to_read Size32Down.b16 {pc} text =
+      let same : pc + 0 ≡ pc = omega in
+      let one = site.has_code pc 0x66 (ap site.at.image.text (sym same) ∙ text.byte 0 omega) in
+      let two = site.has_code (pc + 1) 0xED (text.byte 1 omega) in grind_qf only (one, two)
+  asks_to_read Size32Down.b32 {pc} text =
+      let same : pc + 0 ≡ pc = omega in
+      let one = site.has_code pc 0xED (ap site.at.image.text (sym same) ∙ text.byte 0 omega) in
+      grind_qf only one
+
+out_size : (width : Size32Down) → length (out_bytes width) ≡ size_of (Asked.writes_port width)
+out_size Size32Down.b8 = refl
+out_size Size32Down.b16 = refl
+out_size Size32Down.b32 = refl
+
+in_size : (width : Size32Down) → length (in_bytes width) ≡ size_of (Asked.reads_port width)
+in_size Size32Down.b8 = refl
+in_size Size32Down.b16 = refl
+in_size Size32Down.b32 = refl
+
+-- What `out` and `in` find.
+abbrev at_out : Core → Core
+at_out start = set_register Rax (start.register Rsi) (set_register Rdx (start.register Rdi) start)
+
+abbrev at_in : Core → Core
+at_in start = set_register Rdx (start.register Rdi) start
+
+mod _ (site : Site) (scratch : ℕ → Bool) (width : Size32Down) (start : Core) where
+  runs_to_out :
+      Performs
+        (task_of site scratch (IsAsking site (Asked.writes_port width) Gives0 (at_out start)))
+        (WritesPort (out_bytes width))
+        start
+  runs_to_out = plainly ◁ plainly ◁ record {
+    from = λ {from} code.
+        let ends = code.first.1 ∙ ap (λ size. from + size) (out_size width) in
+        stops (record {
+          end = _;
+          is_asked = λ addresses. asks_to_write site addresses width code.first.0.has_text;
+          is_low = omega only (code.first.0.has_text.in_user_space, out_size width);
+          has_moved = refl;
+          rest = subst (λ from. Gives0 site.at from _) ends code.rest;
+        });
+  }
+
+  runs_to_in :
+      Performs
+        (task_of site scratch
+          (IsAsking site (Asked.reads_port width) (Extends (width_of width)) (at_in start)))
+        (ReadsPort (in_bytes width) (width_of width))
+        start
+  runs_to_in = plainly ◁ record {
+    from = λ {from} code.
+        let ends = code.first.1 ∙ ap (λ size. from + size) (in_size width) in
+        stops (record {
+          end = _;
+          is_asked = λ addresses. asks_to_read site addresses width code.first.0.has_text;
+          is_low = omega only (code.first.0.has_text.in_user_space, in_size width);
+          has_moved = refl;
+          rest = subst (λ from. Extends (width_of width) site.at from _) ends code.rest;
+        });
+  }
+
+-- ## What the row says
+
+abbrev byte_count : Size32Down → ℕ
+byte_count Size32Down.b8 = 1
+byte_count Size32Down.b16 = 2
+byte_count Size32Down.b32 = 4
+
+pub is_aligned : (width : Size32Down) (number : Bits 16)
+    → toNat number % byte_count width ≡ 0
+    → Ports.Port-aligned (record { number = number; width = width }) ≡ true
+unfolding Ports.Port-aligned Ports.Port-bytes BitVec.toNat Size.bytes
+is_aligned Size32Down.b8 number _ = byte_is_aligned number
+is_aligned Size32Down.b16 number same = grind_qf only same
+is_aligned Size32Down.b32 number same = grind_qf only same
+
+abbrev pub out_row : Size32Down → SystemCall
+out_row Size32Down.b8 = port_out8
+out_row Size32Down.b16 = port_out16
+out_row Size32Down.b32 = port_out32
+
+abbrev pub in_row : Size32Down → SystemCall
+in_row Size32Down.b8 = port_in8
+in_row Size32Down.b16 = port_in16
+in_row Size32Down.b32 = port_in32
+
+abbrev value_type : Size32Down → IntTy
+value_type Size32Down.b8 = u8
+value_type _ = u32
+
+abbrev written : Size32Down → (port value : ℕ) → List Value
+written width port value = [ int u32 (pos port), int (value_type width) (pos value) ]
+
+abbrev Fits : Size32Down → (port : ℕ) → Type 0
+Fits width port = (port < 65536) × (port % byte_count width ≡ 0)
+
+-- The types leave the upper bits of what a register holds open.
+abbrev value_bits : Size32Down → ℕ
+value_bits Size32Down.b8 = 8
+value_bits _ = 32
+
+says_written : (width : Size32Down) (header list : Bytes) (port value : ℕ) (footprint : Footprint)
+    → (out_row width).footprint header list (written width port value) ≡ some footprint
+    → (Fits width port
+        × ((held : ℕ)
+            → held % 2 ^ value_bits width ≡ value
+            → toNat (ofNat (bits (Size32Down-size width)) held) ≡ value))
+      × (numbers [ port, value ] ≡ footprint)
+says_written Size32Down.b8 _ _ port value footprint found =
+    let is : (port < 65536) × (some (numbers [ port, value ]) ≡ some footprint) =
+      (grind_qf only found, grind_qf only found) in
+    (((is.0, omega), λ held same. toNat_ofNat 8 held ∙ omega only same), some-injective _ _ is.1)
+says_written Size32Down.b16 _ _ port value footprint found =
+    let is : (port < 65536)
+        × (port % 2 ≡ 0)
+        × (value < 0x1_0000)
+        × (some (numbers [ port, value ]) ≡ some footprint) =
+      (grind_qf only found, grind_qf only found, grind_qf only found, grind_qf only found) in
+    (((is.0, is.1), λ held same. toNat_ofNat 16 held ∙ omega only (same, is.2)),
+      some-injective _ _ is.3)
+says_written Size32Down.b32 _ _ port value footprint found =
+    let is : (port < 65536) × (port % 4 ≡ 0) × (some (numbers [ port, value ]) ≡ some footprint) =
+      (grind_qf only found, grind_qf only found, grind_qf only found) in
+    (((is.0, is.1), λ held same. toNat_ofNat 32 held ∙ omega only same), some-injective _ _ is.2)
+
+says_read : (width : Size32Down) (header list : Bytes) (port : ℕ) (footprint : Footprint)
+    → (in_row width).footprint header list [ int u32 (pos port) ] ≡ some footprint
+    → Fits width port × (numbers [ port ] ≡ footprint)
+says_read Size32Down.b8 _ _ port footprint found =
+    let is : (port < 65536) × (some (numbers [ port ]) ≡ some footprint) =
+      (grind_qf only found, grind_qf only found) in
+    ((is.0, omega), some-injective _ _ is.1)
+says_read Size32Down.b16 _ _ port footprint found =
+    let is : (port < 65536) × (port % 2 ≡ 0) × (some (numbers [ port ]) ≡ some footprint) =
+      (grind_qf only found, grind_qf only found, grind_qf only found) in
+    ((is.0, is.1), some-injective _ _ is.2)
+says_read Size32Down.b32 _ _ port footprint found =
+    let is : (port < 65536) × (port % 4 ≡ 0) × (some (numbers [ port ]) ≡ some footprint) =
+      (grind_qf only found, grind_qf only found, grind_qf only found) in
+    ((is.0, is.1), some-injective _ _ is.2)
+
+-- What `in` leaves, once the rest is cleared, is what the port gave.
+keeps_answer : (width : Size32Down) (old : Bits 64) (value : Bits (bits (Size32Down-size width)))
+    → (toNat (in_rax width old value) % 2 ^ bit_count (width_of width) ≡ toNat value)
+      × (toNat value < 2 ^ 32)
+keeps_answer Size32Down.b8 old value =
+    let small : toNat value < 2 ^ 8 = toNat_lt value in
+    (ap (λ n. n % 2 ^ 8) (toNat-splice_low old value omega) ∙ omega only small, omega only small)
+keeps_answer Size32Down.b16 old value =
+    let small : toNat value < 2 ^ 16 = toNat_lt value in
+    (ap (λ n. n % 2 ^ 16) (toNat-splice_low old value omega) ∙ omega only small, omega only small)
+keeps_answer Size32Down.b32 _ value =
+    let small : toNat value < 2 ^ 32 = toNat_lt value in
+    (ap (λ n. n % 2 ^ 32) (toNat-zext 64 value) ∙ omega only small, small)
+
+-- Each row is of the usual form, and takes these operands only.
+Refuses : SystemCall → List Value → Type 0
+Refuses row operands =
+    (header list : Bytes) (footprint : Footprint)
+    → row.footprint header list operands ≡ some footprint
+    → ⊥
+
+is_quiet_out : (width : Size32Down) → quiet (out_row width) ≡ out_row width
+is_quiet_out Size32Down.b8 = refl
+is_quiet_out Size32Down.b16 = refl
+is_quiet_out Size32Down.b32 = refl
+
+is_quiet_in : (width : Size32Down) → quiet (in_row width) ≡ in_row width
+is_quiet_in Size32Down.b8 = refl
+is_quiet_in Size32Down.b16 = refl
+is_quiet_in Size32Down.b32 = refl
+
+is_written : (width : Size32Down) (operands : List Value)
+    → ((port : ℕ) × (value : ℕ) × (operands ≡ written width port value))
+      ⊎ Refuses (out_row width) operands
+unfolding Refuses
+is_written Size32Down.b8 [ int u32 (pos port), int u8 (pos value) ] = inl (port, value, refl)
+is_written Size32Down.b16 [ int u32 (pos port), int u32 (pos value) ] = inl (port, value, refl)
+is_written Size32Down.b32 [ int u32 (pos port), int u32 (pos value) ] = inl (port, value, refl)
+is_written Size32Down.b8 _ = inr λ _ _ footprint never. none-ne-some footprint never
+is_written Size32Down.b16 _ = inr λ _ _ footprint never. none-ne-some footprint never
+is_written Size32Down.b32 _ = inr λ _ _ footprint never. none-ne-some footprint never
+
+is_read : (width : Size32Down) (operands : List Value)
+    → ((port : ℕ) × (operands ≡ [ int u32 (pos port) ])) ⊎ Refuses (in_row width) operands
+unfolding Refuses
+is_read _ [ int u32 (pos port) ] = inl (port, refl)
+is_read Size32Down.b8 _ = inr λ _ _ footprint never. none-ne-some footprint never
+is_read Size32Down.b16 _ = inr λ _ _ footprint never. none-ne-some footprint never
+is_read Size32Down.b32 _ = inr λ _ _ footprint never. none-ne-some footprint never
+
+-- ## Each call of them
+
+mod _ {chip : Chip} {interface : Interface}
+    {build : Build
+      (processor_of (x86_chip (on_metal chip)) (abi_for (x86_chip (on_metal chip)) interface))}
+    (can : IsRunnable (x86_chip (on_metal chip)) interface build) (addresses : Addresses)
+    (serves : build.host.kernel.service_at ≡ service_at addresses build.host.image)
+    (resumes : build.host.kernel.Resumes ≡ Resumes addresses build.host.image) {linked : Linked}
+    (has_code : HasCode build.host.image linked) {address : ℕ} (width : Size32Down) where
+  abbrev registers_in : Registers → Register → ℕ
+  registers_in = (x86_chip (on_metal chip)).register
+
+  -- The port, where the kernel takes it.
+  its_port : (registers : Registers) (port held : ℕ)
+      → registers_in registers Rdx ≡ held
+      → held % 2 ^ 32 ≡ port
+      → port < 65536
+      → toNat (port_of width registers).number ≡ port
+  unfolding Gpr-ofNumber Gpr-ofBits BitVec.toNat BitVec.ofNat
+  its_port registers port held in_rdx is_port small =
+      toNat_ofNat 16 _ ∙ omega only (in_rdx, is_port, small)
+
+  abbrev after_core : Cpu Registers → Core
+  after_core = core_of (x86_chip (on_metal chip))
+
+  mod _ (has : HasFragment linked address (WritesPort (out_bytes width))) (region : Region)
+      (known : Knowledge build) (start : Cpu Registers) (is_region : IsRegion build region)
+      (port value : ℕ) (fits : Fits width port)
+      (is_kept : (held : ℕ)
+        → held % 2 ^ value_bits width ≡ value
+        → toNat (ofNat (bits (Size32Down-size width)) held) ≡ value) where
+    abbrev its_site : Site
+    its_site = site_of build.host.image has_code has
+
+    abbrev first : Core
+    first = after_core start
+
+    in_rax_is : (registers : Registers) (held : ℕ)
+        → registers_in registers Rax ≡ held
+        → toNat (Table.get registers.gpr Gpr.rax) ≡ held
+    unfolding Gpr-ofNumber Gpr-ofBits BitVec.toNat BitVec.ofNat
+    in_rax_is _ _ same = same
+
+    writes_once :
+        (first.register Rdi % 2 ^ 32 ≡ port) × (first.register Rsi % 2 ^ value_bits width ≡ value)
+        → AsksOnce can addresses serves resumes has_code has region known start is_region
+            (out_name width)
+            (out_row width)
+            (written width port value)
+            [ port, value ]
+            (Asked.writes_port width)
+            Gives0
+            (at_out first)
+    writes_once (is_port, is_value) = record {
+      runs = runs_to_out _ _ width first;
+      same_memory = refl;
+      shows = λ registers same.
+          let its = its_port registers port (first.register Rdi) (λ i. same i Rdx) is_port fits.0 in
+          let given = in_rax_is registers (first.register Rsi) λ i. same i Rax in
+          let kept =
+            ap (λ held. toNat (ofNat (bits (Size32Down-size width)) held)) given
+            ∙ is_kept (first.register Rsi) is_value in
+          rw (is_aligned width (port_of width registers).number (rw its fits.1)) refl ∙ λ i.
+          some (finds_transfer (find (out_name width) [ its i, kept i ]));
+      goes_on = λ _ _ _ leaves. ap (λ (it : Registers). toNat it.rip) leaves.1;
+      returns = λ before after _ frame same leaves same_word code.
+          let registers : registers_in after.registers ≡ (at_out first).register =
+            ap registers_in leaves.1 ∙ same in
+          let intact : IsIntact first (after_core after) =
+            (λ i. registers i Rsp, λ i. map (registers i) callee_saved, same_word) in
+          (0, omega, sym leaves.0,
+            (plainly ◁ returns_last {site = its_site} frame intact refl).from code);
+    }
+
+  mod _ (has : HasFragment linked address (ReadsPort (in_bytes width) (width_of width)))
+      (region : Region) (known : Knowledge build) (start : Cpu Registers)
+      (is_region : IsRegion build region) (port : ℕ) (fits : Fits width port) where
+    abbrev read_site : Site
+    read_site = site_of build.host.image has_code has
+
+    abbrev began : Core
+    began = after_core start
+
+    -- `in` changes only `rax`.
+    others_stay : (asked : Asked) (before : Registers) (new : Bits 64) {start : Core}
+        → registers_in before ≡ (at_in start).register
+        → let after = registers_in (past asked before (Table.set before.gpr Gpr.rax new)) in
+          (after Rsp ≡ start.register Rsp)
+          × (map after callee_saved ≡ map start.register callee_saved)
+          × (after Rax ≡ toNat new)
+    unfolding Table.get Table.set Gpr-ofNumber Gpr-ofBits BitVec.toNat BitVec.ofNat
+    others_stay _ _ _ same = (λ i. same i Rsp, λ i. map (same i) callee_saved, refl)
+
+    reads_once :
+        began.register Rdi % 2 ^ 32 ≡ port
+        → AsksOnce can addresses serves resumes has_code has region known start is_region
+            (in_name width)
+            (in_row width)
+            [ int u32 (pos port) ]
+            [ port ]
+            (Asked.reads_port width)
+            (Extends (width_of width))
+            (at_in began)
+    reads_once is_port = record {
+      runs = runs_to_in _ _ width began;
+      same_memory = refl;
+      shows = λ registers same.
+          let its = its_port registers port (began.register Rdi) (λ i. same i Rdx) is_port fits.0 in
+          rw (is_aligned width (port_of width registers).number (rw its fits.1)) refl ∙ λ i.
+          some (finds_transfer (find (in_name width) [ its i ]));
+      goes_on = λ _ _ _ (_, _, leaves). ap (λ (it : Registers). toNat it.rip) leaves;
+      returns = λ before after result frame same (value, is_value, leaves) same_word code.
+          let new = in_rax width (Table.get before.gpr Gpr.rax) value in
+          let stay = others_stay (Asked.reads_port width) before new {start = began} same in
+          let now : registers_in after.registers
+              ≡ registers_in
+                  (past (Asked.reads_port width) before (Table.set before.gpr Gpr.rax new)) =
+            ap registers_in leaves in
+          let intact : IsIntact began (after_core after) =
+            ((λ i. now i Rsp) ∙ stay.0, (λ i. map (now i) callee_saved) ∙ stay.1, same_word) in
+          let (kept, small) = keeps_answer width (Table.get before.gpr Gpr.rax) value in
+          let word : registers_in after.registers Rax % 2 ^ bit_count (width_of width)
+              ≡ toNat value =
+            ap (λ held. held % 2 ^ bit_count (width_of width)) ((λ i. now i Rax) ∙ stay.2) ∙ kept in
+          (toNat value, omega only small, grind_qf only (small, is_value),
+            (plainly ◁ returns_last {site = read_site} frame intact word).from code);
+    }
+
+-- ## Any program's calls
+
+mod _ {chip : Chip} {interface : Interface}
+    {build : Build
+      (processor_of (x86_chip (on_metal chip)) (abi_for (x86_chip (on_metal chip)) interface))}
+    (can : IsRunnable (x86_chip (on_metal chip)) interface build) (addresses : Addresses)
+    (serves : build.host.kernel.service_at ≡ service_at addresses build.host.image)
+    (resumes : build.host.kernel.Resumes ≡ Resumes addresses build.host.image) {linked : Linked}
+    (has_code : HasCode build.host.image linked) {address : ℕ} (width : Size32Down) where
+  mod _ (region : Region) (known : Knowledge build) (start : Cpu Registers)
+      (is_region : IsRegion build region) where
+    abbrev Calls : String → SystemCall → (operands values : List Value) → Type 0
+    Calls name row operands values =
+        IsCalled build (setting_of build region) known (Routine.system_call name) values start
+        → DoesCall build region known (Routine.system_call name) values start name operands row
+
+    value_there : (width : Size32Down) (port value : ℕ)
+        → IsCalled build
+            (setting_of build region)
+            known
+            (Routine.system_call (out_name width))
+            (written width port value)
+            start
+        → (core_of (x86_chip (on_metal chip)) start).register Rsi % 2 ^ value_bits width ≡ value
+    value_there Size32Down.b8 _ value called =
+        read_u8 (Described can region known start is_region known) known.memory _ can.is_for_x86
+          value _ called.1.has_arguments.1.0
+    value_there Size32Down.b16 _ value called =
+        has_u32 can region known start is_region Rsi called.1.has_arguments.1.0
+    value_there Size32Down.b32 _ value called =
+        has_u32 can region known start is_region Rsi called.1.has_arguments.1.0
+
+    does_out : (has : HasFragment linked address (WritesPort (out_bytes width)))
+        → build.host.image.entry (Routine.system_call (out_name width)) ≡ some address
+        → (port value : ℕ)
+        → let operands = written width port value in
+          Calls (out_name width) (quiet (out_row width)) operands operands
+    does_out has is_entry port value called =
+        let is_port = has_u32 can region known start is_region Rdi called.1.has_arguments.0 in
+        does_call can addresses serves resumes has_code has region known start is_region
+          (out_name width) (out_row width) (written width port value) [ port, value ]
+          (Asked.writes_port width) Gives0 (sym is_entry ∙ called.0) called
+          λ header listed footprint found.
+            let ((fits, is_kept), same) =
+              says_written width header listed port value footprint found in
+            (writes_once can addresses serves resumes has_code width has region known start
+                is_region port value fits is_kept (is_port, value_there width port value called),
+              same)
+
+    does_in : (has : HasFragment linked address (ReadsPort (in_bytes width) (width_of width)))
+        → build.host.image.entry (Routine.system_call (in_name width)) ≡ some address
+        → (port : ℕ)
+        → let operands = [ int u32 (pos port) ] in
+          Calls (in_name width) (quiet (in_row width)) operands operands
+    does_in has is_entry port called =
+        let is_port = has_u32 can region known start is_region Rdi called.1.has_arguments.0 in
+        does_call can addresses serves resumes has_code has region known start is_region
+          (in_name width) (in_row width) [ int u32 (pos port) ] [ port ] (Asked.reads_port width)
+          (Extends (width_of width)) (sym is_entry ∙ called.0) called
+          λ header listed footprint found.
+            let (fits, same) = says_read width header listed port footprint found in
+            (reads_once can addresses serves resumes has_code width has region known start is_region
+                port fits is_port,
+              same)
+
+    refused : (name : String) (row : SystemCall) (operands values : List Value)
+        → Refuses row operands
+        → DoesCall build region known
+            (Routine.system_call name)
+            values start name operands
+            (quiet row)
+    unfolding Refuses
+    refused _ _ _ _ refuses = (λ _ never. cc only never,
+        λ header _ _. (λ _ never. cc only never,
+          λ listed footprint _ found. absurd (refuses header listed footprint found)))
+
+    -- All the operands were passed, since they are fewer than six.
+    passed_all : (name : String) (row : SystemCall) (operands values own : List Value)
+        → operands ≡ own
+        → length own < 6
+        → take 6 values ≡ take 6 operands
+        → Calls name row own own
+        → Calls name row operands values
+    passed_all name row operands values own is_own few six does =
+        let same : values ≡ own = all_there values own few (six ∙ ap (take 6) is_own) in
+        subst⁻¹ (λ operands. Calls name row operands values) is_own
+          (subst⁻¹ (λ values. Calls name row own values) same does)
+
+  pub serves_out :
+      HasFragment linked address (WritesPort (out_bytes width))
+      → build.host.image.entry (Routine.system_call (out_name width)) ≡ some address
+      → build.source.program.system_calls (out_name width) ≡ some (out_row width)
+      → IsServed build (out_name width)
+  serves_out has is_entry has_row region known start is_region operands values six called row
+        found =
+      subst
+        (DoesCall build region known (Routine.system_call (out_name width)) values start
+          (out_name width) operands)
+        (is_quiet_out width ∙ some-injective (out_row width) row (sym has_row ∙ found))
+        (elim (is_written width operands) [
+          | inl (port, value, is_own) ↦
+              passed_all region known start is_region (out_name width) (quiet (out_row width))
+                operands values (written width port value) is_own omega six
+                (does_out region known start is_region has is_entry port value) called
+          | inr refuses ↦
+              refused region known start is_region (out_name width) (out_row width) operands values
+                refuses
+        ])
+
+  pub serves_in :
+      HasFragment linked address (ReadsPort (in_bytes width) (width_of width))
+      → build.host.image.entry (Routine.system_call (in_name width)) ≡ some address
+      → build.source.program.system_calls (in_name width) ≡ some (in_row width)
+      → IsServed build (in_name width)
+  serves_in has is_entry has_row region known start is_region operands values six called row found =
+      subst
+        (DoesCall build region known (Routine.system_call (in_name width)) values start
+          (in_name width) operands)
+        (is_quiet_in width ∙ some-injective (in_row width) row (sym has_row ∙ found))
+        (elim (is_read width operands) [
+          | inl (port, is_own) ↦
+              passed_all region known start is_region (in_name width) (quiet (in_row width))
+                operands values [ int u32 (pos port) ] is_own omega six
+                (does_in region known start is_region has is_entry port) called
+          | inr refuses ↦
+              refused region known start is_region (in_name width) (in_row width) operands values
+                refuses
+        ])

@@ -27,11 +27,15 @@ With `format = "pe"`, or `--format pe` by hand, the same program is [a PE32+ ima
 
 The image is position independent, and fills in its own pointers.
 
-1. Copy the file to any address that is a multiple of 4,096, but not to address 0, where a null pointer leads.
+1. Copy the file to any address that is a multiple of 4,096.
 2. Leave the memory after it free, up to the size that the first page gives. The start code clears that, so it may hold anything.
 3. Be in long mode and ring 0, with those pages mapped at the same addresses, writable and executable. What the control registers hold has to be something that the processor can hold, which hardware sees to by itself. On AMD's processors, FRED has to be off. That is a limit of [the processor's model](../compiler/backend/refinement/metal/README.md), and rules out no processor for having it.
-4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. They have to begin above the first page of memory, and end below the last page under 2^47. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory. Either way the link refuses a size of 4 GiB or more, and one below 4,176 bytes: the runtime keeps 4,112 of them, or `--foreign-stack` if that is more, and the start code may leave out 64.
+4. Set `rsp` to the top of a stack. The program takes the `--stack-size` bytes below it, 64 KiB by default, and nothing checks that they are free or mapped. With `--own-stack` the program takes none of them, since its stack is then a block of the image's own memory. Either way the link refuses a size of 4 GiB or more, and one below 4,176 bytes: the runtime keeps 4,112 of them, or `--foreign-stack` if that is more, and the start code may leave out 64.
 5. Jump or call to the first byte.
+
+**Nothing that it gives the program lies in the first page of memory, or in the last one below 2^47**: not the image, the stack, [a value](#a-value-from-the-loader) or [usable memory](#memory-for-the-program-to-claim). Compiled code uses neither page.
+
+**What the processor reads has to be what is in memory**, of the image, a value and usable memory alike. It may have fetched or read some of that early, before the loader's last write. One serializing instruction after that write drops all of it, whichever memory it was: `cpuid`, or a write of `CR4` that changes `PGE`, which drops the cached translations too. The routine [`jump`](#routines) ends with that write, so a loader that leaves by it has nothing more to do.
 
 | Offset | In the first page |
 |---|---|
@@ -48,7 +52,7 @@ The image is position independent, and fills in its own pointers.
 No program can claim memory by its address yet. For one that will, the loader says which ranges are usable, and has to keep to this:
 
 - **None of it is the program's own**: not the image, up to the size in the first page, and not the stack below `rsp`. A map that calls all free memory usable has to leave those out.
-- No range is empty, and no two overlap. Each starts at 4,096 or above and ends below 2^47 - 4,096.
+- No range is empty, and no two overlap.
 - All of it is ordinary memory, mapped at the same addresses, readable and writable, and holds no page table that a processor uses.
 
 **Nothing checks this, and nothing fails if it is wrong.** The verdict is then not false of that start, but says nothing about it.
@@ -74,7 +78,7 @@ A debugger can read why a halted program stopped. The first page says where the 
 | 8 | The message, in 1,024 bytes, which is the most that `core` sends |
 | 1,032 | As a `u32`: 1 for a panic, 2 if the program ran out of something, such as stack, 3 if its loader passed [a value](#a-value-from-the-loader) of another size, and otherwise 0 |
 
-`rax` holds a 1 or a 2 then too. If `main` returned or the program halted itself, the block and `rax` have a 0, and `rdx` has the status, from 0 to 255.
+`rax` holds the 1, 2 or 3 then too. If `main` returned or the program halted itself, the block and `rax` have a 0, and `rdx` has the status, from 0 to 255.
 
 The block lies in the memory after the file, which the start code clears. So an image that starts again loses it, and nothing here says that memory survives a reset. The runtime writes it, which no theorem covers.
 
@@ -156,7 +160,7 @@ What a program asks of the machine is a call of the platform, as a system call i
 - **They return, all but `halt`,** so total code can make them.
 - **A function that makes one says what it does,** with `io` clauses, or it is `#[unconfined]`, as with Linux's calls.
 - **A port of 2 or 4 bytes has to be a multiple of that,** which is a `requires` of those functions.
-- **A program with the crate `launch` gets its verdict against a larger table of calls,** and a note says so. No other program's proof accepts `stop_others`.
+- **A program with the crate `launch` gets its verdict against a larger table of calls,** and a note says so. No other program's proof accepts `stop_others`. [The theorem about images](../compiler/backend/refinement/metal/README.md#limits) is stated for the smaller table, so it won't cover a program that starts another image, and a PE image isn't covered in any case.
 - **[The table](../logic/metal/calls/src/Calls.antt) says what each may answer.** What a device does with a write, such as with memory, is in no contract.
 
 ## Routines

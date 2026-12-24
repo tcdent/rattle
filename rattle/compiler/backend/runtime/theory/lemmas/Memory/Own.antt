@@ -1,0 +1,125 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first memory of a program that gets no inputs from its platform: its own statics, each where the
+-- link put it, and then the memory that the platform calls usable, which has no bytes yet.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Owns, Placed, address_of, place_is_real, place_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use
+    AreDistinct, Each, IsHeld, IsStatic, adds_statics, each_at
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Agree, Encodes, block_is, is_real
+from RattleLanguage.Bytes use Bytes, in_range
+from RattleLanguage.Options use any, bind
+from RattleLanguage.Proofs.OnX86 use IsOnX86
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Value use BlockId, Provenance, uninit
+from RattleMachine.Statics use Placement, initial_memory, value_of_constant
+from RattleMemory.Memory use Block, Memory, has_address
+from RattleMemory.Proofs.Usable use can_be_set_aside
+from RattleMemory.Result use done
+from RattleMemory.Usable use are_usable
+from RattleThreads.Proofs.SetAside use AddsAsides, leaves_alone, set_aside_adds
+from native.List use length
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+mod _ (placed : Placed) (program : Program) (placement : Placement program.declarations.target)
+    (Describes : Provenance → Type 0) (holds : Definition → ℕ → ℕ) (HasTables : Type 0)
+    (Suits : Static → Type 0) where
+  abbrev pub IsOwn : (fill : Bytes → Bytes) → Block → Type 0
+  IsOwn fill = IsStatic placed program placement Describes holds HasTables Suits fill []
+
+  mod _
+      (is_placed : (id : StaticId) → placement.of_static id ≡ address_of placed (Symbols.Static id))
+      (is_for_x86 : IsOnX86 program.declarations.target)
+      (emitted : Each (IsHeld placed program placement Describes holds HasTables) program.statics)
+      (distinct : AreDistinct program.statics) (suit : Each Suits program.statics)
+      (is_good : are_usable program.declarations.target program.usable ≡ true)
+      -- None of it is in a static.
+      (is_apart : (block : Block)
+        → IsOwn (λ bytes. bytes) block
+        → (address : ℕ) → any (λ part. in_range part address) program.usable ≡ true
+        → ¬ (has_address block address ≡ true)) where
+    pub own_memory :
+        (memory later : Memory) × (initial_memory program placement ≡ done later)
+        × AddsAsides memory later
+        × Each (IsOwn λ bytes. bytes) memory
+        × (length memory ≡ length program.statics)
+    own_memory =
+        let adds =
+          adds_statics placed program placement Describes holds HasTables Suits is_placed
+            is_for_x86 in
+        let (_, checks, _, _) =
+          adds (λ _ _ _. some λ _. uninit) (λ _ _. uninit) (λ _ _. refl) program.statics emitted
+            distinct suit [] tt in
+        let (memory, is_done, are_own, has_count) =
+          adds
+            (λ item context layout.
+              bind (value_of_constant program placement item.id context item.initial)
+                (layout.encode (placement.of_nans item.id)))
+            (λ bytes. bytes) (λ _ it. it.has_bytes) program.statics emitted distinct suit [] tt in
+        let free = leaves_alone program.usable memory λ id block found.
+          let own = each_at (IsOwn λ bytes. bytes) memory are_own id block found in
+          (rw own.is_block refl, is_apart block own) in
+        let (later, is_set) =
+          can_be_set_aside program.declarations.target program.usable memory is_good free in
+        (memory, later, rw (checks, is_done) is_set,
+          set_aside_adds program.declarations.target program.usable memory later is_set, are_own,
+          omega only has_count)
+
+  -- ## What it takes for real memory to agree with it
+
+  own_is_real : (block : Block) → IsOwn (λ bytes. bytes) block → is_real block ≡ true
+  own_is_real block own =
+      let has_place = place_is_real placed own.emitted.is_item in
+      rw own.is_block (grind_qf only has_place)
+
+  all_are_real : (memory : Memory)
+      → Each (IsOwn λ bytes. bytes) memory
+      → (id : BlockId) → id < length memory
+      → block_is is_real memory id ≡ true
+  all_are_real [] _ _ inside = absurd (omega only inside)
+  all_are_real (block ∷ _) (first, _) zero _ = own_is_real block first
+  all_are_real (_ ∷ rest) (_, others) (suc id) inside =
+      all_are_real rest others id (omega only inside)
+
+  abbrev pub HoldsOwn : (ram : ℕ → ℕ) → Type 0
+  HoldsOwn ram =
+      (block : Block) (own : IsOwn (λ bytes. bytes) block) (address : ℕ)
+      → Owns placed own.emitted.it address
+      → ram address ≡ holds own.emitted.it address
+
+  pub own_agrees : (memory : Memory) (ram : ℕ → ℕ)
+      → Each (IsOwn λ bytes. bytes) memory
+      → length memory ≡ length program.statics
+      → HasTables
+      → HoldsOwn ram
+      → Agree Describes memory ram
+  own_agrees memory ram each has_count has_tables as_held id block address found has =
+      let own = each_at (IsOwn λ bytes. bytes) memory each id block found in
+      let addresses = place_of placed own.emitted.it in
+      let same_size = own.emitted.has_shape.0 in
+      let has_own = rw own.is_block at has in
+      let is_inside : (addresses.start ≤ address) × (address < addresses.start + addresses.size) =
+        grind_qf only has_own in
+      let is_at : addresses.start + (address - addresses.start) ≡ address = omega only is_inside in
+      let encodes =
+        own.emitted.encodes has_tables memory (address - addresses.start)
+          (λ other below. all_are_real memory each other (omega only (below, has_count)))
+          (omega only (is_inside, same_size)) in
+      let is_final =
+        as_held block own address
+          (record { is_item = own.emitted.is_item; is_inside = is_inside }) in
+      let in_place : in_range addresses address ≡ true = grind_qf only is_inside in
+      rw (is_final, own.is_block, in_place)
+        (subst
+          (λ at.
+            Encodes Describes memory (own.emitted.bytes (address - addresses.start))
+              (holds own.emitted.it at))
+          is_at encodes)

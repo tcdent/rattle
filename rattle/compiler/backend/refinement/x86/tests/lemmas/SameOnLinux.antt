@@ -1,0 +1,208 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For a process on Linux, the rules for one instruction say what they said before a platform could say how
+-- it runs a program. `FirstRelease` has the old text. Its records are other ones than today's by name, so
+-- each is taken to the other, both ways.
+
+use Rattle.x86_example.specs.Lemmas.FirstRelease as Original
+use Rattle.x86_processor.specs.Instruction as New
+from Rattle.x86_processor.specs.Instruction use Chip, Progress, Registers
+from Rattle.x86_processor.specs.UserMode use in_user_mode, process_on
+from RattleFunction.Processor use Cpu, Image, Rights
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Regs use HiddenRegs, HiddenRegs-initial, Regs
+from X86.State.Translation use Access, Access-isUser, AccessKind, Privilege
+from X86User.Machine.Entry use inBreakpointGate, readsBreakpointGate
+from X86User.Machine.UserConfig use UserConfig
+from std.Bool use Bool, true
+from std.Path use ap, refl, ◌≡◌
+
+mod _ (chip : Chip) where
+  pub old_host : Original.Host
+  old_host = record {
+    config = chip.config;
+    has_baseline = chip.has_baseline;
+    uses_avx512 = chip.uses_avx512;
+    has_avx512 = chip.has_avx512;
+  }
+
+  mod _ {image : Image} {rights : Rights} {cpu : Cpu Registers} where
+    unfolding old_host
+
+    to_new :
+        Original.Attempt old_host image rights cpu → New.Attempt (process_on chip) image rights cpu
+    to_new it = record {
+      core = it.core;
+      start = it.start;
+      has_registers = it.has_registers;
+      resumes = it.resumes;
+      may_page = it.may_page;
+      is_ordinary = it.is_ordinary;
+      frame_of = it.frame_of;
+      contents = it.contents;
+      has_bytes = it.has_bytes;
+      has_image = it.has_image;
+      has_no_aliases = it.has_no_aliases;
+    }
+
+    to_old :
+        New.Attempt (process_on chip) image rights cpu → Original.Attempt old_host image rights cpu
+    to_old it = record {
+      core = it.core;
+      start = it.start;
+      has_registers = it.has_registers;
+      resumes = it.resumes;
+      may_page = it.may_page;
+      is_ordinary = it.is_ordinary;
+      frame_of = it.frame_of;
+      contents = it.contents;
+      has_bytes = it.has_bytes;
+      has_image = it.has_image;
+      has_no_aliases = it.has_no_aliases;
+    }
+
+    answers_new :
+        (it : Original.Attempt old_host image rights cpu) {saved after : Regs}
+        {contents left : Contents} {request : Req} {answer : Req-Ans request}
+        → Original.Answers it saved contents request answer after left
+        → New.Answers (to_new it) saved contents request answer after left
+    unfolding to_new
+    answers_new it (Original.Answers.picks small) = New.Answers.picks small
+    answers_new it (Original.Answers.chooses allowed) = New.Answers.chooses allowed
+    answers_new it (Original.Answers.translates says) = New.Answers.translates says
+    answers_new it Original.Answers.fetches = New.Answers.fetches
+    answers_new it Original.Answers.loads = New.Answers.loads
+    answers_new it Original.Answers.stores = New.Answers.stores
+    answers_new it Original.Answers.modifies = New.Answers.modifies
+    answers_new it Original.Answers.fences = New.Answers.fences
+    answers_new it Original.Answers.saves = New.Answers.saves
+    answers_new it Original.Answers.flushes = New.Answers.flushes
+
+    answers_old :
+        (it : New.Attempt (process_on chip) image rights cpu) {saved after : Regs}
+        {contents left : Contents} {request : Req} {answer : Req-Ans request}
+        → New.Answers it saved contents request answer after left
+        → Original.Answers (to_old it) saved contents request answer after left
+    unfolding to_old
+    answers_old it (New.Answers.picks small) = Original.Answers.picks small
+    answers_old it (New.Answers.chooses allowed) = Original.Answers.chooses allowed
+    answers_old it (New.Answers.translates says) = Original.Answers.translates says
+    answers_old it New.Answers.fetches = Original.Answers.fetches
+    answers_old it New.Answers.loads = Original.Answers.loads
+    answers_old it New.Answers.stores = Original.Answers.stores
+    answers_old it New.Answers.modifies = Original.Answers.modifies
+    answers_old it New.Answers.fences = Original.Answers.fences
+    answers_old it New.Answers.saves = Original.Answers.saves
+    answers_old it New.Answers.flushes = Original.Answers.flushes
+
+    gets_new : (it : Original.Attempt old_host image rights cpu) {now : Progress}
+        → Original.GetsTo it now
+        → New.GetsTo (to_new it) now
+    unfolding to_new
+    gets_new it Original.GetsTo.begins = New.GetsTo.begins
+    gets_new it (Original.GetsTo.continues before answers) =
+        New.GetsTo.continues (gets_new it before) (answers_new it answers)
+
+    gets_old : (it : New.Attempt (process_on chip) image rights cpu) {now : Progress}
+        → New.GetsTo it now
+        → Original.GetsTo (to_old it) now
+    unfolding to_old
+    gets_old it New.GetsTo.begins = Original.GetsTo.begins
+    gets_old it (New.GetsTo.continues before answers) =
+        Original.GetsTo.continues (gets_old it before) (answers_old it answers)
+
+  mod _ {image : Image} {rights : Rights} {cpu : Cpu Registers} where
+    unfolding old_host to_new to_old
+
+    retries_new : {last : Cpu Registers}
+        → Original.Retries old_host image rights cpu last
+        → New.Retries (process_on chip) image rights cpu last
+    retries_new Original.Retries.at_first = New.Retries.at_first
+    retries_new (Original.Retries.after_fault it now before gets faults) =
+        New.Retries.after_fault (to_new it) now (retries_new before) (gets_new it gets) faults
+
+    retries_old : {last : Cpu Registers}
+        → New.Retries (process_on chip) image rights cpu last
+        → Original.Retries old_host image rights cpu last
+    retries_old New.Retries.at_first = Original.Retries.at_first
+    retries_old (New.Retries.after_fault it now before gets faults) =
+        Original.Retries.after_fault (to_old it) now (retries_old before) (gets_old it gets) faults
+
+    -- ## What the rest of the compiler's proof uses
+
+    pub same_step : {after : Cpu Registers}
+        → (Original.Step old_host image rights cpu after
+            → New.Step (process_on chip) image rights cpu after)
+          × (New.Step (process_on chip) image rights cpu after
+              → Original.Step old_host image rights cpu after)
+    same_step = (forth, back)
+      where
+        forth : {after : Cpu Registers}
+            → Original.Step old_host image rights cpu after
+            → New.Step (process_on chip) image rights cpu after
+        forth (Original.Step.retires it now r before gets ended) =
+            New.Step.retires (to_new it) now r (retries_new before) (gets_new it gets) ended
+
+        back : {after : Cpu Registers}
+            → New.Step (process_on chip) image rights cpu after
+            → Original.Step old_host image rights cpu after
+        back (New.Step.retires it now r before gets ended) =
+            Original.Step.retires (to_old it) now r (retries_old before) (gets_old it gets) ended
+
+    pub same_may_run :
+        (Original.MayRun old_host image rights cpu → New.MayRun (process_on chip) image rights cpu)
+        × (New.MayRun (process_on chip) image rights cpu
+            → Original.MayRun old_host image rights cpu)
+    unfolding Original.MayRun New.MayRun
+    same_may_run =
+        (λ may. (may.0,
+            λ last it now before gets.
+              may.1 last (to_old it) now (retries_old before) (gets_old it gets),
+            λ last before. may.2 last (retries_old before)),
+          λ may. (may.0,
+            λ last it now before gets.
+              may.1 last (to_new it) now (retries_new before) (gets_new it gets),
+            λ last before. may.2 last (retries_new before)))
+
+-- And upstream's hosts are all of this form.
+pub each_is_one : (host : Original.Host) → (chip : Chip) × (old_host chip ≡ host)
+unfolding old_host
+each_is_one host =
+    (record {
+      config = host.config;
+      has_baseline = host.has_baseline;
+      uses_avx512 = host.uses_avx512;
+      has_avx512 = host.has_avx512;
+    },
+      refl)
+
+-- ## What each part of Linux's record leaves out
+
+-- With any of these let in, the two texts would differ.
+
+-- A processor that still blocks NMIs is no thread's.
+refuses_pending : (config : UserConfig) (r : Regs) (may_page : Bool)
+    → in_user_mode.Suits config r may_page
+    → in_user_mode.Suits config (record r { hidden.nmiBlocked = true }) may_page
+    → ⊥
+unfolding HiddenRegs-initial
+refuses_pending _ _ _ _ pending = cc (ap (λ (all : HiddenRegs). all.nmiBlocked) pending.2)
+
+-- A look-up that the kernel makes isn't the program's own.
+refuses_the_kernels : (r : Regs) (access : Access) (ac : Bool)
+    → access.privilege ≡ Privilege.supervisor ac
+    → in_user_mode.IsOwnAccess r access
+    → ⊥
+unfolding Access-isUser
+refuses_the_kernels _ _ _ kernels own = cc (rw kernels at own)
+
+-- `int3` reads the table of interrupts, and Linux takes over.
+takes_over_there : (address : Bits 64) (access : Access)
+    → inBreakpointGate address ≡ true
+    → access.privilege ≡ Privilege.implicit
+    → access.kind ≡ AccessKind.read
+    → in_user_mode.TakesOver address access
+unfolding readsBreakpointGate
+takes_over_there _ _ there implicit reads = (rw (implicit, there) refl, reads)

@@ -1,0 +1,461 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The main thread's region has nothing in it that anyone else uses. Its stack is the loader's,
+-- outside the image, or an item of the image's own, and its variables are the ones that the link
+-- laid out for it.
+--
+-- Open: no linked image is shown to meet the premises yet. That is to be rattle.codegen's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Image use CanLinkFlat, HasImage, is_in_file
+from Rattle.link.specs.Link use definitions_of, is_cache
+from Rattle.link.specs.Memory use rights_of
+from Rattle.metal_image.specs.Lemmas.EachLaunch use StartCode, on_its_own, on_loaders
+from Rattle.metal_image.specs.Lemmas.Hosted use in_block, is_writable_at
+from Rattle.metal_image.specs.Lemmas.Layout use
+    is_code_at, is_inside, is_own_at, is_usable_at, usable_there
+from Rattle.metal_image.specs.Loaded use IsCode, IsLoaded, IsOwn, IsUsable, Launch
+from Rattle.metal_runtime.specs.Lemmas.Allowed use is_apart, is_writable_there, item_is_writable
+from Rattle.metal_runtime.specs.Lemmas.Joining use HasBottom, is_own, stack_size_of, top_of
+from Rattle.metal_runtime.specs.Lemmas.Permitted use writes_stack
+from Rattle.metal_runtime.specs.Lemmas.Region use is_region, region_from, stack_is_inside
+from Rattle.metal_runtime.specs.Lemmas.Routines use image
+from Rattle.metal_runtime.specs.Lemmas.Straight use limit_of
+from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.specs.Bare use IsEnding, IsOwnStack, ending_symbol, own_stack_symbol
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime_theory.specs.Lemmas.Flat.Given use lies_in_zeros
+from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Layout use build_on
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    FitsSpace, Owns, Placed, address_of, cache_range, has_item, image_of, in_an_item, is_fixed,
+    is_outside_cache, is_outside_locals, is_per_thread, item_is_inside, locals_range, owns_settings,
+    owns_slots, same_owner, settings_range, slots_range, tables_are_owned, which_item
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+use RattleBehavior.Behavior
+from RattleFunction.Processor use Processor, Routine, in_cache
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Program use Instances
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use is_some
+from RattleThreads.Build use Build, IsRegion, Region, in_region
+from RattleThreads.Machine use Host
+from X86.Base.Bits use toNat
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from native.Bool use ltb
+from std.Bool use false, true, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Where the stack lies
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) (stack_size : ℕ) (launch : Launch)
+    (is_base : IsBase launch.base it.memory_size) (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) where
+  abbrev its : Placed
+  its = placed can_link it is_base tables settings has_settings instances
+
+  -- The program's bytes of stack are the `size` below `top`.
+  pub data LiesOn : (top size : ℕ) → Type 0 where
+    loaders : 0 < stack_size → LiesOn (toNat launch.stack_top) stack_size
+    -- They start where the item does, but the end is rounded down, and a size that isn't a multiple
+    -- of 16 then has a few bytes before it.
+    images : (own : Definition) (size : ℕ)
+        → IsIn (definitions_of objects) own
+        → IsOwnStack size own
+        → LiesOn ((launch.base + it.offset own_stack_symbol + size) / 16 * 16) size
+
+  -- Each kind of start code is for one of them.
+  pub lies_on : (starts : StartCode (image can_link it stack_size))
+      → 0 < stack_size_of starts
+      → HasBottom starts (it.offset own_stack_symbol)
+      → (is_own starts ≡ true
+          → (own : Definition) × IsIn (definitions_of objects) own
+            × IsOwnStack (stack_size_of starts) own)
+      → LiesOn (top_of starts launch) (stack_size_of starts)
+  lies_on (on_loaders _ _) has_stack _ _ = loaders has_stack
+  lies_on (on_its_own size _ _ _ _) _ is_there has_item =
+      let (own, is_item, is_stack) = has_item refl in
+      subst⁻¹ (λ bottom. LiesOn ((launch.base + bottom + size) / 16 * 16) size) is_there
+        (images own size is_item is_stack)
+
+  mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (start : X86Machine n)
+      (loaded : IsLoaded cfg boot (image can_link it stack_size) launch start) {ending : Definition}
+      (has_ending : IsIn (definitions_of objects) ending × IsEnding ending) where
+    abbrev block : ℕ
+    block = address_of its ending_symbol
+
+    has_memory : 0 < it.memory_size
+    has_memory = omega only it.is_in_order
+
+    code_fits : it.code_end ≤ it.memory_size
+    code_fits = omega only it.is_in_order
+
+    -- Whose a byte of the stack may be.
+    abbrev pub IsFree : (address : ℕ) → Type 0
+    IsFree address =
+        ((address < launch.base) ⊎ (launch.base + it.memory_size ≤ address))
+        ⊎ ((own : Definition) × Owns its own address
+            × (symbol_of own ≡ own_stack_symbol)
+            × (is_cache own.contents ≡ false)
+            × (is_per_thread own.contents ≡ false)
+            × (is_fixed own.contents ≡ false))
+
+    pub record Stands (top size : ℕ) : Type 0 where
+      pub fits : size ≤ top
+      pub is_low : (4096 ≤ top - size) × (top + 4096 ≤ 2 ^ 47)
+      pub is_the_programs : (address : ℕ)
+          → limit_of top size ≤ address
+          → address < top
+          → IsOwn (image can_link it stack_size) launch address
+      pub is_apart_from_locals :
+          (top ≤ (locals_range its).start) ⊎ (end_of (locals_range its) ≤ top - size)
+      -- From the first multiple of 16 on, which is all that the region has.
+      pub is_free : (address : ℕ) → limit_of top size ≤ address → address < top → IsFree address
+      pub is_writable : (address : ℕ)
+          → limit_of top size ≤ address
+          → address < top
+          → is_writable_at (image can_link it stack_size) launch block address ≡ true
+
+    block_is_inside : (launch.base ≤ block) × (block + 1040 ≤ launch.base + it.memory_size)
+    block_is_inside =
+        let inside = item_is_inside its has_ending.0 in
+        omega only (inside, ap (address_of its) has_ending.1.0, ap size_of has_ending.1.1, it.ends)
+
+    own_place : (own : Definition) (size : ℕ)
+        → IsIn (definitions_of objects) own
+        → IsOwnStack size own
+        → let bottom = launch.base + it.offset own_stack_symbol in
+          (8192 ≤ bottom) × (bottom % 16 ≡ 0) × (bottom + size ≤ (locals_range its).start)
+    own_place own size is_item is_own =
+        let has = has_item its is_item in
+        let zeros =
+          lies_in_zeros can_link it is_base tables settings has_settings instances is_item
+            (ap is_in_file is_own.1) in
+        let is_whole = rw is_own.1 at has.is_aligned in
+        let in_order = rw is_own.1 at has.is_in_range in
+        omega only (zeros, is_whole, in_order, is_base.is_page, is_base.isnt_first, it.is_in_order,
+          ap it.offset is_own.0, ap (address_of its) is_own.0, ap size_of is_own.1)
+
+    pub stands : {top size : ℕ} → 64 ≤ size → LiesOn top size → Stands top size
+    stands _ (loaders has_stack) =
+        let inside = loaded.stack_is_inside has_stack in
+        let variables = locals_range its in
+        let bounds : (launch.base ≤ variables.start)
+            × (end_of variables ≡ launch.base + it.memory_size)
+            × (variables.start < end_of variables) =
+          omega only (it.has_locals, it.ends) in
+        let bottom = toNat launch.stack_top - stack_size in
+        let lowest = loaded.stack_is_apart bottom (omega, omega only (inside, has_stack)) in
+        record {
+          fits = loaded.stack_has_room;
+          is_low = omega only inside;
+          is_the_programs = λ address from until. inr (omega only from, until);
+          is_apart_from_locals =
+              by_test (ltb variables.start (toNat launch.stack_top))
+                (λ reaches.
+                  let cases : (bottom ≤ variables.start) ⊎ (variables.start < bottom) = omega in
+                  elim cases [
+                    | inl below ↦
+                        let there =
+                          loaded.stack_is_apart variables.start (below, grind_qf only reaches) in
+                        absurd (omega only (there, bounds))
+                    | inr above ↦ inr (omega only (above, lowest, bounds))
+                  ])
+                λ short. inl (grind_qf only short);
+          is_free =
+              λ address from until. inl (loaded.stack_is_apart address (omega only from, until));
+          is_writable = λ address from until.
+              let there : toNat launch.stack_top - stack_size ≤ address = omega only from in
+              let outside : in_block (image can_link it stack_size) launch block address ≡ false =
+                grind_qf only (loaded.stack_is_apart address (there, until), block_is_inside) in
+              rw
+                (writes_stack cfg boot (image can_link it stack_size) launch start loaded
+                    it.are_pages.2 has_memory code_fits has_stack address there until,
+                  outside)
+                refl;
+        }
+    stands enough (images own size is_item is_its) =
+        let bottom = launch.base + it.offset own_stack_symbol in
+        let place = own_place own size is_item is_its in
+        let top = (bottom + size) / 16 * 16 in
+        let from_bottom : bottom ≤ limit_of top size = omega only (place, enough) in
+        let owned : (address : ℕ)
+            → limit_of top size ≤ address
+            → address < top
+            → Owns its own address =
+          λ address from until. record {
+            is_item = is_item;
+            is_inside =
+                omega only
+                  (from_bottom, from, until, ap (address_of its) is_its.0, ap size_of is_its.1);
+          } in
+        record {
+          fits = omega only (place, enough);
+          is_low = omega only (place, enough, is_base.is_low, it.has_locals, it.ends);
+          is_the_programs = λ address from until.
+              let within = item_is_inside its is_item in
+              inl (omega only (within, (owned address from until).is_inside, it.ends));
+          is_apart_from_locals = inl (omega only place);
+          is_free = λ address from until. inr (own, owned address from until, is_its.0,
+              ap is_cache is_its.1, ap is_per_thread is_its.1, ap is_fixed is_its.1);
+          is_writable = λ address from until.
+              let owns = owned address from until in
+              item_is_writable can_link it is_base tables settings has_settings instances has_ending
+                cfg boot stack_size launch start loaded refl owns
+                (ap (λ contents. (rights_of contents).may_write) is_its.1)
+                (is_apart can_link it is_base tables settings has_settings instances has_ending owns
+                  (inl λ same. omega only (ap align_of (sym is_its.1 ∙ same ∙ has_ending.1.1))));
+        }
+
+    -- ## What the loader calls usable
+
+    -- It is none of the image's memory, so in no item.
+    beyond : (address : ℕ)
+        → IsUsable launch address
+        → ¬ ((launch.base ≤ address) × (address < launch.base + it.memory_size))
+    beyond address is_free inside = loaded.usable_isnt_own address is_free (inl inside)
+
+    pub in_no_item :
+        {own : Definition} {address : ℕ} → Owns its own address → ¬ (IsUsable launch address)
+    in_no_item {address = address} owns is_free =
+        let within = item_is_inside its owns.is_item in
+        beyond address is_free (omega only (within, owns.is_inside, it.ends))
+
+    pub usable_is_writable : (address : ℕ)
+        → is_usable_at (image can_link it stack_size) launch address ≡ true
+        → is_writable_at (image can_link it stack_size) launch block address ≡ true
+    usable_is_writable address is_listed =
+        let is_free = usable_there (image can_link it stack_size) launch address is_listed in
+        let bounds = loaded.usable_is_inside address is_free in
+        let outside = beyond address is_free in
+        let inside : is_inside (image can_link it stack_size) launch address ≡ true =
+          grind_qf only bounds in
+        let not_code : is_code_at (image can_link it stack_size) launch address ≡ false =
+          by_test (is_code_at (image can_link it stack_size) launch address)
+            (λ is_code.
+              let (from, until) : IsCode (image can_link it stack_size) launch address =
+                grind_qf only is_code in
+              absurd (outside (from, omega only (until, code_fits))))
+            λ is_not. is_not in
+        let not_block : in_block (image can_link it stack_size) launch block address ≡ false =
+          by_test (in_block (image can_link it stack_size) launch block address)
+            (λ also. absurd (outside (grind_qf only (also, block_is_inside)))) λ is_not. is_not in
+        let may : is_own_at (image can_link it stack_size) launch address
+              || is_usable_at (image can_link it stack_size) launch address
+            ≡ true =
+          grind_qf only is_listed in
+        rw (inside, not_code, may, not_block) refl
+
+    pub usable_is_free : (space : Space) (symbol_for : Routine → Option Symbol)
+        → FitsSpace its space
+        → (address : ℕ) → IsUsable launch address
+        → is_some ((image_of its space symbol_for).bytes address)
+            || in_cache (image_of its space symbol_for) address
+          ≡ false
+    usable_is_free space _ fits address is_free =
+        let no_constants : in_an_item its is_fixed address ≡ false =
+          by_test (in_an_item its is_fixed address)
+            (λ found. absurd (in_no_item (which_item its is_fixed address found).1 is_free))
+            λ is_not. is_not in
+        let no_settings : in_range (settings_range its) address ≡ false =
+          by_test (in_range (settings_range its) address)
+            (λ also. absurd (in_no_item (owns_settings its address also) is_free))
+            λ is_not. is_not in
+        let no_tables : in_range (range space.start space.table_size) address ≡ false =
+          by_test (in_range (range space.start space.table_size) address)
+            (λ also. absurd (in_no_item (tables_are_owned its space fits address also).0 is_free))
+            λ is_not. is_not in
+        let no_cache : in_range (cache_range its) address ≡ false =
+          by_test (in_range (cache_range its) address)
+            (λ also. absurd (
+              beyond address is_free
+                (grind_qf only (also, it.has_cache.is_in_range, it.has_locals, it.ends))))
+            λ is_not. is_not in
+        rw (no_constants, no_settings, no_tables, no_cache) refl
+
+    pub usable_misses_slots :
+        (address : ℕ) → IsUsable launch address → in_range (slots_range its) address ≡ false
+    usable_misses_slots address is_free =
+        by_test (in_range (slots_range its) address)
+          (λ also. absurd (in_no_item (owns_slots its address also) is_free)) λ is_not. is_not
+
+    -- ## The region
+
+    mod _ (space : Space) (symbol_for : Routine → Option Symbol) {processor : Processor}
+        (host : Host processor) (source : Behavior.Source) {top size reserve : ℕ}
+        (enough : reserve + 64 ≤ size) (it_stands : Stands top size) where
+      abbrev build : Build processor
+      build = build_on its space symbol_for host source
+
+      abbrev region : Region
+      region = region_from its top size reserve
+
+      -- Its stack, with the byte after it, and its variables.
+      which_part : (address : ℕ)
+          → in_region build region address ≡ true
+          → ((limit_of top size ≤ address) × (address < top))
+            ⊎ (in_range (locals_range its) address ≡ true)
+      which_part address inside =
+          let bounds = stack_is_inside its top size reserve enough it_stands.fits in
+          by_test (in_range (locals_range its) address) inr
+            λ is_not. inl (grind_qf only (inside, is_not, bounds))
+
+      -- Of the image's items it has a byte of none but the stack's own and the variables.
+      pub owner_is_its : {own : Definition} {address : ℕ}
+          → in_region build region address ≡ true
+          → Owns its own address
+          → (symbol_of own ≡ own_stack_symbol) ⊎ (is_per_thread own.contents ≡ true)
+      owner_is_its {own} {address} inside owns =
+          let within = item_is_inside its owns.is_item in
+          elim (which_part address inside) [
+            | inr among ↦ inr (
+                by_test (is_per_thread own.contents) (λ is. is)
+                  λ is_not. cc only (among, is_outside_locals its owns is_not))
+            | inl (from, until) ↦ elim (it_stands.is_free address from until) [
+              | inl outside ↦
+                  absurd (omega only (outside, within, owns.is_inside, it.ends, it.first))
+              | inr (_, also, is_stack, _, _, _) ↦
+                  inl (ap symbol_of (same_owner its owns also) ∙ is_stack)
+            ]
+          ]
+
+      pub region_is_writable : (address : ℕ)
+          → in_region build region address ≡ true
+          → is_writable_at (image can_link it stack_size) launch block address ≡ true
+      region_is_writable address inside = elim (which_part address inside) [
+        | inl (from, until) ↦ it_stands.is_writable address from until
+        | inr among ↦
+            let never : ¬ (in_range (range block 1040) address ≡ true) = λ also.
+              let owns : Owns its ending address = record {
+                is_item = has_ending.0;
+                is_inside =
+                    grind_qf only
+                      (also, ap (address_of its) has_ending.1.0, ap size_of has_ending.1.1);
+              } in
+              cc only (among, is_outside_locals its owns (ap is_per_thread has_ending.1.1)) in
+            is_writable_there cfg boot (image can_link it stack_size) launch start loaded
+              it.are_pages.2 has_memory code_fits block address
+              (grind_qf only (among, it.ranges_are_zeros, it.is_in_order))
+              (grind_qf only (among, it.has_locals, it.ends)) (grind_qf only never)
+      ]
+
+      -- All of it is the program's own, so none of it is usable memory.
+      pub region_isnt_usable : (address : ℕ)
+          → in_region build region address ≡ true
+          → is_usable_at (image can_link it stack_size) launch address ≡ false
+      region_isnt_usable address inside =
+          let is_the_programs : IsOwn (image can_link it stack_size) launch address =
+            elim (which_part address inside) [
+              | inl (from, until) ↦ it_stands.is_the_programs address from until
+              | inr among ↦ inl (grind_qf only (among, it.has_locals, it.ends))
+            ] in
+          by_test (is_usable_at (image can_link it stack_size) launch address)
+            (λ is_listed. absurd (
+              loaded.usable_isnt_own address
+                (usable_there (image can_link it stack_size) launch address is_listed)
+                is_the_programs))
+            λ is_not. is_not
+
+      -- So no settings, and no space for tables.
+      misses_settings :
+          (address : ℕ) → in_region build region address ≡ true → Owns its settings address → ⊥
+      misses_settings address inside owns = elim (owner_is_its inside owns) [
+        | inl same ↦ cc only (same, has_settings.1.0)
+        | inr same ↦ cc only (same, ap is_per_thread has_settings.1.1)
+      ]
+
+      misses_constants : (address : ℕ)
+          → in_region build region address ≡ true
+          → in_an_item its is_fixed address ≡ false
+      misses_constants address inside =
+          let never : ¬ (in_an_item its is_fixed address ≡ true) = λ found.
+            let (own, owns, fixed) = which_item its is_fixed address found in
+            let within = item_is_inside its owns.is_item in
+            elim (which_part address inside) [
+              | inr among ↦
+                  let is_shared : is_per_thread own.contents ≡ false = grind_qf only fixed in
+                  cc only (among, is_outside_locals its owns is_shared)
+              | inl (from, until) ↦ elim (it_stands.is_free address from until) [
+                | inl outside ↦ omega only (outside, within, owns.is_inside, it.ends, it.first)
+                | inr (_, also, _, _, _, not_fixed) ↦ cc only (fixed, not_fixed,
+                    ap (λ (it : Definition). is_fixed it.contents) (same_owner its owns also))
+              ]
+            ] in
+          grind_qf only never
+
+      misses_cache : (address : ℕ)
+          → in_region build region address ≡ true
+          → in_range (cache_range its) address ≡ false
+      misses_cache address inside =
+          let never : ¬ (in_range (cache_range its) address ≡ true) = λ among_cache.
+            elim (which_part address inside) [
+              | inr among ↦
+                  let apart : in_range (cache_range its) address ≡ false =
+                    grind_qf only (among, it.has_cache.is_in_range) in
+                  cc only (apart, among_cache)
+              | inl (from, until) ↦ elim (it_stands.is_free address from until) [
+                | inl outside ↦
+                    let bounds : (launch.base ≤ address)
+                        × (address < launch.base + it.memory_size) =
+                      grind_qf only
+                        (among_cache, it.has_cache.is_in_range, it.has_locals, it.ends) in
+                    omega only (outside, bounds)
+                | inr (_, also, _, is_other, _, _) ↦
+                    cc only (among_cache, is_outside_cache its also is_other)
+              ]
+            ] in
+          grind_qf only never
+
+      -- Neither the compiler's image nor the cache has a byte in it.
+      pub region_is_free :
+          FitsSpace its space
+          → (address : ℕ) → in_region build region address ≡ true
+          → is_some ((image_of its space symbol_for).bytes address)
+              || in_cache (image_of its space symbol_for) address
+            ≡ false
+      region_is_free fits address inside =
+          let no_settings : in_range (settings_range its) address ≡ false =
+            by_test (in_range (settings_range its) address)
+              (λ also. absurd (misses_settings address inside (owns_settings its address also)))
+              λ is_not. is_not in
+          let no_tables : in_range (range space.start space.table_size) address ≡ false =
+            by_test (in_range (range space.start space.table_size) address)
+              (λ also.
+                absurd
+                  (misses_settings address inside (tables_are_owned its space fits address also).0))
+              λ is_not. is_not in
+          rw (misses_constants address inside, no_settings, no_tables, misses_cache address inside)
+            refl
+
+      pub is_its_region : reserved_stack source.program ≤ reserve → IsRegion build region
+      is_its_region reserves =
+          is_region its top size reserve space symbol_for host source reserves enough it_stands.fits
+            it_stands.is_low it_stands.is_apart_from_locals
+
+      -- Where the return address of `main` is.
+      pub used_is_in_region : (address : ℕ)
+          → in_range (range (top / 16 * 16 - 16 - 8) 8) address ≡ true
+          → in_region build region address ≡ true
+      used_is_in_region address inside =
+          let bounds = stack_is_inside its top size reserve enough it_stands.fits in
+          grind_qf only (inside, bounds)
+
+      -- The two slots for the regions of finished threads aren't in it either.
+      pub region_misses_slots : (address : ℕ)
+          → in_region build region address ≡ true
+          → in_range (slots_range its) address ≡ false
+      region_misses_slots address inside =
+          by_test (in_range (slots_range its) address)
+            (λ also. absurd (misses_settings address inside (owns_slots its address also)))
+            λ is_not. is_not

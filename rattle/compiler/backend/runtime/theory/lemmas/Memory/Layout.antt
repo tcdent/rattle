@@ -17,10 +17,10 @@ from Rattle.object.types use
 from Rattle.runtime_theory.specs.Built use first_local, locals_align, locals_size, region_size_for
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, which_passes
 from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
-    FitsSpace, Placed, address_of, cache_range, has_item, image_end, image_is_not_cache, image_of,
-    in_an_item, is_fixed, is_in_item, is_local, is_outside_cache, is_outside_locals, is_per_thread,
-    items, linked_of, locals_range, not_in_other_item, owns_settings, owns_slots, place_of,
-    same_or_apart, settings_range, slots_range, tables_are_owned, which_item
+    FitsSpace, Owns, Placed, address_of, cache_range, has_item, image_end, image_is_not_cache,
+    image_of, in_an_item, is_fixed, is_in_item, is_local, is_outside_cache, is_outside_locals,
+    is_per_thread, items, linked_of, locals_range, not_in_other_item, owns_settings, owns_slots,
+    place_of, same_or_apart, settings_range, slots_range, tables_are_owned, which_item
 from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use MayHold
 from Rattle.runtime_theory.specs.Lemmas.Start use Space
 from Rattle.x64_refinement.specs.Convention use reserved_stack
@@ -171,11 +171,12 @@ mod _ (placed : Placed) where
             → (4096 ≤ address) × (address + 4096 < 2 ^ 47)
         pub writable_is_loaded :
             (address : ℕ) → host.is_loaded_writable address ≡ true → host.is_loaded address ≡ true
-        pub items_are_loaded : (address : ℕ)
-            → in_an_item placed (λ _. true) address ≡ true
+        -- Not of every item: a platform may keep one for itself.
+        pub constants_are_loaded : (address : ℕ)
+            → in_an_item placed is_fixed address ≡ true
             → host.is_loaded address ≡ true
-        pub items_are_writable : (address : ℕ)
-            → in_an_item placed (λ it. (rights_of it).may_write) address ≡ true
+        pub settings_are_writable : (address : ℕ)
+            → Owns placed placed.settings address
             → host.is_loaded_writable address ≡ true
         pub cache_is_writable : (address : ℕ)
             → in_range (cache_range placed) address ≡ true
@@ -186,13 +187,10 @@ mod _ (placed : Placed) where
           → (address : ℕ) → is_some (image.bytes address) ≡ true
           → host.is_loaded address ≡ true
       image_is_loaded allows address found =
-          by_test (in_an_item placed is_fixed address)
-            (λ in_item.
-              allows.items_are_loaded address
-                (is_in_item placed (λ _. true) (which_item placed is_fixed address in_item).1 refl))
-            λ elsewhere. allows.items_are_loaded address (
-              is_in_item placed (λ _. true)
-                (owns_settings placed address (grind_qf only (found, elsewhere))) refl)
+          by_test (in_an_item placed is_fixed address) (allows.constants_are_loaded address)
+            λ elsewhere. allows.writable_is_loaded address (
+              allows.settings_are_writable address
+                (owns_settings placed address (grind_qf only (found, elsewhere))))
 
       record IsLocal (id : StaticId) (size align address : ℕ) : Type 0 where
         it : Definition
@@ -272,9 +270,17 @@ mod _ (placed : Placed) where
         is_in_user_space = allows.is_low;
         writable_is_loaded = allows.writable_is_loaded;
         image_is_loaded = image_is_loaded allows;
-        cache_is_loaded = λ address inside. grind_qf only (inside,
-            image_is_not_cache placed space symbol_for address, tables_are_given fits_it address,
-            allows.items_are_writable address, allows.cache_is_writable address);
-        slots_are_loaded = λ address inside. grind_qf only (inside, slots_are_given address inside,
-            allows.items_are_writable address, fits_it.has_tables);
+        cache_is_loaded = λ address inside.
+            let given : in_range (range space.start space.table_size) address ≡ true
+                → host.is_loaded_writable address ≡ true =
+              λ in_tables.
+                allows.settings_are_writable address
+                  (tables_are_owned placed space fits_it address in_tables).0 in
+            grind_qf only (inside, image_is_not_cache placed space symbol_for address,
+              tables_are_given fits_it address, given, allows.cache_is_writable address);
+        slots_are_loaded = λ address inside.
+            let in_slots : in_range (slots_range placed) address ≡ true = grind_qf only inside in
+            let may_write =
+              allows.settings_are_writable address (owns_slots placed address in_slots) in
+            grind_qf only (inside, slots_are_given address in_slots, may_write, fits_it.has_tables);
       }

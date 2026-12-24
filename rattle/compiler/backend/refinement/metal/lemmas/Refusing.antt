@@ -1,0 +1,177 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that takes a value from its loader ends before `main` if the value has another size than
+-- the program expects. From where the start code finds that out, the image's own bytes write a 3 to the
+-- ending block and halt. They show nothing.
+--
+-- Open: no image with those bytes is shown to meet the premises yet. The example is to be
+-- `tests/bare/taken`, as it is linked.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metal_image.specs.Executable use IsHost
+from Rattle.metal_image.specs.Lemmas.Compiled use HasCodeAt, StandsFor, StartsAtOnce
+from Rattle.metal_image.specs.Lemmas.Cores use core_of, stands_for_itself
+from Rattle.metal_image.specs.Lemmas.EndingBytes use
+    end_bytes, is_end, leaves_bytes, needs_met, to_rdx
+from Rattle.metal_image.specs.Lemmas.Endings use IsEnd, ended, reason_offset, refusal_runs
+from Rattle.metal_image.specs.Lemmas.FindingRoutines use ends_low, is_below, is_block, reaches_there
+from Rattle.metal_image.specs.Lemmas.FromLoader use HasInFile
+from Rattle.metal_image.specs.Lemmas.Hosted use may_write_block
+from Rattle.metal_image.specs.Lemmas.Layout use
+    only_code, only_data, only_own, permission_at, stays_inside
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use EndsAt, IsLinkedRoutines, Routines
+from Rattle.metal_image.specs.Lemmas.RingZero use ring_0_laws
+from Rattle.metal_image.specs.Lemmas.Starting use Code, Data, Own
+from Rattle.metal_image.specs.Lemmas.Story use Goal, Story, Way
+from Rattle.metal_image.specs.Loaded use Image, IsCode, IsLoaded, IsSupervisorState, Launch
+from Rattle.metal_image.specs.RingZero use IsRingZero
+from Rattle.x64.specs.Flags use known
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Chip
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Memory use can_fetch, can_read, store_bytes, update
+from RattleLemmas.Words use displace
+from RattleX86Execution.Environment use to_physical
+from RattleX86Instructions.Proofs.Registers use IsRegister-rax, Represents-IsRegister
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Init use ◌#◌
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Gpr, Regs
+from X86.Std.Fin use Fin
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
+    (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start)
+    (code_fits : image.code_end ≤ image.memory_size) (it : Routines)
+    (linked : IsLinkedRoutines image it) (host : IsHost cfg) where
+  abbrev block : ℕ
+  block = launch.base + it.block
+
+  -- Why it ended, as a debugger reads it: a 3 in `rax`, and as a word of four bytes in the block.
+  pub record IsRefused (last : Regs) (final : Contents) : Type 0 where
+    pub in_rax : toNat (Table.get last.gpr Gpr.rax) ≡ 3
+    pub in_block :
+        [ toNat (Table.get final (block + reason_offset)),
+          toNat (Table.get final (block + reason_offset + 1)),
+          toNat (Table.get final (block + reason_offset + 2)),
+          toNat (Table.get final (block + reason_offset + 3)) ]
+        ≡ [ 3, 0, 0, 0 ]
+
+  mod _ {regs : Regs} {seen : Contents}
+      (same_code : (place : PAddr)
+        → IsCode image launch place
+        → Table.get seen place ≡ Table.get start.mem.contents place) where
+    abbrev here : Core
+    here =
+        core_of cfg boot (Code cfg boot image launch start loaded code_fits)
+          (Own cfg boot image launch start loaded code_fits)
+          (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+          (stays_inside image launch) (only_own image launch code_fits)
+          (only_data image launch code_fits) (only_code image launch) view (known regs.flags) regs
+          seen
+
+    has_code : (bytes : List Byte) (offset : ℕ)
+        → HasInFile image offset bytes
+        → HasCodeAt cfg boot image launch start loaded code_fits here (launch.base + offset) bytes
+    has_code bytes offset has index byte listed =
+        let low : 4096 ≤ launch.base = omega only (loaded.isnt_at_null, loaded.is_aligned) in
+        let high = ends_low cfg boot image launch start loaded code_fits it linked in
+        let (inside, held) = has index byte listed in
+        let place = launch.base + (offset + index) in
+        let same : place ≡ launch.base + offset + index = omega in
+        let is_code : IsCode image launch place = (omega, omega only inside) in
+        let may : can_fetch (permission_at image launch place) ≡ true =
+          grind_qf only (is_code.0, is_code.1, low, high, code_fits) in
+        subst
+          (λ at. (can_fetch (permission_at image launch at) ≡ true) × (toNat byte ≡ here.mem at))
+          same (may,
+            sym (ap toNat (same_code place is_code ∙ loaded.holds_file (offset + index) byte held)))
+
+    its_end : {at : ℕ} {to_block to_stop : ℤ}
+        → EndsAt image at 3 to_block to_stop it
+        → IsEnd cfg boot image launch start loaded code_fits here
+            (launch.base + at)
+            3
+            (to_rdx to_block)
+            (leaves_bytes to_stop)
+            block
+            (launch.base + it.stop)
+    its_end {at} {to_block} {to_stop} ends =
+        let to : launch.base + at + 13 ≡ launch.base + (at + 13) = omega in
+        let further : launch.base + at + 24 ≡ launch.base + (at + 24) = omega in
+        let stop_is_low =
+          is_below cfg boot image launch start loaded code_fits it linked {offset = it.stop}
+            (omega only (linked.has_stop 0 _ refl).0) in
+        let there = is_block cfg boot image launch start loaded code_fits it linked in
+        let block_is_low : launch.base + it.block < 2 ^ 47 = omega only there.is_inside.1 in
+        is_end cfg boot image launch start loaded code_fits here (launch.base + at) to_block
+          ends.finds_block.1 (needs_met boot host.is_modeled) 3 to_stop block
+          (launch.base + it.stop) ends.leaves.1
+          (has_code (end_bytes to_block 3 to_stop) at ends.has_bytes)
+          (has_code [ 0xFA # 8, 0xF4 # 8 ] it.stop linked.has_stop)
+          (ap (λ from. displace from to_block) to
+            ∙ reaches_there cfg boot image launch start loaded code_fits it linked ends.finds_block
+                block_is_low)
+          (ap (λ from. displace from to_stop) further
+            ∙ reaches_there cfg boot image launch start loaded code_fits it linked ends.leaves
+                (omega only stop_is_low))
+          (may_write_block image launch block there) (omega only there.is_inside.1)
+
+    is_so : (last : Regs) (final : Contents)
+        → StandsFor cfg boot image launch start loaded code_fits
+            (ended here block 3)
+            (launch.base + it.stop + 2)
+            last final
+        → IsRefused last final
+    unfolding store_bytes update to_physical
+    is_so last final there =
+        let there_is = is_block cfg boot image launch start loaded code_fits it linked in
+        let read = λ (index : ℕ) (small : index < 4).
+          let place = block + reason_offset + index in
+          let may : can_read (permission_at image launch place) ≡ true =
+            let (low, high) = there_is.is_inside in
+            let past = there_is.is_past_code in
+            let inside = there_is.is_in_image in grind_qf only (small, low, high, past, inside) in
+          let parts : place ≡ place / 4096 * 4096 + place % 4096 = omega in
+          ap (λ at. toNat (Table.get final at)) parts ∙ there.represents.mem.out place may in
+        let nothing_more : block + reason_offset ≡ block + reason_offset + 0 = omega in
+        let three : toNat (Table.get final (block + reason_offset)) ≡ 3 =
+          ap (λ place. toNat (Table.get final place)) nothing_more ∙ read 0 omega ∙ grind_qf in
+        let one : toNat (Table.get final (block + reason_offset + 1)) ≡ 0 =
+          read 1 omega ∙ grind_qf in
+        let two : toNat (Table.get final (block + reason_offset + 2)) ≡ 0 =
+          read 2 omega ∙ grind_qf in
+        let last_one : toNat (Table.get final (block + reason_offset + 3)) ≡ 0 =
+          read 3 omega ∙ grind_qf in
+        record {
+          in_rax = Represents-IsRegister there.represents IsRegister-rax;
+          in_block = λ i. [ three i, one i, two i, last_one i ];
+        }
+
+    -- At the first of those bytes the image is as good as halted.
+    pub refuses : {at : ℕ} {to_block to_stop : ℤ} {Aim : Goal} (chip : Chip)
+        → EndsAt image at 3 to_block to_stop it
+        → IsRingZero chip.config regs
+        → IsSupervisorState regs
+        → regs.systemFlags.ie ≡ false
+        → toNat regs.rip ≡ launch.base + at
+        → ((last : Regs) (final : Contents) → IsRefused last final → Aim Way.halts last final)
+        → StartsAtOnce cfg boot image launch start loaded code_fits Aim regs seen Story.done
+    refuses chip ends in_ring_zero is_supervisor is_off is_at halted =
+        refusal_runs cfg boot image launch start loaded code_fits
+          (subst (λ pc. StandsFor cfg boot image launch start loaded code_fits here pc regs seen)
+            is_at
+            (stands_for_itself cfg boot (Code cfg boot image launch start loaded code_fits)
+              (Own cfg boot image launch start loaded code_fits)
+              (Data cfg boot image launch start loaded code_fits) (permission_at image launch)
+              (stays_inside image launch) (only_own image launch code_fits)
+              (only_data image launch code_fits) (only_code image launch) view is_supervisor
+              (ring_0_laws.is_usual regs (in_ring_zero, refl)) is_off
+              (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl })))
+          (its_end ends) λ last final there. halted last final (is_so last final there)

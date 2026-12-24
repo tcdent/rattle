@@ -1,0 +1,221 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The image of a compiled program is an executable of it, on every host and wherever a loader puts it.
+-- The link's contract gives the first premises, and the backend's proofs give `HoldsBare`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_follows
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.link.specs.Link use definitions_of
+from Rattle.metal_image.specs.Executable use IsExecutableOf
+from Rattle.metal_image.specs.Lemmas.Carried use StandsFor
+from Rattle.metal_image.specs.Lemmas.ItsChip use IsHosts
+from Rattle.metal_image.specs.Lemmas.RingZero use ring_0_laws
+from Rattle.metal_image.specs.Loaded use IsLoaded, Launch
+from Rattle.metal_image.specs.Passed use ArePassed
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_program.specs.Lemmas.Called use
+    PortCall, is_named, port_call, reads_there, writes_there
+from Rattle.metal_program.specs.Lemmas.Holding use HoldsBare, interface_of_all, names_of_all
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use HasRightSize
+from Rattle.metal_runtime.specs.Lemmas.Given use AreGiven
+from Rattle.metal_runtime.specs.Lemmas.Linking use HasLaunchValue
+from Rattle.metal_runtime.specs.Lemmas.Program use HasNames, here
+from Rattle.metal_runtime.specs.Lemmas.Reaching use has_extensions
+from Rattle.metal_runtime.specs.Lemmas.Stubs use IsServed
+from Rattle.metal_runtime.specs.Lemmas.Supplied use
+    Compiles, built, is_executable_there, reads_port_there, writes_port_there
+from Rattle.metal_runtime.specs.Lemmas.Whole use linked_image
+from Rattle.object.specs.Object use Object
+from Rattle.runtime.specs.Bare use IsBareRuntimeWith, ending_symbol
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as LaunchValue
+from Rattle.runtime_theory.specs.Built use entry_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use FitsSpace
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x64_linking.specs.Foreign use HoldsForeign
+from Rattle.x64_linking.specs.Lemmas.Backing use
+    cache_there, each_implements, each_is_emitted, placement_there, starts_empty
+from Rattle.x64_linking.specs.Objects use system_call_id
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+from Rattle.x86_processor.specs.Instruction use Chip
+use RattleBehavior.Behavior
+from RattleBehavior.Budget use RuntimeConfig
+from RattleFunction.Processor use Routine
+from RattleInstances.Declaring use declaring
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use Static, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleLists.Cases use both_true
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil
+from std.Option use Option, none, some
+from std.Path use refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) {object : Object} (is_linked : IsIn objects object)
+    {config : BareConfig} {value : Option LaunchValue} {defaults : RuntimeConfig} {reserve : ℕ}
+    (source : Behavior.Source) (holds : HoldsBare source objects)
+    (runtime : IsBareRuntimeWith [] [] config value
+      (pos 16)
+      (pos 24)
+      (entry_of holds.by_thunk holds.main)
+      defaults reserve object)
+    (has_room : reserve + 64 ≤ defaults.stack_size × defaults.stack_size < 2 ^ 32)
+    (words : HasLaunchValue value objects)
+    (same_reserve : reserve ≡ reserved_stack source.program) where
+  pub has_names :
+      HasNames can_link it is_linked runtime has_room words holds.choices.tables.copies
+        (interface_of_all holds.choices)
+        (names_of_all holds.choices)
+        source
+        (cond holds.by_thunk 1 0)
+        holds.main
+  has_names = record {
+    overflow = refl;
+    panic = refl;
+    report = refl;
+    entry = has_way holds.by_thunk holds.has_entry;
+    has_main = holds.has_main;
+    same_reserve = same_reserve;
+    is_for_x86 = holds.fits.is_for_x86;
+  }
+    where
+      has_way : (by_thunk : Bool)
+          → (by_thunk ≡ true → holds.choices.tables.has_thunk holds.main ≡ true)
+          → names_of_all holds.choices (
+              Routine.function
+                (record { id = holds.main; generic_args = [] })
+                (scalar (Ty.int u8))
+                (cond by_thunk 1 0))
+            ≡ some (entry_of by_thunk holds.main)
+      has_way true has_thunk = rw (has_thunk refl) refl
+      has_way false _ = refl
+
+  -- In each launch, whatever space the tables get.
+  compiles :
+      {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch) (start : X86Machine n)
+      (loaded : IsLoaded cfg boot
+        (linked_image can_link it is_linked runtime has_room)
+        launch start)
+      → launch.usable ≡ source.program.usable
+      → value ≡ none
+      → Compiles can_link it is_linked runtime has_room words holds.choices.tables.copies
+          (interface_of_all holds.choices)
+          (names_of_all holds.choices)
+          source
+          (cond holds.by_thunk 1 0)
+          holds.main has_names cfg boot launch start loaded
+  compiles cfg boot launch start loaded same_usable no_value =
+      let there =
+        here can_link it is_linked runtime has_room words holds.choices.tables.copies
+          (interface_of_all holds.choices) (names_of_all holds.choices) source
+          (cond holds.by_thunk 1 0) holds.main has_names cfg boot launch start loaded in
+      record {
+        no_inputs = holds.no_inputs;
+        same_usable = same_usable;
+        has_calls = holds.has_calls;
+        has_routine = is_named holds.offered;
+        asks = holds.asks;
+        cache = cache_there source holds.choices there holds.code holds.fits refl;
+        is_empty = starts_empty source holds.choices there holds.code holds.fits refl;
+        placement = λ space fits.
+            placement_there source holds.choices there holds.code holds.fits refl space fits
+              holds.statics holds.fills holds.no_holes;
+        is_placed = λ _ _ _. refl;
+        HasTables = Unit;
+        has_tables = tt;
+        own_statics = source.program.statics;
+        more = [];
+        are_all = sym (append-nil source.program.statics);
+        given = λ space fits.
+            subst⁻¹
+              (λ value.
+                AreGiven value launch source.program
+                  (placement_there source holds.choices there holds.code holds.fits refl space fits
+                    holds.statics holds.fills holds.no_holes)
+                  [])
+              no_value refl;
+        emitted = λ space fits.
+            each_is_emitted source holds.choices there holds.code holds.fits refl space fits
+              holds.statics holds.fills holds.no_holes;
+        distinct = holds.distinct;
+        suit = holds.suit;
+        implements = λ chip space hosts fits region _.
+            each_implements source holds.choices there holds.code holds.fits refl space fits
+              (on_metal chip)
+              (subst⁻¹ (λ uses. HoldsForeign uses source.program.foreign (definitions_of objects))
+                hosts.is_plain holds.foreign)
+              (record {
+                has_features = hosts.has_features;
+                enables_avx = hosts.enables_avx;
+                keeps_laws = ring_0_laws;
+              })
+              (x86_follows (on_metal chip) (has_extensions chip hosts)) region;
+        serves = λ chip space hosts fits name has.
+            let (is_port, is_wanted) = both_true _ _ (holds.are_routines name has) in
+            port_is_served chip space hosts fits (port_call name is_port) is_wanted;
+      }
+    where
+      port_is_served :
+          (chip : Chip) (space : Space) (hosts : IsHosts chip)
+          (fits : FitsSpace
+            (here can_link it is_linked runtime has_room words holds.choices.tables.copies
+              (interface_of_all holds.choices)
+              (names_of_all holds.choices)
+              source
+              (cond holds.by_thunk 1 0)
+              holds.main has_names cfg boot launch start loaded)
+            space)
+          {name : String}
+          → PortCall name
+          → holds.wanted (system_call_id name) ≡ true
+          → IsServed
+              (built can_link it is_linked runtime has_room words holds.choices.tables.copies
+                (interface_of_all holds.choices)
+                (names_of_all holds.choices)
+                source
+                (cond holds.by_thunk 1 0)
+                holds.main has_names cfg boot launch start loaded chip space
+                (cache_there source holds.choices
+                  (here can_link it is_linked runtime has_room words holds.choices.tables.copies
+                    (interface_of_all holds.choices)
+                    (names_of_all holds.choices)
+                    source
+                    (cond holds.by_thunk 1 0)
+                    holds.main has_names cfg boot launch start loaded)
+                  holds.code holds.fits refl space fits))
+              name
+      port_is_served chip space hosts _ (PortCall.writes width) is_wanted =
+          writes_port_there can_link it is_linked runtime has_room words holds.choices.tables.copies
+            (interface_of_all holds.choices) (names_of_all holds.choices) source
+            (cond holds.by_thunk 1 0) holds.main has_names cfg boot launch start loaded
+            holds.has_calls chip hosts space _ width (writes_there holds.has_ports width is_wanted)
+            refl
+      port_is_served chip space hosts _ (PortCall.reads width) is_wanted =
+          reads_port_there can_link it is_linked runtime has_room words holds.choices.tables.copies
+            (interface_of_all holds.choices) (names_of_all holds.choices) source
+            (cond holds.by_thunk 1 0) holds.main has_names cfg boot launch start loaded
+            holds.has_calls chip hosts space _ width (reads_there holds.has_ports width is_wanted)
+            refl
+
+  -- The theorem: on every host and wherever a loader puts it, the image does what the program says.
+  pub is_executable : (old : Behavior.Source) (added : List Static)
+      -- The compiled program may claim what the given one may.
+      → old.program.usable ≡ source.program.usable
+      → (Behavior.IsSafe old → StandsFor (declaring source holds.choices.tables.copies) old)
+      -- What a loader may pass has the size that the start code expects.
+      → ((launch : Launch) → ArePassed old.program added launch.input → HasRightSize value launch)
+      -- With a value the program that is started has one more static, which `HoldsBare` doesn't speak of yet.
+      → value ≡ none
+      → IsExecutableOf old (linked_image can_link it is_linked runtime has_room) added
+  is_executable old added same_usable stands has_size no_value =
+      is_executable_there can_link it is_linked runtime has_room words holds.choices.tables.copies
+        (interface_of_all holds.choices) (names_of_all holds.choices) source
+        (cond holds.by_thunk 1 0) holds.main has_names old added stands has_size
+        λ _ cfg boot launch start loaded _ _ is_the_old.
+          compiles cfg boot launch start loaded (is_the_old ∙ same_usable) no_value

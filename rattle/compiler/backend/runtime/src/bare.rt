@@ -22,14 +22,17 @@
 
 ghost { from Rattle.assembler.specs.Assembler use Appends, Fragment, Meets };
 ghost { from Rattle.assembler.specs.Labels use SettlesWithin };
+ghost { from Rattle.base.specs.Item use item_id };
 ghost { use Rattle.runtime.specs.Bare as spec };
-ghost { from Rattle.runtime.specs.Object use IsRoutineOf, call_named as call_named_ };
+ghost { from Rattle.runtime.specs.Object use IsRoutineOf, call_named as call_named_, wanted_by };
 ghost { from Rattle.runtime.specs.Routines use AreFew, FillsTables };
+ghost { from RattleLemmas.Quantifiers use Any };
+ghost { from RattleTables.Table use IsIn };
 
 use crate::thread;
 use crate::{Calls, Fills, RuntimeConfig, at, inputs};
 use assembler::AluOp::{Add, And, Cmp, Sub};
-use assembler::Instruction::{Alu, Cmov, Lea, Load, Mov, MovAbs, Ret, ShiftImm, Store};
+use assembler::Instruction::{Alu, Cmov, Lea, Load, Mov, MovAbs, Ret, ShiftImm, Store, ZeroExtend};
 use assembler::Register::{
     R8, R9, R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp,
 };
@@ -238,33 +241,10 @@ const ROUTINES: &[(&str, &[u8])] = &[
 ];
 
 /// The routines behind the rows of Metal's table of calls, `logic/metal/calls/src/Calls.antt`, but for
-/// `report`, which every image has. Compiled code calls one as it calls a system call's on Linux, with a
-/// word for each operand. What it answers is all of `rax`, and has to be what the row allows.
+/// `report`, which every image has, and the [ports](PORTS), which are written with the assembler. Compiled
+/// code calls one as it calls a system call's on Linux, with a word for each operand. What it answers is all
+/// of `rax`, and has to be what the row allows.
 const CALLS: &[(&str, &[u8])] = &[
-    // `mov edx, edi`, `in al, dx`, `movzx eax, al`.
-    ("port_in8", &[0x89, 0xfa, 0xec, 0x0f, 0xb6, 0xc0, 0xc3]),
-    // The same with `in ax, dx` and `movzx eax, ax`.
-    (
-        "port_in16",
-        &[0x89, 0xfa, 0x66, 0xed, 0x0f, 0xb7, 0xc0, 0xc3],
-    ),
-    // `in eax, dx` clears the upper half of `rax` itself.
-    ("port_in32", &[0x89, 0xfa, 0xed, 0xc3]),
-    // `mov edx, edi`, `mov eax, esi`, `out dx, al`, `xor eax, eax`.
-    (
-        "port_out8",
-        &[0x89, 0xfa, 0x89, 0xf0, 0xee, 0x31, 0xc0, 0xc3],
-    ),
-    // With `out dx, ax`.
-    (
-        "port_out16",
-        &[0x89, 0xfa, 0x89, 0xf0, 0x66, 0xef, 0x31, 0xc0, 0xc3],
-    ),
-    // With `out dx, eax`.
-    (
-        "port_out32",
-        &[0x89, 0xfa, 0x89, 0xf0, 0xef, 0x31, 0xc0, 0xc3],
-    ),
     // `rdtsc`, `shl rdx, 32`, `or rax, rdx`. The processor may read its clock before earlier
     // instructions are done.
     (
@@ -274,6 +254,16 @@ const CALLS: &[(&str, &[u8])] = &[
     ("stop_others", &STOP_OTHERS),
     // This ends the program, so it answers nothing.
     ("halt", &HALT_WITH),
+];
+
+/// The calls that read or write a port.
+const PORTS: [&str; 6] = [
+    "port_out8",
+    "port_out16",
+    "port_out32",
+    "port_in8",
+    "port_in16",
+    "port_in32",
 ];
 
 const ENTRY_REGISTER: &str = "entry_register";
@@ -314,6 +304,13 @@ pub fn launch_symbol() -> Symbol
     ensures { result ≡ spec.launch_symbol }
 {
     Symbol::Static(ItemId::from_bits(LAUNCH_VALUE))
+}
+
+/// The statics that the runtime keeps for itself, which no static of a program may be.
+pub fn kept_symbols() -> Vec<Symbol>
+    ensures { result ≡ spec.kept_symbols }
+{
+    vec![ending_symbol(), own_stack_symbol(), launch_symbol()]
 }
 
 /// How an object whose code names that static declares it.
@@ -518,19 +515,115 @@ pub fn routines(imported: &[ItemId]) -> Object {
 
 /// Those of the routines for the table's calls that a program makes. A call of anything else is left to
 /// the linker, which refuses it.
-pub fn calls(made: &Calls) -> Object {
+pub fn calls(made: &Calls) -> Object
+    ensures { spec.HasPorts (wanted_by made.now) result.definitions }
+{
+    let mut definitions = others(made);
+    let mut ports = port_routines(made);
+    definitions.append(&mut ports);
+    Object::new(definitions, Vec::new())
+}
+
+fn others(made: &Calls) -> Vec<Definition> {
     let mut definitions = Vec::new();
     for call in CALLS {
         if made.has(ItemId::root(call.0)) {
             definitions.push(own(call.0, plain(call.1)));
         }
     }
-    Object::new(definitions, Vec::new())
+    definitions
+}
+
+fn port_routines(made: &Calls) -> Vec<Definition>
+    ensures { spec.HasPorts (wanted_by made.now) result }
+{
+    let mut definitions = if_asked(made, "port_out8", write_port(&[0xee]));
+    definitions.append(&mut if_asked(made, "port_out16", write_port(&[0x66, 0xef])));
+    definitions.append(&mut if_asked(made, "port_out32", write_port(&[0xef])));
+    definitions.append(&mut if_asked(made, "port_in8", read_port(&[0xec], Width::Bits8)));
+    definitions.append(&mut if_asked(made, "port_in16", read_port(&[0x66, 0xed], Width::Bits16)));
+    definitions.append(&mut if_asked(made, "port_in32", read_port(&[0xed], Width::Bits32)));
+    definitions
+}
+
+fn if_asked<level l>(made: &Calls, name: &str, code: Code) -> Vec<Definition>
+where
+    l >= 1,
+    logic l
+    ensures {
+        (fragment : Fragment) → Meets code fragment
+        → wanted_by made.now (item_id [ name.now ]) ≡ true
+        → Any (IsRoutineOf (call_named_ name.now) fragment) result
+    }
+{
+    if !made.has(ItemId::root(name)) {
+        return Vec::new();
+    }
+    vec![own(name, code)]
+}
+
+/// `fn(port: u32, value: u32) -> isize`, which gives 0. `write` is `out dx, al`, or a wider form.
+///
+/// Compiled code writes no such instruction. All the others are the assembler's, which the proof has rules
+/// for. So whole registers are moved, though the processor reads only a part of each.
+fn write_port(write: &[u8]) -> Code
+    requires { length write.now ≤ 15 }
+    ensures { Meets result (spec.WritesPort write.now) }
+{
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rdx, Reg(Rdi)));
+    asm.emit(Mov(Rax, Reg(Rsi)));
+    asm.append(&plain(write));
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(port: u32) -> isize`. `read` is `in al, dx`, or a wider form.
+fn read_port(read: &[u8], width: Width) -> Code
+    requires { length read.now ≤ 15 }
+    ensures { Meets result (spec.ReadsPort read.now width) }
+{
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rdx, Reg(Rdi)));
+    asm.append(&plain(read));
+    asm.emit(ZeroExtend(Rax, width));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// The names of the port calls among these. A program that asks its platform for nothing else has a routine
+/// for each call that it makes, and those are proved.
+pub fn offered_ports(made: &Calls) -> Vec<Vec<u8>>
+    ensures { spec.AreWantedPorts (wanted_by made.now) result }
+{
+    let mut names = name_if_asked(made, "port_out8");
+    names.append(&mut name_if_asked(made, "port_out16"));
+    names.append(&mut name_if_asked(made, "port_out32"));
+    names.append(&mut name_if_asked(made, "port_in8"));
+    names.append(&mut name_if_asked(made, "port_in16"));
+    names.append(&mut name_if_asked(made, "port_in32"));
+    names
+}
+
+fn name_if_asked(made: &Calls, name: &str) -> Vec<Vec<u8>>
+    ensures {
+        (own : List ℕ) → IsIn own result
+        → (own ≡ name.now) × (wanted_by made.now (item_id [ name.now ]) ≡ true)
+    }
+{
+    if !made.has(ItemId::root(name)) {
+        return Vec::new();
+    }
+    vec![name.as_bytes().to_vec()]
 }
 
 /// The names that Metal's table of calls has a routine for.
 pub fn call_names() -> Vec<String> {
     let mut names = vec![String::from("report")];
+    for name in PORTS {
+        names.push(String::from(name));
+    }
     for call in CALLS {
         names.push(String::from(call.0));
     }

@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Links a program with nothing under it, from a build's code, as a flat image that is proved to do what
+//! the program says. The proof starts in `lemmas/Whole.antt`, from what the backend's proofs give of the
+//! code and `..` of the image.
+
+ghost { from Rattle.metal_program.specs.Image use MakesImage };
+ghost { from RattleLemmas.Results use IfOk };
+
+use base::ItemId;
+use codegen::{BuildError, Unit, Unlinked};
+use limits::CompilationConfig;
+use link::{Flat, Rope};
+use pool::Pool;
+use runtime::{BareConfig, Calls, RuntimeConfig};
+use tables::Stack;
+
+/// Why a program has no image that is proved.
+#[derive(Drop)]
+pub enum Refusal {
+    Build(BuildError),
+    /// It asks for more than port calls: another call, pages, a thread, or to wait.
+    AsksForMore,
+    /// One of its statics has a symbol that the runtime keeps for itself.
+    TakesKept,
+    /// Its stack keeps another reserve than compiled code counts on.
+    OtherReserve,
+}
+
+/// `made` has the calls that the crates make, whose routines `unlinked` already has.
+#[never_panics]
+pub fn link_proved<level l>(
+    unlinked: Unlinked,
+    crates: &[Unit],
+    main: ItemId,
+    made: &Calls,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    bare: BareConfig,
+    stack: Stack,
+    pool: &Pool,
+) -> Result<Rope, Refusal>
+where
+    l >= 1,
+    logic l
+    ensures { IfOk result (MakesImage limits crates.now made.now main config unlinked bare) }
+{
+    let offered = runtime::offered_ports(made);
+    if !codegen::asks_only(crates, offered.as_slice()) {
+        return Err(Refusal::AsksForMore);
+    }
+    let kept = runtime::kept_symbols();
+    if !codegen::avoids(crates, kept.as_slice()) {
+        return Err(Refusal::TakesKept);
+    }
+    if stack.reserve != tables::stack_reserve() {
+        return Err(Refusal::OtherReserve);
+    }
+    if let Err(error) = unlinked.check_plain() {
+        return Err(Refusal::Build(error));
+    }
+    match unlinked.link_bare(Flat::Image, limits, config, bare, None, stack, pool) {
+        Ok(image) => Ok(image),
+        Err(error) => Err(Refusal::Build(error)),
+    }
+}

@@ -1,0 +1,429 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The last step for a linked program: `HasProgram`, from what the theorem about processes asks of
+-- the build at `main`. The code, the names and the process there are shown here. That the build is
+-- linked, `IsLinked`, and that memory holds the program's statics, `IsLoaded`, are its premises.
+--
+-- Open: no linked image is shown to meet the premises yet. That is to be rattle.codegen's.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use HasCode, core_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use R12
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_follows
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.link.specs.Link use definitions_of
+from Rattle.metal_image.specs.Lemmas.EachLaunch use StartCode
+from Rattle.metal_image.specs.Lemmas.Handing use process_at, seen_by
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.ItsChip use IsHosts
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use AreNamed, Routines, placed_at
+from Rattle.metal_image.specs.Lemmas.NoService use same_services
+from Rattle.metal_image.specs.Lemmas.OnOneImage use follows_on
+from Rattle.metal_image.specs.Lemmas.Services use Addresses
+from Rattle.metal_image.specs.Loaded use IsLoaded, Launch
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Apart use Stands, lies_on, stands
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use HasRightSize
+from Rattle.metal_runtime.specs.Lemmas.AtMain use Began
+from Rattle.metal_runtime.specs.Lemmas.Beginning use ends_apart, is_ready, region_of
+from Rattle.metal_runtime.specs.Lemmas.Coded use are_named, has_code, holds_code, returned_there
+from Rattle.metal_runtime.specs.Lemmas.Joining use
+    AgreesWith, AtMain, FindsInput, IsLinkedAt, stack_size_of, top_of
+from Rattle.metal_runtime.specs.Lemmas.Linking use
+    HasLaunchValue, is_base, is_linked_at, its, its_settings
+from Rattle.metal_runtime.specs.Lemmas.Reaching use Reaches, has_extensions
+from Rattle.metal_runtime.specs.Lemmas.Standing use is_stack_from, stack_from
+from Rattle.metal_runtime.specs.Lemmas.Starts use own_stack_item
+from Rattle.metal_runtime.specs.Lemmas.Whole use
+    HasProgram, begins, its_routines, linked_image, loaders_stack
+from Rattle.object.specs.Object use Definition, Object
+from Rattle.object.types use Overflow, Panic, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Bare use
+    IsBareRuntimeWith, IsEnding, IsOwnStack, ending_symbol, own_routine
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as LaunchValue
+from Rattle.runtime_theory.specs.Built use first_local
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable
+from Rattle.runtime_theory.specs.Lemmas.Memory.Layout use build_on
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, index_is_in, part_is_in
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Placed, address_of, code_stays, image_has_bytes, image_has_code, image_of, linked_of,
+    locals_range
+from Rattle.runtime_theory.specs.Lemmas.Regions use IsStack, Stack
+from Rattle.runtime_theory.specs.Lemmas.Runs use Runs, goes_on, stops
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Backend use with_cache
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from Rattle.x86_processor.specs.Processor use Abi, x86
+use RattleBehavior.Behavior
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use call
+from RattleFunction.Cache use Cache, no_updates
+use RattleFunction.Processor as Compiled
+from RattleFunction.Processor use Cpu, Routine
+from RattleInstances.Behavior use IsSafe, as_loaded
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use Instances, initial_memory
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Proofs.OnX86 use IsOnX86
+from RattleLanguage.Syntax use FunctionId, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleMachine.Statics use Placement
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleThreads.Build use Build, Region, source_in
+from RattleThreads.Loaded use IsLoaded as IsLoadedThere
+from RattleThreads.Machine use code_bytes
+from RattleThreads.Runs use FollowsSource
+from RattleThreads.Theorem use IsLinked
+from X86.Base.Address use Contents
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+from std.Bool use Bool
+from std.List use List, []
+from std.Option use Option, bind, some
+from std.Path use refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The convention for a chip in ring 0.
+abbrev pub its_abi : Interface → Chip → Abi
+its_abi interface chip =
+    let own = abi_for (x86_chip (on_metal chip)) interface in
+    record {
+      Tables = own.Tables;
+      Passes = own.Passes;
+      Returns = own.Returns;
+      frame_top = own.frame_top;
+      is_lent = own.is_lent;
+      cache = own.cache;
+    }
+
+-- ## An image with the same code
+
+-- What the small machine runs in one, it runs in the other.
+mod _ (old new : Compiled.Image) (same : code_bytes new ≡ code_bytes old) where
+  has_it_too : {linked : Linked} → HasCode old linked → HasCode new linked
+  has_it_too has address n found =
+      let there = has address n found in
+      let in_new : code_bytes new address ≡ some n =
+        (λ i. same i address) ∙ rw (there.1, there.0) refl in
+      grind_qf only in_new
+
+  runs_too : {readable writable : ℕ → Bool} {Then : ℕ → Core → Type 0} {pc : ℕ} {s : Core}
+      → Runs old readable writable Then pc s
+      → Runs new readable writable Then pc s
+  runs_too (stops there) = stops there
+  runs_too (goes_on {at} has is can allowed rest) =
+      goes_on (has_it_too {linked = at.image} has) is can allowed λ result. runs_too (rest result)
+
+  reaches_too :
+      {chip : Chip} {linked : Linked} {main : Symbol} {stack : Stack} {own used : Range}
+      {began : Began} {cpu : Cpu Registers}
+      → Reaches chip old linked main stack own used began cpu
+      → Reaches chip new linked main stack own used began cpu
+  reaches_too reached =
+      let there = reached.is_at_main in
+      record {
+        pc = reached.pc;
+        core = reached.core;
+        shows = reached.shows;
+        same_bytes = reached.same_bytes;
+        is_at_main = record {
+          calls = record {
+            is_at = there.calls.is_at;
+            has_stack = there.calls.has_stack;
+            has_thread_pointer = there.calls.has_thread_pointer;
+            can_return = there.calls.can_return;
+            afterwards = λ last kept readable writable.
+                runs_too (there.calls.afterwards last kept readable writable);
+          };
+          no_frame = there.no_frame;
+          are_bytes = there.are_bytes;
+          has_memory = there.has_memory;
+        };
+      }
+
+mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending_symbol file) {object : Object} (is_linked : IsIn objects object)
+    {config : BareConfig} {value : Option LaunchValue} {main : Symbol} {defaults : RuntimeConfig}
+    {reserve : ℕ}
+    (runtime : IsBareRuntimeWith [] [] config value (pos 16) (pos 24) main defaults reserve object)
+    (has_room : reserve + 64 ≤ defaults.stack_size × defaults.stack_size < 2 ^ 32)
+    (words : HasLaunchValue value objects) (instances : Instances) (interface : Interface)
+    (symbol_for : Routine → Option Symbol) (source : Behavior.Source) (way : ℕ)
+    (id : FunctionId) where
+  -- What the compiler's names lead to, and what it says of the program as a whole.
+  pub record HasNames : Type 0 where
+    pub overflow : symbol_for Routine.overflow ≡ some (Symbols.Runtime Overflow)
+    pub panic : symbol_for Routine.panic ≡ some (Symbols.Runtime Panic)
+    pub report : symbol_for (Routine.system_call "report") ≡ some (own_routine "report")
+    pub entry :
+        symbol_for
+          (Routine.function (record { id = id; generic_args = [] }) (scalar (Ty.int u8)) way)
+        ≡ some main
+    pub has_main :
+        source.main ≡ call (record { id = id; generic_args = [] }) [] (scalar (Ty.int u8))
+    pub same_reserve : reserve ≡ reserved_stack source.program
+    pub is_for_x86 : IsOnX86 source.program.declarations.target
+
+  mod _ (names : HasNames) {n : ℕ} (cfg : Config n) (boot : Fin n) (launch : Launch)
+      (start : X86Machine n)
+      (loaded : IsLoaded cfg boot
+        (linked_image can_link it is_linked runtime has_room)
+        launch start) where
+    abbrev pub here : Placed
+    here =
+        its can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked runtime
+          has_room words instances cfg boot launch start loaded
+
+    abbrev pub block : ℕ
+    block = address_of here ending_symbol
+
+    -- The settings, which the start code has yet to write, are no code, so any will do here.
+    abbrev pub unsettled : Space
+    unsettled = record {
+      start = 0;
+      table_size = 0;
+      stack_size = 0;
+      stack = range 0 0;
+      on_stack = λ _. 0;
+      told = λ _. 0;
+    }
+
+    abbrev pub code : Compiled.Image
+    code = image_of here unsettled symbol_for
+
+    abbrev pub routines_here : Routines
+    routines_here =
+        its_routines can_link it is_linked runtime has_room words instances
+          (declaring source instances)
+
+    abbrev pub addresses : Addresses
+    addresses = placed_at launch.base routines_here
+
+    -- The build of the theorem about processes, once the settings are known.
+    abbrev pub build_at : (chip : Chip)
+        → Space
+        → (cache : Cache interface.Tables)
+        → Build (x86 (on_metal chip) (its_abi (with_cache interface cache) chip))
+    build_at chip space cache =
+        build_on here space symbol_for
+          (metal_host (linked_image can_link it is_linked runtime has_room) launch block chip
+            (its_abi (with_cache interface cache) chip) addresses code)
+          source
+
+    abbrev pub starts : StartCode (linked_image can_link it is_linked runtime has_room)
+    starts = (begins can_link it is_linked runtime has_room).starts
+
+    abbrev pub top : ℕ
+    top = top_of starts launch
+
+    abbrev pub size : ℕ
+    size = stack_size_of starts
+
+    abbrev pub ending_here : Definition
+    ending_here = runtime.0.ending.1
+
+    pub has_ending : IsIn (definitions_of objects) ending_here × IsEnding ending_here
+    has_ending =
+        let (index, own, is_index, is_it, is_ending) = runtime.0.ending in
+        (part_is_in (λ (object : Object). object.definitions) objects is_linked
+            (rw is_it at (index_is_in object.definitions index own is_index)),
+          is_ending)
+
+    abbrev linked_there :
+        IsLinkedAt (linked_image can_link it is_linked runtime has_room) launch starts
+    linked_there =
+        let chosen = begins can_link it is_linked runtime has_room in
+        is_linked_at can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+          runtime has_room words instances cfg boot launch start loaded code
+          (image_has_code here unsettled symbol_for) (image_has_bytes here unsettled symbol_for)
+          chosen.starts chosen.same_kind chosen.same_size chosen.same_place chosen.starts_past
+
+    abbrev pub region : Region
+    region =
+        region_of (stack_from top size reserve (first_local (linked_of here)))
+          (locals_range here).start
+
+    -- What is left to show where the start code gets to `main`: with the settings that memory has
+    -- there, the build is linked, and memory holds MIR's first.
+    pub record IsReadyThere (chip : Chip) (there : Cpu Registers) : Type 1 where
+      pub space : Space
+      pub cache : Cache interface.Tables
+      pub linked : IsLinked (build_at chip space cache)
+      pub placement : Placement source.program.declarations.target
+      pub statics : Memory
+      pub is_initial :
+          let its_source = source_in (build_at chip space cache) in
+          initial_memory (as_loaded its_source.config its_source.program) placement ≡ done statics
+      pub holds : IsLoadedThere (build_at chip space cache) region statics cache.empty there.bytes
+
+    abbrev pub GetsReady : Type 1
+    GetsReady =
+        (last : Regs) (final : Contents) (chip : Chip)
+        → IsHosts chip
+        → AgreesWith (linked_image can_link it is_linked runtime has_room) launch starts file
+            (λ address. toNat (Table.get final address))
+        → (core_of (x86_chip (on_metal chip)) (seen_by last final)).register R12 ≡ size
+        → FindsInput launch (core_of (x86_chip (on_metal chip)) (seen_by last final))
+        → (there : Cpu Registers)
+        → AtMain (linked_image can_link it is_linked runtime has_room) launch starts linked_there
+            chip last final there
+        → IsReadyThere chip there
+
+    are_named_here : AreNamed code launch.base routines_here
+    are_named_here =
+        are_named can_link it
+          (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+            runtime has_room words instances cfg boot launch start loaded)
+          runtime.0.tables runtime.0.settings.1
+          (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+            runtime has_room words instances cfg boot launch start loaded)
+          instances unsettled symbol_for (loaders_stack can_link it is_linked runtime has_room)
+          object is_linked runtime.0 names.overflow names.panic names.report
+
+    -- The stack that the chosen start code runs on.
+    abbrev pub stands_here :
+        Stands can_link it
+          (loaders_stack can_link it is_linked runtime has_room)
+          launch
+          (is_base can_link it
+            (loaders_stack can_link it is_linked runtime has_room)
+            is_linked runtime has_room words instances cfg boot launch start loaded)
+          runtime.0.tables runtime.0.settings.1
+          (its_settings can_link it
+            (loaders_stack can_link it is_linked runtime has_room)
+            is_linked runtime has_room words instances cfg boot launch start loaded)
+          instances cfg boot start loaded has_ending top size
+    stands_here =
+        let chosen = begins can_link it is_linked runtime has_room in
+        stands can_link it (loaders_stack can_link it is_linked runtime has_room) launch
+          (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+            runtime has_room words instances cfg boot launch start loaded)
+          runtime.0.tables runtime.0.settings.1
+          (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+            runtime has_room words instances cfg boot launch start loaded)
+          instances cfg boot start loaded has_ending (omega only (chosen.same_size, has_room))
+          (lies_on can_link it (loaders_stack can_link it is_linked runtime has_room) launch
+            (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+              runtime has_room words instances cfg boot launch start loaded)
+            runtime.0.tables runtime.0.settings.1
+            (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+              is_linked runtime has_room words instances cfg boot launch start loaded)
+            instances chosen.starts (omega only (chosen.same_size, has_room)) chosen.same_bottom
+            λ is_own.
+              subst⁻¹
+                (λ size.
+                  (own : Definition) × IsIn (definitions_of objects) own × IsOwnStack size own)
+                chosen.same_size
+                (own_stack_item can_link it object is_linked runtime.0 (omega only has_room)
+                  (sym chosen.same_kind ∙ is_own)))
+
+    is_stack : IsStack (stack_from top size reserve (first_local (linked_of here)))
+    is_stack =
+        let chosen = begins can_link it is_linked runtime has_room in
+        is_stack_from top size reserve (first_local (linked_of here))
+          (omega only (chosen.same_size, has_room)) stands_here.fits (omega only stands_here.is_low)
+
+    main_is_there : (space : Space)
+        → (image_of here space symbol_for).entry
+            (Routine.function (record { id = id; generic_args = [] }) (scalar (Ty.int u8)) way)
+          ≡ some (address_of here main)
+    unfolding bind
+    main_is_there _ = rw names.entry refl
+
+    follows_here :
+        IsSafe (declaring source instances)
+        → {last : Regs} {final : Contents} (chip : Chip) → IsHosts chip
+        → (there : Cpu Registers)
+        → AtMain
+            (linked_image can_link it is_linked runtime has_room)
+            launch starts linked_there chip last final there
+        → IsReadyThere chip there
+        → FollowsSource
+            (metal_host
+              (linked_image can_link it is_linked runtime has_room)
+              launch block chip
+              (its_abi interface chip)
+              addresses code)
+            (declaring source instances)
+            (process_at chip (its_abi interface chip) there)
+    unfolding is_linked_at
+    follows_here safe chip hosts there at_main now =
+        let settled = image_of here now.space symbol_for in
+        let same_code = code_stays here unsettled symbol_for now.space in
+        let can : IsRunnable (x86_chip (on_metal chip)) (with_cache interface now.cache)
+            (build_at chip now.space now.cache) =
+          record {
+            follows = x86_follows (on_metal chip) (has_extensions chip hosts);
+            is_for_x86 = names.is_for_x86;
+            has_bytes = image_has_bytes here now.space symbol_for;
+          } in
+        let has_end =
+          returned_there can_link it
+            (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+              runtime has_room words instances cfg boot launch start loaded)
+            runtime.0.tables runtime.0.settings.1
+            (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+              is_linked runtime has_room words instances cfg boot launch start loaded)
+            instances unsettled symbol_for (loaders_stack can_link it is_linked runtime has_room)
+            object is_linked runtime.0 in
+        let is_no_routine =
+          ends_apart code (image_has_bytes here unsettled symbol_for) (linked_of here)
+            (image_has_code here unsettled symbol_for) has_end are_named_here in
+        follows_on (linked_image can_link it is_linked runtime has_room) launch block chip
+          (its_abi interface chip) now.cache addresses code settled same_code there
+          (build_at chip now.space now.cache) refl now.linked
+          (is_ready can addresses (sym (same_services addresses code settled same_code))
+            (linked_of here) (image_has_code here now.space symbol_for) refl has_end is_no_routine
+            way id main (record { memory = now.statics; tables = now.cache.empty }) is_stack
+            (omega only) names.same_reserve (locals_range here).start names.has_main
+            (main_is_there now.space) now.placement now.statics now.cache.empty
+            (reaches_too code settled same_code at_main) now.is_initial no_updates now.holds refl)
+          safe
+
+    pub has_program : (right_size : HasRightSize value launch)
+        → IsSafe (declaring source instances)
+        → GetsReady
+        → HasProgram can_link it is_linked runtime has_room words instances
+            (declaring source instances)
+            cfg boot launch start loaded
+    unfolding is_linked_at
+    has_program right_size safe gets_ready = record {
+      right_size = right_size;
+      code = code;
+      has_code = image_has_code here unsettled symbol_for;
+      has_bytes = image_has_bytes here unsettled symbol_for;
+      program = record {
+        abi = its_abi interface;
+        has_code =
+            has_code can_link it
+              (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+                runtime has_room words instances cfg boot launch start loaded)
+              runtime.0.tables runtime.0.settings.1
+              (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+                is_linked runtime has_room words instances cfg boot launch start loaded)
+              instances unsettled symbol_for (loaders_stack can_link it is_linked runtime has_room)
+              block launch refl;
+        are_named = are_named_here;
+        holds_code =
+            holds_code can_link it
+              (is_base can_link it (loaders_stack can_link it is_linked runtime has_room) is_linked
+                runtime has_room words instances cfg boot launch start loaded)
+              runtime.0.tables runtime.0.settings.1
+              (its_settings can_link it (loaders_stack can_link it is_linked runtime has_room)
+                is_linked runtime has_room words instances cfg boot launch start loaded)
+              instances unsettled symbol_for;
+        follows = λ {last} {final} chip hosts agrees sized finds there at_main.
+            follows_here safe {last = last} {final = final} chip hosts there at_main
+              (gets_ready last final chip hosts agrees sized finds there at_main);
+      };
+    }

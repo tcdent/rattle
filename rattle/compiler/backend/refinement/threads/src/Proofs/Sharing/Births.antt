@@ -3,7 +3,7 @@
 
 -- A thread makes or frees a block.
 
-from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 from RattleFunction.Agreement use Encodes, has_byte, is_own, is_real, is_visible, lies_on
 from RattleFunction.Processor use Processor, Setting
 from RattleFunction.Proofs.Blocks use unknown_block
@@ -11,7 +11,8 @@ from RattleLanguage.Bytes use Range, in_range
 from RattleLanguage.Options use any, is_some
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Value use BlockId, byte, no_provenance
-from RattleMemory.Memory use Block, Memory, ThreadId, is_stack, is_thread_local, stack, thread_local
+from RattleMemory.Memory use
+    Block, Memory, ThreadId, is_granted, is_stack, is_thread_local, is_usable, stack, thread_local
 from RattleThreads.Buffers use Store
 from RattleThreads.Build use Build, Region, locals_in, setting_of
 from RattleThreads.Proofs.Landing.Laws use held_is_calm, lands_reshaped
@@ -23,13 +24,13 @@ from RattleThreads.Proofs.Sharing.Effect use
     others_stay
 from RattleThreads.Proofs.Sharing.Invariant use Core, Global, Others, Settled, ledger_of, writes_to
 from RattleThreads.Proofs.Sharing.Space use
-    KeepsPage, LiesAs, Map, Space, both_true, byte_is_not_aside, byte_of, is_aside, is_sane,
-    locals_are_off_stack, locals_owner, of_local, of_pages, of_stack, of_static, one_stack,
-    owns_own_stack
+    IsAlone, KeepsPage, LiesAs, Map, Space, both_true, byte_is_not_aside, byte_of, given,
+    given_is_granted, granted_owner, holds_usable, is_aside, is_sane, locals_are_off_stack,
+    locals_owner, of_granted, of_local, of_pages, of_stack, of_static, one_stack, owns_own_stack
 from RattleThreads.Proofs.SharingLaws use Local, cache_of
 from RattleThreads.Runs use is_buffered
 from native.List use length
-from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List, []
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
@@ -63,6 +64,7 @@ local_byte space id region mine block address has among =
       | of_stack _ _ _ theirs has_region on_stack _ ↦ absurd (
           grind_qf only (owned, theirs, has_region, mine, on_stack,
             locals_are_off_stack space id region address mine among))
+      | of_granted _ free ↦ absurd (grind_qf only (owned, free))
       | of_local item _ _ is_kind theirs _ _ ↦ (item, grind_qf only (is_kind, theirs, owned))
     ]
 
@@ -110,13 +112,15 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
     pub sane : is_sane build g.count new ≡ true
     pub lies : LiesAs build g.chart block new.addresses new.holes new.writable new.kind
     pub keeps_page : KeepsPage build g.chart block new
+    pub is_unusable : is_usable new.kind ≡ false
+    pub is_alone : is_granted new.kind ≡ true → g.count ≡ 1
     pub is_clear : (other : BlockId) (address : ℕ)
         → has_byte address new ≡ true
         → ¬ (has_byte address (block_at g.memory other) ≡ true)
     pub bytes : (address : ℕ)
         → has_byte address new ≡ true
         → (writes_to (g.held id) block address ≡ true)
-          ⊎ ((is_stack new.kind ≡ false)
+          ⊎ ((is_stack new.kind || is_granted new.kind ≡ false)
               × (new.contents address ≡ byte (g.flat address) no_provenance))
 
   -- A block loses some or all of its bytes.
@@ -149,7 +153,8 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
             ≡ true)
           ⊎ ((writes_to (g.held id) block address ≡ true)
               × ((is_stack (block_at g.memory block).kind ≡ true)
-                  ⊎ (is_buffered g.real id address ≡ false)))
+                  ⊎ (is_buffered g.real id address ≡ false)
+                  ⊎ (is_granted (block_at g.memory block).kind ≡ true)))
 
   pub record Death : Type 0 where
     pub replaces : Replaces g.memory block (record (block_at g.memory block) { live = false }) after
@@ -205,19 +210,37 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
           | inr (_, also) ↦ core.space.disjoint a b address had also
         ]
       ];
+      usable_owner =
+          replaced_each birth.replaces
+            (λ _ it. (address : ℕ) → holds_usable address it ≡ true → g.chart.owner address ≡ given)
+            (λ _ inside. absurd (grind_qf only (inside, birth.is_unusable)))
+            λ other _. core.space.usable_owner other;
+      is_alone =
+          replaced_each birth.replaces (λ _ it. is_usable it.kind ≡ true → IsAlone build g.count)
+            (λ usable. absurd (false≢true (sym birth.is_unusable ∙ usable)))
+            λ other _. core.space.is_alone other;
     }
 
-    -- Only a new stack block can have stores on their way to it, and those are its thread's.
+    -- Only a new stack block or a claim can have stores on their way to it, and those are its
+    -- thread's.
     buffered_there : (other : ThreadId) (address : ℕ)
         → has_byte address new ≡ true
         → is_buffered g.real other address ≡ true
-        → (other ≡ id) × (is_stack new.kind ≡ true)
+        → (other ≡ id) × (is_stack new.kind || is_granted new.kind ≡ true)
     buffered_there other address has waiting = elim (core.buffered other address waiting) [
       | inl (old, had, _) ↦ absurd (birth.is_clear old address has had)
-      | inr (_, _, inr owned) ↦ absurd (
+      | inr (inr (owned, started)) ↦
+          let is_kind =
+            given_is_granted space_born block address
+              (ap (has_byte address) (replaced_here birth.replaces) ∙ has) owned in
+          let granted : is_granted new.kind ≡ true =
+            sym (λ i. is_granted (replaced_here birth.replaces i).kind) ∙ is_kind in
+          let here = (core.space.regions.has_region id region birth.has_region).1 in
+          (omega only (started, here, birth.is_alone granted), grind_qf only granted)
+      | inr (inl (_, _, inr owned)) ↦ absurd (
           byte_is_not_aside space_born block address
             (ap (has_byte address) (replaced_here birth.replaces) ∙ has) (ap is_aside owned))
-      | inr (other_region, theirs, inl on_stack) ↦
+      | inr (inl (other_region, theirs, inl on_stack)) ↦
           let is_new = replaced_here birth.replaces in
           let parts = both_true (is_stack new.kind) (lies_on other_region.stack new.addresses) (
             sym (ap (is_own (setting_of build other_region)) is_new)
@@ -227,7 +250,7 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
           (one_stack core.space id other region other_region new.addresses birth.has_region theirs
               (sym (λ i. may_manage build id region (record new { kind = kind i })) ∙ birth.is_mine)
               parts.1,
-            parts.0)
+            grind_qf only parts.0)
     ]
 
     pub core_born : Core build (record g { memory = after })
@@ -256,7 +279,7 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
                               | inl wrote ↦
                                   holds_write build g thread other address
                                     ((λ i. writes_to (g.held (mine.0 i)) (same i) address) ∙ wrote)
-                              | inr (not_stack, _) ↦ absurd (false≢true (sym not_stack ∙ mine.1))
+                              | inr (is_neither, _) ↦ absurd (false≢true (sym is_neither ∙ mine.1))
                             ]
                       ];
                   lost = λ address other had.
@@ -387,7 +410,8 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
         (other ≡ block)
         × (writes_to (g.held id) other address ≡ true)
         × ((is_stack (block_at g.memory block).kind ≡ true)
-            ⊎ (is_buffered g.real id address ≡ false))
+            ⊎ (is_buffered g.real id address ≡ false)
+            ⊎ (is_granted (block_at g.memory block).kind ≡ true))
 
     loss_takes : (address : ℕ) (other : BlockId)
         → has_byte address (block_at g.memory other) ≡ true
@@ -420,20 +444,31 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
             λ other _. core.space.keeps_page other;
       disjoint = λ a b address one two.
           core.space.disjoint a b address (survivor address a one) (survivor address b two);
+      usable_owner =
+          replaced_each loss.replaces
+            (λ _ it. (address : ℕ) → holds_usable address it ≡ true → g.chart.owner address ≡ given)
+            (core.space.usable_owner block) λ other _. core.space.usable_owner other;
+      is_alone =
+          replaced_each loss.replaces (λ _ it. is_usable it.kind ≡ true → IsAlone build g.count)
+            (core.space.is_alone block) λ other _. core.space.is_alone other;
     }
 
     buffered_in_lost : (thread : ThreadId) (address : ℕ)
         → has_byte address (block_at g.memory block) ≡ true
         → IsLost address block
         → is_buffered g.real thread address ≡ true
-        → (g.chart.regions thread ≡ some region) × (in_range region.stack address ≡ true)
+        → ((g.chart.regions thread ≡ some region) × (in_range region.stack address ≡ true))
+          ⊎ ((g.chart.owner address ≡ given) × thread < g.count)
     buffered_in_lost thread address had lost waiting =
         let write = holds_write build g id block address lost.1 in
         let same =
           held_is_calm g.real g.tags (ledger_of build g) core.landing id write.0 block address
             write.1 write.3 had thread waiting in
         elim lost.2 [
-          | inr landed ↦ absurd (false≢true
+          | inr (inr is_kind) ↦
+              let here = (core.space.regions.has_region id region loss.has_region).1 in
+              inr (granted_owner core.space block address is_kind had, omega only (same, here))
+          | inr (inl landed) ↦ absurd (false≢true
                 (sym (ap (λ it. is_buffered g.real it address) same ∙ landed) ∙ waiting))
           | inl on_stack ↦
               let kind : (block_at g.memory block).kind ≡ stack = grind_qf only on_stack in
@@ -441,7 +476,7 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
                 sym (λ i.
                   may_manage build id region (record (block_at g.memory block) { kind = kind i }))
                 ∙ loss.is_mine in
-              (ap g.chart.regions same ∙ loss.has_region, grind_qf only (had, lies))
+              inl (ap g.chart.regions same ∙ loss.has_region, grind_qf only (had, lies))
         ]
 
     pub core_after_loss : Core build (record g { memory = after })
@@ -497,7 +532,10 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
                     buffered_in_lost thread address
                       (sym (λ i. has_byte address (block_at g.memory (lost.0 i))) ∙ had)
                       (subst (IsLost address) lost.0 lost) waiting in
-                  inr (region, mine.0, inl mine.1)
+                  elim mine [
+                    | inl on_stack ↦ inr (inl (region, on_stack.0, inl on_stack.1))
+                    | inr released ↦ inr (inr released)
+                  ]
             ]
             | inr on_stack ↦ inr on_stack
           ];
@@ -591,7 +629,7 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
       is_held = λ address had. inr (death.is_held address had,
           elim death.is_drained [
             | inl on_stack ↦ inl on_stack
-            | inr empty ↦ inr (ap (any λ (it : Store). is_some (it.patch address)) empty)
+            | inr empty ↦ inr (inl (ap (any λ (it : Store). is_some (it.patch address)) empty))
           ]);
     }
 

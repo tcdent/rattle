@@ -15,7 +15,8 @@ from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Value use BlockId, fits
 from RattleMachine.History use Access, History, record_access
 from RattleMemory.Memory use
-    Block, Memory, ThreadId, has_address, holds_static, is_stack, is_usable, thread_local
+    Block, Memory, ThreadId, has_address, holds_static, is_granted, is_stack, is_usable,
+    thread_local
 from RattleMemory.Result use done
 from RattleThreads.Build use Build, locals_in, setting_of
 from RattleThreads.Proofs.Landing.Laws use missed_write_races, record_keeps_missed
@@ -44,6 +45,22 @@ replaces_nothing memory id = record {
         λ differs. inr (differs, refl);
   grows = omega;
 }
+
+-- A byte that no block has, and that a claim may take.
+pub record IsUnclaimed (setting : Setting) (memory : Memory) (address : ℕ) : Type 0 where
+  pub is_low : 4096 ≤ address × address + 4096 < 2 ^ 47
+  pub is_off_stack : in_range setting.stack address ≡ false
+  pub is_apart : is_outside_mir setting address ≡ false
+  pub is_unused : any (has_byte address) memory ≡ false
+
+-- A new claim, or what is left of one.
+pub record IsClaimed (setting : Setting) (memory : Memory) (old new : Block) : Type 0 where
+  pub is_claim : is_granted new.kind ≡ true
+  pub is_there : is_real new ≡ true
+  pub origin : (address : ℕ)
+      → has_byte address new ≡ true
+      → ((has_byte address old ≡ true) × (new.kind ≡ old.kind) × (new.writable ≡ old.writable))
+        ⊎ IsUnclaimed setting memory address
 
 -- ## A picture stays well formed
 
@@ -114,7 +131,8 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
     })
   ]
 
-  -- The new block has the old one's place, or is the thread's own and takes only private bytes.
+  -- The new block has the old one's place, or is the thread's own and takes only private bytes, or
+  -- is a claim.
   abbrev pub FitsIn : (old new : Block) → Type 0
   FitsIn old new =
       SameShape old new
@@ -122,6 +140,7 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
           × ((address : ℕ)
               → has_byte address new ≡ true
               → is_private setting memory address ≡ true))
+      ⊎ IsClaimed setting memory old new
 
   new_is_fine : (id : BlockId) (new : Block) → FitsIn (block_at memory id) new → IsFine new
   new_is_fine id new (inl same) =
@@ -142,7 +161,34 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
           is_off_stack = old.is_off_stack;
           is_reachable = old.is_reachable;
         })
-  new_is_fine _ new (inr (is_mine, private)) =
+  new_is_fine id new (inr (inr claimed)) =
+      let old = each_is_fine id in
+      record {
+        is_low = λ address has. elim (claimed.origin address has) [
+          | inl (had, _, _) ↦ old.is_low address had
+          | inr free ↦ free.is_low
+        ];
+        is_apart = λ address outside both.
+            let each = both_true (has_byte address new) new.writable both in
+            elim (claimed.origin address each.0) [
+              | inl (had, _, same) ↦ old.is_apart address outside (ap₂ ◌&&◌ had (sym same ∙ each.1))
+              | inr free ↦ false≢true (sym free.is_apart ∙ outside)
+            ];
+        as_static = λ _ holds. absurd (grind_qf only (holds, claimed.is_claim));
+        is_owned = λ address has overlaps.
+            let has_it : has_byte address new ≡ true = ap₂ ◌&&◌ claimed.is_there has in
+            elim (claimed.origin address has_it) [
+              | inl (had, same, _) ↦ absurd (
+                  grind_qf only (same, claimed.is_claim,
+                    (both_true (is_stack (block_at memory id).kind) _ (
+                      old.is_owned address (both_true (is_real (block_at memory id)) _ had).1
+                        overlaps)).0))
+              | inr free ↦ absurd (grind_qf only (overlaps, free.is_off_stack, free.is_low))
+            ];
+        is_off_stack = λ _ is_kind. absurd (grind_qf only (is_kind, claimed.is_claim));
+        is_reachable = λ is_kind. absurd (grind_qf only (is_kind, claimed.is_claim));
+      }
+  new_is_fine _ new (inr (inl (is_mine, private))) =
       let on_stack : (address : ℕ)
           → has_byte address new ≡ true
           → in_range setting.stack address ≡ true =
@@ -185,7 +231,11 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
                 ⊎ ((other ≡ id) × (not (any (has_byte address) memory) ≡ true)))
             (λ has. elim fits [
               | inl same ↦ inl (sym (shape_has same address) ∙ has)
-              | inr (_, private) ↦
+              | inr (inr claimed) ↦ elim (claimed.origin address has) [
+                | inl (had, _, _) ↦ inl had
+                | inr free ↦ inr (refl, ap not free.is_unused)
+              ]
+              | inr (inl (_, private)) ↦
                   inr (refl, (both_true (in_range setting.stack address) _ (private address has)).1)
             ])
             λ _ _ has. inl has in
@@ -209,7 +259,11 @@ mod _ {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ}
                     (λ is_new. elim fits [
                       | inl same ↦ grind_qf only (apart,
                           some_has memory id address (sym (shape_has same address) ∙ is_new))
-                      | inr (_, private) ↦
+                      | inr (inr claimed) ↦ elim (claimed.origin address is_new) [
+                        | inl (had, _, _) ↦ grind_qf only (apart, some_has memory id address had)
+                        | inr free ↦ grind_qf only (free.is_apart, cached)
+                      ]
+                      | inr (inl (_, private)) ↦
                           off_stack address (grind_qf only cached)
                             (both_true (in_range setting.stack address) _
                               (private address is_new)).0
@@ -353,6 +407,12 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
             × ((address : ℕ)
                 → has_byte address (block_at g.memory block) ≡ true
                 → in_range (locals_in build own.region) address ≡ false))
+        ⊎ (IsClaimed (setting_of build own.region) own.memory (block_at own.memory block) seen
+            × ((address : ℕ)
+                → has_byte address (block_at g.memory block) ≡ true
+                → in_range (locals_in build own.region) address ≡ false))
+    pub shape :
+        SameShape (block_at own.memory block) (block_at g.memory block) → SameShape seen actual
     pub freed : (address : ℕ)
         → has_byte address (block_at own.memory block) ≡ true
         → (has_byte address seen ≡ true) ⊎ (own.bytes address ≡ g.flat address)
@@ -370,8 +430,9 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
     pub beyond : (address : ℕ)
         → inside address ≡ false
         → has_byte address seen ≡ true
-        → SameShape (block_at own.memory block) seen
-          × SameShape (block_at g.memory block) actual
+        → (has_byte address (block_at own.memory block) ≡ true)
+          × (has_byte address actual ≡ has_byte address (block_at g.memory block))
+          × (actual.writable ≡ (block_at g.memory block).writable)
           × (seen.contents address ≡ (block_at own.memory block).contents address)
           × (actual.contents address ≡ (block_at g.memory block).contents address)
 
@@ -410,9 +471,11 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
             (λ item is_kind. elim twins.place [
               | inl (_, same) ↦
                   same.live ∙ present.settled.locals_live block item (sym same.kind ∙ is_kind)
-              | inr (is_mine, _, _) ↦ absurd (false≢true (
+              | inr (inl (is_mine, _, _)) ↦ absurd (false≢true (
                     ap is_stack (sym is_kind ∙ twins.kind)
                     ∙ (both_true (is_stack seen.kind) _ is_mine).0))
+              | inr (inr (claimed, _)) ↦
+                  absurd (false≢true (ap is_granted (sym is_kind ∙ twins.kind) ∙ claimed.is_claim))
             ])
             λ other _. present.settled.locals_live other;
       locals_zero = λ address among. elim (present.settled.locals_zero address among) [
@@ -423,7 +486,8 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
                 has_byte address (block_at g.memory one) ≡ true → has_byte address it ≡ true)
               (λ had. elim twins.place [
                 | inl (_, same) ↦ shape_has same address ∙ had
-                | inr (_, _, apart) ↦ absurd (false≢true (sym (apart address had) ∙ among))
+                | inr (inl (_, _, apart)) ↦ absurd (false≢true (sym (apart address had) ∙ among))
+                | inr (inr (_, apart)) ↦ absurd (false≢true (sym (apart address had) ∙ among))
               ])
               (λ _ _ had. had) other has)
       ];
@@ -490,12 +554,10 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
           (λ is_in. let it = twins.within address is_in sees in inr (it.1, it.2))
           λ is_out.
             let it = twins.beyond address is_out sees in
-            elim (old_contents block address (grind_qf only is_out)
-              (sym (shape_has it.1 address) ∙ has)
-              (sym (λ i. is_real (record seen { addresses = it.0.addresses i })) ∙ real)) [
-                | inl (missed, writable, untouched) ↦
-                    inl (missed, it.1.writable ∙ writable, untouched)
-                | inr current ↦ inr (it.2 ∙ current.0 ∙ sym it.3, current.1)
+            elim (old_contents block address (grind_qf only is_out) (sym it.1 ∙ has)
+              (both_true (is_real (block_at own.memory block)) _ it.0).0) [
+                | inl (missed, writable, untouched) ↦ inl (missed, it.2 ∙ writable, untouched)
+                | inr current ↦ inr (it.3 ∙ current.0 ∙ sym it.4, current.1)
               ]
 
     abbrev ClaimsByte : BlockId → (actual : Block) (address : ℕ) → Type 0
@@ -547,8 +609,7 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
               ]))
           λ is_out.
             let it = twins.beyond address is_out has in
-            let old = old_claim block address is_out (sym (shape_has it.0 address) ∙ has) reached in
-            (shape_has it.1 address ∙ old.0, old.1, old.2)
+            let old = old_claim block address is_out it.0 reached in (it.1 ∙ old.0, old.1, old.2)
 
     pub present_accessed : (held : ThreadId → List Access)
         → held id ≡ touched
@@ -564,7 +625,8 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
           has_held = has_held;
           well_formed = stays_well_formed present.well_formed in_picture (elim twins.place [
             | inl (same, _) ↦ inl same
-            | inr (is_mine, private, _) ↦ inr (is_mine, private)
+            | inr (inl (is_mine, private, _)) ↦ inr (inl (is_mine, private))
+            | inr (inr (claimed, _)) ↦ inr (inr claimed)
           ]);
           holds_tables = present.holds_tables;
           others_update = present.others_update;
@@ -611,4 +673,29 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor) (
                 λ other differs address is_touched.
                   present.touched_visible other address
                     (grind_qf only (accessed.for_touches other address, is_touched, differs));
+          exact = λ area is_kind.
+              let before : (is_usable (block_at g.memory area).kind ≡ true)
+                  × ((block_at memory area).addresses ≡ (block_at g.memory area).addresses) =
+                replaced_each in_memory
+                  (λ other it.
+                    is_usable it.kind ≡ true
+                    → (is_usable (block_at g.memory other).kind ≡ true)
+                      × (it.addresses ≡ (block_at g.memory other).addresses))
+                  (λ here. elim twins.place [
+                    | inl (_, same) ↦ (sym (ap is_usable same.kind) ∙ here, same.addresses)
+                    | inr (inl (is_mine, _, _)) ↦ absurd (
+                        grind_qf only
+                          (here, twins.kind, (both_true (is_stack seen.kind) _ is_mine).0))
+                    | inr (inr (claimed, _)) ↦
+                        absurd (grind_qf only (here, twins.kind, claimed.is_claim))
+                  ])
+                  (λ _ _ here. (here, refl)) area is_kind in
+              let old = present.exact area before.0 in
+              record {
+                shapes =
+                    by_twins (λ _ a b. SameShape a b) (twins.shape (old.shapes block))
+                      λ other _. old.shapes other;
+                bytes = λ address inside.
+                    old.bytes address (sym (λ i. in_range (before.1 i) address) ∙ inside);
+              };
         }
