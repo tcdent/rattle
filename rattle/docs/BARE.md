@@ -50,7 +50,7 @@ The image is position independent, and fills in its own pointers.
 
 ### Memory for the program to claim
 
-The library has no function yet by which a program claims memory at an address. For one that will, [the loader's value](#a-value-from-the-loader) says which ranges are usable, and has to keep to this:
+A program claims memory at an address with [`metal::memory`](../library/metal/README.md#memory). [The loader's value](#a-value-from-the-loader) says which ranges are usable, and has to keep to this:
 
 - **None of it is the program's own**: not the image, up to the size in the first page, and not the stack below `rsp`. A map that calls all free memory usable has to leave those out.
 - No range is empty, and no two overlap.

@@ -4,15 +4,20 @@
 //!
 //! A program's launch value names that memory, and `Unclaimed` is the account of it: which ranges there are, and which
 //! of their bytes are claimed. There is one, so no byte is claimed twice. It is all in the proof, and has no size.
+//! `memory` gives it to whoever asks first.
 //!
 //! A claim can't be refused. One outside the ranges, or of a byte that is claimed already, is a proof that fails.
 //!
 //! Neither type can be dropped, so no claim gets lost by accident. `mem::forget_linear` gives one up for good.
 
+ghost { from Rattle.core.specs.Cells.KeyedCell use owns_nothing };
+ghost { from RattleLanguage.Bytes use Range };
+
 use core::marker::{Owns, PhantomData};
 use core::operations;
 use core::slice;
 use core::slot::Slot;
+use core::sync::TakeOnce;
 
 /// The account. A contract sees the ranges, and every claim and release so far.
 pub struct Unclaimed(());
@@ -24,6 +29,53 @@ unsafe impl Owns for Unclaimed {
 }
 
 unsafe impl Send for Unclaimed {}
+
+/// The account as a program starts with it.
+struct AtStart {
+    account: Unclaimed,
+    named: Named,
+    ghost is_whole: { account ≡ specs.memory.unclaimed_yet named },
+}
+
+/// It has no size. A contract sees the ranges that the program's launch value names.
+#[derive(Drop)]
+struct Named {}
+
+unsafe impl Owns for Named {
+    ghost Value = { List Range };
+    ghost decode = { λ ends _. specs.memory.usable_in ends };
+    ghost definition = { owns_nothing };
+}
+
+unsafe impl Send for Named {}
+
+impl Named {
+    /// Tells the caller's proof which ranges these are.
+    #[total]
+    fn is_current(&self)
+        ensures { self.now ≡ specs.memory.usable_in this-call.ends }
+    {}
+}
+
+/// The link puts the program's memory here.
+#[lang = "memory"]
+static MEMORY: TakeOnce<AtStart> = TakeOnce::new(AtStart { account: Unclaimed(()), named: Named {} });
+
+/// All of the memory that the program was started with, for the first who asks. After that there is none to give.
+pub fn memory() -> Option<Unclaimed>
+    ensures {
+        (account : specs.memory.Account) → result ≡ Some account
+            → account ≡ specs.memory.unclaimed_yet (specs.memory.usable_in this-call.ends)
+    }
+{
+    match MEMORY.take() {
+        Some(AtStart { account, named }) => {
+            named.is_current();
+            Some(account)
+        }
+        None => None,
+    }
+}
 
 /// Bytes that nobody else has. It doesn't know where they are: only its contract does, so whoever holds it says so at
 /// each use. A `Slot<u8>` may be unset, as each is after a claim.
