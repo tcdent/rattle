@@ -30,7 +30,7 @@ from Rattle.metal_program.specs.Lemmas.Whole use is_executable
 from Rattle.metal_runtime.specs.Lemmas.Whole use linked_image
 from Rattle.mir.specs.Types.Items.ItemFunction use Function
 from Rattle.object.specs.Object use Definition, Object
-from Rattle.runtime.specs.Bare use AreWantedPorts, HasPorts, IsBareRuntimeWith, kept_symbols
+from Rattle.runtime.specs.Bare use AreWantedCalls, HasCallRoutines, IsBareRuntimeWith, kept_symbols
 from Rattle.runtime.specs.Lemmas.Lists use any_back, any_front
 from Rattle.runtime.specs.Object use wanted_by
 from Rattle.runtime.specs.Routines use Hole
@@ -54,10 +54,10 @@ from RattleMetal.Calls use metal_calls
 from RattleMetal.Target use x86_64_metal
 from RattleTables.Table use IsIn
 from std.Bool use Bool, false
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use none
-from std.Path use refl, subst⁻¹, ◌∙◌, ◌≡◌
+from std.Path use refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 is_empty : (ids : List ℕ) → ((id : ℕ) → ¬ IsIn id ids) → ids ≡ []
 is_empty [] _ = refl
@@ -106,9 +106,9 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
     pub has_foreign : HoldsForeign false foreign more
     pub no_inputs : defaults.inputs ≡ none
     pub wanted : ℕ → Bool
-    pub has_ports : HasPorts wanted (definitions_of objects)
+    pub has_routines : HasCallRoutines wanted (definitions_of objects)
     pub offered : List (List ℕ)
-    pub are_wanted : AreWantedPorts wanted offered
+    pub are_wanted : AreWantedCalls wanted offered
     pub each_asks : Every (CrateAsksOnly (only_named offered)) crates
     pub each_avoids : Every (CrateAvoids kept_symbols) crates
     pub same_reserve : reserve ≡ reserved_stack source.program
@@ -130,6 +130,9 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
           fits = record { is_for_x86 = refl; depth_fits = bare.linked.runtime.depth_fits };
           choices = holds.choices;
           code = holds.code;
+          own_statics = source.program.statics;
+          more = [];
+          are_all = sym (append-nil source.program.statics);
           statics = holds.statics;
           foreign =
               built.has_foreign false foreign plain.has_foreign (definitions_of objects)
@@ -150,7 +153,7 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
           no_inputs = plain.no_inputs;
           has_calls = refl;
           wanted = plain.wanted;
-          has_ports = plain.has_ports;
+          has_routines = plain.has_routines;
           offered = plain.offered;
           are_routines = are_routines plain.wanted plain.offered plain.are_wanted;
           asks =
@@ -192,7 +195,7 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
         is_executable bare.linked.can_link bare.linked.has_image
           (as_indexed _ objects bare.linked.runtime.start.1) {value = none} source holds_bare
           has_runtime bare.linked.has_room (λ _ never. absurd (cc only never)) plain.same_reserve
-          old added same_usable stands (λ _ _. tt) refl
+          old added same_usable stands (λ _ _. tt) λ _ _. (0, λ _ _. refl)
 
 -- ## A build with no copies
 
@@ -203,17 +206,21 @@ still_has : {P : Definition → Type 0} {part whole : List Definition}
 still_has {P} {part} has found =
     rw has.is_whole (any_back P has.before (part ++ has.after) (any_front P part has.after found))
 
-still_has_ports : {wanted : ℕ → Bool} {part whole : List Definition}
+still_has_calls : {wanted : ℕ → Bool} {part whole : List Definition}
     → IsPartOf part whole
-    → HasPorts wanted part
-    → HasPorts wanted whole
-still_has_ports within has = record {
-  writes_byte = λ asked. still_has within (has.writes_byte asked);
-  writes_half = λ asked. still_has within (has.writes_half asked);
-  writes_word = λ asked. still_has within (has.writes_word asked);
-  reads_byte = λ asked. still_has within (has.reads_byte asked);
-  reads_half = λ asked. still_has within (has.reads_half asked);
-  reads_word = λ asked. still_has within (has.reads_word asked);
+    → HasCallRoutines wanted part
+    → HasCallRoutines wanted whole
+still_has_calls within has = record {
+  ports = record {
+    writes_byte = λ asked. still_has within (has.ports.writes_byte asked);
+    writes_half = λ asked. still_has within (has.ports.writes_half asked);
+    writes_word = λ asked. still_has within (has.ports.writes_word asked);
+    reads_byte = λ asked. still_has within (has.ports.reads_byte asked);
+    reads_half = λ asked. still_has within (has.ports.reads_half asked);
+    reads_word = λ asked. still_has within (has.ports.reads_word asked);
+  };
+  halts = λ asked. still_has within (has.halts asked);
+  reads_clock = λ asked. still_has within (has.reads_clock asked);
 }
 
 declares_none : (instances : Instances) → AreListed [] instances → instances ≡ no_instances
@@ -227,14 +234,14 @@ pub makes_image :
     → IsLinkedBare it config none limits defaults reserve file
     → reserve ≡ 4112
     → it.copies ≡ [] × (holes_of it.definitions ≡ [])
-    → AreWantedPorts (wanted_by made) offered
+    → AreWantedCalls (wanted_by made) offered
     → Every (CrateAsksOnly (only_named offered)) crates
     → Every (CrateAvoids kept_symbols) crates
     → MakesImage limits crates made main defaults it config file
 unfolding holds_bare
 makes_image {limits} {crates} {made} {main} {defaults = defaults} offered bare same_reserve
-      (no_copies, no_holes) are_wanted each_asks each_avoids more built has_ports no_inputs foreign
-      has_foreign closed =
+      (no_copies, no_holes) are_wanted each_asks each_avoids more built has_routines no_inputs
+      foreign has_foreign closed =
     let plain : IsPlain built bare foreign = record {
       closed = closed;
       no_copies = no_copies;
@@ -242,7 +249,8 @@ makes_image {limits} {crates} {made} {main} {defaults = defaults} offered bare s
       has_foreign = has_foreign;
       no_inputs = no_inputs;
       wanted = wanted_by made;
-      has_ports = still_has_ports bare.linked.has_given (still_has_ports built.has_more has_ports);
+      has_routines =
+          still_has_calls bare.linked.has_given (still_has_calls built.has_more has_routines);
       offered = offered;
       are_wanted = are_wanted;
       each_asks = each_asks;

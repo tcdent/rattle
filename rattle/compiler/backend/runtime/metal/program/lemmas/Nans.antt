@@ -1,0 +1,97 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A static's place in MIR comes with a number that says which NaNs its bytes have. A loader picks the one for
+-- the value that it passes, so a placement takes that for its static, and stays as it was for all others.
+
+from Prim.Native.Nat use ℕ
+from Rattle.object.specs.Object use Definition
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use Placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use IsHeld
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind, repeat
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, aggregate_constant, function_constant, next_constant,
+    no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Value use Provenance, Value, Values, aggregate, next_value, to_values
+from RattleMachine.Statics use Placement, value_of_constant, values_of_constants
+from native.Bool use eqb
+from std.Bool use Bool, cond, false
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (program : Program) (placement : Placement program.declarations.target) (id : StaticId)
+    (nans : ℕ) where
+  abbrev pub with_nans : Placement program.declarations.target
+  with_nans = record placement {
+    of_nans = λ other. cond (eqb other id) nans (placement.of_nans other);
+  }
+
+  mod _ (inside : StaticId) (context : Context) where
+    mutual
+      same_value : (it : Constant)
+          → value_of_constant program with_nans inside context it
+            ≡ value_of_constant program placement inside context it
+      same_value (scalar_constant _ _) = refl
+      same_value (aggregate_constant ty variant fields) =
+          ap
+            (λ (found : Option Values).
+              bind (concrete context ty) λ own. bind found λ all. some (aggregate own variant all))
+            (same_values fields)
+      same_value (repeat_constant ty count element) =
+          ap
+            (λ (found : Option Value).
+              bind (concrete context ty)
+                λ own. bind found λ value. some (aggregate own 0 (to_values (repeat count value))))
+            (same_value element)
+      same_value (function_constant _ _) = refl
+      same_value (table_constant _) = refl
+      same_value (static_constant _ _) = refl
+
+      same_values : (them : Constants)
+          → values_of_constants program with_nans inside context them
+            ≡ values_of_constants program placement inside context them
+      same_values no_constants = refl
+      same_values (next_constant first rest) =
+          ap
+            (λ (found : Option Value). bind found λ value.
+              bind (values_of_constants program with_nans inside context rest)
+                λ values. some (next_value value values))
+            (same_value first)
+          ∙ ap
+              (λ (found : Option Values).
+                bind (value_of_constant program placement inside context first)
+                  λ value. bind found λ values. some (next_value value values))
+              (same_values rest)
+
+  mod _ {placed : Placed} {Describes : Provenance → Type 0} {holds : Definition → ℕ → ℕ}
+      {HasTables : Type 0} where
+    pub held_with_nans : (item : Static)
+        → ¬ (item.id ≡ id)
+        → IsHeld placed program placement Describes holds HasTables item
+        → IsHeld placed program with_nans Describes holds HasTables item
+    held_with_nans item is_other it =
+        let is_not : eqb item.id id ≡ false = grind_qf only is_other in
+        record {
+          context = it.context;
+          layout = it.layout;
+          bytes = it.bytes;
+          has_context = it.has_context;
+          has_layout = it.has_layout;
+          has_bytes =
+              ap
+                (λ (test : Bool).
+                  bind (value_of_constant program with_nans item.id it.context item.initial)
+                    (it.layout.encode (cond test nans (placement.of_nans item.id))))
+                is_not
+              ∙ ap
+                  (λ (found : Option Value).
+                    bind found (it.layout.encode (placement.of_nans item.id)))
+                  (same_value item.id it.context item.initial)
+              ∙ it.has_bytes;
+          it = it.it;
+          is_item = it.is_item;
+          has_symbol = it.has_symbol;
+          has_shape = it.has_shape;
+          encodes = it.encodes;
+        }

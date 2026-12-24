@@ -1,0 +1,240 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each instruction of `ClaimingCode` does, whatever the registers hold.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.metal_example.specs.Lemmas.ClaimingCode use code, has_code, loads_to, puts, stores_it
+from Rattle.metal_image.specs.Lemmas.RingZero use ring_0_laws
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Chip, MayRun, Registers, Step
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, core_of, executes, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from RattleFunction.Processor use Cpu, Rights, plain
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, load_bytes, store_bytes, update
+from X86.Base.Bits use toNat
+from std.Bool use Bool, true
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+mod _ (chip : Chip) (readable writable : ℕ → Bool) where
+  abbrev pub rights : Rights
+  rights = plain readable writable
+
+  abbrev given : Core → Core
+  given core = record core { perm = permissions code rights }
+
+  abbrev pub Runs : (cpu : Cpu Registers) → (Cpu Registers → Type 0) → Type 0
+  Runs cpu Then =
+      MayRun (on_metal chip) code rights cpu
+      × ((new : Cpu Registers) → Step (on_metal chip) code rights cpu new → Then new)
+
+  shown_at : (cpu : Cpu Registers) (pc : ℕ)
+      → toNat cpu.registers.rip ≡ pc
+      → Shows (on_metal chip) view (core_of cpu) pc cpu
+  shown_at cpu _ is_at =
+      subst (λ at. Shows (on_metal chip) view (core_of cpu) at cpu) is_at
+        (shows_its_core (on_metal chip) cpu)
+
+  -- It is there, one register has this value and the others what they had, and memory is as it was.
+  pub record Leaves (pc register value : ℕ) (before after : Cpu Registers) : Type 0 where
+    pub is_at : toNat after.registers.rip ≡ pc
+    pub gives : (core_of after).gpr register ≡ value
+    pub keeps : (other : ℕ)
+        → other < 16
+        → ¬ (other ≡ register)
+        → (core_of after).gpr other ≡ (core_of before).gpr other
+    pub same_bytes : (address : ℕ) → after.bytes address ≡ before.bytes address
+
+  abbrev put : Core → (register value next : ℕ) → State
+  put core register value next = record {
+    core = record (given core) { gpr = update core.gpr register value };
+    pc = next;
+  }
+
+  updated : (gpr : ℕ → ℕ) (register value : ℕ) → update gpr register value register ≡ value
+  unfolding update
+  updated gpr register value = grind_qf
+
+  not_updated : (gpr : ℕ → ℕ) (register value other : ℕ)
+      → ¬ (other ≡ register)
+      → update gpr register value other ≡ gpr other
+  unfolding update
+  not_updated gpr register value other differs = grind_qf only differs
+
+  puts_it : {pc next : ℕ} (register value : ℕ) (cpu : Cpu Registers)
+      → register < 16
+      → HasInst (on_metal chip) code pc (puts register value) next
+      → ((core : Core)
+          → exec (puts register value) next (given core) ≡ some (put core register value next))
+      → toNat cpu.registers.rip ≡ pc
+      → Runs cpu (Leaves next register value cpu)
+  puts_it {next} register value cpu is_one has ran is_at =
+      let one =
+        executes ring_0_laws {after = put (core_of cpu) register value next} rights has
+          (shown_at cpu _ is_at) tt (ran (core_of cpu)) in
+      (one.0,
+        λ new step.
+          let shown = one.1 new step in
+          record {
+            is_at = shown.rip;
+            gives = shown.gpr register is_one ∙ updated _ register value;
+            keeps = λ other small differs.
+                shown.gpr other small ∙ not_updated _ register value other differs;
+            same_bytes = shown.bytes;
+          })
+
+  -- ## The two that touch memory
+
+  abbrev stored : Core → (place value next : ℕ) → State
+  stored core place value next = record {
+    core = record (given core) { mem = store_bytes core.mem 1 place value };
+    pc = next;
+  }
+
+  -- The byte is there, and no other has changed.
+  pub record HasStored (next place value : ℕ) (before after : Cpu Registers) : Type 0 where
+    pub is_at : toNat after.registers.rip ≡ next
+    pub same_registers :
+        (other : ℕ) → other < 16 → (core_of after).gpr other ≡ (core_of before).gpr other
+    pub has_byte : after.bytes place ≡ value
+    pub same_others :
+        (address : ℕ) → ¬ (address ≡ place) → after.bytes address ≡ before.bytes address
+
+  stores : {pc next : ℕ} (place value : ℕ) (cpu : Cpu Registers)
+      → HasInst (on_metal chip) code pc stores_it next
+      → toNat cpu.registers.rip ≡ pc
+      → (core_of cpu).gpr 7 ≡ place
+      → (core_of cpu).gpr 0 ≡ value
+      → value < 256
+      → writable place ≡ true
+      → ((core : Core)
+          → core.gpr 7 ≡ place
+          → core.gpr 0 ≡ value
+          → writable place ≡ true
+          → exec stores_it next (given core) ≡ some (stored core place value next))
+      → Runs cpu (HasStored next place value cpu)
+  unfolding store_bytes
+  stores {next} place value cpu has is_at at_place has_value is_byte may ran =
+      let one =
+        executes ring_0_laws {after = stored (core_of cpu) place value next} rights has
+          (shown_at cpu _ is_at) tt (ran (core_of cpu) at_place has_value may) in
+      (one.0,
+        λ new step.
+          let shown = one.1 new step in
+          record {
+            is_at = shown.rip;
+            same_registers = shown.gpr;
+            has_byte = shown.bytes place ∙ grind_qf only is_byte;
+            same_others = λ address differs. shown.bytes address ∙ grind_qf only differs;
+          })
+
+  abbrev loaded : Core → (register place next : ℕ) → State
+  loaded core register place next = record {
+    core = record (given core) { gpr = update core.gpr register ((core.mem place + 0) % 256) };
+    pc = next;
+  }
+
+  loads : {pc next : ℕ} (register place : ℕ) (cpu : Cpu Registers)
+      → register < 16
+      → HasInst (on_metal chip) code pc (loads_to register) next
+      → toNat cpu.registers.rip ≡ pc
+      → (core_of cpu).gpr 7 ≡ place
+      → readable place ≡ true
+      → writable place ≡ true
+      → ((core : Core)
+          → core.gpr 7 ≡ place
+          → readable place ≡ true
+          → writable place ≡ true
+          → exec (loads_to register) next (given core) ≡ some (loaded core register place next))
+      → Runs cpu (Leaves next register (cpu.bytes place % 256) cpu)
+  loads {next} register place cpu is_one has is_at at_place may_read may_write ran =
+      let one =
+        executes ring_0_laws {after = loaded (core_of cpu) register place next} rights has
+          (shown_at cpu _ is_at) tt (ran (core_of cpu) at_place may_read may_write) in
+      (one.0,
+        λ new step.
+          let shown = one.1 new step in
+          record {
+            is_at = shown.rip;
+            gives =
+                shown.gpr register is_one ∙ updated _ register _ ∙ ap (λ byte. byte % 256) omega;
+            keeps = λ other small differs.
+                shown.gpr other small ∙ not_updated _ register _ other differs;
+            same_bytes = shown.bytes;
+          })
+
+  -- ## The eight, in order
+
+  pub first : (cpu : Cpu Registers)
+      → toNat cpu.registers.rip ≡ 0x1_6000
+      → Runs cpu (Leaves 0x1_6005 7 0x8000 cpu)
+  unfolding exec meaning perform
+  first cpu = puts_it 7 0x8000 cpu omega (has_code chip).0 λ _. refl
+
+  pub second : (cpu : Cpu Registers)
+      → toNat cpu.registers.rip ≡ 0x1_6005
+      → Runs cpu (Leaves 0x1_600A 0 7 cpu)
+  unfolding exec meaning perform
+  second cpu = puts_it 0 7 cpu omega (has_code chip).1 λ _. refl
+
+  pub third : (cpu : Cpu Registers)
+      → toNat cpu.registers.rip ≡ 0x1_600A
+      → (core_of cpu).gpr 7 ≡ 0x8000
+      → (core_of cpu).gpr 0 ≡ 7
+      → writable 0x8000 ≡ true
+      → Runs cpu (HasStored 0x1_600C 0x8000 7 cpu)
+  unfolding exec meaning perform allowed
+  third cpu is_at place value may =
+      stores 0x8000 7 cpu (has_code chip).2 is_at place value omega may
+        λ core at_place has_value is_allowed. rw (at_place, has_value, is_allowed) refl
+
+  pub fourth : (cpu : Cpu Registers)
+      → toNat cpu.registers.rip ≡ 0x1_600C
+      → (core_of cpu).gpr 7 ≡ 0x8000
+      → readable 0x8000 ≡ true
+      → writable 0x8000 ≡ true
+      → Runs cpu (Leaves 0x1_600F 0 (cpu.bytes 0x8000 % 256) cpu)
+  unfolding exec meaning perform allowed load_bytes
+  fourth cpu is_at place may_read may_write =
+      loads 0 0x8000 cpu omega (has_code chip).3 is_at place may_read may_write
+        λ core at_place reads writes. rw (at_place, reads, writes) refl
+
+  pub fifth : (cpu : Cpu Registers)
+      → toNat cpu.registers.rip ≡ 0x1_600F
+      → Runs cpu (Leaves 0x1_6014 7 0x8800 cpu)
+  unfolding exec meaning perform
+  fifth cpu = puts_it 7 0x8800 cpu omega (has_code chip).4 λ _. refl
+
+  pub sixth : (cpu : Cpu Registers)
+      → toNat cpu.registers.rip ≡ 0x1_6014
+      → (core_of cpu).gpr 7 ≡ 0x8800
+      → (core_of cpu).gpr 0 ≡ 7
+      → writable 0x8800 ≡ true
+      → Runs cpu (HasStored 0x1_6016 0x8800 7 cpu)
+  unfolding exec meaning perform allowed
+  sixth cpu is_at place value may =
+      stores 0x8800 7 cpu (has_code chip).5 is_at place value omega may
+        λ core at_place has_value is_allowed. rw (at_place, has_value, is_allowed) refl
+
+  pub seventh : (cpu : Cpu Registers)
+      → toNat cpu.registers.rip ≡ 0x1_6016
+      → (core_of cpu).gpr 7 ≡ 0x8800
+      → readable 0x8800 ≡ true
+      → writable 0x8800 ≡ true
+      → Runs cpu (Leaves 0x1_6019 2 (cpu.bytes 0x8800 % 256) cpu)
+  unfolding exec meaning perform allowed load_bytes
+  seventh cpu is_at place may_read may_write =
+      loads 2 0x8800 cpu omega (has_code chip).6 is_at place may_read may_write
+        λ core at_place reads writes. rw (at_place, reads, writes) refl
+
+  pub eighth : (cpu : Cpu Registers)
+      → toNat cpu.registers.rip ≡ 0x1_6019
+      → Runs cpu (Leaves 0x1_601E 0 0 cpu)
+  unfolding exec meaning perform
+  eighth cpu = puts_it 0 0 cpu omega (has_code chip).7 λ _. refl

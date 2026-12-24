@@ -1,0 +1,102 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The runtime's `halt` at 0x5000, with its real bytes. `dil` holds 7, under other bits that mean
+-- nothing, and the process asks to end with status 7.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.metal_example.specs.Lemmas.CompiledStore use at_start
+from Rattle.metal_example.specs.Lemmas.LoopingSource use source
+from Rattle.metal_example.specs.Lemmas.RunningAStretch use chip
+from Rattle.metal_example.specs.Lemmas.StoringImage use image, launch
+from Rattle.metal_image.specs.Lemmas.Halted use asks_to_end, ends_with, its_bytes
+from Rattle.metal_image.specs.Lemmas.Hosted use metal_host
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, service_at
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.x86_processor.specs.Instruction use MayRun, Registers, Step, registers_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use exited
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use ends_process
+from RattleThreads.Stubs use Requests
+from X86.Base.Bits use ofNat
+use X86.Base.Table
+from native.List use get_elem?, get_or
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- With the jump back to the `hlt`.
+abbrev pub code : Image
+code = record {
+  bytes = λ address. get_elem? (its_bytes ++ [ 0xEB, 0xFD ]) (address - 0x5000);
+  code = range 0x5000 10;
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+abbrev addresses : Addresses
+addresses = record { report = 0x6000; report_end = 63; panic = 0x6080; overflow = 0x60A0 }
+
+has_it : (index : ℕ)
+    → index < 8
+    → (code.bytes (0x5000 + index) ≡ some (get_or its_bytes index 0))
+      × (in_range code.code (0x5000 + index) ≡ true)
+has_it zero _ = (refl, refl)
+has_it (suc zero) _ = (refl, refl)
+has_it (suc (suc zero)) _ = (refl, refl)
+has_it (suc (suc (suc zero))) _ = (refl, refl)
+has_it (suc (suc (suc (suc zero)))) _ = (refl, refl)
+has_it (suc (suc (suc (suc (suc zero))))) _ = (refl, refl)
+has_it (suc (suc (suc (suc (suc (suc zero)))))) _ = (refl, refl)
+has_it (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = (refl, refl)
+has_it (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) never = absurd (omega only never)
+
+abbrev cpu : Cpu Registers
+cpu = record {
+  registers = record (registers_of at_start.user) {
+    rip = ofNat 64 0x5000;
+    gpr = Table.const (ofNat 64 0xABC07);
+  };
+  bytes = λ _. 0;
+}
+
+pub ends_with_seven :
+    MayRun (on_metal chip) code (plain (λ _. false) λ _. false) cpu
+    × ((between : Cpu Registers)
+        → Step (on_metal chip) code (plain (λ _. false) λ _. false) cpu between
+        → MayRun (on_metal chip) code (plain (λ _. false) λ _. false) between
+          × ((last : Cpu Registers)
+              → Step (on_metal chip) code (plain (λ _. false) λ _. false) between last
+              → ((address : ℕ) → last.bytes address ≡ cpu.bytes address)
+                × (service_at addresses code last.registers ≡ some (ends_process (exited 7)))))
+unfolding X86.Proofs.Unfold.all
+ends_with_seven =
+    ends_with chip addresses code 0x5000 omega has_it (refl, refl, refl) (λ _. false) (λ _. false) 7
+      refl refl
+
+-- A build with this code. Only its host matters here.
+abbrev build : (abi : Abi) → Build (x86 (on_metal chip) abi)
+build abi = record {
+  source = source;
+  host = metal_host image launch 0x3000 chip abi addresses code;
+  region_size = λ asked. asked;
+  least_region_size = 0;
+  locals_size = 0;
+  locals_align = 1;
+  thread_pointer_offset = 0;
+  slots = 0;
+}
+
+pub asks_to_end_with_seven :
+    (abi : Abi) → Requests (build abi) (λ _. false) (ends_process (exited 7)) (λ _. Unit {0}) cpu
+unfolding X86.Proofs.Unfold.all
+asks_to_end_with_seven abi =
+    asks_to_end chip addresses code 0x5000 omega has_it (refl, refl, refl) (build abi) (λ _. false)
+      refl (λ _. refl) 7 refl refl
