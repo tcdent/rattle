@@ -13,7 +13,7 @@ from RattleLanguage.Bytes use in_range, range
 from RattleX86Words.Proofs.Words use field_value, toNat-shr, toNat-zext
 from X86.Base.Address use Contents, Contents-read, PAddr
 use X86.Base.Bits
-from X86.Base.Bits use Bits, Byte
+from X86.Base.Bits use Bits, Byte, ofNat
 from X86.Base.Size use Size32Up
 use X86.Base.Table
 use X86.Config.Config
@@ -119,13 +119,19 @@ low_word address = cond (leb 0x1_4000 address) (get_or ending_words ((address - 
           cond (eqb address 0x1000) code
             (cond (eqb address 0x4000) storing_code (handed_word address))))))
 
+-- The last table's second entry: a page, the next 2 MiB, from which nothing can be run. The tables lie in
+-- it, and `NoExecute` has its stack there.
+abbrev pub high_entry : ℕ
+high_entry = 0x8000_0000_0020_0083
+
 -- Each aligned word of memory. The top table is at 2 MiB, and each table's first entry leads to
--- the next: present and writable. The last is one page of 2 MiB at address 0. None is marked as
--- used or written yet, as a loader may well leave them, so the processor marks them on its way.
+-- the next: present and writable. The last has a page of 2 MiB at address 0, and the one above. None is
+-- marked as used or written yet, as a loader may well leave them, so the processor marks them on its way.
 abbrev pub word_at : PAddr → ℕ
 word_at address = cond (ltb address 0x20_0000) (low_word address) (
-    cond (eqb address 0x20_0000) 0x20_1003
-      (cond (eqb address 0x20_1000) 0x20_2003 (cond (eqb address 0x20_2000) 0x83 0)))
+    cond (eqb address 0x20_0000) 0x20_1003 (
+      cond (eqb address 0x20_1000) 0x20_2003
+        (cond (eqb address 0x20_2000) 0x83 (cond (eqb address 0x20_2008) high_entry 0))))
 
 abbrev pub contents : Contents
 contents = Table.ofFn λ address. Bits.ofNat 8 (word_at (address / 8 * 8) / 2 ^ (8 * (address % 8)))
@@ -258,6 +264,10 @@ second address = Walk.next (first address) (cfg.cpu boot) paging address (0x20_2
 abbrev pub third : Bits 64 → Walk
 third address = Walk.next (second address) (cfg.cpu boot) paging address (0x83 # 64)
 
+-- The same for an address in the 2 MiB after those.
+abbrev pub fourth : Bits 64 → Walk
+fourth address = Walk.next (second address) (cfg.cpu boot) paging address (ofNat 64 high_entry)
+
 abbrev pub table_at : PAddr → PhysFrame
 table_at base = record { base = base; type = 0; writeBack = true }
 
@@ -270,6 +280,9 @@ low_page = record {
   dirty = false;
   key = 0 # 4;
 }
+
+abbrev pub high_page : Page
+high_page = record low_page { toPhysFrame = table_at 0x20_0000 }
 
 pub is_small : (address : PAddr) → IsOwn image launch address → address < 0x20_0000
 unfolding X86.Proofs.Unfold.all
@@ -420,7 +433,7 @@ zero_word place_of aligned empty = rw (zero_byte place_of place_of omega empty,
     zero_byte place_of (suc (suc (suc (suc (suc (suc place_of)))))) omega empty,
     zero_byte place_of (suc (suc (suc (suc (suc (suc (suc place_of))))))) omega empty)
 
--- Only the first entry of each table is there.
+-- Only the first entry of each table is there, and the second of the last one.
 first_table : (index : ℕ)
     → index < 512
     → (index ≡ 0) ⊎ (Contents-read contents 64 (List.range' (0x20_0000 + 8 * index) 8) ≡ 0 # 64)
@@ -439,11 +452,14 @@ second_table (suc index) below =
 
 third_table : (index : ℕ)
     → index < 512
-    → (index ≡ 0) ⊎ (Contents-read contents 64 (List.range' (0x20_2000 + 8 * index) 8) ≡ 0 # 64)
+    → (index ≡ 0)
+      ⊎ (index ≡ 1)
+      ⊎ (Contents-read contents 64 (List.range' (0x20_2000 + 8 * index) 8) ≡ 0 # 64)
 third_table zero _ = inl refl
-third_table (suc index) below =
-    let empty : word_at (0x20_2000 + 8 * suc index) ≡ 0 = grind in
-    inr (zero_word (0x20_2000 + 8 * suc index) omega empty)
+third_table (suc zero) _ = inr (inl refl)
+third_table (suc (suc index)) below =
+    let empty : word_at (0x20_2000 + 8 * suc (suc index)) ≡ 0 = grind in
+    inr (inr (zero_word (0x20_2000 + 8 * suc (suc index)) omega empty))
 
 -- ## Every look-up that the tables give
 
@@ -452,6 +468,7 @@ pub data Known (address : Bits 64) (walk : Walk) : Type 0 where
   one : walk ≡ first address → Known address walk
   two : walk ≡ second address → Known address walk
   three : walk ≡ third address → Known address walk
+  four : walk ≡ fourth address → Known address walk
   missing : {reserved : Bool} → walk.result ≡ WalkResult.failed reserved → Known address walk
 
 past_root : (address : Bits 64) (table : PhysFrame)
@@ -551,7 +568,12 @@ past_second address table reached =
               (ap (Contents-read contents 64)
                   (place ∙ ap (λ it. List.range' (0x20_2000 + 8 * it) 8) found)
                 ∙ refl))
-        | inr empty ↦
+        | inr (inl found) ↦ Known.four (
+            ap (λ entry. step entry)
+              (ap (Contents-read contents 64)
+                  (place ∙ ap (λ it. List.range' (0x20_2000 + 8 * it) 8) found)
+                ∙ refl))
+        | inr (inr empty) ↦
             Known.missing {reserved = false}
               (ap (λ entry. (step entry).result) (ap (Contents-read contents 64) place ∙ empty))
       ])
@@ -571,6 +593,9 @@ known address _ (WalksTo.through {before} {table} prior reached _) =
       | Known.two same ↦ subst then (sym same) (past_second address table) reached
       | Known.three same ↦
           let ends : (third address).result ≡ WalkResult.page low_page = refl in
+          absurd (cc (ap (λ it. it.result) same, ends, reached))
+      | Known.four same ↦
+          let ends : (fourth address).result ≡ WalkResult.page high_page = refl in
           absurd (cc (ap (λ it. it.result) same, ends, reached))
       | Known.missing fails ↦ absurd (cc (fails, reached))
     ]
@@ -599,6 +624,9 @@ tables address walk table reads reached =
       | Known.three same ↦
           let ends : (third address).result ≡ WalkResult.page low_page = refl in
           absurd (cc (ap (λ it. it.result) same, ends, reached))
+      | Known.four same ↦
+          let ends : (fourth address).result ≡ WalkResult.page high_page = refl in
+          absurd (cc (ap (λ it. it.result) same, ends, reached))
       | Known.missing fails ↦ absurd (cc (fails, reached))
     ]
 
@@ -621,6 +649,9 @@ tables_are_high address walk table reads reached =
       | Known.two same ↦ high 0x20_2000 omega (ap (λ it. it.result) (sym same))
       | Known.three same ↦
           let ends : (third address).result ≡ WalkResult.page low_page = refl in
+          absurd (cc (ap (λ it. it.result) same, ends, reached))
+      | Known.four same ↦
+          let ends : (fourth address).result ≡ WalkResult.page high_page = refl in
           absurd (cc (ap (λ it. it.result) same, ends, reached))
       | Known.missing fails ↦ absurd (cc (fails, reached))
     ]
