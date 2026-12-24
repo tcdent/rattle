@@ -78,7 +78,15 @@ These are all the steps, in the order in which a loader meets them that firmware
 22. **`rdi` and `rsi` are [the value's](#a-value-from-the-loader) address and size.** Without a value, `rsi` is 0. The start code reads neither then, so that is for the theorem only.
 23. **Jump or call to the first byte.** Not from the instruction after an `sti` or a `mov ss`.
 
-[`jump`](#routines) does 19 and 21 to 23. So a loader that is written in Rattle ends its own work with 13, and then calls it, with 0 as the size if it passes nothing.
+[`jump`](#routines) does 19 and 21 to 23. So a loader that is written in Rattle ends its own work with 13, sees that 20 holds, and then calls it, with 0 as the size if it passes nothing.
+
+**A loader can leave on page tables of its own,** with `launch` from [the crate `launch`](../library/launch/README.md). It does what `jump` does, and takes the root of the new tables too. Then 12 and 13 are about those. That includes the value, at its present address: if it is a local variable of the loader's `main`, it lies on the loader's own stack, which is easy to leave out. Three things more:
+
+- **The new tables also have to map the end of `launch` itself,** at the address where it is in the loader's own image, for ring 0 to run. The processor fetches the last few instructions by the new tables, after it has left the old ones. `runs_on_new_tables` gives the first address and the last, so that is one page or two neighbors. The new image doesn't need them.
+- **They have as many levels as the present ones,** which `CR4.LA57`, bit 12, says: five if it is set, and four otherwise. It can't change in 64-bit mode.
+- **The root and every table are in memory that the machine has.** The processor faults on a root above the addresses that it knows.
+
+**Nothing refuses a call that gets one of these wrong,** neither the build, nor a verdict, nor `launch`. If the tables leave out its end, the processor faults on its next instruction. It looks for a handler by the new tables, which lead to none unless they map the old image's. So looking for one faults too, and then the processor shuts down and the machine resets. Nothing is written that says why, and the new image never ran. To a person it looks as if the loader had crashed at its last step. [`launch_test`](../tests/bare/launch_test.sh) shows both, a launch and this reset.
 
 | Offset | In the first page |
 |---|---|
