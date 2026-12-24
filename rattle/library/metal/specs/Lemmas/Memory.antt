@@ -1,0 +1,61 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When memory may be claimed: a part of what may be, and what lies beside a claim or a release. And
+-- that memory is all set once it is written as plain bytes.
+mod Memory where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Unsafe.Slot use AreFull, filled
+from Rattle.metal.specs.Memory use Account, MayClaim, after
+from RattleLanguage.Bytes use Range, is_inside, overlap, range
+from RattleLanguage.Options use any
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, ◌≡◌
+
+any_around : (part all : Range) (ranges : List Range)
+    → is_inside part all ≡ true
+    → any (is_inside all) ranges ≡ true
+    → any (is_inside part) ranges ≡ true
+any_around _ _ [] _ never = never
+any_around part all (first ∷ rest) inside holds =
+    grind only (inside, holds, any_around part all rest inside)
+
+mod _ {address size : ℕ} {account : Account} (may : MayClaim address size account) where
+  pub may_claim_part : (start count : ℕ)
+      → 0 < count
+      → (address ≤ start) × (start + count ≤ address + size)
+      → MayClaim start count account
+  may_claim_part start count positive within = record {
+    has_bytes = positive;
+    is_in_space = omega only (may.is_in_space, within);
+    is_usable =
+        any_around (range start count) (range address size) account.ranges (grind_qf only within)
+          may.is_usable;
+    is_free = λ a inside. may.is_free a (grind_qf only (inside, within));
+  }
+
+  pub may_claim_beside : (claims : Bool) (start count : ℕ)
+      → overlap (range start count) (range address size) ≡ false
+      → MayClaim address size (after claims start count account)
+  may_claim_beside claims start count apart = record {
+    has_bytes = may.has_bytes;
+    is_in_space = may.is_in_space;
+    is_usable = may.is_usable;
+    is_free = λ a inside. grind_qf only (may.is_free a inside, inside, apart);
+  }
+
+-- For an invariant that says that a claim is all set, when a loan by `slot::values_mut` ends.
+pub filled_are_full : {A : Type 0} (values : List A) → AreFull (filled values)
+filled_are_full [] _ found = absurd (cc only found)
+filled_are_full (_ ∷ _) zero found = absurd (cc only found)
+filled_are_full (_ ∷ rest) (suc i) found = filled_are_full rest i found
+
+-- What is read of it as plain bytes is what the claim holds.
+pub filled_at : {A : Type 0} (values : List A) (index : ℕ) (value : A)
+    → get_elem? values index ≡ some value
+    → get_elem? (filled values) index ≡ some (some value)
+filled_at [] _ _ found = absurd (cc only found)
+filled_at (_ ∷ _) zero _ found = ap (λ it. some it) found
+filled_at (_ ∷ rest) (suc index) value found = filled_at rest index value found

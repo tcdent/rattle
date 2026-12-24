@@ -10,9 +10,9 @@ from RattleLanguage.Bytes use in_range
 from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
 from RattleLanguage.Target use x86_64
 from RattleMachine.History use Access, History, record_access, sees_conflicts
-from RattleMachine.World use World, perform_plain, plain_access, refusals
+from RattleMachine.World use World, has_seen_it_free, perform_plain, plain_access, refusals
 from RattleMemory.Memory use Memory, MemoryChoice, ThreadId, perform_memory
-from RattleMemory.Result use Result, done, impossible, require, undefined, ◌>>=◌
+from RattleMemory.Result use Result, done, impossible, require, undefined, ◌>>=◌, ◌>>◌
 from RattleThreads.Buffers use assigned
 from RattleThreads.Build use Build, Region
 from RattleThreads.Proofs.Landing.Laws use lands_recorded, lands_reshaped, record_keeps_missed
@@ -99,10 +99,27 @@ mod _ (id : ThreadId) (o : MemoryOp) (choice : MemoryChoice o) (world : World)
       })
 
   abbrev noting : MemoryAnswer o × Memory → Result (MemoryAnswer o × World)
-  noting result = note_access id (plain_access o result.0) world.history >>= finishing result
+  noting result =
+      require (has_seen_it_free id o world.history)
+      >> (note_access id (plain_access o result.0) world.history >>= finishing result)
 
   pub memory_is_defined : ¬ (perform_memory x86_64 o choice world.memory ≡ undefined)
   memory_is_defined never = defined (ap (λ it. it >>= noting) never)
+
+  -- A claim that is defined is of memory that its thread has seen to be free.
+  is_seen_free : (result : MemoryAnswer o × Memory)
+      → perform_memory x86_64 o choice world.memory ≡ done result
+      → has_seen_it_free id o world.history ≡ true
+  is_seen_free result went = by _ refl
+    where
+      by : (free : Bool)
+          → has_seen_it_free id o world.history ≡ free
+          → has_seen_it_free id o world.history ≡ true
+      by true is = is
+      by false is =
+          let ending =
+            note_access id (plain_access o result.0) world.history >>= finishing result in
+          absurd (defined (ap (λ it. it >>= noting) went ∙ ap (λ free. require free >> ending) is))
 
   -- For one who knows what it does to memory.
   pub plain_is_noted : (answer : MemoryAnswer o) (memory : Memory)
@@ -116,11 +133,16 @@ mod _ (id : ThreadId) (o : MemoryOp) (choice : MemoryChoice o) (world : World)
                   trace = refusals o answer world.trace;
                 }))
   plain_is_noted answer memory went =
+      let ending =
+        note_access id (plain_access o answer) world.history >>= finishing (answer, memory) in
+      let checked =
+        ap (λ it. it >>= noting) went
+        ∙ ap (λ free. require free >> ending) (is_seen_free (answer, memory) went) in
       elim (noted_or_undefined id (plain_access o answer) world.history) [
-        | inl (history, notes, noted) ↦ (history, notes,
-            ap (λ it. it >>= noting) went ∙ ap (λ it. it >>= finishing (answer, memory)) noted)
-        | inr races ↦ absurd (defined
-              (ap (λ it. it >>= noting) went ∙ ap (λ it. it >>= finishing (answer, memory)) races))
+        | inl (history, notes, noted) ↦
+            (history, notes, checked ∙ ap (λ it. it >>= finishing (answer, memory)) noted)
+        | inr races ↦
+            absurd (defined (checked ∙ ap (λ it. it >>= finishing (answer, memory)) races))
       ]
 
   pub plain_outcome :

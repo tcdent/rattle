@@ -53,6 +53,7 @@ These definitions are trusted, with [the model's](../model/README.md) that they 
 | [`Passed.antt`](specs/Passed.antt) | What the bytes that a loader passes say to the program |
 | [`Executable.antt`](specs/Executable.antt) | `RunsAs` and `IsCompiledFrom` |
 | [`Claim.antt`](specs/Claim.antt) | `MeetsClaim`, what an image keeps of its program's contract |
+| [`Standing.antt`](specs/Standing.antt) | `StandsFor`, when an image of one program is one of another, as after pruning |
 | [`Built.antt`](specs/Built.antt) | `IsFlatImageOf`, the same of the bytes that the compiler writes |
 | [`Calls.antt`](../../../../logic/metal/calls/src/Calls.antt) | The calls that a program may make |
 | [`Launch.antt`](../../../../logic/metal/inputs/src/Launch.antt) | How a program sees what the loader passes |

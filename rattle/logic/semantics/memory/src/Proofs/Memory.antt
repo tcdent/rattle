@@ -7,24 +7,22 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
 from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, overlap, range
 from RattleLanguage.MemoryOp use
-    MemoryAnswer, MemoryOp, adopt, allocate_stack, claim, expose, find_exposed, find_static,
-    free_stack, free_thread_local, load, map_pages, release, store, unmap_pages
+    MemoryAnswer, MemoryOp, allocate_stack, claim, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, release, store, unmap_pages
 from RattleLanguage.Options use all, any
 from RattleLanguage.Proofs.Options use index_in_bounds
 from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance, uninit
 from RattleMemory.Memory use
     Block, BlockKind, Memory, MemoryChoice, access, allocate, block_id, claim_range, deallocate,
-    find_block, granted, has_address, holds_static, is_clear_of, is_granted, is_memory, is_outside,
-    is_pages, is_stack, is_thread_local, is_usable, is_usable_at, load_bytes, mark_exposed,
-    new_block, pages, perform_memory, pointer_into, release_range, set_aside, stack, store_bytes,
-    unmap, usable, write_block
-from RattleMemory.Result use
-    Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+    find_block, granted, has_address, holds_static, is_clear_of, is_granted, is_outside, is_pages,
+    is_stack, is_thread_local, is_usable_at, load_bytes, mark_exposed, new_block, pages,
+    perform_memory, pointer_into, release_range, stack, store_bytes, unmap, write_block
+from RattleMemory.Result use Result, assume, done, require, required, undefined, ◌>>=◌, ◌>>◌
 from native.Bool use all_below, eqb, ltb
 from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use [], ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -45,53 +43,15 @@ Succeeds new old =
     × (new.live ≡ true → old.live ≡ true)
 
 -- The only ways in which an operation changes memory.
-data Change : (before after : Memory) → Type 0 where
-  unchanged : {before : Memory} → Change before before
-  updated : {before : Memory} (id : BlockId) (old new : Block)
+data Change (before : Memory) : Memory → Type 0 where
+  unchanged : Change before before
+  updated : (id : BlockId) (old new : Block)
       → get_elem? before id ≡ some old
       → Succeeds new old
       → Change before (set before id new)
-  added : {before : Memory} (new : Block)
+  added : (new : Block)
       → all (is_clear_of new.addresses) before ≡ true
       → Change before (before ++ [ new ])
-  both : {before middle after : Memory}
-      → Change before middle
-      → Change middle after
-      → Change before after
-
--- Setting memory aside is one such change for each range.
-set_aside_changes : (target : Target) (ranges : List Range) (memory : Memory)
-    → IfDone (set_aside target ranges memory) (Change memory)
-set_aside_changes target [] memory = unchanged
-set_aside_changes target (r ∷ rest) memory =
-    if_done-bind (Change memory) (assume (is_memory target r && all (is_outside r) memory)) _ λ _ _.
-      by_test (all (is_clear_of r) memory) refl (
-        set_aside_changes target rest
-          (memory ++ [ record (new_block usable r λ _. uninit) { live = false } ]))
-  where
-    later : {middle : Memory}
-        → Change memory middle
-        → (r : Result Memory) → IfDone r (Change middle)
-        → IfDone r (Change memory)
-    later first (done _) second = both first second
-    later _ undefined _ = tt
-    later _ impossible _ = tt
-
-    by_test : (clear : Bool)
-        → all (is_clear_of r) memory ≡ clear
-        → IfDone
-            (set_aside target rest
-              (memory ++ [ record (new_block usable r λ _. uninit) { live = false } ]))
-            (Change (memory ++ [ record (new_block usable r λ _. uninit) { live = false } ]))
-        → IfDone
-            (assume clear
-              >> set_aside target rest
-                  (memory ++ [ record (new_block usable r λ _. uninit) { live = false } ]))
-            (Change memory)
-    by_test true is_clear rest_changes =
-        let it : Block = record (new_block usable r λ _. uninit) { live = false } in
-        later (added it is_clear) (set_aside target rest (memory ++ [ it ])) rest_changes
-    by_test false _ _ = tt
 
 mod _ (memory : Memory) where
   access_finds : (pointer : Pointer) (size : ℕ)
@@ -243,11 +203,6 @@ mod _ (memory : Memory) where
                 live = block.live && ltb size block.addresses.size;
               })
               found (λ a still. grind_qf only still, λ live. grind_qf only live)))
-  operation_changes _ (adopt _) false = unchanged
-  operation_changes target (adopt ranges) true =
-      if_done-bind _ (assume (not (any (λ (block : Block). is_usable block.kind) memory))) _ λ _ _.
-        answering (set_aside target ranges memory) (λ m. m) (λ _. true)
-          (set_aside_changes target ranges memory)
   operation_changes _ (expose pointer) _ = expose_changes (block_id pointer)
   operation_changes _ (find_exposed _) _ = unchanged
   operation_changes _ (find_static id) _ =
@@ -360,8 +315,6 @@ change_keeps_disjoint {before} (added new clear) disjoint =
             (all_passes (is_clear_of new.addresses) before other old clear found)
             (grind_qf only has))
         ∙ also)
-change_keeps_disjoint (both first second) disjoint =
-    change_keeps_disjoint second (change_keeps_disjoint first disjoint)
 
 change_keeps_freed : {before after : Memory} (freed_id : BlockId)
     → Change before after
@@ -373,8 +326,6 @@ change_keeps_freed {before} k (updated id old new found (_, lived)) (block, has,
     (cond (eqb k id) new block, grind_qf, grind_qf)
 change_keeps_freed {before} k (added new _) (block, has, dead) =
     (block, grind_qf (get_after_add before k new, index_in_bounds before k block has), dead)
-change_keeps_freed k (both first second) freed =
-    change_keeps_freed k second (change_keeps_freed k first freed)
 
 mod _ (target : Target) (o : MemoryOp) (choice : MemoryChoice o) (before after : Memory)
     (answer : MemoryAnswer o)

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The last step for a program that calls foreign code. Its theorem has each import's contract as a hypothesis.
+//! A platform whose executables no theorem covers has this step for every program.
 
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 
@@ -145,9 +146,13 @@ impl Prover {
         add_interfaces(&mut project, proved);
         add_slices(&mut project, &theorems, &added, &stacked);
 
-        let stand_ins = add_stand_ins(&mut project, &theorems, &imports);
+        let stand_ins = if imports.is_empty() {
+            None
+        } else {
+            Some(add_stand_ins(&mut project, &theorems, &imports))
+        };
         let mut typed: Vec<&Theorem> = theorems.iter().collect();
-        typed.push(&stand_ins);
+        typed.extend(stand_ins.as_ref());
         add_typing(&mut project, &typed, platform, limits);
 
         let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
@@ -165,7 +170,9 @@ impl Prover {
 
         let mut crates = mir_of(layers);
         let functions = imports.iter().map(|it| it.function.clone()).collect();
-        crates.push(Unit::new(functions, Vec::new()));
+        if !imports.is_empty() {
+            crates.push(Unit::new(functions, Vec::new()));
+        }
         Ok(ConditionalVerdict {
             crates,
             main: main_of(main_crate),
@@ -319,6 +326,7 @@ fn without_body(function: &PackedFunction) -> PackedFunction {
     })
 }
 
+/// With no import this assumes nothing, and it is `theorem : IsVerified ..`, as an ordinary verdict's is.
 #[never_panics]
 fn program_theorem(
     theorems: &[Theorem],
@@ -333,25 +341,32 @@ fn program_theorem(
     let mut program = Module::new();
     program.take_level();
 
-    define_axioms(&mut program, theorems, &added, stacked, imports, platform, limits);
+    let has_imports = !imports.is_empty();
+    if has_imports {
+        define_axioms(&mut program, theorems, &added, stacked, imports, platform, limits);
+    }
 
     let host = Host {
         platform,
         limits,
         has_routines: false,
-        has_imports: true,
+        has_imports,
     };
     staged::define_crates(&mut program, theorems, added);
-    let proof = staged::is_verified(&mut program, stacked, main_crate, &host);
-    let loader = staged::loader_of(platform, limits, main_crate, Term::Innermost(2));
-    let about = Term::lambda("code", statement(loader, Term::Innermost(2), main_crate, platform, limits));
-    let proof = Term::lambda("foreign", Term::lambda("axioms", proof));
+    let mut proof = staged::is_verified(&mut program, stacked, main_crate, &host);
+    if has_imports {
+        proof = Term::lambda("foreign", Term::lambda("axioms", proof));
+    }
+    let depth = if has_imports { 2 } else { 0 };
+    let loader = staged::loader_of(platform, limits, main_crate, Term::Innermost(depth));
+    let about = statement(has_imports, loader, Term::Innermost(depth), main_crate, platform, limits);
+    let about = Term::lambda("code", about);
     let carried = quoting::carry(&mut program, layers, about, proof);
     let target = platform.terms.target;
     all_for_the_build(target, &mut program);
 
     let loader = staged::loader_of(platform, limits, main_crate, quoting::code(layers));
-    let stated = statement(loader, quoting::code(layers), main_crate, platform, limits);
+    let stated = statement(has_imports, loader, quoting::code(layers), main_crate, platform, limits);
     program.define_opaque(
         "theorem",
         for_the_build(target, stated),
@@ -435,9 +450,11 @@ fn define_axioms(
     );
 }
 
-/// `(foreign : ForeignCode) → Axioms foreign → IsVerifiedBeside foreign`, of `IsVerified`'s arguments.
+/// `(foreign : ForeignCode) → Axioms foreign → IsVerifiedBeside foreign`, of `IsVerified`'s arguments. With no
+/// import it is just `IsVerified` of them.
 #[never_panics]
 fn statement(
+    has_imports: bool,
     loader: Term,
     code: Term,
     main_crate: &str,
@@ -445,8 +462,12 @@ fn statement(
     limits: CompilationConfig,
 ) -> Term {
     let contracts = statements::Library::Contracts.path(main_crate);
-    let is_verified = verified("IsVerifiedBeside")
-        .apply(Term::Innermost(1))
+    let claim = if has_imports {
+        verified("IsVerifiedBeside").apply(Term::Innermost(1))
+    } else {
+        cite("RattleGuarantees", "Verified", "IsVerified")
+    };
+    let is_verified = claim
         .apply(cited(platform.terms.target))
         .apply(staged::quote_limits(limits))
         .apply(cited(platform.host.calls))
@@ -454,6 +475,9 @@ fn statement(
         .apply(code)
         .apply(quote_id(main_of(main_crate)))
         .apply(Term::global(&contracts, "main-guarantee"));
+    if !has_imports {
+        return is_verified;
+    }
     let given = Term::pi(
         "axioms",
         own("Axioms").apply(Term::Innermost(0)),
