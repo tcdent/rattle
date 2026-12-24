@@ -9,4 +9,14 @@ What a program with nothing under it asks of the machine: I/O ports, the time-st
 
 `entry_words` isn't a call. It reads the two words that an `extern "win64" fn main` is entered with, which the start code has put in a static, so a trace doesn't show it. Only the loader of such a program has that static. The crate is `sliced`, so a program with any other `main` links without the function.
 
+## Memory
+
+[`memory`](src/memory.rt) is for the memory that the loader lets a program use beside its own.
+
+- **`Unclaimed` is the account of it.** A contract sees which ranges there are, and every claim and release so far. `claim` takes bytes that lie in one range and that nobody has. It can't be refused: a wrong claim is a proof that fails.
+- **`Claimed` is the bytes.** It has no size, so whoever holds one says where the bytes are at each use, and its contract checks that. `bytes_mut` lends them as slots, which are unset at first, and `bytes` gives them to read once all are set.
+- **Neither can be dropped,** so no claim is lost by accident.
+- **Nothing hands out the account yet.** That needs a static that starts with it, which can't be written in source so far.
+- **No theorem covers a program that claims, below MIR.** Its verdict is about its MIR, as every verdict for this target is.
+
 `specs/Lib.antt` has the words of the contracts, and `specs/Lemmas/Steps.antt` what a proof by hand of another such call needs, as in [`launch`](../launch/README.md).

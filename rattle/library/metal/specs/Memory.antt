@@ -1,0 +1,86 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a contract sees of the memory that a program may claim, and how a model holds that.
+mod Memory where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Unsafe.Slot use vacant
+from Rattle.core.specs.Unsafe.Slot.Owning use decode
+from RattleLanguage.Bytes use Range, in_range, is_inside, range
+from RattleLanguage.Options use any
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Model use Model, left_of, number_of, right_of, unlisted
+from RattleOwnership.References use decode_list
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+-- A claim, or a release.
+pub record Change : Type 0 where
+  pub claims : Bool
+  pub bytes : Range
+
+-- The latest change comes first.
+pub record Account : Type 0 where
+  pub ranges : List Range
+  pub changes : List Change
+
+abbrev pub is_claimed_by : List Change → (address : ℕ) → Bool
+is_claimed_by [] _ = false
+is_claimed_by (latest ∷ earlier) address =
+    cond (in_range latest.bytes address) latest.claims (is_claimed_by earlier address)
+
+abbrev pub is_claimed : Account → (address : ℕ) → Bool
+is_claimed account = is_claimed_by account.changes
+
+abbrev pub after : (claims : Bool) (address size : ℕ) → Account → Account
+after claims address size account = record account {
+  changes = record { claims = claims; bytes = range address size } ∷ account.changes;
+}
+
+-- All of the bytes are in one range, and none is claimed.
+pub record MayClaim (address size : ℕ) (account : Account) : Type 0 where
+  pub has_bytes : 0 < size
+  -- So a slice can be of all the bytes.
+  pub is_in_space : 0 < address × address + size ≤ 2 ^ 63
+  pub is_usable : any (is_inside (range address size)) account.ranges ≡ true
+  pub is_free :
+      (a : ℕ) → in_range (range address size) a ≡ true → is_claimed account a ≡ false
+
+pub record Claim : Type 0 where
+  pub address : ℕ
+  pub contents : List (Option ℕ)
+
+abbrev pub claim_at : (address : ℕ) → List (Option ℕ) → Claim
+claim_at address contents = record { address = address; contents = contents }
+
+abbrev pub unset : (address size : ℕ) → Claim
+unset address size = claim_at address (vacant size)
+
+abbrev pub IsAt : (address size : ℕ) → Claim → Type 0
+IsAt address size it = (it.address ≡ address) × (length it.contents ≡ size)
+
+-- ---- Models
+
+abbrev pub range_of : Model → Range
+range_of m = range (number_of (left_of m)) (number_of (right_of m))
+
+abbrev pub change_of : Model → Change
+change_of m = record {
+  claims = not (eqb (number_of (left_of m)) 0);
+  bytes = range_of (right_of m);
+}
+
+abbrev pub account_of : Model → Account
+account_of m = record {
+  ranges = map range_of (unlisted (left_of m));
+  changes = map change_of (unlisted (right_of m));
+}
+
+abbrev pub cell_in : Ends → Model → Option ℕ
+cell_in = decode λ _. number_of
+
+abbrev pub claim_of : Ends → Model → Claim
+claim_of π m = claim_at (number_of (left_of m)) (decode_list cell_in π (right_of m))

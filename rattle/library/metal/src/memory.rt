@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The memory that a program with nothing under it may use beside its own.
+//!
+//! A program's launch value names that memory, and `Unclaimed` is the account of it: which ranges there are, and which
+//! of their bytes are claimed. There is one, so no byte is claimed twice. It is all in the proof, and has no size.
+//!
+//! A claim can't be refused. One outside the ranges, or of a byte that is claimed already, is a proof that fails.
+//!
+//! Neither type can be dropped, so no claim gets lost by accident. `mem::forget_linear` gives one up for good.
+
+use core::marker::{Owns, PhantomData};
+use core::operations;
+use core::slice;
+use core::slot::Slot;
+
+/// The account. A contract sees the ranges, and every claim and release so far.
+pub struct Unclaimed(());
+
+unsafe impl Owns for Unclaimed {
+    ghost Value = { specs.memory.Account };
+    ghost decode = { λ _. specs.memory.account_of };
+    ghost definition = { specs.claiming.unclaimed };
+}
+
+unsafe impl Send for Unclaimed {}
+
+/// Bytes that nobody else has. It doesn't know where they are: only its contract does, so whoever holds it says so at
+/// each use. A `Slot<u8>` may be unset, as each is after a claim.
+pub struct Claimed(PhantomData<Slot<u8>>);
+
+unsafe impl Owns for Claimed {
+    ghost Value = { specs.memory.Claim };
+    ghost decode = { specs.memory.claim_of };
+    ghost definition = { specs.claiming.claimed };
+}
+
+unsafe impl Send for Claimed {}
+
+impl Unclaimed {
+    #[total]
+    pub fn claim(&mut self, address: usize, size: usize) -> Claimed
+        requires { specs.memory.MayClaim address size self.old }
+        ensures account { self.new ≡ specs.memory.after true address size self.old }
+        ensures value { result ≡ specs.memory.unset address size }
+    {
+        unsafe {
+            // This shows the logic that a slot has a layout.
+            operations::size_of::<Slot<u8>>();
+            // It is exposed, so that its address is enough to find it.
+            let _ = operations::claim(address, size) as usize;
+        }
+        Claimed(PhantomData)
+    }
+
+    /// The bytes can then be claimed again.
+    #[total]
+    pub fn release(&mut self, bytes: Claimed, address: usize, size: usize)
+        requires { specs.memory.IsAt address size bytes }
+        ensures { self.new ≡ specs.memory.after false address size self.old }
+    {
+        unsafe {
+            // This shows the logic that a slot has a layout.
+            operations::size_of::<Slot<u8>>();
+            operations::forget(bytes);
+            operations::release(address as *mut u8, size)
+        }
+    }
+}
+
+impl Claimed {
+    /// For memory that has been written whole. What is only partly set can be read through `bytes_mut`.
+    #[total]
+    pub fn bytes(&self, address: usize, size: usize) -> &[u8]
+        requires placed { specs.memory.IsAt address size self.now }
+        requires all_set { specs.slot.AreFull self.now.contents }
+        ensures { self.now.contents ≡ specs.slot.filled result.now }
+    {
+        unsafe {
+            // This shows the logic that a slot has a layout.
+            operations::size_of::<Slot<u8>>();
+            slice::from_raw_parts(address as *const u8, size)
+        }
+    }
+
+    #[total]
+    pub fn bytes_mut(&mut self, address: usize, size: usize) -> &mut [Slot<u8>]
+        requires { specs.memory.IsAt address size self.old }
+        ensures lends { result.old ≡ self.old.contents }
+        ensures writes_back { self.new ≡ specs.memory.claim_at self.old.address result.new }
+    {
+        unsafe {
+            // These show the logic that a slot has a layout, and so has an array of them.
+            operations::size_of::<Slot<u8>>();
+            operations::size_of::<[Slot<u8>; 0]>();
+            slice::from_raw_parts_mut(address as *mut Slot<u8>, size)
+        }
+    }
+}
