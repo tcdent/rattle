@@ -16,7 +16,7 @@ bazel clean
 crates=(library/*/BUILD.bazel)
 crates=("${crates[@]%/*}")
 ${BAZEL_TEST:-bazel test --//bazel:rattle=//:bootstrapped} --disk_cache= --remote_cache= --define checked=record \
-  "${crates[@]/#///}" //tests/programs/cat:cat_test
+  "${crates[@]/#///}" //tests/programs/cat:cat_test //tests/bare/total:total_test
 
 # An option of the user's could have left a step out.
 for crate in "${crates[@]}"; do
