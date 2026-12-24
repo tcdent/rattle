@@ -168,6 +168,9 @@ const JUMP: [u8; 25] = [
 /// `cli`, which the start code calls too.
 const INTERRUPTS_OFF: &str = "interrupts_off";
 
+/// `cli` and `ret`.
+const TURN_OFF: [u8; 2] = [0xfa, 0xc3];
+
 /// `fn() -> usize`, which sends an INIT to every other processor and gives 1. Without an x2APIC, or on
 /// another processor than the one that the machine started with, it gives 0 and has changed nothing. It
 /// tests for the first before it reads or writes a register that only an x2APIC has. The rest of
@@ -227,7 +230,7 @@ const STOP_OTHERS: [u8; 118] = [
 /// [`ENTRY_REGISTER`] is a routine too.
 const ROUTINES: &[(&str, &[u8])] = &[
     // fn()
-    (INTERRUPTS_OFF, &[0xfa, 0xc3]),
+    (INTERRUPTS_OFF, &TURN_OFF),
     ("call_win64", &CALL_WIN64),
     ("jump", &JUMP),
     // fn(address: usize, into: *mut u8, count: usize), as `mov rcx, rdx`, `xchg rdi, rsi`, `rep movsb`.
@@ -247,6 +250,16 @@ const ROUTINES: &[(&str, &[u8])] = &[
 const CALLS: &[(&str, &[u8])] = &[
     ("stop_others", &STOP_OTHERS),
 ];
+
+/// What the adapter of an import by Microsoft's convention calls when that returns, as `adapters::code` names it. It
+/// does what [`INTERRUPTS_OFF`] does. But that one is in this runtime's own object, for the start code, and the build
+/// of a program with a verdict links with Linux's runtime first, which lacks it. This one comes beside the program's
+/// code, so both links have it, and once.
+///
+/// A `#[system_call]` names a routine by one name, and this is a path, so no program can ask for it.
+fn after_win64() -> ItemId {
+    ItemId::root("adapters").child("after_win64")
+}
 
 /// `rdtsc`, `shl rdx, 32`, `or rax, rdx`, `ret`. The processor may read its clock before earlier instructions
 /// are done.
@@ -373,7 +386,7 @@ pub fn object(
         crate::routine(Runtime::Panic, "_panic", stop_for(PANICKED)),
         own(ENABLE_VECTORS_NAME, plain(&ENABLE_VECTORS)),
         own(RESET_FLOATS_NAME, plain(&RESET_FLOATS)),
-        own(INTERRUPTS_OFF, plain(&[0xfa, 0xc3])),
+        own(INTERRUPTS_OFF, plain(&TURN_OFF)),
         // `core` gives a panic's message to this before it aborts.
         own("report", report()),
         own(STOP, plain(&HALT)),
@@ -524,6 +537,11 @@ pub fn calls(made: &Calls) -> Object
 
 fn others(made: &Calls) -> Vec<Definition> {
     let mut definitions = Vec::new();
+    if made.has(after_win64()) {
+        let symbol = Symbol::Runtime(Runtime::SystemCall(after_win64()));
+        let declaration = Declaration::new(symbol, Name::new("_after_win64"), Vec::new());
+        definitions.push(Definition::new(declaration, Contents::Code(plain(&TURN_OFF))));
+    }
     for call in CALLS {
         if made.has(ItemId::root(call.0)) {
             definitions.push(own(call.0, plain(call.1)));
