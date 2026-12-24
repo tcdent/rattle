@@ -4,12 +4,12 @@
 -- link put it, and then the memory that the platform calls usable, which has no bytes yet.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.object.specs.Object use Definition
 from Rattle.object.types use symbol-Symbol as Symbols
 from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
-    Owns, Placed, address_of, final_bytes, place_is_real, place_of
+    Owns, Placed, address_of, place_is_real, place_of
 from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use
-    AreDistinct, Each, IsEmitted, IsStatic, adds_statics, each_at
-from Rattle.runtime_theory.specs.Lemmas.Start use Entry, filled_in
+    AreDistinct, Each, IsHeld, IsStatic, adds_statics, each_at
 from RattleDenotation.Program use Program
 from RattleFunction.Agreement use Agree, Encodes, block_is, is_real
 from RattleLanguage.Bytes use Bytes, in_range
@@ -25,20 +25,20 @@ from RattleMemory.Usable use are_usable
 from RattleThreads.Proofs.SetAside use AddsAsides, leaves_alone, set_aside_adds
 from native.List use length
 from std.Bool use true
-from std.List use List, [], ◌∷◌
+from std.List use [], ◌∷◌
 from std.Option use some
 from std.Path use refl, subst, ◌≡◌
 
 mod _ (placed : Placed) (program : Program) (placement : Placement program.declarations.target)
-    (Describes : Provenance → Type 0) (late : List Entry) (HasTables : Type 0)
+    (Describes : Provenance → Type 0) (holds : Definition → ℕ → ℕ) (HasTables : Type 0)
     (Suits : Static → Type 0) where
   abbrev pub IsOwn : (fill : Bytes → Bytes) → Block → Type 0
-  IsOwn fill = IsStatic placed program placement Describes late HasTables Suits fill []
+  IsOwn fill = IsStatic placed program placement Describes holds HasTables Suits fill []
 
   mod _
       (is_placed : (id : StaticId) → placement.of_static id ≡ address_of placed (Symbols.Static id))
       (is_for_x86 : IsOnX86 program.declarations.target)
-      (emitted : Each (IsEmitted placed program placement Describes late HasTables) program.statics)
+      (emitted : Each (IsHeld placed program placement Describes holds HasTables) program.statics)
       (distinct : AreDistinct program.statics) (suit : Each Suits program.statics)
       (is_good : are_usable program.declarations.target program.usable ≡ true)
       -- None of it is in a static.
@@ -53,7 +53,7 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
         × (length memory ≡ length program.statics)
     own_memory =
         let adds =
-          adds_statics placed program placement Describes late HasTables Suits is_placed
+          adds_statics placed program placement Describes holds HasTables Suits is_placed
             is_for_x86 in
         let (_, checks, _, _) =
           adds (λ _ _ _. some λ _. uninit) (λ _ _. uninit) (λ _ _. refl) program.statics emitted
@@ -89,12 +89,11 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
   all_are_real (_ ∷ rest) (_, others) (suc id) inside =
       all_are_real rest others id (omega only inside)
 
-  -- A static's item holds what the link says, once its late entries are filled in.
   abbrev pub HoldsOwn : (ram : ℕ → ℕ) → Type 0
   HoldsOwn ram =
       (block : Block) (own : IsOwn (λ bytes. bytes) block) (address : ℕ)
       → Owns placed own.emitted.it address
-      → ram address ≡ filled_in 0 late (final_bytes placed own.emitted.it) address
+      → ram address ≡ holds own.emitted.it address
 
   pub own_agrees : (memory : Memory) (ram : ℕ → ℕ)
       → Each (IsOwn λ bytes. bytes) memory
@@ -102,7 +101,7 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
       → HasTables
       → HoldsOwn ram
       → Agree Describes memory ram
-  own_agrees memory ram each has_count has_tables holds id block address found has =
+  own_agrees memory ram each has_count has_tables as_held id block address found has =
       let own = each_at (IsOwn λ bytes. bytes) memory each id block found in
       let addresses = place_of placed own.emitted.it in
       let same_size = own.emitted.has_shape.0 in
@@ -115,11 +114,12 @@ mod _ (placed : Placed) (program : Program) (placement : Placement program.decla
           (λ other below. all_are_real memory each other (omega only (below, has_count)))
           (omega only (is_inside, same_size)) in
       let is_final =
-        holds block own address (record { is_item = own.emitted.is_item; is_inside = is_inside }) in
+        as_held block own address
+          (record { is_item = own.emitted.is_item; is_inside = is_inside }) in
       let in_place : in_range addresses address ≡ true = grind_qf only is_inside in
       rw (is_final, own.is_block, in_place)
         (subst
           (λ at.
             Encodes Describes memory (own.emitted.bytes (address - addresses.start))
-              (filled_in 0 late (final_bytes placed own.emitted.it) at))
+              (holds own.emitted.it at))
           is_at encodes)
