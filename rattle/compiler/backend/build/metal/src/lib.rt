@@ -7,7 +7,12 @@
 #![never_panics]
 
 ghost { from Rattle.metal_build.specs.Built use IsProvedImage };
+ghost { from Rattle.metal_build.specs.Launched use IsLaunchOf, roots_of };
 ghost { from Rattle.metal_build.types use Proved };
+ghost { from Rattle.metal_program.specs.Image use HasBlockFor };
+ghost { from Rattle.runtime.specs.Bare use HasCallRoutines };
+ghost { from Rattle.runtime.specs.Object use wanted_by };
+ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk };
 
 use base::ItemId;
@@ -33,7 +38,7 @@ pub enum Reason {
     Format,
     /// It calls foreign functions.
     Foreign,
-    /// `main` takes a value from its loader.
+    /// `main` takes something else from its loader than a value of a type that the crates declare.
     TakesValue,
     /// It asks its platform for something else than a port call, `halt`, `read_tsc` or `report`, by
     /// this name.
@@ -58,7 +63,8 @@ pub struct Wanted {
     pub format: Flat,
     /// Whether the program calls foreign functions, the runtime's routines among them.
     pub foreign: bool,
-    pub launch: Option<Launch>,
+    /// The type of the value that `main` takes from its loader, if it takes one.
+    pub passes: Option<ItemId>,
     pub bare: BareConfig,
     pub stack: Stack,
 }
@@ -77,18 +83,21 @@ where
     logic l
     ensures {
         (bytes : List ℕ) → result ≡ Ok (Proved bytes)
-        → IsProvedImage limits crates.now main config wanted.bare bytes
+        → IsProvedImage limits crates.now main config wanted.bare wanted.passes bytes
     }
 {
     if let Some(reason) = refused(wanted) {
         return Ok(Attempt::NotCovered(reason));
     }
-    let kept = match pruning::prune(crates, main, pool) {
+    let kept = match pruning::prune_from(crates, main, roots(wanted.passes), pool) {
         Ok(kept) => kept,
         Err(same) => return Err(BuildError::SameId(same.0)),
     };
+    let Some(launch) = launch_of(&kept, limits, wanted.passes) else {
+        return Ok(Attempt::NotCovered(Reason::TakesValue));
+    };
     let made = codegen::system_calls_in(&kept);
-    let routines = definitions_in(&runtime::bare_calls(&made));
+    let routines = routines_for(&made, launch);
 
     let parts = lanes::parts_of(&kept);
     let context = context::of_units(&kept, limits, wanted.stack, pool);
@@ -99,7 +108,7 @@ where
     )?;
 
     let linked = link_proved(
-        unlinked, &kept, main, &made, limits, config, wanted.bare, None, wanted.stack, pool,
+        unlinked, &kept, main, &made, limits, config, wanted.bare, launch, wanted.stack, pool,
     );
     match linked {
         Ok(image) => Ok(Attempt::Proved(image)),
@@ -123,13 +132,48 @@ fn refused(wanted: Wanted) -> Option<Reason> {
     if wanted.foreign {
         return Some(Reason::Foreign);
     }
-    if wanted.launch.is_some() {
-        return Some(Reason::TakesValue);
-    }
     if wanted.stack.reserve != tables::stack_reserve() {
         return Some(Reason::OtherReserve);
     }
     None
+}
+
+/// The type of the value stays, though `main` may not name it: the start code copies as much as it has.
+fn roots(passes: Option<ItemId>) -> Vec<ItemId>
+    ensures { result ≡ roots_of passes }
+{
+    match passes {
+        None => Vec::new(),
+        Some(id) => vec![id],
+    }
+}
+
+/// None if the crates don't declare the type.
+#[partial]
+fn launch_of(
+    crates: &[Unit],
+    limits: CompilationConfig,
+    passes: Option<ItemId>,
+) -> Option<Option<Launch>>
+    ensures { IfSome result (IsLaunchOf crates.now limits passes) }
+{
+    let Some(id) = passes else {
+        return Some(None);
+    };
+    let (size, align) = pruning::passed_layout(crates, id, limits)?;
+    Some(Some(Launch::Copied { size, align }))
+}
+
+/// The routines of the calls that a program makes, and the block for the value that it takes.
+fn routines_for(made: &Calls, launch: Option<Launch>) -> Vec<Definition>
+    ensures calls { HasCallRoutines (wanted_by made.now) result }
+    ensures block { HasBlockFor launch result }
+{
+    let mut all = definitions_in(&runtime::bare_calls(made));
+    if let Some(value) = launch {
+        all.append(&mut definitions_in(&runtime::launch_object(value)));
+    }
+    all
 }
 
 /// The first thing that the crates ask for and that has no proved routine. This is only for a reader: the

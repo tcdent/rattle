@@ -244,12 +244,40 @@ const ROUTINES: &[(&str, &[u8])] = &[
 ];
 
 /// The routines behind the rows of Metal's table of calls, `logic/metal/calls/src/Calls.antt`, but for
-/// `report`, which every image has, and the [ports](PORTS), which are written with the assembler. Compiled
+/// `report`, which every image has, the [ports](PORTS), which are written with the assembler, and [`LAUNCH`]. Compiled
 /// code calls one as it calls a system call's on Linux, with a word for each operand. What it answers is all
 /// of `rax`, and has to be what the row allows.
 const CALLS: &[(&str, &[u8])] = &[
     ("stop_others", &STOP_OTHERS),
 ];
+
+/// Behind the row `launch`: the image's address and size, its first `rsp`, the address and the size of a value,
+/// and the root of the page tables. It leaves for the image as [`JUMP`] does, and never returns. The new tables
+/// come before the write of `CR4`, which then drops all that is left of the old ones.
+///
+/// From the write of `CR3` on, the processor fetches these instructions by the new tables, which so have to map
+/// them where they are. [`LAUNCH_ADDRESS`] tells the program where. Nothing else here touches memory.
+const LAUNCH: [u8; 30] = [
+    0xfa, // cli
+    0x48, 0x89, 0xd4, // mov rsp, rdx
+    0x48, 0x89, 0xf8, // mov rax, rdi
+    0x48, 0x89, 0xcf, // mov rdi, rcx
+    0x4c, 0x89, 0xc6, // mov rsi, r8
+    0x41, 0x0f, 0x22, 0xd9, // mov cr3, r9
+    0x0f, 0x20, 0xe1, // mov rcx, cr4
+    0x48, 0x0f, 0xba, 0xf9, 0x07, // btc rcx, 7
+    0x0f, 0x22, 0xe1, // mov cr4, rcx
+    0xff, 0xe0, // jmp rax
+];
+
+const LAUNCH_NAME: &str = "launch";
+
+/// How many bytes of [`LAUNCH`] end with the write of `CR3`. The two belong together, and so does the crate
+/// `launch`, which says that fewer than 16 come after these. Only a test compares them.
+const BEFORE_NEW_TABLES: u8 = 17;
+
+/// The row that answers where the rest of [`LAUNCH`] is.
+const LAUNCH_ADDRESS: &str = "launch_address";
 
 /// What the adapter of an import by Microsoft's convention calls when that returns, as `adapters::code` names it. It
 /// does what [`INTERRUPTS_OFF`] does. But that one is in this runtime's own object, for the start code, and the build
@@ -544,7 +572,22 @@ fn others(made: &Calls) -> Vec<Definition> {
             definitions.push(own(call.0, plain(call.1)));
         }
     }
+    let asks_where = made.has(ItemId::root(LAUNCH_ADDRESS));
+    if asks_where || made.has(ItemId::root(LAUNCH_NAME)) {
+        definitions.push(own(LAUNCH_NAME, plain(&LAUNCH)));
+    }
+    if asks_where {
+        definitions.push(own(LAUNCH_ADDRESS, launch_address()));
+    }
     definitions
+}
+
+fn launch_address() -> Code {
+    let mut asm = Assembler::new();
+    asm.refer(LoadAddress(Rax), own_symbol(LAUNCH_NAME));
+    // `add rax, BEFORE_NEW_TABLES`, `ret`
+    asm.append(&Code::new(vec![0x48, 0x83, 0xc0, BEFORE_NEW_TABLES, 0xc3], Vec::new()));
+    asm.finish_short()
 }
 
 fn port_routines(made: &Calls) -> Vec<Definition>
@@ -643,6 +686,8 @@ pub fn call_names() -> Vec<String> {
     for call in CALLS {
         names.push(String::from(call.0));
     }
+    names.push(String::from(LAUNCH_NAME));
+    names.push(String::from(LAUNCH_ADDRESS));
     names.push(String::from("halt"));
     names.push(String::from("read_tsc"));
     names
