@@ -1,0 +1,250 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a loader adds to a program's statics for the value that it passes, and that memory at `main`
+-- holds it.
+--
+-- Open: no program with a launch value is shown to meet `IsGiven` yet. The example is to be
+-- `tests/bare/taken`. And a value of fewer than 8 bytes, or of a type aligned to fewer, doesn't meet it,
+-- since the link gives it a larger place than its type's.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use Core
+from Rattle.base.specs.Item use child_id
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.link.specs.Link use definitions_of
+from Rattle.metal_image.specs.Loaded use IsLoaded, Launch
+from Rattle.metal_image.specs.Passed use IsEncoded
+from Rattle.metal_runtime.specs.Lemmas.Arriving use began_as
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use words_to_clear
+from Rattle.metal_runtime.specs.Lemmas.AtMain use memory_at_main
+from Rattle.metal_runtime.specs.Lemmas.Joining use FindsInput
+use Rattle.metal_runtime.specs.Lemmas.LaunchStatic
+from Rattle.metal_runtime.specs.Lemmas.Linking use HasLaunchValue
+from Rattle.metal_runtime.specs.Lemmas.Loaded use IsTheProgramsOwn, MayBeStatic
+from Rattle.metal_runtime.specs.Lemmas.Routines use image
+from Rattle.metal_runtime.specs.Lemmas.ValueAtMain use is_the_constant
+from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Bare use ending_symbol, launch_symbol, own_stack_symbol
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime.types use bare-Launch as LaunchValue, bare-Launch as Launches
+from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Owns, Placed, address_of, all_entries, is_per_thread, linked_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use
+    AreDistinct, Each, IsHeld, MayHold, each_weaken
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Program use Program
+from RattleInstances.Program use Instances
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use Provenance, byte, no_provenance
+from RattleMachine.Statics use Placement
+from RattleMetalInputs.Launch use holds_no_pointer, launch_value_id
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.Std.Fin use Fin
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What is asked
+
+-- The one static that Metal's loader adds, for a value of a type that `main` names.
+pub record IsGiven (launch : Launch) (size align : ℕ) (program : Program)
+    (placement : Placement program.declarations.target) (more : List Static) : Type 0 where
+  pub item : Static
+  pub is_it : more ≡ [ item ]
+  pub has_id : item.id ≡ launch_value_id
+  pub encoded : IsEncoded program item launch.input
+  pub same_size : length launch.input ≡ size
+  -- Then the link gives it just its type's place.
+  pub is_large : 8 ≤ size × 8 ≤ align
+  pub has_align : (environment : Environment) (layout : Layout)
+      → instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+        ≡ some environment
+      → type_layout
+          (record { declarations = program.declarations; environment = environment })
+          item.type
+        ≡ some layout
+      → align ≡ layout.align
+  pub is_plain : holds_no_pointer item.initial ≡ true
+  pub same_nans : placement.of_nans item.id ≡ encoded.nans
+  pub is_public : (offset number : ℕ) (origin : Provenance)
+      → encoded.bytes offset ≡ byte number origin
+      → origin ≡ no_provenance
+
+-- By the kind of value that `main` takes. A flat image passes no two words, since the link refuses such a
+-- `main` there.
+abbrev pub AreGiven : (value : Option LaunchValue)
+    → Launch
+    → (program : Program) → Placement program.declarations.target
+    → List Static
+    → Type 0
+AreGiven none _ _ _ more = more ≡ []
+AreGiven (some Launches.Words) _ _ _ _ = ⊥
+AreGiven (some (Launches.Copied size align)) launch program placement more =
+    IsGiven launch size align program placement more
+
+-- ## The two together
+
+abbrev is_launch : Symbol → Bool
+is_launch (Symbols.Static id) = eqb id 2010
+is_launch _ = false
+
+-- Their ids are the hashes of their names, so they are computed.
+pub isnt_own_stack : ¬ (launch_symbol ≡ own_stack_symbol)
+unfolding child_id
+isnt_own_stack same = let never : true ≡ false = ap is_launch same in absurd (cc only never)
+
+isnt_ending : ¬ (launch_symbol ≡ ending_symbol)
+unfolding child_id
+isnt_ending same = let never : true ≡ false = ap is_launch same in absurd (cc only never)
+
+pub each_joined :
+    {X : Type 0} (P : X → Type 0) (one two : List X) → Each P one → Each P two → Each P (one ++ two)
+each_joined _ [] _ _ holds = holds
+each_joined P (_ ∷ rest) two (first, others) holds = (first, each_joined P rest two others holds)
+
+has_launch_symbol :
+    {launch : Launch} {size align : ℕ} {program : Program}
+    {placement : Placement program.declarations.target} {more : List Static}
+    (given : IsGiven launch size align program placement more)
+    → Symbols.Static given.item.id ≡ launch_symbol
+has_launch_symbol given = ap Symbols.Static given.has_id
+
+abbrev May : Static → Type 0
+May item = MayBeStatic (Symbols.Static item.id)
+
+pub may_be_statics :
+    (value : Option LaunchValue) (launch : Launch) (program : Program)
+    (placement : Placement program.declarations.target) (own more : List Static)
+    → Each (λ (item : Static). IsTheProgramsOwn (Symbols.Static item.id)) own
+    → AreGiven value launch program placement more
+    → Each (λ (item : Static). MayBeStatic (Symbols.Static item.id)) (own ++ more)
+may_be_statics value launch program placement own more suit given =
+    each_joined May own more (each_weaken _ May (λ _ is_own. (is_own.0, is_own.1)) own suit)
+      (added value given)
+  where
+    added :
+        (value : Option LaunchValue) → AreGiven value launch program placement more → Each May more
+    added none is_none = subst⁻¹ (Each May) is_none tt
+    added (some Launches.Words) never = absurd never
+    added (some (Launches.Copied _ _)) given =
+        let is_launch = has_launch_symbol given in
+        subst⁻¹ (Each May) given.is_it ((λ same. isnt_ending (sym is_launch ∙ same),
+            λ same. isnt_own_stack (sym is_launch ∙ same)),
+          tt)
+
+-- None of the program's own has the launch value's id.
+pub stay_distinct :
+    (value : Option LaunchValue) (launch : Launch) (program : Program)
+    (placement : Placement program.declarations.target) (own more : List Static)
+    → AreDistinct own
+    → Each (λ (item : Static). IsTheProgramsOwn (Symbols.Static item.id)) own
+    → AreGiven value launch program placement more
+    → AreDistinct (own ++ more)
+stay_distinct none _ _ _ own _ distinct suit is_none =
+    subst⁻¹ (λ more. AreDistinct (own ++ more)) is_none (alone own distinct)
+  where
+    differ : (first : Static) (rest : List Static)
+        → Each (λ (other : Static). ¬ (first.id ≡ other.id)) rest
+        → Each (λ (other : Static). ¬ (first.id ≡ other.id)) (rest ++ [])
+    differ first rest others =
+        each_joined (λ (other : Static). ¬ (first.id ≡ other.id)) rest [] others tt
+
+    alone : (own : List Static) → AreDistinct own → AreDistinct (own ++ [])
+    alone [] _ = tt
+    alone (first ∷ rest) (differs, others) = (differ first rest differs, alone rest others)
+stay_distinct (some Launches.Words) _ _ _ _ _ _ _ never = absurd never
+stay_distinct (some (Launches.Copied _ _)) _ _ _ own _ distinct suit given =
+    subst⁻¹ (λ more. AreDistinct (own ++ more)) given.is_it (with_it own distinct suit)
+  where
+    with_it : (own : List Static)
+        → AreDistinct own
+        → Each (λ (item : Static). IsTheProgramsOwn (Symbols.Static item.id)) own
+        → AreDistinct (own ++ [ given.item ])
+    with_it [] _ _ = (tt, tt)
+    with_it (first ∷ rest) (differs, others) (is_own, suit) =
+        (each_joined (λ (other : Static). ¬ (first.id ≡ other.id)) rest [ given.item ] differs
+            (λ same. is_own.2 (ap Symbols.Static same ∙ has_launch_symbol given), tt),
+          with_it rest others suit)
+
+-- ## At `main`
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) (stack_size : ℕ) (launch : Launch)
+    (is_base : IsBase launch.base it.memory_size) (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) {n : ℕ} (cfg : Config n) (boot : Fin n) (start : X86Machine n)
+    (loaded : IsLoaded cfg boot (image can_link it stack_size) launch start) where
+  abbrev here : Placed
+  here = placed can_link it is_base tables settings has_settings instances
+
+  pub given_are_held :
+      (value : Option LaunchValue) (words : HasLaunchValue value objects) (program : Program)
+      (placement : Placement program.declarations.target) (Describes : Provenance → Type 0)
+      (HasTables : Type 0) (more : List Static)
+      → AreGiven value launch program placement more
+      → (first : Core) → FindsInput launch first
+      → (used : Range) (ram : ℕ → ℕ)
+      → ((address : ℕ)
+          → in_range (range launch.base it.memory_size) address ≡ true
+          → in_range used address ≡ false
+          → ram address
+            ≡ memory_at_main
+                (linked_of here)
+                (began_as
+                  (linked_of here)
+                  value tables
+                  (words_to_clear (length file) it.memory_size)
+                  (length file)
+                  (all_entries here)
+                  first)
+                address)
+      → ((own : Definition) (address : ℕ)
+          → Owns here own address
+          → symbol_of own ≡ launch_symbol
+          → is_per_thread own.contents ≡ false
+          → in_range used address ≡ false)
+      → Each (IsHeld here program placement Describes (λ _. ram) HasTables) more
+  given_are_held none _ program placement Describes HasTables _ is_none _ _ _ ram _ _ =
+      subst⁻¹ (Each (IsHeld here program placement Describes (λ _. ram) HasTables)) is_none tt
+  given_are_held (some Launches.Words) _ _ _ _ _ _ never _ _ _ _ _ _ = absurd never
+  given_are_held (some (Launches.Copied size align)) words program placement Describes HasTables _
+        given first finds used ram has_memory is_unused =
+      let (own, is_item, (has_symbol, has_contents)) = words _ refl in
+      let large = given.is_large in
+      let is_size : size_of own.contents ≡ length launch.input =
+        omega only (ap size_of has_contents, large, given.same_size) in
+      let is_align : align_of own.contents ≡ align = omega only (ap align_of has_contents, large) in
+      let at_block : address_of here (symbol_of own) ≡ address_of here launch_symbol =
+        ap (address_of here) has_symbol in
+      let held : IsHeld here program placement Describes (λ _. ram) HasTables given.item =
+        LaunchStatic.launch_is_held here program placement Describes HasTables given.item
+          given.encoded given.is_plain given.same_nans given.is_public own is_item
+          (has_symbol ∙ ap Symbols.Static (sym given.has_id)) is_size
+          (subst⁻¹ (MayHold given.item.writable) has_contents tt)
+          (λ environment layout is_there has_layout.
+            is_align ∙ given.has_align environment layout is_there has_layout)
+          ram
+          λ offset number origin inside is_byte.
+            let within : offset < size = omega only (inside, given.same_size) in
+            let unused : in_range used (address_of here launch_symbol + offset) ≡ false =
+              is_unused own _
+                (record { is_item = is_item; is_inside = omega only (at_block, inside, is_size) })
+                has_symbol (ap is_per_thread has_contents) in
+            ap (λ place. ram (place + offset)) at_block
+            ∙ is_the_constant can_link it stack_size launch is_base tables settings has_settings
+                instances cfg boot start loaded words given.same_size first finds used ram
+                has_memory program given.item given.encoded offset number origin within unused
+                is_byte in
+      subst⁻¹ (Each (IsHeld here program placement Describes (λ _. ram) HasTables)) given.is_it
+        (held, tt)
