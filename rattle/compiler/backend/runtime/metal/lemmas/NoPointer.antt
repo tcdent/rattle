@@ -1,0 +1,366 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value that holds no pointer is stored as bytes that say nothing of where they came from. So the
+-- bytes that a loader passes are all that there is to know of its value.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌/◌, ◌^◌
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Expressions use scalar_value
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use
+    Bytes, Range, digits, from_list, from_offset, in_range, number_bytes, overwrite, read_number
+from RattleLanguage.Floats use float_size, is_pattern, some_nan
+from RattleLanguage.Layout use layout_of, layout_within
+from RattleLanguage.Layout.Scalars use
+    Layout, if_outside, in_niche, is_byte, maybe_uninit_layout, pattern_bytes, pointer_layout,
+    restricted, scalar_layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, encode_fields, encode_variant, field_range, is_number,
+    tag_of_variant, with_tag
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use all, bind, only_if, repeat
+from RattleLanguage.Proofs.EveryLayout use Closed, of_every_layout
+from RattleLanguage.Proofs.Layout use OfFields, shape_is_good
+from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Syntax use
+    Constant, Constants, Ty, aggregate_constant, function_constant, next_constant, no_constants,
+    non_null, raw_pointer, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Target use Endianness, Target, big_endian, little_endian, word_bytes
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, same_type, scalar
+from RattleLanguage.Value use
+    Byte, Provenance, Value, Values, aggregate, any_bytes, bool, byte, eqb_Format, eqb_IntTy, fits,
+    float, int, maybe_nan, next_value, no_provenance, no_values, ptr, to_bits, to_values, uninit,
+    unit, width
+from RattleMetalInputs.Launch use plain_value, plain_values
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+-- ## Bytes
+
+abbrev pub IsFree : Byte → Type 0
+IsFree uninit = Unit
+IsFree (byte _ origin) = origin ≡ no_provenance
+
+abbrev pub AreFree : Bytes → Type 0
+AreFree bytes = (i : ℕ) → IsFree (bytes i)
+
+abbrev AllFree : List Byte → Type 0
+AllFree [] = Unit
+AllFree (first ∷ rest) = IsFree first × AllFree rest
+
+-- ## Values
+
+abbrev mutual
+  pub HoldsNone : Value → Type 0
+  HoldsNone (ptr pointer) = pointer.provenance ≡ no_provenance
+  HoldsNone (any_bytes _ list) = AllFree list
+  HoldsNone (aggregate _ _ fields) = HoldNone fields
+  HoldsNone _ = Unit
+
+  pub HoldNone : Values → Type 0
+  HoldNone no_values = Unit
+  HoldNone (next_value first rest) = HoldsNone first × HoldNone rest
+
+-- What is stored, if anything is, is free.
+record Writes (found : Option Bytes) : Type 0 where
+  free : (bytes : Bytes) → found ≡ some bytes → AreFree bytes
+
+record Storing (layout : Layout) : Type 0 where
+  writes : (nans : ℕ) (value : Value) → HoldsNone value → Writes (layout.encode nans value)
+
+nothing : Writes none
+nothing = record { free = λ bytes never. absurd (none-ne-some bytes never) }
+
+just : (bytes : Bytes) → AreFree bytes → Writes (some bytes)
+just bytes free = record { free = λ own found. subst AreFree (some-injective bytes own found) free }
+
+either : (b : Bool) (x y : Option Bytes) → Writes x → Writes y → Writes (cond b x y)
+either true _ _ first _ = first
+either false _ _ _ second = second
+
+guarded : (b : Bool) (bytes : Bytes) → AreFree bytes → Writes (only_if b bytes)
+guarded true bytes free = just bytes free
+guarded false _ _ = nothing
+
+after : {A : Type 0} (first : Option A) (next : A → Option Bytes)
+    → ((a : A) → first ≡ some a → Writes (next a))
+    → Writes (bind first next)
+after (some a) _ writes = writes a refl
+after none _ _ = nothing
+
+digits_free : (n : ℕ) (p : Provenance) (i : ℕ) → p ≡ no_provenance → IsFree (digits n p i)
+digits_free _ _ zero is_none = is_none
+digits_free n p (suc i) is_none = digits_free (n / 256) p i is_none
+
+number_free : (order : Endianness) (size n : ℕ) (p : Provenance)
+    → p ≡ no_provenance
+    → AreFree (number_bytes order size n p)
+number_free little_endian _ n p is_none i = digits_free n p i is_none
+number_free big_endian size n p is_none i = digits_free n p (size - 1 - i) is_none
+
+list_free : (list : List Byte) → AllFree list → AreFree (from_list list)
+list_free [] _ _ = tt
+list_free (first ∷ rest) each zero = each.0
+list_free (first ∷ rest) each (suc i) = list_free rest each.1 i
+
+overwrite_free :
+    (r : Range) (new old : Bytes) → AreFree new → AreFree old → Writes (some (overwrite r new old))
+overwrite_free r new old first second = just (overwrite r new old) λ i.
+    elim (in_range r i) as (λ b. IsFree (elim b [ true ↦ new (i - r.start) | false ↦ old i ])) [
+      | true ↦ first (i - r.start)
+      | false ↦ second i
+    ]
+
+fields_write : (nans : ℕ) (fields : List Field)
+    → OfFields Storing fields
+    → (given : Values) → HoldNone given
+    → Writes (encode_fields nans fields given)
+fields_write _ [] _ no_values _ = just (λ _. uninit) λ _. tt
+fields_write nans (field ∷ fields) each (next_value value rest) none_held =
+    after (field.layout.encode (nans / 256 ^ field.offset) value) _ λ first has_first.
+      after (encode_fields nans fields rest) _ λ others has_others.
+        overwrite_free (field_range field) first others
+          ((each.0.writes (nans / 256 ^ field.offset) value none_held.0).free first has_first)
+          ((fields_write nans fields each.1 rest none_held.1).free others has_others)
+fields_write _ [] _ (next_value _ _) _ = nothing
+fields_write _ (_ ∷ _) _ no_values _ = nothing
+
+-- ## Each layout
+
+mod _ (target : Target) where
+  a_number : (b : Bool) (size n : ℕ) (p : Provenance)
+      → p ≡ no_provenance
+      → Writes (only_if b (number_bytes target.endianness size n p))
+  a_number b size n p is_none =
+      guarded b (number_bytes target.endianness size n p)
+        (number_free target.endianness size n p is_none)
+
+  a_pattern : (format : Format) (bits : ℕ) → Writes (pattern_bytes target format bits)
+  a_pattern format bits =
+      a_number (is_pattern format bits) (float_size format) bits no_provenance refl
+
+  pointer_stores : (lowest : ℕ) → Storing (pointer_layout target lowest)
+  pointer_stores lowest = record {
+    writes = λ _. elim [
+      | ptr p ↦ λ is_none.
+          a_number (leb lowest p.address && ltb p.address (256 ^ word_bytes target))
+            (word_bytes target) p.address p.provenance is_none
+      | _ ↦ λ _. nothing
+    ];
+  }
+
+  scalar_stores : (ty : Ty) → elim (scalar_layout target ty) as (λ _. Type 0) [
+    | some layout ↦ Storing layout
+    | none ↦ Unit
+  ]
+  scalar_stores Ty.unit = record {
+    writes = λ _. elim [ unit ↦ λ _. just (λ _. uninit) λ _. tt | _ ↦ λ _. nothing ];
+  }
+  scalar_stores Ty.bool = record {
+    writes = λ _. elim [
+      | bool b ↦ λ _. a_number true 1 (cond b 1 0) no_provenance refl
+      | _ ↦ λ _. nothing
+    ];
+  }
+  scalar_stores (Ty.int ty) = record {
+    writes = λ _. elim [
+      | int own n ↦ λ _.
+          a_number (eqb_IntTy own ty && fits ty n) (width ty / 8) (to_bits ty n) no_provenance refl
+      | _ ↦ λ _. nothing
+    ];
+  }
+  scalar_stores (Ty.float format) = record {
+    writes = λ _. elim [
+      | float own bits ↦ λ _. either (eqb_Format own format) _ none (a_pattern format bits) nothing
+      | _ ↦ λ _. nothing
+    ];
+  }
+  scalar_stores (Ty.maybe_nan format) = record {
+    writes = λ nans. elim [
+      | maybe_nan own (some bits) ↦ λ _.
+          either (eqb_Format own format)
+            (cond (nan_bits format bits) none (pattern_bytes target format bits)) none
+            (either (nan_bits format bits) none _ nothing (a_pattern format bits)) nothing
+      | maybe_nan own none ↦ λ _.
+          either (eqb_Format own format) _ none (a_pattern format (some_nan format nans)) nothing
+      | _ ↦ λ _. nothing
+    ];
+  }
+  scalar_stores raw_pointer = pointer_stores 0
+  scalar_stores non_null = pointer_stores 1
+  scalar_stores _ = tt
+
+  maybe_uninit_stores : (ty : Concrete) (inner : Layout) → Storing (maybe_uninit_layout ty inner)
+  maybe_uninit_stores ty inner = record {
+    writes = λ _. elim [
+      | any_bytes own list ↦ λ none_held.
+          let test = eqb (length list) inner.size && all is_byte list in
+          either (same_type own ty) (only_if test (from_list list)) none
+            (guarded test (from_list list) (list_free list none_held)) nothing
+      | _ ↦ λ _. nothing
+    ];
+  }
+
+  restricted_stores : (bounds : ℕ × ℕ) (plain : Layout)
+      → Storing plain
+      → Storing (restricted target (some bounds) plain)
+  restricted_stores bounds plain stores =
+      let gap = (restricted target (some bounds) plain).niche in
+      record {
+        writes = λ nans value none_held.
+            after (plain.encode nans value) (if_outside target gap) λ bytes found.
+              after (read_number target.endianness plain.size (from_offset 0 bytes))
+                (λ n. only_if (not (in_niche gap n)) bytes)
+                λ n _.
+                  guarded (not (in_niche gap n)) bytes
+                    ((stores.writes nans value none_held).free bytes found);
+      }
+
+  mod _ (ty : Concrete) (shape : Shape) (each : All (OfFields Storing) shape.variants) where
+    tag_writes : (variant : ℕ) (bytes : Bytes)
+        → AreFree bytes
+        → (tag : Option ℕ) → Writes (with_tag target ty shape variant bytes tag)
+    tag_writes variant bytes free none = guarded (is_number variant shape.untagged) bytes free
+    tag_writes _ bytes free (some n) =
+        overwrite_free shape.tag (number_bytes target.endianness shape.tag.size n no_provenance)
+          bytes (number_free target.endianness shape.tag.size n no_provenance refl) free
+
+    abbrev finish : (nans variant : ℕ) → Values → List Field → Option Bytes
+    finish nans variant given fields =
+        bind (encode_fields nans fields given)
+          λ bytes. with_tag target ty shape variant bytes (tag_of_variant shape variant)
+
+    shape_stores : Storing (aggregate_layout target ty shape)
+    shape_stores = record {
+      writes = λ nans. elim [
+        | aggregate own variant given ↦ λ none_held.
+            either (same_type own ty) (encode_variant target ty shape nans variant given) none
+              (after (get_elem? shape.variants variant) (finish nans variant given) λ fields found.
+                after (encode_fields nans fields given) _ λ bytes encodes.
+                  tag_writes variant bytes
+                    ((fields_write nans fields (all_at _ shape.variants variant fields each found)
+                        given none_held).free
+                      bytes encodes)
+                    (tag_of_variant shape variant))
+              nothing
+        | _ ↦ λ _. nothing
+      ];
+    }
+
+stores_closed : (declarations : Declarations) → Closed declarations Storing
+stores_closed declarations =
+    let target = declarations.target in
+    record {
+      of_scalar = scalar_stores target;
+      of_maybe_uninit = λ ty inner _. maybe_uninit_stores target ty inner;
+      of_shape = λ depth ty shape each found _.
+          shape_stores target ty shape
+            (shape_is_good Storing declarations (layout_within declarations depth) each
+              (is_proper_within declarations depth) ty shape found).1;
+      of_restricted = λ _ _ bounds plain _ _. restricted_stores target bounds plain;
+      with_niche = λ _ _ it. record { writes = it.writes };
+    }
+
+pub stores_free : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+    → layout_of declarations ty ≡ some layout
+    → (nans : ℕ) (value : Value) → HoldsNone value
+    → (bytes : Bytes) → layout.encode nans value ≡ some bytes
+    → AreFree bytes
+stores_free declarations ty layout found nans value none_held bytes stored =
+    ((of_every_layout declarations Storing (stores_closed declarations) ty layout found).writes nans
+        value none_held).free
+      bytes stored
+
+-- ## Constants
+
+mod _ (context : Context) where
+  when : (condition : Bool) (it value : Value)
+      → only_if condition it ≡ some value
+      → HoldsNone it
+      → HoldsNone value
+  when condition it value found none_held =
+      subst HoldsNone (only_if_found condition it found).1 none_held
+
+  -- What a scalar constant is, before anyone asks whether it has its type.
+  known_free : (known : Ty) (bits : ℕ) (value : Value)
+      → constant_value known bits ≡ some value
+      → HoldsNone value
+  known_free Ty.unit _ value found = when _ _ value found tt
+  known_free Ty.bool _ value found = when _ _ value found tt
+  known_free (Ty.int _) _ value found = when _ _ value found tt
+  known_free (Ty.float _) _ value found = when _ _ value found tt
+  known_free (Ty.maybe_nan _) _ value found = when _ _ value found tt
+  known_free raw_pointer bits value found =
+      subst HoldsNone
+        (some-injective (ptr (record { address = bits; provenance = no_provenance })) value found)
+        refl
+  known_free _ _ value never = absurd (none-ne-some value never)
+
+  padding_free : (count : ℕ) → AllFree (repeat count uninit)
+  padding_free zero = tt
+  padding_free (suc count) = (tt, padding_free count)
+
+  scalar_free : (ty : Ty) (bits : ℕ) (value : Value)
+      → scalar_value context ty bits ≡ some value
+      → HoldsNone value
+  scalar_free ty bits value found =
+      let (it, is_known, has_its_type) = bind_found {B = Value} _ _ found in
+      let (own, _, made) = bind_found {B = Value} (concrete context ty) _ is_known in
+      when _ it value has_its_type (of_type own it made)
+    where
+      of_type : (own : Concrete) (it : Value)
+          → elim own as (λ _. Option Value) [
+            | scalar known ↦ constant_value known bits
+            | maybe_uninit_of inner ↦
+                bind
+                  (type_layout context ty)
+                  λ layout. only_if (eqb bits 0) (any_bytes inner (repeat layout.size uninit))
+            | _ ↦ none
+          ]
+            ≡ some it
+          → HoldsNone it
+      of_type (scalar known) it made = known_free known bits it made
+      of_type (maybe_uninit_of inner) it made =
+          let (layout, _, same) = bind_found {B = Value} (type_layout context ty) _ made in
+          when _ _ it same (padding_free layout.size)
+      of_type _ it never = absurd (none-ne-some it never)
+
+  repeated :
+      (count : ℕ) (value : Value) → HoldsNone value → HoldNone (to_values (repeat count value))
+  repeated zero _ _ = tt
+  repeated (suc count) value none_held = (none_held, repeated count value none_held)
+
+  mutual
+    pub constant_free :
+        (it : Constant) (value : Value) → plain_value context it ≡ some value → HoldsNone value
+    constant_free (scalar_constant ty bits) value found = scalar_free ty bits value found
+    constant_free (aggregate_constant ty variant fields) value found =
+        let (own, _, rest) = bind_found {B = Value} (concrete context ty) _ found in
+        let (values, has, same) = bind_found {B = Value} (plain_values context fields) _ rest in
+        subst HoldsNone (some-injective (aggregate own variant values) value same)
+          (constants_free fields values has)
+    constant_free (repeat_constant ty count element) value found =
+        let (own, _, rest) = bind_found {B = Value} (concrete context ty) _ found in
+        let (one, has, same) = bind_found {B = Value} (plain_value context element) _ rest in
+        subst HoldsNone (some-injective (aggregate own 0 (to_values (repeat count one))) value same)
+          (repeated count one (constant_free element one has))
+    constant_free (function_constant _ _) value never = absurd (none-ne-some value never)
+    constant_free (table_constant _) value never = absurd (none-ne-some value never)
+    constant_free (static_constant _ _) value never = absurd (none-ne-some value never)
+
+    constants_free : (them : Constants) (values : Values)
+        → plain_values context them ≡ some values
+        → HoldNone values
+    constants_free no_constants values found =
+        subst HoldNone (some-injective no_values values found) tt
+    constants_free (next_constant first rest) values found =
+        let (one, has, more) = bind_found {B = Values} (plain_value context first) _ found in
+        let (others, have, same) = bind_found {B = Values} (plain_values context rest) _ more in
+        subst HoldNone (some-injective (next_value one others) values same)
+          (constant_free first one has, constants_free rest others have)
