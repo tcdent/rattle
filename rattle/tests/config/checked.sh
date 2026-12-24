@@ -33,6 +33,18 @@ run take false step
 refuses 'has no' take false another
 refuses "another's hash" take false BIN/x
 
+# An entry is of one compiler and of each input's contents and path.
+for file in rattle lib.rt; do
+  cp $file kept
+  echo changed >> $file
+  refuses 'has no' take false step
+  mv kept $file
+done
+mv lib.rt other.rt && echo other.rt > inputs
+refuses 'has no' take false step
+mv other.rt lib.rt && echo lib.rt > inputs
+run take false step
+
 # planted TAR_OPTION..: the entry has these members too.
 planted() {
   cp whole "$entry"

@@ -7,6 +7,8 @@ With `--define checked=take`, each of their steps copies its outputs from build/
 trusted. With `--define checked=record`, each runs as usual and also packs them. Otherwise this does nothing.
 """
 
+load(":targets.bzl", "PLATFORM_LOGIC")
+
 CHECKED_ATTRIBUTES = {
     "_checked": attr.label(default = "//:checked"),
     "_checked_by": attr.label(default = "//:bootstrapped", allow_single_file = True),
@@ -16,7 +18,7 @@ CHECKED_ATTRIBUTES = {
 def _is_released(label):
     # Building a program also proves NAME.tests of each crate below it.
     is_library = label == Label("//library/%s:%s" % (label.name.removesuffix(".tests"), label.name))
-    return is_library or label in [Label("//bazel:checked_logic"), Label("//bazel:checked_linux_logic")]
+    return is_library or label in [Label("//bazel:checked_logic")] + PLATFORM_LOGIC.values()
 
 def _as_file(ctx, files, **kwargs):
     return ctx.actions.args().add_all(files, **kwargs).use_param_file("%s", use_always = True).set_param_file_format("multiline")
