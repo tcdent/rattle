@@ -45,17 +45,25 @@ pub(crate) fn with_its_call(
     names
 }
 
-/// Nothing calls `main`, so it may only promise things.
+/// Whether `main` has a `requires`, for what its loader gives it. A `spec` has none.
+pub fn asks_of_loader(main: &Item, summary: &Summary) -> bool {
+    is_main(main) && summary.written.iter().any(|it| it.as_str() == "requires")
+}
+
+/// Nothing calls `main`, so it may only promise things. Only a loader can be taken to keep to its `requires`,
+/// and the platform says of which `main` that is so.
 pub(crate) fn check_clauses(
+    platform: &Terms,
     written: &Written<'_>,
     main: FunctionRef<'_>,
     summary: &Summary,
 ) -> Result<(), Error> {
-    let asks = ["ghost", "requires", "total_if", "panics_only_if"]
-        .iter()
-        .any(|keyword| !plain_clauses(written.syntax, keyword).is_empty());
+    let has = |keyword: &str| !plain_clauses(written.syntax, keyword).is_empty();
+    let asks = ["ghost", "total_if", "panics_only_if"].iter().any(|keyword| has(keyword));
+    let may_require = platform.told == Some(Told::Assumes);
 
     if asks
+        || has("requires") != may_require
         || summary.has_starred
         || summary.has_rows
         || named_clause(written.syntax, "requires", "io").is_some()
@@ -140,6 +148,22 @@ fn define_launched(written: &Written<'_>, stated: &mut Stated) -> Result<(), Err
     Ok(())
 }
 
+/// Defines `main-assumes`, for a `main` with a `requires` over its two words.
+fn define_assumed(written: &Written<'_>, stated: &mut Stated) {
+    if stated.platform.told != Some(Told::Assumes) {
+        return;
+    }
+    let clause = Library::Contracts.cite(written.item.path(), "requires-as-written");
+    written.define(
+        stated,
+        Library::Contracts,
+        "assumes",
+        Named::new().with("_", logic("TwoWords")),
+        Term::Universe(0),
+        logic("of_words").apply(clause).apply(Term::Local(0)),
+    );
+}
+
 /// Defines `main-guarantee`, which the verdict states, and `main-claim`, `main-lock_limit` and
 /// `main-contract`, which its proof goes through.
 pub(crate) fn define_claim(
@@ -148,6 +172,7 @@ pub(crate) fn define_claim(
     stated: &mut Stated,
 ) -> Result<(), Error> {
     define_launched(written, stated)?;
+    define_assumed(written, stated);
     let platform = stated.platform;
     let main = written.item;
     let own = |part: &str| Library::Contracts.cite(written.item.path(), part);
@@ -249,9 +274,14 @@ pub(crate) fn define_claim(
         ),
     );
 
-    let contract = logic("main_function")
+    let mut contract = logic("main_function")
         .apply(own("claim"))
         .apply(own("lock_limit"));
+    if platform.told == Some(Told::Assumes) {
+        contract = logic("told")
+            .apply(logic("TellsWords").apply(own("assumes")))
+            .apply(contract);
+    }
     written.define(
         stated,
         Library::Contracts,
