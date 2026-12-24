@@ -217,6 +217,14 @@ told 'static N: u8 = 1; const A: [u8; 1] = [unsafe { *(&N as *const u8) }];
 told 'trait T { fn a(&self); fn b(&self) { self.a() } } impl T for u8 { #[unconfined] fn a(&self) {} }
   fn f(x: u8) { x.b() }' "may do any IO" "main.rt:2" "found 1 error"
 
+# The error names the call that it points at, and not another unconfined function that comes by a bound.
+told 'trait S { fn put(&self); } impl S for u8 { #[unconfined] fn put(&self) {} } #[unconfined] fn init() {}
+  fn text<X: S>(x: &X) { x.put() }
+  fn f(x: u8) {
+    init();
+    text(&x)
+  }' "uses .*init., which may do any IO" "main.rt:4" "found 1 error"
+
 # An unconfined impl can't meet a bound under clauses about IO.
 told 'trait T { fn a(&self); } impl T for u8 { #[unconfined] fn a(&self) {} } fn keep<X: T>(_: &X) {}
   #[unconfined] fn f(x: u8) always io { io.log ≡ io.log } { keep(&x) }' "under clauses about IO" "found 1 error"
