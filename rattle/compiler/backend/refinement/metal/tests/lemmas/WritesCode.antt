@@ -2,17 +2,22 @@
 
 -- `KeepsCode` refuses a step that writes a byte of `OneImage`'s code, and one that runs a byte
 -- outside it. It allows a store to the stack.
+--
+-- `WritesWithin` refuses a store to memory that is neither the program's own nor usable, and one to the
+-- code. It allows one to the stack and one to the usable page, and says nothing of a page walker's mark.
 
 from Rattle.metal_example.specs.Lemmas.OneImage use boot, image, launch
-from Rattle.metal_image.specs.Executable use KeepsCode, written_by
-from Rattle.metal_image.specs.Loaded use IsCode
+from Rattle.metal_image.specs.Executable use KeepsCode, WritesWithin, stored_by, written_by
+from Rattle.metal_image.specs.Loaded use IsCode, MayWrite
 from X86.Base.Address use Bytes-loc, PAddr
 from X86.Init use [], some, ◌#◌, ◌∷◌
 from X86.Machine.Label use Label, access
 from X86.Machine.Memory use Agent, MemEvent, StoreKind
 from X86.Machine.Processor use ProcessorEvent, ProcessorEvent-access
+use X86.Std.BitVec
 from X86.Std.Fin use Fin
 from X86.Std.List use ◌∈◌
+from std.Logic use inl, inr
 from std.Path use refl, subst, sym, ◌≡◌
 
 abbrev pub storing : PAddr → Label 1
@@ -48,3 +53,62 @@ storing_on_the_stack = record {
     is_on_stack : (place : PAddr) → place ∈ [ 0x2ff8 ] → IsCode image launch place → ⊥
     is_on_stack _ ◌∈◌.head (_, below) = omega below
     is_on_stack _ (◌∈◌.tail later) _ = elim later [ ]
+
+-- ## Where it may write
+
+abbrev pub Within : Label 1 → Type 0
+Within = WritesWithin (MayWrite image launch)
+
+-- The page after the stack's top is somebody else's.
+pub storing_outside_is_wrong : Within (storing 0x3000) → ⊥
+unfolding access ProcessorEvent-access Bytes-loc BitVec.toNat BitVec.ofNat
+storing_outside_is_wrong within = elim (within.stores _ _ refl 0x3000 ◌∈◌.head) [
+  | inl (inl in_image, _) ↦ absurd (omega in_image)
+  | inl (inr on_stack, _) ↦ absurd (omega on_stack.1)
+  | inr (_, ◌∈◌.head, inside) ↦ cc only inside
+  | inr (_, ◌∈◌.tail never, _) ↦ elim never [ ]
+]
+
+pub storing_to_code_is_wrong : Within (storing 0x1001) → ⊥
+unfolding access ProcessorEvent-access Bytes-loc BitVec.toNat BitVec.ofNat
+storing_to_code_is_wrong within = elim (within.stores _ _ refl 0x1001 ◌∈◌.head) [
+  | inl (_, isnt_code) ↦ isnt_code (omega, omega)
+  | inr (_, ◌∈◌.head, inside) ↦ cc only inside
+  | inr (_, ◌∈◌.tail never, _) ↦ elim never [ ]
+]
+
+one_store : (at : PAddr) → MayWrite image launch at → Within (storing at)
+unfolding access ProcessorEvent-access Bytes-loc
+one_store at may = record {
+  stores = λ _ event same place among.
+      let is_it : event ≡ MemEvent.store StoreKind.plain [ (at, 0x90 # 8) ] = sym (cc same) in
+      is_there place (subst (λ it. place ∈ stored_by it) is_it among);
+}
+  where
+    is_there : (place : PAddr) → place ∈ [ at ] → MayWrite image launch place
+    is_there _ ◌∈◌.head = may
+    is_there _ (◌∈◌.tail later) = elim later [ ]
+
+pub storing_on_the_stack_is_fine : Within (storing 0x2ff8)
+unfolding BitVec.toNat BitVec.ofNat
+storing_on_the_stack_is_fine =
+    one_store 0x2ff8 (inl (inr (omega, omega), λ is_code. omega is_code.1))
+
+pub storing_to_usable_memory_is_fine : Within (storing 0x8800)
+storing_to_usable_memory_is_fine = one_store 0x8800 (inr (_, ◌∈◌.head, refl))
+
+-- A processor may mark an entry of its tables, which lie outside.
+abbrev marking : PAddr → Label 1
+marking place = Label.processor boot (
+    ProcessorEvent.memory
+      (MemEvent.walkUpdate [ record { addr = place; old = 1 # 8; new = 0x21 # 8 } ]))
+
+pub marking_a_table_is_fine : Within (marking 0x20_0000)
+unfolding access ProcessorEvent-access
+marking_a_table_is_fine = record {
+  stores = λ _ event same place among.
+      let is_it : event ≡ MemEvent.walkUpdate
+            [ record { addr = 0x20_0000; old = 1 # 8; new = 0x21 # 8 } ] =
+        sym (cc same) in
+      elim (subst (λ it. place ∈ stored_by it) is_it among) [ ];
+}

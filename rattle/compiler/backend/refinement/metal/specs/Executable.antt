@@ -3,7 +3,7 @@
 -- The theorem about an image: on the x86-64 processor itself, it does only what its MIR allows.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.metal_image.specs.Loaded use Image, IsCode, IsLoaded, Launch
+from Rattle.metal_image.specs.Loaded use Image, IsCode, IsLoaded, Launch, MayWrite
 from Rattle.metal_image.specs.Observe use observe
 from Rattle.metal_image.specs.Passed use ArePassed
 from Rattle.metal_image.specs.Subset use KeepsToSubset
@@ -112,6 +112,18 @@ written_by (MemEvent.fetch _ _) = []
 written_by (MemEvent.prefetch _) = []
 written_by (MemEvent.walkRead _ _) = []
 
+-- What the program itself stores. A processor also marks the entries of its page tables as it uses
+-- them, unasked. Those lie in the loader's memory, so they are left out here.
+abbrev pub stored_by : MemEvent → List PAddr
+stored_by (MemEvent.store _ bytes) = Bytes-loc bytes
+stored_by (MemEvent.rmw _ changes) = List.map (λ change. change.addr) changes
+stored_by (MemEvent.walkUpdate _) = []
+stored_by (MemEvent.load _) = []
+stored_by (MemEvent.fence _) = []
+stored_by (MemEvent.fetch _ _) = []
+stored_by (MemEvent.prefetch _) = []
+stored_by (MemEvent.walkRead _ _) = []
+
 -- A step runs only code, and writes none of it. Linux's theorem has this from the file, whose
 -- segments say what can be written. A flat image has none, and all of it is mapped to be written.
 pub record KeepsCode (IsCode : PAddr → Type 0) {n : ℕ} (label : Label n) : Type 0 where
@@ -127,8 +139,17 @@ pub record KeepsCode (IsCode : PAddr → Type 0) {n : ℕ} (label : Label n) : T
       → IsCode place
       → ⊥
 
+-- On Linux the kernel holds a process to its own memory. Here nothing does.
+pub record WritesWithin (MayWrite : PAddr → Type 0) {n : ℕ} (label : Label n) : Type 0 where
+  -- Seen when the store is made, which is before it reaches memory. By any agent: no device writes
+  -- memory, and the other processors are stopped.
+  pub stores : (agent : Agent (Fin n)) (event : MemEvent)
+      → access label ≡ some (agent, event)
+      → (place : PAddr) → place ∈ stored_by event
+      → MayWrite place
+
 pub record RunsAs {n : ℕ} (source : Source) (cfg : Config n) (boot : Fin n)
-    (IsCode : PAddr → Type 0) (interrupts : ApicMessage → Bool) (may_hang : HangingCalls)
+    (IsCode MayWrite : PAddr → Type 0) (interrupts : ApicMessage → Bool) (may_hang : HangingCalls)
     (start : X86Machine n) : Type 0 where
   -- No run does anything that the model doesn't describe.
   pub is_defined : Lts-Defined (metal cfg interrupts) start
@@ -138,6 +159,10 @@ pub record RunsAs {n : ℕ} (source : Source) (cfg : Config n) (boot : Fin n)
       → Lts.Steps (metal cfg interrupts) start labels now
       → (label : Label n) → label ∈ labels
       → KeepsCode IsCode label
+  pub writes_within : (labels : List (Label n)) (now : X86Machine n)
+      → Lts.Steps (metal cfg interrupts) start labels now
+      → (label : Label n) → label ∈ labels
+      → WritesWithin MayWrite label
   -- On any run, whatever the order of its steps.
   pub is_explained : (labels : List (Label n)) (now : X86Machine n)
       → Lts.Steps (metal cfg interrupts) start labels now
@@ -180,7 +205,10 @@ pub record IsExecutableOf (source : Source) (image : Image) (added : List Static
       → IsSafe source
       → IsHost cfg
       → IsLoaded cfg boot image launch start
-      → RunsAs source cfg boot (IsCode image launch) sends_none may_hang start
+      → RunsAs source cfg boot
+          (IsCode image launch)
+          (MayWrite image launch)
+          sends_none may_hang start
 
 -- What the compiler proves. One image does for every input that a loader may pass. The loader is the
 -- one that the program's verdict names, since what it may give is of the type that `main` takes.

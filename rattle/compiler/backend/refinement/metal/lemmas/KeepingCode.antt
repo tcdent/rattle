@@ -5,7 +5,8 @@
 -- of a page walker on a table, and no table is among the image's bytes.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.metal_image.specs.Executable use KeepsCode, metal, sends_none, written_by
+from Rattle.metal_image.specs.Executable use
+    KeepsCode, WritesWithin, metal, sends_none, stored_by, written_by
 from Rattle.metal_image.specs.Lemmas.Parked use parked_steps
 from Rattle.metal_image.specs.Lemmas.Running use
     InPhase, IsStill, Phase, Stage, leaves_access, served, served_away
@@ -37,28 +38,29 @@ from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- Whatever this machine does next, it runs only code and writes none of it.
-abbrev pub KeepsNext : {n : ℕ} → Config n → (PAddr → Type 0) → X86Machine n → Type 0
-KeepsNext {n} cfg IsCode machine =
+-- Whatever this machine does next, it runs only code, writes none of it, and stores only where it may.
+abbrev pub KeepsNext :
+    {n : ℕ} → Config n → (IsCode MayWrite : PAddr → Type 0) → X86Machine n → Type 0
+KeepsNext {n} cfg IsCode MayWrite machine =
     (after : X86Machine n) (label : Label n)
     → metal cfg sends_none machine label after
-    → KeepsCode IsCode label
+    → KeepsCode IsCode label × WritesWithin MayWrite label
 
 -- If that holds after any steps of a run, then each of its steps does so.
-pub run_keeps_code :
-    {n : ℕ} {cfg : Config n} {IsCode : PAddr → Type 0} {start now : X86Machine n}
+pub run_keeps :
+    {n : ℕ} {cfg : Config n} {IsCode MayWrite : PAddr → Type 0} {start now : X86Machine n}
     {labels : List (Label n)}
     → ((before : List (Label n)) (between : X86Machine n)
         → Lts.Steps (metal cfg sends_none) start before between
-        → KeepsNext cfg IsCode between)
+        → KeepsNext cfg IsCode MayWrite between)
     → Lts.Steps (metal cfg sends_none) start labels now
     → (label : Label n) → label ∈ labels
-    → KeepsCode IsCode label
-run_keeps_code _ Lts.Steps.nil _ never = elim never [ ]
-run_keeps_code each (Lts.Steps.cons step _) _ ◌∈◌.head = each [] _ Lts.Steps.nil _ _ step
-run_keeps_code each (Lts.Steps.cons step rest) label (◌∈◌.tail later) =
-    run_keeps_code (λ before between steps. each (_ ∷ before) between (Lts.Steps.cons step steps))
-      rest label later
+    → KeepsCode IsCode label × WritesWithin MayWrite label
+run_keeps _ Lts.Steps.nil _ never = elim never [ ]
+run_keeps each (Lts.Steps.cons step _) _ ◌∈◌.head = each [] _ Lts.Steps.nil _ _ step
+run_keeps each (Lts.Steps.cons step rest) label (◌∈◌.tail later) =
+    run_keeps (λ before between steps. each (_ ∷ before) between (Lts.Steps.cons step steps)) rest
+      label later
 
 same_places : (changes : List ByteUpdate)
     → List.map (λ change. change.addr) changes ≡ Bytes-loc (newBytes changes)
@@ -102,11 +104,15 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           → (place : PAddr) → place ∈ written_by shown
           → IsCode place
           → ⊥)
+      × ((shown : MemEvent)
+          → ProcessorEvent-access event ≡ some shown
+          → (place : PAddr) → place ∈ stored_by shown
+          → IsData place)
 
   spares_code :
       (i : Fin n) (event : ProcessorEvent) → Spares event → Keeps (Label.processor i event)
   unfolding access
-  spares_code i event (runs, writes) = record {
+  spares_code i event (runs, writes, _) = record {
     runs_only_code = λ j places bytes same.
         let is_fetch : event ≡ ProcessorEvent.memory (MemEvent.fetch places bytes) = cc same in
         runs (MemEvent.fetch places bytes) is_fetch;
@@ -117,21 +123,36 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
           listed is_code;
   }
 
+  stores_to_data : (i : Fin n) (event : ProcessorEvent)
+      → Spares event
+      → WritesWithin IsData (Label.processor i event)
+  unfolding access
+  stores_to_data i event (_, _, stores) = record {
+    stores = λ agent shown same place listed.
+        let (one, found, is_it) = no_access _ (ProcessorEvent-access event) same in
+        let is_shown : one ≡ shown = cc is_it in
+        stores shown (subst (λ it. ProcessorEvent-access event ≡ some it) is_shown found) place
+          listed;
+  }
+
   -- A step of no processor, that memory serves nothing.
   quiet_label : (label : Label n)
       → access label ≡ none
       → ((i : Fin n) (event : ProcessorEvent) → label ≡ Label.processor i event → ⊥)
-      → Keeps label
-  quiet_label label no_event is_none = record {
-    runs_only_code = λ i _ _ same. absurd (is_none i _ same);
-    writes_none = λ _ _ same. absurd (cc (sym no_event ∙ same));
-  }
+      → Keeps label × WritesWithin IsData label
+  quiet_label label no_event is_none =
+      (record {
+        runs_only_code = λ i _ _ same. absurd (is_none i _ same);
+        writes_none = λ _ _ same. absurd (cc (sym no_event ∙ same));
+      },
+        record { stores = λ _ _ same. absurd (cc (sym no_event ∙ same)) })
 
   -- No access of memory at all.
   nothing_there : (event : ProcessorEvent) → ProcessorEvent-access event ≡ none → Spares event
   unfolding ProcessorEvent-access
   nothing_there event no_event =
       (λ shown same. absurd (cc (sym no_event ∙ ap (λ it. ProcessorEvent-access it) same)),
+        λ shown same. absurd (cc (sym no_event ∙ same)),
         λ shown same. absurd (cc (sym no_event ∙ same)))
 
   mod _ {seen : Contents} {machine : X86Machine n}
@@ -161,13 +182,32 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
     marks_no_code (MemEvent.rmw _ _) (Leaves.all never) _ _ _ = absurd never
     marks_no_code (MemEvent.walkUpdate _) (Leaves.all never) _ _ _ = absurd never
 
+    marks_store_none : (shown : MemEvent)
+        → Leaves IsEntry machine.mem.contents shown
+        → (place : PAddr) → place ∈ stored_by shown
+        → IsData place
+    marks_store_none _ (Leaves.marks _ _ _ _ _ _) _ listed = elim listed [ ]
+    marks_store_none (MemEvent.walkRead _ _) (Leaves.all _) _ listed = elim listed [ ]
+    marks_store_none (MemEvent.load _) (Leaves.all _) _ listed = elim listed [ ]
+    marks_store_none (MemEvent.fetch _ _) (Leaves.all _) _ listed = elim listed [ ]
+    marks_store_none (MemEvent.prefetch _) (Leaves.all _) _ listed = elim listed [ ]
+    marks_store_none (MemEvent.fence _) (Leaves.all _) _ listed = elim listed [ ]
+    marks_store_none (MemEvent.store _ _) (Leaves.all never) _ _ = absurd never
+    marks_store_none (MemEvent.rmw _ _) (Leaves.all never) _ _ = absurd never
+    marks_store_none (MemEvent.walkUpdate _) (Leaves.all never) _ _ = absurd never
+
     unseen_spares :
         (event : ProcessorEvent) → IsUnseen IsCode IsEntry machine.mem.contents event → Spares event
     unseen_spares event unseen =
-        (λ shown same. (subst (IsUnseen IsCode IsEntry machine.mem.contents) same unseen).1,
-          λ shown same. marks_no_code shown (
+        let leaves : (shown : MemEvent)
+            → ProcessorEvent-access event ≡ some shown
+            → Leaves IsEntry machine.mem.contents shown =
+          λ shown same.
             leaves_access cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own
-              not_data apart aligned {machine = machine} still event shown same unseen))
+              not_data apart aligned {machine = machine} still event shown same unseen in
+        (λ shown same. (subst (IsUnseen IsCode IsEntry machine.mem.contents) same unseen).1,
+          λ shown same. marks_no_code shown (leaves shown same),
+          λ shown same. marks_store_none shown (leaves shown same))
 
   mod _ (first : Regs) (Then : End) where
     says_spares : {told left : Story} {event : ProcessorEvent} → Says told left event → Spares event
@@ -188,6 +228,16 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
         not_data place is_code
           (to_data place (subst (λ all. place ∈ all) (same_places changes) listed))
     joins_no_code (Joining.fence _) _ _ listed _ = elim listed [ ]
+
+    joins_data : {shown : MemEvent} {bytes : Bytes}
+        → Joining shown bytes
+        → ((place : PAddr) → place ∈ Bytes-loc bytes → IsData place)
+        → (place : PAddr) → place ∈ stored_by shown
+        → IsData place
+    joins_data (Joining.store _ _ _) to_data place listed = to_data place listed
+    joins_data (Joining.swap changes) to_data place listed =
+        to_data place (subst (λ all. place ∈ all) (same_places changes) listed)
+    joins_data (Joining.fence _) _ _ listed = elim listed [ ]
 
     joins_runs_none :
         {shown : MemEvent} {bytes : Bytes} → Joining shown bytes → RunsCode IsCode shown
@@ -210,7 +260,13 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
               ap (λ it. ProcessorEvent-access it) (sym stored) ∙ same in
             let is_that : shown ≡ other = cc found in
             subst (λ it. (place : PAddr) → place ∈ written_by it → IsCode place → ⊥) is_that
-              (joins_no_code joining to_data))
+              (joins_no_code joining to_data),
+          λ other same.
+            let found : some shown ≡ some other =
+              ap (λ it. ProcessorEvent-access it) (sym stored) ∙ same in
+            let is_that : shown ≡ other = cc found in
+            subst (λ it. (place : PAddr) → place ∈ stored_by it → IsData place) is_that
+              (joins_data joining to_data))
 
     commit_spares :
         {event it : ProcessorEvent} → event ≡ it → ProcessorEvent-access it ≡ none → Spares event
@@ -283,44 +339,60 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
                 way.still.marked way.calm step halted serves in
             unseen_spares {machine = machine} way.still event idle.unseen
 
-    -- Any step from where the program is followed.
-    pub step_keeps_code :
+    -- Any processor's step from where the program is followed.
+    step_spares :
+        {phase : Phase} {seen : Contents} {told : Story} {machine t : X86Machine n} {i : Fin n}
+        {event : ProcessorEvent} {c : Processor}
+        → InPhase cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own not_data
+            apart aligned first Then phase seen told machine
+        → Processor-Step x86Isa cfg.profile
+            (cfg.cpu i)
+            (Config.isRam cfg)
+            (Table.get machine.processors i)
+            event c
+        → Machine-Serve cfg (x86Memory cfg.profile) machine i event t
+        → Spares event
+    step_spares {machine = machine} {t = t} {i = i} {event = event} {c = c} way step serve =
+        by_cases (i == boot)
+          (λ here.
+            let same = eq_of_beq i boot here in
+            boot_spares way
+              (subst
+                (λ at.
+                  Processor-Step x86Isa cfg.profile (cfg.cpu at) (Config.isRam cfg)
+                    (Table.get machine.processors at) event c)
+                same step)
+              (subst (λ at. Machine-Serve cfg (x86Memory cfg.profile) machine at event t) same
+                serve))
+          λ elsewhere.
+            let differs : i ≢ boot = λ same. absurd (cc (elsewhere, beq_of_eq i boot same)) in
+            let (_, unseen) =
+              parked_steps x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) contents
+                machine.mem.contents IsCode IsEntry way.still.marked (way.others i differs) step
+                (served_away cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own
+                  not_data apart aligned {machine = machine} way.still differs serve) in
+            unseen_spares {machine = machine} way.still event unseen
+
+    -- Any step at all from there.
+    pub step_keeps :
         {phase : Phase} {seen : Contents} {told : Story} {machine after : X86Machine n}
         {label : Label n}
         → InPhase cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own not_data
             apart aligned first Then phase seen told machine
         → metal cfg sends_none machine label after
-        → Keeps label
+        → Keeps label × WritesWithin IsData label
     unfolding closed access
-    step_keeps_code {machine} way (Machine-Step.processor {i} {e = event} {c} {t} step serve, _) =
-        spares_code i event (
-          by_cases (i == boot)
-            (λ here.
-              let same = eq_of_beq i boot here in
-              boot_spares way
-                (subst
-                  (λ at.
-                    Processor-Step x86Isa cfg.profile (cfg.cpu at) (Config.isRam cfg)
-                      (Table.get machine.processors at) event c)
-                  same step)
-                (subst (λ at. Machine-Serve cfg (x86Memory cfg.profile) machine at event t) same
-                  serve))
-            λ elsewhere.
-              let differs : i ≢ boot = λ same. absurd (cc (elsewhere, beq_of_eq i boot same)) in
-              let (_, unseen) =
-                parked_steps x86Isa cfg.profile (cfg.cpu i) (Config.isRam cfg) contents
-                  machine.mem.contents IsCode IsEntry way.still.marked (way.others i differs) step
-                  (served_away cfg boot contents IsCode IsOwn IsData IsEntry code_is_own data_is_own
-                    not_data apart aligned {machine = machine} way.still differs serve) in
-              unseen_spares {machine = machine} way.still event unseen)
-    step_keeps_code _ (Machine-Step.memory _, _) = quiet_label _ refl λ _ _ never. cc never
-    step_keeps_code _ (Machine-Step.device _, is_closed) = absurd (cc is_closed)
-    step_keeps_code _ (Machine-Step.deviceInterrupt, is_closed) = absurd (cc is_closed)
-    step_keeps_code _ (Machine-Step.tick, _) = quiet_label _ refl λ _ _ never. cc never
-    step_keeps_code _ (Machine-Step.timer, _) = quiet_label _ refl λ _ _ never. cc never
-    step_keeps_code _ (Machine-Step.shootdown _ _ _ _ _ _ _, _) =
+    step_keeps way (Machine-Step.processor {i} {e = event} step serve, _) =
+        let spares = step_spares way step serve in
+        (spares_code i event spares, stores_to_data i event spares)
+    step_keeps _ (Machine-Step.memory _, _) = quiet_label _ refl λ _ _ never. cc never
+    step_keeps _ (Machine-Step.device _, is_closed) = absurd (cc is_closed)
+    step_keeps _ (Machine-Step.deviceInterrupt, is_closed) = absurd (cc is_closed)
+    step_keeps _ (Machine-Step.tick, _) = quiet_label _ refl λ _ _ never. cc never
+    step_keeps _ (Machine-Step.timer, _) = quiet_label _ refl λ _ _ never. cc never
+    step_keeps _ (Machine-Step.shootdown _ _ _ _ _ _ _, _) =
         quiet_label _ refl λ _ _ never. cc never
-    step_keeps_code _ (Machine-Step.skipShootdown _ _ _ _ _ _, _) =
+    step_keeps _ (Machine-Step.skipShootdown _ _ _ _ _ _, _) =
         quiet_label _ refl λ _ _ never. cc never
-    step_keeps_code _ (Machine-Step.splitShootdown _ _ _ _ _ _, _) =
+    step_keeps _ (Machine-Step.splitShootdown _ _ _ _ _ _, _) =
         quiet_label _ refl λ _ _ never. cc never
