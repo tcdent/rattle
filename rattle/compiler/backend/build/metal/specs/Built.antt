@@ -3,8 +3,7 @@
 -- What the build of a program with nothing under it ensures of an image that it calls proved: wherever a
 -- loader puts it, it does what the MIR says that the build was given, before any pass.
 --
--- The first program that is built so is `tests/bare/total`, with no value, no table and port calls
--- only. `tests/bare/proved_test.sh` asks that this build made its image.
+-- `tests/bare/proved_test.sh` lists programs that are built so. The first was `tests/bare/total`.
 
 from Prim.Native.Nat use ℕ
 from Rattle.codegen.specs.Closed use IsClosed
@@ -12,34 +11,53 @@ from Rattle.codegen.specs.Crate use Crate
 from Rattle.codegen.specs.Internal.Unlinked use GivesStatus
 from Rattle.metal_image.specs.Built use image_of
 from Rattle.metal_image.specs.Executable use IsExecutableOf
-from Rattle.metal_program.specs.Image use source_of
+from Rattle.metal_program.specs.Image use source_of, started
 from Rattle.runtime.types use bare-BareConfig as BareConfig
 from RattleBehavior.Behavior use Source
 from RattleBehavior.Budget use RuntimeConfig
 from RattleDenotation.Program use no_foreign_code
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Limits use CompilationConfig
-from RattleLanguage.Syntax use Function
-from std.List use List, []
-from std.Option use none, some
+from RattleLanguage.Syntax use Constant, Function, Static, Ty, TypeId
+from RattleLanguage.Types use Declarations
+from RattleMetalInputs.Launch use holds_no_pointer, launch_static, lays_out
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
 abbrev pub given : CompilationConfig → List Crate → (main : ℕ) → RuntimeConfig → Source
 given = source_of no_foreign_code
 
-pub record IsImage (bare : BareConfig) (main : ℕ) (source : Source) (bytes : List ℕ) : Type 0 where
+-- What a loader may add to a program: nothing, or a value of the launch type with this id. The
+-- value points to nothing, and MIR's start can lay it out at that type.
+abbrev pub MayPass : Declarations → (passes : Option TypeId) → (added : List Static) → Type 0
+MayPass _ none added = added ≡ []
+MayPass declarations (some id) added =
+    (value : Constant) × (holds_no_pointer value ≡ true)
+    × (lays_out declarations (Ty.named id) value ≡ true)
+    × (added ≡ [ launch_static (Ty.named id) value ])
+
+-- One image, whatever a loader passes of that type and whichever memory it calls usable.
+pub record IsImage (bare : BareConfig) (main : ℕ) (passes : Option TypeId) (source : Source)
+    (bytes : List ℕ) : Type 0 where
   pub has_signature : (f : Function) → source.program.functions main ≡ some f → GivesStatus f
   pub memory_size : ℕ
   pub code_end : ℕ
-  pub is_executable :
-      IsExecutableOf source (image_of bare.own_stack source.config bytes memory_size code_end) []
+  pub is_executable : (added : List Static) (usable : List Range)
+      → MayPass source.program.declarations passes added
+      → IsExecutableOf
+          (started source added usable)
+          (image_of bare.own_stack source.config bytes memory_size code_end)
+          added
 
 abbrev pub IsProvedImage :
     CompilationConfig
     → List Crate
     → (main : ℕ) → RuntimeConfig
     → BareConfig
-    → (bytes : List ℕ) → Type 0
-IsProvedImage limits crates main config bare bytes =
+    → (passes : Option TypeId) → (bytes : List ℕ) → Type 0
+IsProvedImage limits crates main config bare passes bytes =
     config.inputs ≡ none
     → IsClosed (given limits crates main config).program
-    → IsImage bare main (given limits crates main config) bytes
+    → IsImage bare main passes (given limits crates main config) bytes

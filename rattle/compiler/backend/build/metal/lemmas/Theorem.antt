@@ -1,39 +1,69 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- A verified program that its loader passes nothing, and what the build ensures of an image of it, are
--- enough for the program's contract to hold of the image: on every host that the theorem covers, and
--- wherever a loader puts it.
+-- A verified program, with the loader that its verdict names, and what the build ensures of an
+-- image of it are enough for the program's contract to hold of the image: on every host that the
+-- theorem covers, and wherever a loader puts it.
 
 from Prim.Native.Nat use ℕ
 from Rattle.codegen.specs.Crate use Crate
 from Rattle.codegen.specs.Lemmas.Closed use is_closed_on
 from Rattle.codegen.specs.Program use code_of
-from Rattle.metal_build.specs.Built use IsProvedImage, given
+from Rattle.metal_build.specs.Built use IsProvedImage, MayPass, given
 from Rattle.metal_build.specs.Proved use Holds
 from Rattle.metal_image.specs.Built use FlatImageMeetsClaim, IsFlatImageOf, image_of
 from Rattle.metal_image.specs.Executable use IsExecutableOf
 from Rattle.metal_image.specs.Lemmas.Claim use flat_image_meets_claim
-from Rattle.metal_image.specs.Lemmas.OfBuild use is_flat_image
+from Rattle.metal_program.specs.Image use started
 from Rattle.runtime.types use bare-BareConfig as BareConfig
 from RattleBehavior.Behavior use Source
 from RattleBehavior.Budget use RuntimeConfig
 from RattleGuarantees.Crates use CrateCode, link
 from RattleGuarantees.Guarantee use Claim, apart_from_reports
-from RattleGuarantees.Verified use IsVerified
+from RattleGuarantees.Verified use IsVerified, Loader
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use Constant, Ty, TypeId
+from RattleLanguage.Types use Declarations
 from RattleMetal.Calls use metal_calls
 from RattleMetal.Target use x86_64_metal
-from RattleMetalInputs.Launch use no_launch
-from std.List use List, [], map
-from std.Option use none
+from RattleMetalInputs.Launch use holds_no_pointer, lays_out, no_launch, typed_loader
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, map
+from std.Option use Option, none, some
 from std.Path use refl, subst, sym, ◌≡◌
 
+both_hold : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_hold true _ holds = (refl, holds)
+both_hold false _ never = absurd (cc only never)
+
+-- The build's image is for a program that this loader starts: what it adds may be passed.
+abbrev pub SuitsLoader : {Input : Type 0} → Loader Input → Declarations → Option TypeId → Type 0
+SuitsLoader {Input} loader declarations passes =
+    (input : Input)
+    → loader.may_give input ≡ true
+    → MayPass declarations passes (loader.statics input)
+
+pub nothing_suits : (declarations : Declarations) → SuitsLoader no_launch declarations none
+nothing_suits _ _ _ = refl
+
+pub a_value_suits : (declarations : Declarations) (id : TypeId) (Keeps : Constant → Type 0)
+    (usable_of : Constant → List Range)
+    → SuitsLoader (typed_loader declarations (Ty.named id) Keeps usable_of) declarations (some id)
+a_value_suits declarations id _ _ (value, _) may =
+    let (plain, laid) =
+      both_hold (holds_no_pointer value) (lays_out declarations (Ty.named id) value) may in
+    (value, plain, laid, refl)
+
 mod _ {limits : CompilationConfig} {crates : List Crate} {main : ℕ} {config : RuntimeConfig}
-    {bare : BareConfig} {bytes : List ℕ} (no_inputs : config.inputs ≡ none)
-    (built : IsProvedImage limits crates main config bare bytes) where
-  pub is_flat_image_of_verified {κ μ} : {claim : Unit {0} → Claim {κ, μ}}
-      → IsVerified x86_64_metal limits metal_calls no_launch (map code_of crates) main claim
-      → IsFlatImageOf no_launch bare.own_stack config
+    {bare : BareConfig} {passes : Option TypeId} {bytes : List ℕ} (no_inputs : config.inputs ≡ none)
+    (built : IsProvedImage limits crates main config bare passes bytes) {Input : Type 0}
+    (loader : Loader Input)
+    (suits : SuitsLoader loader
+      (link x86_64_metal limits metal_calls (map code_of crates)).declarations
+      passes) where
+  pub is_flat_image_of_verified {κ μ} : {claim : Input → Claim {κ, μ}}
+      → IsVerified x86_64_metal limits metal_calls loader (map code_of crates) main claim
+      → IsFlatImageOf loader bare.own_stack config
           (link x86_64_metal limits metal_calls (map code_of crates))
           main bytes
   is_flat_image_of_verified verified =
@@ -41,43 +71,84 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {main : ℕ} {config : 
         is_closed_on limits metal_calls (map code_of crates) verified.typed refl verified.loads in
       let image = built no_inputs closed in
       let source : Source = given limits crates main config in
-      is_flat_image bare.own_stack config source.program main bytes image.memory_size image.code_end
-        (refl, refl) image.has_signature refl
-        (subst
-          (λ inputs.
-            IsExecutableOf
-              (record source { config = record config { inputs = inputs } })
-              (image_of bare.own_stack config bytes image.memory_size image.code_end)
-              [])
-          no_inputs image.is_executable)
+      record {
+        memory_size = image.memory_size;
+        code_end = image.code_end;
+        is_compiled = record {
+          is_for_metal = (refl, refl);
+          has_signature = image.has_signature;
+          is_executable = λ input may.
+              let added = loader.statics input in
+              let usable = loader.usable input in
+              subst
+                (λ inputs.
+                  IsExecutableOf
+                    (record (started source added usable) {
+                      config = record config { inputs = inputs };
+                    })
+                    (image_of bare.own_stack config bytes image.memory_size image.code_end)
+                    added)
+                no_inputs (image.is_executable added usable (suits input may));
+        };
+      }
 
   -- The verdict's claim is apart from a panic's report already, as the compiler writes each.
-  pub image_meets_claim {κ μ} : {claim : Unit {0} → Claim {κ, μ}}
-      → IsVerified x86_64_metal limits metal_calls no_launch (map code_of crates) main
+  pub image_meets_claim {κ μ} : {claim : Input → Claim {κ, μ}}
+      → IsVerified x86_64_metal limits metal_calls loader (map code_of crates) main
           (λ input. apart_from_reports (claim input))
-      → FlatImageMeetsClaim no_launch bare.own_stack config
+      → FlatImageMeetsClaim loader bare.own_stack config
           (link x86_64_metal limits metal_calls (map code_of crates))
           main claim bytes
   image_meets_claim verified =
       flat_image_meets_claim verified (is_flat_image_of_verified verified)
 
 -- For a verdict of any crates. `proved` is the claim as the compiler writes it, and `claim` as a reader has it.
-pub verdict_holds {κ μ} : (limits : CompilationConfig) (crates : List CrateCode) (main : ℕ)
-    (proved claim : Unit {0} → Claim {κ, μ})
+pub verdict_holds {κ μ} : {Input : Type 0} (loader : Loader Input) (passes : Option TypeId)
+    (limits : CompilationConfig) (crates : List CrateCode) (main : ℕ)
+    (proved claim : Input → Claim {κ, μ})
+    → SuitsLoader loader (link x86_64_metal limits metal_calls crates).declarations passes
     → proved ≡ (λ input. apart_from_reports (claim input))
-    → IsVerified x86_64_metal limits metal_calls no_launch crates main proved
-    → Holds limits crates main claim
-verdict_holds limits crates main _ claim same verified units config bare bytes is_code no_inputs built =
-    let moved = subst (IsVerified x86_64_metal limits metal_calls no_launch crates main) same verified in
+    → IsVerified x86_64_metal limits metal_calls loader crates main proved
+    → Holds loader passes limits crates main claim
+verdict_holds loader passes limits crates main _ claim suits same verified units config bare bytes
+      is_code no_inputs built =
+    let moved =
+      subst (IsVerified x86_64_metal limits metal_calls loader crates main) same verified in
     subst
       (λ code.
-        FlatImageMeetsClaim no_launch bare.own_stack config
+        FlatImageMeetsClaim loader bare.own_stack config
           (link x86_64_metal limits metal_calls code)
           main claim bytes)
       is_code
-      (image_meets_claim no_inputs built
+      (image_meets_claim no_inputs built loader
         (subst
           (λ code.
-            IsVerified x86_64_metal limits metal_calls no_launch code main
+            SuitsLoader loader (link x86_64_metal limits metal_calls code).declarations passes)
+          (sym is_code) suits)
+        (subst
+          (λ code.
+            IsVerified x86_64_metal limits metal_calls loader code main
               (λ input. apart_from_reports (claim input)))
           (sym is_code) moved))
+
+-- For a program that takes nothing, `Holds` is just this.
+pub it_takes_nothing {κ μ} : (limits : CompilationConfig) (crates : List CrateCode) (main : ℕ)
+    (claim : Unit {0} → Claim {κ, μ})
+    → Holds no_launch none limits crates main claim
+      ≡ ((units : List Crate) (config : RuntimeConfig) (bare : BareConfig) (bytes : List ℕ)
+          → map code_of units ≡ crates
+          → config.inputs ≡ none
+          → IsProvedImage limits units main config bare none bytes
+          → FlatImageMeetsClaim no_launch bare.own_stack config
+              (link x86_64_metal limits metal_calls crates)
+              main claim bytes)
+it_takes_nothing _ _ _ _ = refl
+
+pub alone_holds {κ μ} : (limits : CompilationConfig) (crates : List CrateCode) (main : ℕ)
+    (proved claim : Unit {0} → Claim {κ, μ})
+    → proved ≡ (λ input. apart_from_reports (claim input))
+    → IsVerified x86_64_metal limits metal_calls no_launch crates main proved
+    → Holds no_launch none limits crates main claim
+alone_holds limits crates main proved claim =
+    verdict_holds no_launch none limits crates main proved claim
+      (nothing_suits (link x86_64_metal limits metal_calls crates).declarations)
