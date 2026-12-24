@@ -3,10 +3,12 @@
 -- What the start code's stores leave, byte by byte, in the words of `memory_at_main`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Machine use stored
+from Rattle.assembler.specs.Machine use load, stored
 from Rattle.metal_runtime.specs.Lemmas.AtMain use with_entry, with_zeros
 from Rattle.metal_runtime.specs.Lemmas.Clearing use cleared
+from Rattle.metal_runtime.specs.Lemmas.Copying use copied
 from Rattle.metal_runtime.specs.Lemmas.UpToMain use recorded_words
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes
 from RattleLanguage.Bytes use in_range, range
 from RattleLists.Cases use by_test
 from native.Bool use eqb
@@ -19,7 +21,7 @@ from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 -- ## One word
 
 -- One word's bytes, the lowest first.
-abbrev byte_in : (word index : ℕ) → ℕ
+abbrev pub byte_in : (word index : ℕ) → ℕ
 byte_in word index = word / 2 ^ (8 * index) % 256
 
 next_byte : (word index : ℕ) → byte_in (word / 256) index ≡ byte_in word (index + 1)
@@ -140,3 +142,79 @@ mod _ (settings : ℕ) (words : List ℕ) (bytes : ℕ → ℕ) (address : ℕ) 
 pub recorded_is : (settings : ℕ) (words : List ℕ) (bytes : ℕ → ℕ)
     → recorded_words settings words bytes ≡ with_entry settings words bytes
 recorded_is settings words bytes = λ i address. recorded_byte settings words bytes address i
+
+-- ## The loader's value
+
+still_bytes : (at byte : ℕ) (bytes : ℕ → ℕ) → AreBytes bytes → AreBytes (stored 1 at byte bytes)
+still_bytes at byte bytes are_bytes address =
+    let one = stored_is 1 at byte bytes address in
+    by_test (in_range (range at 1) address)
+      (λ inside.
+        let is_it : stored 1 at byte bytes address ≡ byte / 2 ^ (8 * (address - at)) % 256 =
+          one
+          ∙ ap (λ test. cond test (byte / 2 ^ (8 * (address - at)) % 256) (bytes address)) inside in
+        omega only is_it)
+      λ outside.
+        let is_it : stored 1 at byte bytes address ≡ bytes address =
+          one
+          ∙ ap (λ test. cond test (byte / 2 ^ (8 * (address - at)) % 256) (bytes address))
+              outside in
+        omega only (is_it, are_bytes address)
+
+-- Each byte of the value is where it belongs, and all others are as they were.
+pub copied_is : (count from to : ℕ) (bytes : ℕ → ℕ)
+    → AreBytes bytes
+    → ((place : ℕ)
+        → (from ≤ place) × (place < from + count)
+        → (to ≤ place) × (place < to + count)
+        → ⊥)
+    → (address : ℕ)
+    → copied count from to bytes address
+      ≡ cond (in_range (range to count) address) (bytes (from + (address - to))) (bytes address)
+unfolding load
+copied_is zero _ to _ _ _ address =
+    let outside : in_range (range to 0) address ≡ false = grind_qf in rw outside refl
+copied_is (suc count) from to bytes are_bytes misses address =
+    let first = bytes from in
+    let after = stored 1 to (load 1 from bytes) bytes in
+    let word : load 1 from bytes ≡ first = omega in
+    let small = are_bytes from in
+    let at_first : after to ≡ first =
+      stored_is 1 to (load 1 from bytes) bytes to
+      ∙ let here : in_range (range to 1) to ≡ true = grind_qf in
+        let none_before : to - to ≡ 0 = omega in
+        rw (here, none_before) (omega only (word, small)) in
+    let elsewhere : (place : ℕ) → (place ≡ to → ⊥) → after place ≡ bytes place = λ place other.
+      stored_is 1 to (load 1 from bytes) bytes place
+      ∙ let not_here : in_range (range to 1) place ≡ false = grind_qf only other in
+        rw not_here refl in
+    let rest =
+      copied_is count (from + 1) (to + 1) after (still_bytes to _ bytes are_bytes)
+        (λ place source target.
+          misses place (omega only source, omega only source)
+            (omega only target, omega only target))
+        address in
+    by_test (in_range (range (to + 1) count) address)
+      (λ inside.
+        let (above, below) : (to + 1 ≤ address) × (address < to + 1 + count) =
+          grind_qf only inside in
+        let whole : in_range (range to (suc count)) address ≡ true = grind_qf only (above, below) in
+        let index : from + 1 + (address - (to + 1)) ≡ from + (address - to) = omega only above in
+        rw whole (
+          rest
+          ∙ (rw inside refl)
+          ∙ ap after index
+          ∙ elsewhere _
+              λ same. misses to (omega only same, omega only (same, below)) (omega, omega)))
+      λ outside.
+        by_test (eqb address to)
+          (λ same.
+            let is_it : address ≡ to = grind_qf only same in
+            let whole : in_range (range to (suc count)) address ≡ true = grind_qf only is_it in
+            let index : from + (address - to) ≡ from = omega only is_it in
+            rw whole (rest ∙ rw outside refl ∙ ap after is_it ∙ at_first ∙ ap bytes (sym index)))
+          λ other.
+            let differs : address ≡ to → ⊥ = grind_qf only other in
+            let whole : in_range (range to (suc count)) address ≡ false =
+              grind_qf only (outside, differs) in
+            rw whole (rest ∙ rw outside refl ∙ elsewhere address differs)

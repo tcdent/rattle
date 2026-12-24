@@ -2,19 +2,22 @@
 
 -- What the start code left when it calls `main`, as `IsAtMain` states it.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, stored
-from Rattle.assembler.types use R12, R13, R14
+from Rattle.assembler.types use R12, R13, R14, Rdi
 from Rattle.metal_runtime.specs.Lemmas.AtMain use
-    Began, IsAtMain, memory_at_main, with_entry, with_sizes, with_words, with_zeros
+    Began, IsAtMain, Passed, memory_at_main, with_entry, with_passed, with_sizes, with_zeros
 from Rattle.metal_runtime.specs.Lemmas.Calling use IsCalled
 from Rattle.metal_runtime.specs.Lemmas.Clearing use cleared
+from Rattle.metal_runtime.specs.Lemmas.Copying use copied
 from Rattle.metal_runtime.specs.Lemmas.UpToMain use
-    before_pointers, entry_of, kept_words, recorded_words
-from Rattle.metal_runtime.specs.Lemmas.Written use cleared_is, recorded_is, stored_is
+    MayTake, before_pointers, entry_of, recorded_words, taken
+from Rattle.metal_runtime.specs.Lemmas.Written use
+    byte_in, cleared_is, copied_is, recorded_is, stored_is
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.runtime.specs.Bare use launch_symbol
+from Rattle.runtime.types use bare-Launch as Launch, bare-Launch as Launches
 from Rattle.runtime_theory.specs.Built use settings_address
 from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes
 from Rattle.runtime_theory.specs.Lemmas.Regions use Stack
@@ -22,70 +25,142 @@ from Rattle.runtime_theory.specs.Lemmas.Start use Entry, filled_in, load_address
 from RattleFunction.Processor use Image
 from RattleLanguage.Bytes use Range, in_range, range
 from RattleLists.Cases use by_test
+from native.Bool use ltb
 from std.Bool use Bool, cond, false, true
 from std.List use List
-from std.Option use none, some
-from std.Path use ap, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- What the launch passes, by the registers that the loader left.
+abbrev pub passed_by : Option Launch → Core → Passed
+passed_by none _ = record { size = 0; byte_at = λ _. 0 }
+passed_by (some (Launches.Copied size _)) s = record {
+  size = size;
+  byte_at = λ offset. s.bytes (s.register Rdi + offset);
+}
+passed_by (some Launches.Words) s = record {
+  size = 16;
+  byte_at = λ offset.
+      cond (ltb offset 8) (byte_in (s.register R13) offset) (byte_in (s.register R14) (offset - 8));
+}
 
 -- What the start code began with, from its registers and memory before the compiler's part.
 abbrev pub began_as :
-    (linked : Linked) (has_words : Bool) (tables count start : ℕ) (entries : List Entry)
+    (linked : Linked) (value : Option Launch) (tables count start : ℕ) (entries : List Entry)
     → Core
     → Began
-began_as linked has_words tables count start entries s = record {
+began_as linked value tables count start entries s = record {
   loaded = s.bytes;
   zeros = range (load_address linked + start) (8 * count);
   entry = entry_of s;
-  words = cond has_words (some (s.register R13, s.register R14)) none;
+  passed = passed_by value s;
   tables = tables;
   stack_size = s.register R12;
   base = load_address linked;
   entries = entries;
 }
 
-pub same_memory :
-    (linked : Linked) (has_words : Bool) (tables count start : ℕ) (entries : List Entry) (s : Core)
-    → filled_in
-        (load_address linked)
-        entries
-        (before_pointers linked has_words tables count start s)
-      ≡ memory_at_main linked (began_as linked has_words tables count start entries s)
-same_memory linked has_words tables count start entries s = λ i.
-    filled_in (load_address linked) entries
-      (with_sizes (settings_address linked) tables (s.register R12) (by_words has_words i))
-  where
-    recorded :
-        recorded_words
-          (settings_address linked)
-          (entry_of s)
-          (cleared count (load_address linked + start) s.bytes)
-        ≡ with_entry
-            (settings_address linked)
-            (entry_of s)
-            (with_zeros (range (load_address linked + start) (8 * count)) s.bytes)
-    recorded =
-        recorded_is (settings_address linked) (entry_of s) _
-        ∙ ap (with_entry (settings_address linked) (entry_of s))
-            (cleared_is count (load_address linked + start) s.bytes)
+mod _ (linked : Linked) (tables count start : ℕ) (s : Core) (are_bytes : AreBytes s.bytes)
+    (clears : (place : ℕ)
+      → in_range (range (settings_address linked) 112) place ≡ true
+      → in_range (range (load_address linked + start) (8 * count)) place ≡ true) where
+  abbrev at : ℕ
+  at = linked.address launch_symbol
 
-    by_words : (has_words : Bool)
-        → kept_words has_words (linked.address launch_symbol) (entry_of s) (
-            recorded_words
-              (settings_address linked)
-              (entry_of s)
-              (cleared count (load_address linked + start) s.bytes))
-          ≡ with_words linked (cond has_words (some (s.register R13, s.register R14)) none) (
-              with_entry
-                (settings_address linked)
-                (entry_of s)
-                (with_zeros (range (load_address linked + start) (8 * count)) s.bytes))
-    by_words false = recorded
-    by_words true =
-        ap
-          (λ bytes.
-            stored 8 (linked.address launch_symbol + 8) (s.register R14)
-              (stored 8 (linked.address launch_symbol) (s.register R13) bytes))
-          recorded
+  abbrev zeros : Range
+  zeros = range (load_address linked + start) (8 * count)
+
+  abbrev before : ℕ → ℕ
+  before =
+      recorded_words (settings_address linked) (entry_of s)
+        (cleared count (load_address linked + start) s.bytes)
+
+  abbrev seen : ℕ → ℕ
+  seen = with_entry (settings_address linked) (entry_of s) (with_zeros zeros s.bytes)
+
+  recorded : before ≡ seen
+  recorded =
+      recorded_is (settings_address linked) (entry_of s) _
+      ∙ ap (with_entry (settings_address linked) (entry_of s))
+          (cleared_is count (load_address linked + start) s.bytes)
+
+  still : AreBytes seen
+  still address =
+      by_test (in_range (range (settings_address linked + 32) 56) address)
+        (λ inside. rw inside omega)
+        λ outside.
+          by_test (in_range zeros address) (λ inside. rw (outside, inside) omega)
+            λ unchanged. rw (outside, unchanged) (are_bytes address)
+
+  -- The loader's own copy is as it was.
+  untouched : (place : ℕ) → in_range zeros place ≡ false → seen place ≡ s.bytes place
+  untouched place outside =
+      let no_entry : in_range (range (settings_address linked + 32) 56) place ≡ false =
+        by_test (in_range (range (settings_address linked + 32) 56) place)
+          (λ also.
+            let cleared_too = clears place (grind_qf only also) in cc only (cleared_too, outside))
+          λ is_not. is_not in
+      rw (no_entry, outside) refl
+
+  by_value : (readable writable : ℕ → Bool) (value : Option Launch)
+      → MayTake linked readable writable value zeros s
+      → taken value at (entry_of s) before ≡ with_passed linked (passed_by value s) seen
+  by_value _ _ none _ = recorded ∙ λ i address. nothing_there address (seen address) i
+    where
+      nothing_there : (address byte : ℕ) → byte ≡ cond (in_range (range at 0) address) 0 byte
+      nothing_there address _ =
+          let outside : in_range (range at 0) address ≡ false = grind_qf in rw outside refl
+  by_value _ _ (some (Launches.Copied size align)) may =
+      ap (copied size (s.register Rdi) at) recorded ∙ λ i address. one_byte address i
+    where
+      one_byte : (address : ℕ)
+          → copied size (s.register Rdi) at seen address
+            ≡ with_passed linked (passed_by (some (Launches.Copied size align)) s) seen address
+      one_byte address =
+          copied_is size (s.register Rdi) at seen still
+            (λ place source target.
+              let cleared_too = may.is_inside place (grind_qf only target) in
+              cc only (cleared_too, may.misses place source))
+            address
+          ∙ by_test (in_range (range at size) address)
+              (λ inside.
+                let within : (at ≤ address) × (address < at + size) = grind_qf only inside in
+                rw inside (untouched _ (may.misses _ (omega, omega only within))))
+              λ outside. rw outside refl
+  by_value _ _ (some Launches.Words) _ =
+      ap (λ bytes. stored 8 (at + 8) (s.register R14) (stored 8 at (s.register R13) bytes)) recorded
+      ∙ λ i address. one_byte address i
+    where
+      one_byte : (address : ℕ)
+          → stored 8 (at + 8) (s.register R14) (stored 8 at (s.register R13) seen) address
+            ≡ with_passed linked (passed_by (some Launches.Words) s) seen address
+      one_byte address =
+          stored_is 8 (at + 8) (s.register R14) _ address
+          ∙ by_test (in_range (range (at + 8) 8) address)
+              (λ second.
+                let whole : in_range (range at 16) address ≡ true = grind_qf only second in
+                let late : ltb (address - at) 8 ≡ false = grind_qf only second in
+                let index : address - at - 8 ≡ address - (at + 8) = omega in
+                rw (second, whole, late, index) refl)
+              λ not_second. rw not_second (
+                stored_is 8 at (s.register R13) seen address
+                ∙ by_test (in_range (range at 8) address)
+                    (λ first.
+                      let whole : in_range (range at 16) address ≡ true = grind_qf only first in
+                      let early : ltb (address - at) 8 ≡ true = grind_qf only first in
+                      rw (first, whole, early) refl)
+                    λ not_first.
+                      let none_there : in_range (range at 16) address ≡ false =
+                        grind_qf only (not_first, not_second) in
+                      rw (not_first, none_there) refl)
+
+  pub same_memory : (readable writable : ℕ → Bool) (value : Option Launch) (entries : List Entry)
+      → MayTake linked readable writable value zeros s
+      → filled_in (load_address linked) entries (before_pointers linked value tables count start s)
+        ≡ memory_at_main linked (began_as linked value tables count start entries s)
+  same_memory readable writable value entries may = λ i. filled_in (load_address linked) entries (
+      with_sizes (settings_address linked) tables (s.register R12)
+        (by_value readable writable value may i))
 
 pub is_at_main :
     {image : Image} {linked : Linked} {main : Symbol} {stack : Stack} {began : Began}

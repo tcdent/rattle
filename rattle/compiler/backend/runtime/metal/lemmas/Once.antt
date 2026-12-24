@@ -1,0 +1,248 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call whose routine asks the kernel once, in the middle: a few moves, the one instruction that
+-- asks, and the rest. With what the kernel sees there, and that the rest returns the answer, the
+-- routine does what the call's row says. No bytes pass between the program and the kernel.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment
+from Rattle.assembler.specs.Follows use HasCode, Shows, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.assembler.types use Rsp, instruction-Register as Register
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.metal_image.specs.Lemmas.Services use
+    Addresses, Asked, Leaves, Resumes, asked_at, asks, service_at, size_of
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable, gets
+from Rattle.runtime_theory.specs.Lemmas.Bridge use shows_itself
+from Rattle.runtime_theory.specs.Lemmas.Requests use
+    HasFrame, Returning, SameOn, in_frame, same_word, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use Performs, Runs, Site
+from Rattle.runtime_theory.specs.Lemmas.Threads use site_of
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from RattleDenotation.Platform use Footprint, SystemCall
+from RattleFunction.Processor use Cpu, Image, Routine
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use Value, fits, from_bits, int
+from RattleMetal.Calls use no_load
+from RattleThreads.Build use Build, IsRegion, Region
+from RattleThreads.Kernel use Transfer, finds_transfer
+use RattleThreads.Stubs
+from RattleThreads.Stubs use
+    AllShared, DoesCall, DoesTransfer, HasBuilt, Knowledge, OnResult, ReturnsOn, ReturnsValue,
+    transfer_of, with_built
+from X86.Base.Bits use ofNat, toNat
+from X86.Std.BitVec use toNat_ofNat
+from native.List use length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- Fewer operands than a backend may leave out are all there.
+same_front : (n : ℕ) (values operands : List Value)
+    → length operands < n
+    → take n values ≡ take n operands
+    → values ≡ operands
+same_front zero _ _ never _ = absurd (omega only never)
+same_front (suc _) [] [] _ _ = refl
+same_front (suc _) [] (_ ∷ _) _ never = absurd (cc only never)
+same_front (suc _) (_ ∷ _) [] _ never = absurd (cc only never)
+same_front (suc n) (_ ∷ rest) (_ ∷ others) few same =
+    ap₂ ◌∷◌ (cc only same) (same_front n rest others (omega only few) (cc only same))
+
+pub all_there : (values operands : List Value)
+    → length operands < 6
+    → take 6 values ≡ take 6 operands
+    → values ≡ operands
+all_there = same_front 6
+
+abbrev pub numbers : List ℕ → Footprint
+numbers arguments = record { arguments = arguments; sent = []; filled = [] }
+
+-- A row as it is for each call that passes only numbers and doesn't end the program.
+abbrev pub quiet : SystemCall → SystemCall
+quiet row = record row { header = λ _. no_load; list = λ _ _. no_load; exits = false }
+
+-- What the kernel finds: numbers only.
+abbrev pub find : String → List ℕ → (bytes : ℕ → ℕ) → Option Transfer
+find name arguments _ = some (record {
+  name = name;
+  arguments = arguments;
+  sent = [];
+  unshown = 0;
+  filled = [];
+  lent = none;
+})
+
+-- The next instruction asks, and `Rest` follows it.
+pub record IsAsking (site : Site) (asked : Asked) (Rest : Fragment) (moved : Core) (pc : ℕ)
+    (s : Core) : Type 0 where
+  pub end : ℕ
+  pub is_asked : (addresses : Addresses) → asked_at addresses site.image pc ≡ some asked
+  pub is_low : pc + size_of asked < 2 ^ 47
+  pub has_moved : s ≡ moved
+  pub rest : Rest site.at (pc + size_of asked) end
+
+mod _ {chip : Chip} {interface : Interface}
+    {build : Build
+      (processor_of (x86_chip (on_metal chip)) (abi_for (x86_chip (on_metal chip)) interface))}
+    (can : IsRunnable (x86_chip (on_metal chip)) interface build) (addresses : Addresses)
+    (serves : build.host.kernel.service_at ≡ service_at addresses build.host.image)
+    (resumes : build.host.kernel.Resumes ≡ Resumes addresses build.host.image) {linked : Linked}
+    (has_code : HasCode build.host.image linked) {address : ℕ} {Code : Fragment}
+    (has : HasFragment linked address Code) (region : Region) (known : Knowledge build)
+    (start : Cpu Registers) (is_region : IsRegion build region) (name : String) (row : SystemCall)
+    (operands : List Value) (arguments : List ℕ) (asked : Asked) (Rest : Fragment) where
+  from Rattle.runtime_theory.specs.Lemmas.Routines.Passed can region known start is_region use
+      IsCalledAs, first, gives_word, has_whole_frame
+
+  abbrev routine : Routine
+  routine = Routine.system_call name
+
+  abbrev scratch : ℕ → Bool
+  scratch = Stubs.scratch_of build region known routine operands start
+
+  abbrev its_code : Image
+  its_code = build.host.image
+
+  abbrev site : Site
+  site = site_of its_code has_code has
+
+  abbrev held_in : Registers → Register → ℕ
+  held_in = (x86_chip (on_metal chip)).register
+
+  abbrev core_after : Cpu Registers → Core
+  core_after = core_of (x86_chip (on_metal chip))
+
+  -- What each routine shows of itself. `moved` is what it has where it asks.
+  pub record AsksOnce (moved : Core) : Type 0 where
+    pub runs : Performs (task_of site scratch (IsAsking site asked Rest moved)) Code first
+    pub same_memory : moved.bytes ≡ first.bytes
+    pub shows : (registers : Registers)
+        → held_in registers ≡ moved.register
+        → asks asked registers ≡ some (finds_transfer (find name arguments))
+    pub goes_on : (before after : Registers) (result : ℤ)
+        → Leaves addresses asked before result after
+        → toNat after.rip ≡ toNat (ofNat 64 (toNat before.rip + size_of asked))
+    pub returns : (before : Registers) (after : Cpu Registers) (result : ℤ) {from to : ℕ}
+        → HasFrame scratch first
+        → held_in before ≡ moved.register
+        → Leaves addresses asked before result after.registers
+        → load 8 (first.register Rsp) after.bytes ≡ load 8 (first.register Rsp) first.bytes
+        → Rest site.at from to
+        → (word : ℕ) × (word < 2 ^ 64)
+          × (from_bits i64 word ≡ result)
+          × Returning its_code scratch first (λ it. it ≡ word) from (core_after after)
+
+  mod _ {moved : Core} (its : AsksOnce moved)
+      (is_at : some address ≡ some (toNat start.registers.rip))
+      (called : IsCalledAs routine operands) where
+    frame : HasFrame scratch first
+    frame = has_whole_frame name operands called
+
+    is_served : {pc : ℕ} {s : Core} (registers : Registers)
+        → IsAsking site asked Rest moved pc s
+        → Shows (x86_chip (on_metal chip)) registers pc s
+        → build.host.kernel.service_at registers ≡ some (finds_transfer (find name arguments))
+    unfolding service_at
+    is_served registers there shows =
+        ap (λ serve. serve registers) serves
+        ∙ ap (λ asked. bind asked λ it. asks it registers)
+            (ap (asked_at addresses its_code) shows.is_at ∙ there.is_asked addresses)
+        ∙ its.shows registers (shows.register ∙ ap (λ (it : Core). it.register) there.has_moved)
+
+    answers : {pc : ℕ} {s : Core} (registers : Registers)
+        → IsAsking site asked Rest moved pc s
+        → Shows (x86_chip (on_metal chip)) registers pc s
+        → (result : ℤ) → fits i64 result ≡ true
+        → OnResult build scratch result
+            (ReturnsValue build region known routine operands start (int i64 result))
+            (record { registers = registers; bytes = s.bytes })
+    answers {pc} {s} registers there shows result is_i64 after resumed same_bytes =
+        let (own, is_own, own_leaves) =
+          transport (λ i. resumes i registers result after.registers) resumed in
+        let same_asked : own ≡ asked =
+          some-injective own asked (
+            sym is_own ∙ ap (asked_at addresses its_code) shows.is_at ∙ there.is_asked addresses) in
+        let leaves =
+          subst (λ it. Leaves addresses it registers result after.registers) same_asked
+            own_leaves in
+        let place : pc + size_of asked ≡ toNat after.registers.rip = sym (
+          its.goes_on registers after.registers result leaves
+          ∙ toNat_ofNat 64 _
+          ∙ omega only (shows.is_at, there.is_low)) in
+        let now_same : SameOn scratch first.bytes after.bytes = λ address inside.
+          same_bytes address inside
+          ∙ ap (λ (it : Core). it.bytes address) there.has_moved
+          ∙ ap (λ (bytes : ℕ → ℕ). bytes address) its.same_memory in
+        let (word, is_word, is_result, back) =
+          its.returns registers after result frame
+            (shows.register ∙ ap (λ (it : Core). it.register) there.has_moved) leaves
+            (same_word first.bytes after.bytes now_same (in_frame frame _ omega)) there.rest in
+        gives_word name operands result word _ _ is_i64 is_word is_result
+          (subst (λ pc. Returning its_code scratch first (λ it. it ≡ word) pc (core_after after))
+            place back)
+          after.registers (shows_itself can.follows after)
+
+    requests :
+        Stubs.Requests build scratch
+          (finds_transfer (find name arguments))
+          (λ cpu.
+            HasBuilt [] (λ _. 0) cpu.bytes
+            × Unit {0}
+            × ((result : ℤ)
+                → fits i64 result ≡ true
+                → ReturnsOn build region known routine operands start result (int i64 result) cpu))
+          start
+    requests =
+        let runs =
+          subst (λ pc. Runs its_code scratch scratch (IsAsking site asked Rest moved) pc first)
+            (some-injective _ _ is_at) (its.runs.from has.meets) in
+        gets can _ runs
+          (λ _ _ there registers shows. (is_served registers there shows,
+            (λ _ never. absurd (cc only never), tt, answers registers there shows)))
+          start.registers (shows_itself can.follows start)
+
+    abbrev IsNamed : Footprint → Type 0
+    IsNamed footprint =
+        AllShared known.memory footprint.sent
+        × AllShared known.memory footprint.filled
+        × ((bytes : ℕ → ℕ)
+            → find name arguments bytes
+              ≡ some (with_built [] (no_load, no_load) (transfer_of name footprint)))
+
+    does_transfer : (header list : Bytes) (footprint : Footprint)
+        → numbers arguments ≡ footprint
+        → DoesTransfer build region known routine operands start name
+            (quiet row)
+            (no_load, no_load)
+            header list footprint
+    does_transfer _ _ footprint same =
+        let (sends, fills, names) =
+          subst IsNamed same (λ _ _ never. cc only never, λ _ _ never. cc only never, λ _. refl) in
+        (refl, sends, fills, none, λ _ never. cc only never, [], λ _. 0,
+          λ _ never. absurd (cc only never), find name arguments, λ bytes _ _ _ _. names bytes,
+          requests)
+
+  -- So it does what the row says, if the row's footprint is those numbers.
+  pub does_call : {moved : Core}
+      → some address ≡ some (toNat start.registers.rip)
+      → IsCalledAs routine operands
+      → ((header list : Bytes) (footprint : Footprint)
+          → row.footprint header list operands ≡ some footprint
+          → AsksOnce moved × (numbers arguments ≡ footprint))
+      → DoesCall build region known routine operands start name operands (quiet row)
+  does_call is_at called shown = (λ _ never. cc only never,
+      λ header _ _. (λ _ never. cc only never,
+        λ listed footprint _ found.
+          let (its, same) = shown header listed footprint found in
+          inr (does_transfer its is_at called header listed footprint same)))

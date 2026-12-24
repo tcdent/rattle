@@ -6,45 +6,51 @@
 --
 -- No linked image meets these premises yet. `GetsThere` lists what is open.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Follows use AllPass
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, load, stored
-from Rattle.assembler.types use R12, Rsp
-from Rattle.metal_image.specs.Lemmas.Stretching use is_readable_at, is_writable_at
-from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
+from Rattle.assembler.types use R12, Rdi, Rsi, Rsp
+from Rattle.metal_image.specs.Lemmas.Stretching use is_in_input, is_readable_at, is_writable_at
+from Rattle.metal_image.specs.Loaded use Image, IsInput, IsLoaded, Launch
 from Rattle.metal_runtime.specs.Lemmas.Clearing use cleared
+from Rattle.metal_runtime.specs.Lemmas.Copying use copied
 from Rattle.metal_runtime.specs.Lemmas.Permitted use
     ends_low, range_reads, range_writes, writes_data
 from Rattle.metal_runtime.specs.Lemmas.Standing use is_stack_from, stack_from
 from Rattle.metal_runtime.specs.Lemmas.Straight use limit_of
 from Rattle.metal_runtime.specs.Lemmas.UpToMain use
-    MayPrepare, before_pointers, entry_of, kept_words, recorded_words
+    MayClear, MayPrepare, MayTake, before_pointers, entry_of, recorded_words, size_of_value, taken
 from Rattle.metal_runtime.specs.Lemmas.Written use cleared_is, recorded_is, stored_is
 from Rattle.runtime.specs.Bare use launch_symbol, top_register
+from Rattle.runtime.types use bare-Launch as LaunchValue, bare-Launch as Launches
 from Rattle.runtime_theory.specs.Built use first_local, settings_address
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, HasEntries, load_address
-from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLists.Cases use by_test
 from X86.Config.Config use Config
 from X86.Machine.Machine use X86Machine
 from X86.Std.Fin use Fin
+from native.List use length
 from std.Bool use Bool, cond, false, true
 from std.List use List
+from std.Logic use inl
+from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- Where the link put what the start code writes. All of it is in the part that starts as zeros.
 pub record IsPlacedAt (linked : Linked) (base code_end zeros_start memory_size tables : ℕ)
-    (has_words : Bool) : Type 0 where
+    (value : Option LaunchValue) : Type 0 where
   pub is_base : load_address linked ≡ base
   pub is_in_order : (4096 ≤ code_end) × (code_end ≤ zeros_start) × (zeros_start < memory_size)
   pub are_pages : (zeros_start % 4096 ≡ 0) × (memory_size % 4096 ≡ 0)
   pub has_settings :
       (base + zeros_start ≤ settings_address linked)
       × (settings_address linked + 128 + tables ≤ base + memory_size)
-  pub has_launch :
-      has_words ≡ true
+  pub has_launch : (it : LaunchValue)
+      → value ≡ some it
       → (base + zeros_start ≤ linked.address launch_symbol)
-        × (linked.address launch_symbol + 16 ≤ base + memory_size)
+        × (linked.address launch_symbol + size_of_value it ≤ base + memory_size)
 
 abbrev pub words_to_clear : (zeros_start memory_size : ℕ) → ℕ
 words_to_clear zeros_start memory_size = (memory_size - zeros_start) / 8
@@ -61,12 +67,21 @@ stays count at word bytes address before =
     stored_is count at word bytes address
     ∙ ap (λ test. cond test (word / 2 ^ (8 * (address - at)) % 256) (bytes address)) outside
 
-mod _ {linked : Linked} {base code_end zeros_start memory_size tables : ℕ} {has_words : Bool}
-    (placed : IsPlacedAt linked base code_end zeros_start memory_size tables has_words) where
+copy_stays : (count from to : ℕ) (bytes : ℕ → ℕ) (address : ℕ)
+    → address < to
+    → copied count from to bytes address ≡ bytes address
+copy_stays zero _ _ _ _ _ = refl
+copy_stays (suc count) from to bytes address before =
+    copy_stays count (from + 1) (to + 1) _ address (omega only before)
+    ∙ stays 1 to _ bytes address before
+
+mod _ {linked : Linked} {base code_end zeros_start memory_size tables : ℕ}
+    {value : Option LaunchValue}
+    (placed : IsPlacedAt linked base code_end zeros_start memory_size tables value) where
   -- Up to the zeros, the file is as it was, the linker's list too.
   pub keeps_file : (s : Core) (address : ℕ)
       → address < base + zeros_start
-      → before_pointers linked has_words tables
+      → before_pointers linked value tables
           (words_to_clear zeros_start memory_size)
           zeros_start s address
         ≡ s.bytes address
@@ -82,25 +97,43 @@ mod _ {linked : Linked} {base code_end zeros_start memory_size tables : ℕ} {ha
       stays 8 (settings + 16) _ _ address (omega only far)
       ∙ stays 8 (settings + 8) _ _ address (omega only far)
       ∙ stays 8 settings _ _ address far
-      ∙ by_words has_words placed.has_launch written
+      ∙ by_value value placed.has_launch written
       ∙ ap (λ (bytes : ℕ → ℕ). bytes address) (recorded_is settings (entry_of s) zeroed)
       ∙ not_there outside
       ∙ ap (λ (bytes : ℕ → ℕ). bytes address)
           (cleared_is count (load_address linked + zeros_start) s.bytes)
       ∙ not_there past
     where
-      by_words : (words : Bool)
-          → (words ≡ true
+      by_value : (value : Option LaunchValue)
+          → ((it : LaunchValue)
+              → value ≡ some it
               → (base + zeros_start ≤ linked.address launch_symbol)
-                × (linked.address launch_symbol + 16 ≤ base + memory_size))
+                × (linked.address launch_symbol + size_of_value it ≤ base + memory_size))
           → (bytes : ℕ → ℕ)
-          → kept_words words (linked.address launch_symbol) (entry_of s) bytes address
-            ≡ bytes address
-      by_words false _ _ = refl
-      by_words true has bytes =
-          let far : address < linked.address launch_symbol = omega only (before, (has refl).0) in
+          → taken value (linked.address launch_symbol) (entry_of s) bytes address ≡ bytes address
+      by_value none _ _ = refl
+      by_value (some (Launches.Copied size _)) has bytes =
+          copy_stays size _ (linked.address launch_symbol) bytes address
+            (omega only (before, (has _ refl).0))
+      by_value (some Launches.Words) has bytes =
+          let far : address < linked.address launch_symbol = omega only (before, (has _ refl).0) in
           stays 8 (linked.address launch_symbol + 8) _ _ address (omega only far)
           ∙ stays 8 (linked.address launch_symbol) _ bytes address far
+
+-- The loader passes as many bytes as the program copies.
+abbrev pub HasRightSize : Option LaunchValue → Launch → Type 0
+HasRightSize none _ = Unit
+HasRightSize (some Launches.Words) _ = Unit
+HasRightSize (some (Launches.Copied size _)) launch = length launch.input ≡ size
+
+-- And it says where they are, and how many. An empty value may be anywhere.
+abbrev pub HandsOver : Option LaunchValue → Launch → Core → Type 0
+HandsOver none _ _ = Unit
+HandsOver (some Launches.Words) _ _ = Unit
+HandsOver (some (Launches.Copied size _)) launch s =
+    (length launch.input ≡ size)
+    × (0 < size → s.register Rdi ≡ launch.input_start)
+    × (s.register Rsi ≡ size)
 
 -- The registers that name the stack, where the program's bytes of it end at `top`.
 pub record FindsStack (has_own_stack : Bool) (top size reserve : ℕ) (s : Core) : Type 0 where
@@ -113,9 +146,9 @@ pub record FindsStack (has_own_stack : Bool) (top size reserve : ℕ) (s : Core)
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start) {linked : Linked}
-    {zeros_start tables : ℕ} {has_words : Bool}
+    {zeros_start tables : ℕ} {value : Option LaunchValue}
     (placed : IsPlacedAt linked launch.base image.code_end zeros_start image.memory_size tables
-      has_words) where
+      value) where
   has_memory : 0 < image.memory_size
   has_memory = omega only placed.is_in_order
 
@@ -137,27 +170,69 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
   reads_there =
       range_reads cfg boot image launch start loaded placed.are_pages.1 has_memory code_fits
 
-  pub may_prepare : (has_own_stack : Bool) (top size reserve : ℕ) (entries : List Entry) (s : Core)
-      → FindsStack has_own_stack top size reserve s
-      → AllPass (is_writable_at image launch) (range (top / 16 * 16 - 16 - 8) 8)
-      → (load 8 (launch.base + 16) s.bytes ≡ zeros_start)
-        × (load 8 (launch.base + 24) s.bytes ≡ image.memory_size)
-      -- The linker's list lies before the zeros, so it reads the same as in the file.
-      → ((bytes : ℕ → ℕ)
-          → ((address : ℕ) → address < launch.base + zeros_start → bytes address ≡ s.bytes address)
-          → HasEntries linked
-              (is_readable_at image launch)
-              (is_writable_at image launch)
-              bytes entries)
-      → MayPrepare linked
+  cleared_there : Range
+  cleared_there =
+      range (load_address linked + zeros_start) (8 * words_to_clear zeros_start image.memory_size)
+
+  takes_it : (value : Option LaunchValue) (s : Core)
+      → ((it : LaunchValue)
+          → value ≡ some it
+          → (launch.base + zeros_start ≤ linked.address launch_symbol)
+            × (linked.address launch_symbol + size_of_value it ≤ launch.base + image.memory_size))
+      → HandsOver value launch s
+      → MayTake linked
           (is_readable_at image launch)
           (is_writable_at image launch)
-          has_own_stack has_words tables
+          value cleared_there s
+  unfolding cleared_there
+  takes_it none _ _ _ = tt
+  takes_it (some Launches.Words) _ has _ =
+      let there = has _ refl in writes_there _ 16 there.0 there.1
+  takes_it (some (Launches.Copied size _)) s has (same_length, is_from, same_size) =
+      let there = has _ refl in
+      let base = placed.is_base in
+      let whole : zeros_start + 8 * words_to_clear zeros_start image.memory_size
+          ≡ image.memory_size =
+        omega only (placed.are_pages, placed.is_in_order) in
+      record {
+        same_size = same_size;
+        reads = λ some_bytes.
+            let from = is_from some_bytes in
+            let bounds = loaded.input_is_inside (omega only (some_bytes, same_length)) in
+            record {
+              each = λ address above below.
+                  let is_in : is_in_input image launch address ≡ true =
+                    grind_qf only (above, below, from, same_length) in
+                  grind_qf only is_in;
+              is_low = omega only (from, same_length, bounds.1);
+            };
+        writes = writes_there _ size there.0 there.1;
+        misses = λ place source.
+            by_test
+              (in_range
+                (range (load_address linked + zeros_start)
+                  (8 * words_to_clear zeros_start image.memory_size))
+                place)
+              (λ inside.
+                let from = is_from (omega only source) in
+                let input : IsInput launch place = omega only (source, from, same_length) in
+                let image_there : (launch.base ≤ place)
+                    × (place < launch.base + image.memory_size) =
+                  grind_qf only (inside, base, whole) in
+                absurd (loaded.input_isnt_own place input (inl image_there)))
+              λ is_not. is_not;
+        is_inside = λ place inside. grind_qf only (inside, there, base, whole);
+      }
+
+  pub may_clear : (s : Core)
+      → (load 8 (launch.base + 16) s.bytes ≡ zeros_start)
+        × (load 8 (launch.base + 24) s.bytes ≡ image.memory_size)
+      → MayClear linked
+          (is_readable_at image launch)
+          (is_writable_at image launch)
           (words_to_clear zeros_start image.memory_size)
-          zeros_start entries
-          (stack_from top size reserve (first_local linked))
-          s
-  may_prepare has_own_stack top size reserve entries s stack may_push says lists =
+          zeros_start s
+  may_clear s says =
       let count = words_to_clear zeros_start image.memory_size in
       let whole : zeros_start + 8 * count ≡ image.memory_size =
         omega only (placed.are_pages, placed.is_in_order) in
@@ -176,8 +251,41 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
               place (omega only (from, base, page)) (omega only (until, base, whole));
         writes_settings =
             writes_there _ 112 placed.has_settings.0 (omega only placed.has_settings.1);
-        writes_words =
-            λ has. let there = placed.has_launch has in writes_there _ 16 there.0 there.1;
+        clears_settings = λ place inside. grind_qf only (inside, placed.has_settings, base, whole);
+      }
+
+  pub may_prepare : (has_own_stack : Bool) (top size reserve : ℕ) (entries : List Entry) (s : Core)
+      → FindsStack has_own_stack top size reserve s
+      → HandsOver value launch s
+      → AllPass (is_writable_at image launch) (range (top / 16 * 16 - 16 - 8) 8)
+      → (load 8 (launch.base + 16) s.bytes ≡ zeros_start)
+        × (load 8 (launch.base + 24) s.bytes ≡ image.memory_size)
+      -- The linker's list lies before the zeros, so it reads the same as in the file.
+      → ((bytes : ℕ → ℕ)
+          → ((address : ℕ) → address < launch.base + zeros_start → bytes address ≡ s.bytes address)
+          → HasEntries linked
+              (is_readable_at image launch)
+              (is_writable_at image launch)
+              bytes entries)
+      → MayPrepare linked
+          (is_readable_at image launch)
+          (is_writable_at image launch)
+          has_own_stack value tables
+          (words_to_clear zeros_start image.memory_size)
+          zeros_start entries
+          (stack_from top size reserve (first_local linked))
+          s
+  may_prepare has_own_stack top size reserve entries s stack hands may_push says lists =
+      let count = words_to_clear zeros_start image.memory_size in
+      let whole : zeros_start + 8 * count ≡ image.memory_size =
+        omega only (placed.are_pages, placed.is_in_order) in
+      let low =
+        ends_low cfg boot image launch start loaded placed.are_pages.1 has_memory code_fits in
+      let page = placed.is_in_order in
+      let base = placed.is_base in
+      record {
+        clears = may_clear s says;
+        takes = unfold cleared_there in takes_it value s placed.has_launch hands;
         has_entries = lists _ (keeps_file placed s);
         is_stack =
             is_stack_from top size reserve (first_local linked) stack.is_enough stack.fits

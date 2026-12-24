@@ -12,7 +12,7 @@ from Rattle.assembler.specs.Loaded use HasText, sign_extend
 from Rattle.link.specs.Image use CanLinkFlat, HasImage
 from Rattle.metal_image.specs.Lemmas.EndingBytes use end_bytes, report_bytes
 from Rattle.metal_image.specs.Lemmas.FromLoader use HasInFile
-from Rattle.metal_image.specs.Lemmas.LinkedRoutines use IsLinkedRoutines, Reaches, Routines
+from Rattle.metal_image.specs.Lemmas.LinkedRoutines use EndsAt, IsLinkedRoutines, Reaches, Routines
 from Rattle.metal_image.specs.Loaded use Image
 from Rattle.object.specs.Code use little_endian
 from Rattle.object.specs.Object use Object
@@ -20,10 +20,10 @@ from Rattle.object.types use Overflow, Panic, symbol-Symbol as Symbol, symbol-Sy
 from Rattle.parts.specs.Lay use little
 from Rattle.runtime.specs.Bare use IsBareRuntime, ending_symbol, own_routine, stop
 from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch
-from Rattle.runtime_theory.specs.Lemmas.Flat.Ends use end_numbers
+from Rattle.runtime_theory.specs.Lemmas.Flat.Ends use EndsIn, end_numbers, ends_in
 from Rattle.runtime_theory.specs.Lemmas.Flat.Found use
-    HasBareRoutines, HasBlock, has_bare_routines, has_block
-from Rattle.runtime_theory.specs.Lemmas.Flat.Loaded use in_file
+    HasBareRoutines, HasBlock, found, has_bare_routines, has_block
+from Rattle.runtime_theory.specs.Lemmas.Flat.Loaded use in_file, is_small
 from Rattle.runtime_theory.specs.Lemmas.Flat.Reports use kept_numbers
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
 from RattleBehavior.Budget use RuntimeConfig
@@ -74,9 +74,7 @@ is_number (_ ∷ _) zero found = (omega, sym (some-injective _ _ found))
 is_number (_ ∷ rest) (suc index) found =
     let (inside, same) = is_number rest index found in (omega only inside, same)
 
-is_text : (place end n m : ℕ)
-    → only_if (ltb place end) n ≡ some m
-    → (place < end) × (n ≡ m)
+is_text : (place end n m : ℕ) → only_if (ltb place end) n ≡ some m → (place < end) × (n ≡ m)
 is_text place end n m found = grind_qf only found
 
 mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
@@ -95,13 +93,12 @@ mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : Ca
   in_its_file {place} numbers text index byte found =
       let (inside, same) = is_number numbers index found in
       let (in_code, equal) =
-        is_text (place + index) it.code_end (get_or file (place + index) 0)
-          (get_or numbers index 0) (text.byte index inside) in
+        is_text (place + index) it.code_end (get_or file (place + index) 0) (get_or numbers index 0)
+          (text.byte index inside) in
       (in_code,
-        has_number file (place + index)
-          (omega only (in_code, it.is_in_order, it.file_ends))
-        ∙ ap (λ n. some (ofNat 8 n)) equal
-        ∙ ap some (sym same))
+        has_number file (place + index) (omega only (in_code, it.is_in_order, it.file_ends))
+          ∙ ap (λ n. some (ofNat 8 n)) equal
+          ∙ ap some (sym same))
 
 -- ## The routines
 
@@ -125,8 +122,8 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
     (it : HasImage objects ending_symbol file) (stack_size : ℕ) (object : Object)
     (is_linked : IsIn objects object) {config : BareConfig} {launch : Option Launch}
     {zeros_start memory_end : ℤ} {main : Symbol} {defaults : RuntimeConfig} {reserve : ℕ}
-    (runtime : IsBareRuntime config launch zeros_start memory_end main defaults reserve object)
-    where
+    (runtime : IsBareRuntime config launch zeros_start memory_end main defaults reserve
+      object) where
   abbrev its : HasBareRoutines can_link it object is_linked
   its = has_bare_routines can_link it object is_linked runtime
 
@@ -153,18 +150,15 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
         subst (HasInFile (image can_link it stack_size) routines.report)
           (report_is its.reports.to_block its.reports.is_word)
           (in_its_file can_link it stack_size _ its.reports.has_text);
-    finds_block =
-        reaches _ its.reports.to_block _ its.reports.is_word its.reports.finds_block;
+    finds_block = reaches _ its.reports.to_block _ its.reports.is_word its.reports.finds_block;
     has_panic = record {
       has_bytes =
           subst (HasInFile (image can_link it stack_size) routines.panic)
             (end_is 1 its.panics.to_block its.panics.to_stop its.panics.are_words.0
               its.panics.are_words.1)
             (in_its_file can_link it stack_size _ its.panics.has_text);
-      finds_block =
-          reaches _ its.panics.to_block _ its.panics.are_words.0 its.panics.finds_block;
-      leaves =
-          reaches _ its.panics.to_stop _ its.panics.are_words.1 its.panics.leaves;
+      finds_block = reaches _ its.panics.to_block _ its.panics.are_words.0 its.panics.finds_block;
+      leaves = reaches _ its.panics.to_stop _ its.panics.are_words.1 its.panics.leaves;
     };
     has_overflow = record {
       has_bytes =
@@ -173,11 +167,8 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
               its.overflows.are_words.1)
             (in_its_file can_link it stack_size _ its.overflows.has_text);
       finds_block =
-          reaches _ its.overflows.to_block _ its.overflows.are_words.0
-            its.overflows.finds_block;
-      leaves =
-          reaches _ its.overflows.to_stop _ its.overflows.are_words.1
-            its.overflows.leaves;
+          reaches _ its.overflows.to_block _ its.overflows.are_words.0 its.overflows.finds_block;
+      leaves = reaches _ its.overflows.to_stop _ its.overflows.are_words.1 its.overflows.leaves;
     };
     has_stop = λ index byte found.
         in_its_file can_link it stack_size stop its.stops index byte (starts_so index byte found);
@@ -193,3 +184,27 @@ mod _ {objects : List Object} {file : List ℕ} (can_link : CanLinkFlat objects)
       starts_so zero _ found = found
       starts_so (suc zero) _ found = found
       starts_so (suc (suc _)) _ never = absurd (cc only never)
+
+  -- A program whose loader passes a value has one more end.
+  mod _ {size align : ℕ} (takes : launch ≡ some (Launch.Copied size align)) where
+    pub refusal : EndsIn (in_file can_link it) (it.offset (own_routine "refuse_launch")) 3
+    refusal =
+        ends_in (is_small can_link it)
+          (found can_link it object is_linked (runtime.refuses size align takes))
+
+    pub refuses_there :
+        EndsAt
+          (image can_link it stack_size)
+          (it.offset (own_routine "refuse_launch"))
+          3
+          (far_of refusal.to_block)
+          (far_of refusal.to_stop)
+          routines
+    refuses_there = record {
+      has_bytes =
+          subst (HasInFile (image can_link it stack_size) (it.offset (own_routine "refuse_launch")))
+            (end_is 3 refusal.to_block refusal.to_stop refusal.are_words.0 refusal.are_words.1)
+            (in_its_file can_link it stack_size _ refusal.has_text);
+      finds_block = reaches _ refusal.to_block _ refusal.are_words.0 refusal.finds_block;
+      leaves = reaches _ refusal.to_stop _ refusal.are_words.1 refusal.leaves;
+    }

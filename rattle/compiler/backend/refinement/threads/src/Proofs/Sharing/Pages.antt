@@ -42,8 +42,8 @@ from RattleThreads.Proofs.Sharing.Regions use
     grant_spares, granted, rehoused_becomes, rehoused_others, rehoused_present, rehoused_settled,
     revoked
 from RattleThreads.Proofs.Sharing.Space use
-    LiesAs, in_whole_pages, is_backed, lies_as, owns_own_stack, pages_of, pages_owner,
-    region_bounds, sane_is_outside, spare_of
+    LiesAs, elsewhere_is_outside, given, in_whole_pages, is_backed, lies_as, owns_own_stack,
+    pages_of, pages_owner, region_bounds, spare_of
 from RattleThreads.Proofs.Sharing.Sync use
     Away, HasMade, acquire, acquire_holding, assigned_cases, assigned_elsewhere, assigned_here,
     core_released, others_released, release, released, same_settled, whole_write
@@ -53,7 +53,7 @@ from RattleThreads.Proofs.SharingLaws use
 from RattleThreads.Runs use is_buffered
 from native.Bool use all_below_of_forall, eqb, ltb
 from native.List use get_elem?, length, set
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -167,9 +167,10 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
       → ((block : BlockId) (address : ℕ)
           → in_range new.addresses address ≡ true
           → ¬ (has_byte address (block_at g.memory block) ≡ true))
+      → ((address : ℕ) → in_range new.addresses address ≡ true → ¬ (g.chart.owner address ≡ given))
       → allocate x86_64 new align g.memory
         ≡ done (pointer_into (length g.memory) new.addresses.start, g.memory ++ [ new ])
-  allocate_succeeds new align positive aligned low clear =
+  allocate_succeeds new align positive aligned low clear elsewhere =
       let test = is_clear_of new.addresses in
       let each : (block : BlockId) → test (block_at g.memory block) ≡ true = λ block.
         clear_from_each new.addresses (block_at g.memory block) λ address inside has.
@@ -183,8 +184,7 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
       let in_space : ltb (end_of new.addresses) (address_space x86_64) ≡ true = grind_qf only low in
       let outside = all_from_each (is_outside new.addresses) g.memory λ block _ found.
         sym (ap (is_outside new.addresses) (block_found_at g.memory block found))
-        ∙ sane_is_outside build g.count (block_at g.memory block) new.addresses
-            (core.space.sane block) in
+        ∙ elsewhere_is_outside core.space new.addresses elsewhere block in
       λ i. assume (placed i) >>= λ _. assume (in_space i) >>= λ _. assume (apart i) >>= λ _.
       assume (outside i) >>= λ _.
       done (pointer_into (length g.memory) new.addresses.start, g.memory ++ [ new ])
@@ -282,7 +282,10 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
           (λ (result : Result (Pointer × Memory)).
             ◌>>=◌ {B = Option Pointer × Memory} result λ it. done (some it.0, it.1))
           (allocate_succeeds build g away.core new_pages 4096 (omega free.1) free.0
-            (omega fits_user_space) pages_are_clear)
+            (omega fits_user_space) pages_are_clear
+            λ address inside owned. grind_qf only (owned,
+              free_is_nobodys build g away.core (range start (max 1 size)) free address
+                (in_mapping address inside)))
 
     pub pages_are_real : is_real new_pages ≡ true
     pages_are_real = grind_qf only (free.1, fits_user_space)
@@ -341,6 +344,8 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
           lies = λ address neighbor within _ same_page.
               ap (λ test. cond test (pages_of block) (g.chart.owner neighbor))
                 (on_mapped_page address neighbor within same_page);
+          is_unusable = refl;
+          is_alone = λ never. absurd (false≢true never);
           keeps_page = λ neighbor _ same_page.
               ap (λ test. cond test (pages_of block) (g.chart.owner neighbor))
                 (stays_on_page start (max 1 size) start neighbor free.0 same_page
@@ -484,7 +489,8 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
       holes = cut.holes;
       live = cut.live;
       replaces = cutting.replaces;
-      change = is_cut hole (ltb size mapping.addresses.size) refl cutting.is_mapping;
+      change =
+          is_cut hole (ltb size mapping.addresses.size) refl (grind_qf only cutting.is_mapping);
       has_region = away.settled.has_region;
       is_mine = λ i. may_manage build id region (record mapping { kind = cutting.is_mapping i });
       sane =
@@ -501,7 +507,7 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
               inr
                 (recorded_writes build g id (whole_write cutting.block hole) history address refl
                     inside,
-                  inr (landed address inside)))
+                  inr (inl (landed address inside))))
             λ outside. inl (grind_qf only (had, outside, cutting.is_within));
     }
 
@@ -536,8 +542,8 @@ mod _ {processor : Processor} (build : Build processor) (g : Global processor)
         (record {
           core =
               core_revoked build quiet quiet_core hole removes (pages_of block) g.chart.regions
-                g.chart.spares hole_is_owned
-                (λ never. grind_qf only never, λ never. grind_qf only never)
+                g.chart.spares hole_is_owned (λ never. grind_qf only never,
+                  λ never. grind_qf only never, λ never. grind_qf only never)
                 (λ other same.
                   subst (HasLeft (in_range (whole_pages hole)))
                     (sym (is_rest other (grind_qf only same))) cut_has_left)
@@ -647,7 +653,7 @@ mod _ {processor : Processor} (build : Build processor) (whole : Whole processor
         (ghost_of after) id (record own { spare = none })
         (core_revoked build g shared.core part removes (spare_of id) g.chart.regions spares
           (shared.core.space.regions.has_spare id spare (mine.settled.has_spare ∙ is_spare)).1
-          (λ never. grind_qf only never, λ never. grind_qf only never)
+          (λ never. grind_qf only never, λ never. grind_qf only never, λ never. grind_qf only never)
           (λ _ never. absurd (grind_qf only never)) (λ _ _ had. (had, λ never. grind_qf only never))
           (λ other region found.
             let old = still_assigned g.chart.spares id other region found in

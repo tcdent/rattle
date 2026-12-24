@@ -25,18 +25,18 @@ from Rattle.metal_image.specs.Loaded use Image, IsLoaded, Launch
 from Rattle.metal_image.specs.RingZero use on_metal
 from Rattle.metal_runtime.specs.Lemmas.Arriving use began_as
 from Rattle.metal_runtime.specs.Lemmas.AtLaunch use
-    FindsStack, IsPlacedAt, may_prepare, words_to_clear
+    FindsStack, HandsOver, HasRightSize, IsPlacedAt, may_prepare, words_to_clear
 from Rattle.metal_runtime.specs.Lemmas.Calling use ReturnsDirectly
 from Rattle.metal_runtime.specs.Lemmas.Finding use
-    finds_loaders, finds_own, pushes_on_loaders, pushes_on_own
+    finds_loaders, finds_own, hands_over, pushes_on_loaders, pushes_on_own
 from Rattle.metal_runtime.specs.Lemmas.Placing use after_calls, length_before
 from Rattle.metal_runtime.specs.Lemmas.Reaching use Reaches, reaches_main
-from Rattle.metal_runtime.specs.Lemmas.Standing use stack_from
+from Rattle.metal_runtime.specs.Lemmas.Standing use on_its_own_stack, on_loaders_stack, stack_from
 from Rattle.metal_runtime.specs.Lemmas.UpToMain use AfterCalls
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.runtime.specs.Bare use StartCode
 from Rattle.runtime.specs.Routines use FillsTables
-from Rattle.runtime.types use bare-Launch as Launches
+from Rattle.runtime.types use bare-Launch as LaunchValue
 from Rattle.runtime_theory.specs.Built use first_local
 from Rattle.runtime_theory.specs.Lemmas.Runs use Site
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, HasEntries
@@ -51,16 +51,17 @@ from X86.Machine.Machine use X86Machine
 from X86.State.Regs use Regs
 from X86.Std.BitVec use toNat_lt
 from X86.Std.Fin use Fin
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, false, true
 from std.List use List, []
-from std.Option use none, some
+from std.Option use Option, some
 from std.Path use subst⁻¹, ◌≡◌
 
 mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch)
     (start : X86Machine n) (loaded : IsLoaded cfg boot image launch start) (site : Site)
-    (main : Symbol) {zeros_start tables : ℕ} {has_words : Bool}
+    (main : Symbol) {zeros_start tables : ℕ} {value : Option LaunchValue}
     (placed : IsPlacedAt site.at.image launch.base image.code_end zeros_start image.memory_size
-      tables has_words)
+      tables value)
+    (right_size : HasRightSize value launch)
     (is_small : site.at.image.end < site.at.image.start + 2 ^ 31) (direct : ReturnsDirectly site.at)
     (has_bytes : (address n : ℕ) → site.image.bytes address ≡ some n → n < 256) (reserve : ℕ)
     (entries : List Entry) (own used : Range) (chip : Chip) (its : IsHosts chip) (last : Regs)
@@ -82,15 +83,15 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
 
   abbrev pub StartsAt : (has_own_stack : Bool) (stack from to : ℕ) → Type 0
   StartsAt has_own_stack stack =
-      StartCode has_own_stack (cond has_words (some Launches.Words) none) (pos 16) (pos 24) main
-        stack tables (pos reserve) (FillsTables [] []) site.at
+      StartCode has_own_stack value (pos 16) (pos 24) main stack tables (pos reserve)
+        (FillsTables [] []) site.at
 
   abbrev pub GetsToMain : (top size : ℕ) → Type 0
   GetsToMain top size =
       StretchOf image launch chip site.image
         (Reaches chip site.image site.at.image main
           (stack_from top size reserve (first_local site.at.image)) own used
-          (began_as site.at.image has_words tables (words_to_clear zeros_start image.memory_size)
+          (began_as site.at.image value tables (words_to_clear zeros_start image.memory_size)
             zeros_start entries (core_of (x86_chip (on_metal chip)) (seen_by last final))))
         (seen_by last final)
 
@@ -100,22 +101,23 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       → size < 2 ^ 32
       → FindsStack has_own_stack top size reserve
           (core_of (x86_chip (on_metal chip)) (seen_by last final))
+      → HandsOver value launch (core_of (x86_chip (on_metal chip)) (seen_by last final))
       → AllPass (is_writable_at image launch) (range (top / 16 * 16 - 16 - 8) 8)
       → HoldsFile
       → ((address : ℕ)
           → in_range (range (top / 16 * 16 - 16 - 8) 8) address ≡ true
           → in_range used address ≡ true)
       → GetsToMain top size
-  either has_own_stack top size {to = to} code is_at fits finds may_push holds pushes_there =
-      reaches_main image launch chip site main has_own_stack has_words tables
+  either has_own_stack top size {to = to} code is_at fits finds hands may_push holds pushes_there =
+      reaches_main image launch chip site main has_own_stack value tables
         (words_to_clear zeros_start image.memory_size) zeros_start entries
         (stack_from top size reserve (first_local site.at.image)) own used (seen_by last final) its
         has_bytes
-        (subst⁻¹ (λ from. AfterCalls has_own_stack has_words main tables reserve site.at from to)
-          is_at (after_calls has_own_stack has_words main size tables reserve is_small fits code))
-        direct
+        (subst⁻¹ (λ from. AfterCalls has_own_stack value main tables reserve site.at from to) is_at
+          (after_calls has_own_stack value main size tables reserve is_small fits code))
+        (λ is_large. omega only (is_large, is_small)) direct
         (may_prepare cfg boot image launch start loaded placed has_own_stack top size reserve
-          entries _ finds may_push holds.says holds.lists)
+          entries _ finds hands may_push holds.says holds.lists)
         pushes_there λ address. toNat_lt (Table.get final address)
 
   abbrev regs : Regs
@@ -141,6 +143,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       either false (toNat launch.stack_top) image.stack_size code left.is_at fits
         (finds_loaders cfg boot image launch start loaded placed.are_pages.1 has_memory code_fits
           chip last final reserve enough fits left.same_gpr)
+        (hands_over cfg boot image launch start loaded value right_size
+          (on_loaders_stack chip image.stack_size regs last final fits left.same_gpr))
         (pushes_on_loaders cfg boot image launch start loaded placed.are_pages.1 has_memory
           code_fits chip last final reserve enough)
         holds pushes_there
@@ -160,6 +164,8 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Image) (launch : Launch
       either true _ size code left.is_at fits
         (finds_own cfg boot image launch start loaded placed.are_pages.1 has_memory code_fits chip
           last final reserve size bottom fits enough past inside left.same_gpr)
+        (hands_over cfg boot image launch start loaded value right_size
+          (on_its_own_stack chip size regs last final fits _ left.same_gpr))
         (pushes_on_own cfg boot image launch start loaded placed.are_pages.1 has_memory code_fits
           chip last final reserve size bottom fits enough past inside)
         holds pushes_there

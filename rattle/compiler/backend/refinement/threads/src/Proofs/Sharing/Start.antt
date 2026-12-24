@@ -12,7 +12,7 @@ from RattleFunction.Cache use no_updates
 from RattleFunction.Processor use Processor
 from RattleFunction.Proofs.Blocks use by_test, unknown_block, when_done
 from RattleFunction.Simulation use HoldsTables
-from RattleLanguage.Bytes use Bytes, Range, overwrite, range
+from RattleLanguage.Bytes use Bytes, Range, in_range, overwrite, range
 from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use all, any, bind, is_some
 from RattleLanguage.Syntax use Static, StaticId
@@ -23,24 +23,26 @@ from RattleMachine.History use empty_history
 from RattleMachine.Statics use
     Placement, add_static, add_statics, initial_memory, initial_statics, value_of_constant
 from RattleMemory.Memory use
-    Block, BlockKind, Memory, ThreadId, allocate, holds_static, is_clear_of, is_thread_local,
-    new_block, set_aside, static
+    Block, BlockKind, Memory, ThreadId, allocate, holds_static, is_clear_of, is_memory,
+    is_outside as is_outside_usable, is_thread_local, is_usable, new_block, set_aside, static,
+    usable
 from RattleMemory.Proofs.Memory use IfDone, if_done-bind, is_clear
-from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌
+from RattleMemory.Result use
+    Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
 from RattleThreads.Buffers use Buffered, Store, assigned
 from RattleThreads.Build use Build, Region, in_region, in_slots, setting_of
-from RattleThreads.Loaded use IsLaidOut, IsLoaded
+from RattleThreads.Loaded use ClaimsAlone, GivesUsable, IsLaidOut, IsLoaded, may_claim
 from RattleThreads.Proofs.Landing.Laws use lands_at_start
 from RattleThreads.Proofs.Sharing.Aside use same_value
 from RattleThreads.Proofs.Sharing.Births use
     replaced_each, replaced_has, unknown_has_nothing, unowned
 from RattleThreads.Proofs.Sharing.Blocks use
     agree_at, append_replaces, becomes_itself, block_at, block_cases, block_past, is_unbroken,
-    own_part_at, own_view, some_has
+    own_part_at, own_view, shape_itself, some_has, which_has
 from RattleThreads.Proofs.Sharing.Invariant use Shared, shared_with
 from RattleThreads.Proofs.Sharing.Space use
-    IsRegionOf, LiesAs, Map, Space, both_true, executable, is_empty_mapping, is_outside, is_sane,
-    nobody, region_of, slots, space_is_well_formed
+    IsRegionOf, LiesAs, Map, Space, both_true, executable, given, holds_usable, is_empty_mapping,
+    is_outside, is_sane, nobody, region_of, slots, space_is_well_formed
 from RattleThreads.Proofs.SharingLaws use Local, Whole, cache_of
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
@@ -58,9 +60,19 @@ is_static _ = false
 abbrev is_whole_static : Block → Bool
 is_whole_static block = is_static block.kind && (block.live && is_unbroken block.holes)
 
-record OnlyStatics (memory : Memory) : Type 0 where
+-- One of the ranges that the platform calls usable, which are all inside `area`.
+record IsUsableIn (area : ℕ → Bool) (block : Block) : Type 0 where
+  is_kind : block.kind ≡ usable
+  is_dead : block.live ≡ false
+  is_writable : block.writable ≡ true
+  is_some_part : 0 < block.addresses.start × 0 < block.addresses.size
+  inside : (address : ℕ) → in_range block.addresses address ≡ true → area address ≡ true
+
+record OnlyStatics (area : ℕ → Bool) (memory : Memory) : Type 0 where
   each : (block : BlockId)
-      → (block_at memory block ≡ unknown_block) ⊎ (is_whole_static (block_at memory block) ≡ true)
+      → (block_at memory block ≡ unknown_block)
+        ⊎ (is_whole_static (block_at memory block) ≡ true)
+        ⊎ IsUsableIn area (block_at memory block)
   disjoint : (a b : BlockId) (address : ℕ)
       → has_byte address (block_at memory a) ≡ true
       → has_byte address (block_at memory b) ≡ true
@@ -85,12 +97,13 @@ all_blocks test memory if_unknown passes block = elim (block_cases memory block)
         go rest index it found (both_true (test first) _ each).1
 
 allocate_keeps :
-    (target : Target) (new : Block) (align : ℕ) (memory : Memory) (it : Pointer × Memory)
+    (area : ℕ → Bool) (target : Target) (new : Block) (align : ℕ) (memory : Memory)
+    (it : Pointer × Memory)
     → allocate target new align memory ≡ done it
-    → OnlyStatics memory
+    → OnlyStatics area memory
     → is_whole_static new ≡ true
-    → OnlyStatics it.1
-allocate_keeps _ new _ memory it went before is_new =
+    → OnlyStatics area it.1
+allocate_keeps area _ new _ memory it went before is_new =
     let replaces = append_replaces memory new in
     let test = is_clear_of new.addresses in
     let parts : (all test memory ≡ true) × (memory ++ [ new ] ≡ it.1) = grind_qf only went in
@@ -100,11 +113,12 @@ allocate_keeps _ new _ memory it went before is_new =
       λ other address has had. grind_qf only (had,
         is_clear new.addresses (block_at memory other) address
           (all_blocks test memory refl parts.0 other) (grind_qf only has)) in
-    subst OnlyStatics parts.1 (record {
+    subst (OnlyStatics area) parts.1 (record {
       each =
           replaced_each replaces
-            (λ _ (it : Block). (it ≡ unknown_block) ⊎ (is_whole_static it ≡ true)) (inr is_new)
-            λ other _. before.each other;
+            (λ _ (it : Block).
+              (it ≡ unknown_block) ⊎ (is_whole_static it ≡ true) ⊎ IsUsableIn area it)
+            (inr (inl is_new)) λ other _. before.each other;
       disjoint = λ a b address one two. elim (replaced_has replaces a address one) [
         | inl (same, has) ↦ elim (replaced_has replaces b address two) [
           | inl (also, _) ↦ same ∙ sym also
@@ -117,8 +131,8 @@ allocate_keeps _ new _ memory it went before is_new =
       ];
     })
 
-placing_keeps : (target : Target) (memory : Memory)
-    → OnlyStatics memory
+placing_keeps : (area : ℕ → Bool) (target : Target) (memory : Memory)
+    → OnlyStatics area memory
     → (check : Result (Unit {0})) (terms : Result Environment)
       (layouts : Environment → Result Layout) (values : Environment → Layout → Result Bytes)
       (new : Layout → Bytes → Block)
@@ -127,33 +141,34 @@ placing_keeps : (target : Target) (memory : Memory)
         (check >>= λ _. terms >>= λ environment. layouts environment >>= λ layout.
           values environment layout >>= λ bytes.
           allocate target (new layout bytes) layout.align memory >>= λ it. done it.1)
-        OnlyStatics
-placing_keeps target memory before check terms layouts values new is_new =
+        (OnlyStatics area)
+placing_keeps area target memory before check terms layouts values new is_new =
     let placing : Layout → Bytes → Result Memory =
       λ layout bytes. allocate target (new layout bytes) layout.align memory >>= λ it. done it.1 in
     let filling : Environment → Layout → Result Memory =
       λ environment layout. values environment layout >>= placing layout in
     let laying : Environment → Result Memory =
       λ environment. layouts environment >>= filling environment in
-    if_done-bind OnlyStatics check (λ _. terms >>= laying)
-      λ _ _. if_done-bind OnlyStatics terms laying λ environment _.
-        if_done-bind OnlyStatics (layouts environment) (filling environment) λ layout _.
-          if_done-bind OnlyStatics (values environment layout) (placing layout) λ bytes _.
-            if_done-bind OnlyStatics (allocate target (new layout bytes) layout.align memory)
+    if_done-bind (OnlyStatics area) check (λ _. terms >>= laying)
+      λ _ _. if_done-bind (OnlyStatics area) terms laying λ environment _.
+        if_done-bind (OnlyStatics area) (layouts environment) (filling environment) λ layout _.
+          if_done-bind (OnlyStatics area) (values environment layout) (placing layout) λ bytes _.
+            if_done-bind (OnlyStatics area) (allocate target (new layout bytes) layout.align memory)
               (λ it. done it.1)
               λ it went.
-                allocate_keeps target (new layout bytes) layout.align memory it went before
+                allocate_keeps area target (new layout bytes) layout.align memory it went before
                   (is_new layout bytes)
 
-mod _ (program : Program) (placement : Placement program.declarations.target) where
+mod _ (area : ℕ → Bool) (program : Program)
+    (placement : Placement program.declarations.target) where
   add_one_keeps :
       (contents : Static → Context → Layout → Option Bytes) (item : Static) (memory : Memory)
-      → OnlyStatics memory
-      → IfDone (add_static program placement contents item memory) OnlyStatics
+      → OnlyStatics area memory
+      → IfDone (add_static program placement contents item memory) (OnlyStatics area)
   add_one_keeps contents item memory before =
       let context_of : Environment → Context =
         λ environment. record { declarations = program.declarations; environment = environment } in
-      placing_keeps program.declarations.target memory before
+      placing_keeps area program.declarations.target memory before
         (require (all (λ old. not (holds_static item.id old)) memory))
         (required (
           instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []))
@@ -168,17 +183,18 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
 
   add_keeps :
       (contents : Static → Context → Layout → Option Bytes) (items : List Static) (memory : Memory)
-      → OnlyStatics memory
-      → IfDone (add_statics program placement contents items memory) OnlyStatics
+      → OnlyStatics area memory
+      → IfDone (add_statics program placement contents items memory) (OnlyStatics area)
   add_keeps _ [] _ before = before
   add_keeps contents (item ∷ rest) memory before =
-      if_done-bind OnlyStatics (add_static program placement contents item memory) _ λ larger went.
-        add_keeps contents rest larger
-          (when_done OnlyStatics _ went (add_one_keeps contents item memory before))
+      if_done-bind (OnlyStatics area) (add_static program placement contents item memory) _
+        λ larger went.
+          add_keeps contents rest larger
+            (when_done (OnlyStatics area) _ went (add_one_keeps contents item memory before))
 
-  statics_initially : IfDone (initial_statics program placement) OnlyStatics
+  statics_initially : IfDone (initial_statics program placement) (OnlyStatics area)
   statics_initially =
-      if_done-bind OnlyStatics
+      if_done-bind (OnlyStatics area)
         (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics []) _
         λ _ _.
           add_keeps
@@ -192,22 +208,84 @@ mod _ (program : Program) (placement : Placement program.declarations.target) wh
                   absurd (unknown_has_nothing _ address (block_past [] a omega) has);
             })
 
-  -- With no usable memory, the start is its statics and nothing more.
-  initially : program.usable ≡ [] → IfDone (initial_memory program placement) OnlyStatics
-  initially none_usable =
-      subst
-        (λ (ranges : List Range).
-          IfDone
-            (initial_statics program placement >>= set_aside program.declarations.target ranges)
-            OnlyStatics)
-        (sym none_usable) (as_it_is (initial_statics program placement) statics_initially)
-    where
-      as_it_is : (r : Result Memory)
-          → IfDone r OnlyStatics
-          → IfDone (r >>= λ memory. done memory) OnlyStatics
-      as_it_is (done _) only = only
-      as_it_is undefined _ = tt
-      as_it_is impossible _ = tt
+-- ## Usable memory
+
+was_assumed : {A : Type 0} (test : Bool) (next : Result A) (a : A)
+    → (assume test >> next) ≡ done a
+    → (test ≡ true) × (next ≡ done a)
+was_assumed true _ _ went = (refl, went)
+was_assumed false _ _ never = absurd (cc only never)
+
+-- Setting memory aside gives no block a byte, and only succeeds where no block has one.
+record HasSetAside (area : ℕ → Bool) (ranges : List Range) (memory later : Memory) : Type 0 where
+  only : OnlyStatics area later
+  had : (block : BlockId) (address : ℕ)
+      → has_byte address (block_at later block) ≡ true
+      → has_byte address (block_at memory block) ≡ true
+  misses : (block : BlockId) (address : ℕ)
+      → has_byte address (block_at later block) ≡ true
+      → any (λ part. in_range part address) ranges ≡ false
+
+set_aside_keeps : (area : ℕ → Bool) (target : Target) (ranges : List Range) (memory later : Memory)
+    → set_aside target ranges memory ≡ done later
+    → ((address : ℕ) → any (λ part. in_range part address) ranges ≡ true → area address ≡ true)
+    → OnlyStatics area memory
+    → HasSetAside area ranges memory later
+set_aside_keeps area _ [] memory later went _ before =
+    let same : memory ≡ later = grind_qf only went in
+    subst (HasSetAside area [] memory) same
+      (record { only = before; had = λ _ _ has. has; misses = λ _ _ _. refl })
+set_aside_keeps area target (part ∷ rest) memory later went within before =
+    let new = record (new_block usable part λ _. uninit) { live = false } in
+    let first =
+      was_assumed (is_memory target part && all (is_outside_usable part) memory) _ later went in
+    let second = was_assumed (all (is_clear_of part) memory) _ later first.1 in
+    let replaces = append_replaces memory new in
+    let old : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at (memory ++ [ new ]) block) ≡ true
+        → has_byte address (block_at memory block) ≡ true =
+      λ block address has. elim (replaced_has replaces block address has) [
+        | inl (_, never) ↦ absurd (grind_qf only never)
+        | inr (_, had) ↦ had
+      ] in
+    let middle : OnlyStatics area (memory ++ [ new ]) = record {
+      each =
+          replaced_each replaces
+            (λ _ (it : Block).
+              (it ≡ unknown_block) ⊎ (is_whole_static it ≡ true) ⊎ IsUsableIn area it)
+            (inr (inr (record {
+              is_kind = refl;
+              is_dead = refl;
+              is_writable = refl;
+              is_some_part = grind_qf only first.0;
+              inside = λ address is_in. within address (grind_qf only is_in);
+            })))
+            λ other _. before.each other;
+      disjoint = λ a b address one two.
+          before.disjoint a b address (old a address one) (old b address two);
+    } in
+    let after =
+      set_aside_keeps area target rest (memory ++ [ new ]) later second.1
+        (λ address is_in. within address (grind_qf only is_in)) middle in
+    record {
+      only = after.only;
+      had = λ block address has. old block address (after.had block address has);
+      misses = λ block address has.
+          let had = old block address (after.had block address has) in
+          by_test (in_range part address)
+            (λ is_in. absurd (
+              grind_qf only (had,
+                is_clear part (block_at memory block) address
+                  (all_blocks (is_clear_of part) memory refl second.0 block) is_in)))
+            λ is_out. ap₂ ◌||◌ is_out (after.misses block address has);
+    }
+
+then_done : {A B : Type 0} (first : Result A) (next : A → Result B) (b : B)
+    → (first >>= next) ≡ done b
+    → (a : A) × (first ≡ done a) × (next a ≡ done b)
+then_done (done a) _ _ went = (a, refl, went)
+then_done undefined _ _ never = absurd (cc only never)
+then_done impossible _ _ never = absurd (cc only never)
 
 -- ## The first state
 
@@ -238,8 +316,9 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
   abbrev first_chart : Map
   first_chart = record {
     owner = λ address. cond (in_region build main_region address) (region_of 0) (
-        cond (in_slots build address) slots
-          (cond (build.host.is_loaded address) executable nobody));
+        cond (in_slots build address) slots (
+          cond (may_claim build address) given
+            (cond (build.host.is_loaded address) executable nobody)));
     regions = assigned (λ _. none) 0 (some main_region);
     spares = λ _. none;
     kept = λ _. none;
@@ -248,19 +327,34 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
   mod _ (placement : Placement build.source.program.declarations.target)
       (is_initial : initial_memory (as_loaded build.source.config build.source.program) placement
         ≡ done statics)
-      (none_usable : all_usable build.source.config.inputs build.source.program.usable ≡ [])
+      (gives_usable : GivesUsable build) (claims_alone : ClaimsAlone build)
       (loaded : IsLoaded build main_region statics tables real.ram) where
-    only_statics : OnlyStatics statics
-    only_statics =
-        when_done OnlyStatics _ is_initial
-          (initially (as_loaded build.source.config build.source.program) placement none_usable)
+    was_set_aside :
+        (before : Memory) × HasSetAside
+          (may_claim build)
+          (all_usable build.source.config.inputs build.source.program.usable)
+          before statics
+    was_set_aside =
+        let program = as_loaded build.source.config build.source.program in
+        let parts =
+          then_done (initial_statics program placement)
+            (set_aside program.declarations.target program.usable) statics is_initial in
+        (parts.0,
+          set_aside_keeps (may_claim build) program.declarations.target program.usable parts.0
+            statics parts.2 (λ _ is_in. is_in)
+            (when_done (OnlyStatics (may_claim build)) _ parts.1
+              (statics_initially (may_claim build) program placement)))
+
+    only_statics : OnlyStatics (may_claim build) statics
+    only_statics = was_set_aside.1.only
 
     pub main_owns_nothing :
         (block : BlockId) → own_part (setting_of build main_region) statics block ≡ none
     main_owns_nothing block =
         own_part_at (setting_of build main_region) statics block ∙ elim (only_statics.each block) [
           | inl unknown ↦ ap (own_view (setting_of build main_region)) unknown
-          | inr is_one ↦ unowned (setting_of build main_region) _ (grind_qf only is_one)
+          | inr (inl is_one) ↦ unowned (setting_of build main_region) _ (grind_qf only is_one)
+          | inr (inr free) ↦ unowned (setting_of build main_region) _ (grind_qf only free.is_kind)
         ]
 
     static_at : (block : BlockId)
@@ -271,15 +365,17 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
                   ≡ true)
               × ((block_at statics block).addresses.start ≡ build.host.image.static_address item)
               × (get_elem? statics block ≡ some (block_at statics block)))
+          ⊎ IsUsableIn (may_claim build) (block_at statics block)
     static_at block = elim (block_cases statics block) [
       | inr (_, unknown, _) ↦ inl unknown
       | inl (found, _) ↦ elim (only_statics.each block) [
         | inl unknown ↦ inl unknown
-        | inr is_one ↦
+        | inr (inr free) ↦ inr (inr free)
+        | inr (inl is_one) ↦
             let parts = both_true (is_static (block_at statics block).kind) _ is_one in
             let item = which (block_at statics block).kind parts.0 in
             let placed = loaded.has_statics block _ item.0 found (grind_qf only item.1) in
-            inr (item.0, item.1, ap₂ ◌&&◌ placed.0 parts.1, placed.1, found)
+            inr (inl (item.0, item.1, ap₂ ◌&&◌ placed.0 parts.1, placed.1, found))
       ]
     ]
       where
@@ -302,7 +398,17 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
                 (λ inside. absurd (
                   grind_qf only (used, laid_out.slots_are_loaded address inside,
                     (loaded.slots_are_empty address inside).1)))
-                λ apart. rw (outside, apart, is_loaded)
+                λ apart.
+                  let unclaimed : may_claim build address ≡ false =
+                    by_test (may_claim build address)
+                      (λ claimed.
+                        let not_in_image = (gives_usable address claimed).1 in
+                        let has : any (has_byte address) statics ≡ true =
+                          grind_qf only (used, not_in_image) in
+                        let found = which_has statics address has in
+                        was_set_aside.1.misses found.0 address found.1)
+                      λ unclaimed. unclaimed in
+                  rw (outside, apart, unclaimed, is_loaded)
 
       first_space : Space build statics first_chart mapped 1
       first_space = record {
@@ -326,7 +432,10 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
                 λ outside.
                   by_test (in_slots build address)
                     (λ inside. rw (outside, inside) (laid_out.slots_are_loaded address inside).0)
-                    λ apart. rw (outside, apart) (grind_qf only tt);
+                    λ apart.
+                      by_test (may_claim build address)
+                        (λ claimed. rw (outside, apart, claimed) (gives_usable address claimed).0)
+                        λ unclaimed. rw (outside, apart, unclaimed) (grind_qf only tt);
           in_user_space =
               λ address is_mapped. absurd (false≢true (sym (none_mapped address) ∙ is_mapped));
           has_image = λ address outside.
@@ -341,13 +450,23 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
         };
         sane = λ block. elim (static_at block) [
           | inl unknown ↦ ap (is_sane build 1) unknown
-          | inr (_, is_kind, is_live, _, _) ↦
+          | inr (inl (_, is_kind, is_live, _, _)) ↦
               (λ i. is_sane build 1 (record (block_at statics block) { kind = is_kind i }))
               ∙ grind_qf only is_live
+          | inr (inr free) ↦
+              let part = (block_at statics block).addresses in
+              let loaded_there =
+                (gives_usable part.start
+                  (free.inside part.start (grind_qf only free.is_some_part))).0 in
+              let low =
+                laid_out.is_in_user_space part.start
+                  (laid_out.writable_is_loaded part.start loaded_there) in
+              grind_qf only (free.is_kind, free.is_dead, free.is_writable, free.is_some_part, low)
         ];
         lies = λ block live. elim (static_at block) [
           | inl unknown ↦ absurd (false≢true (sym (λ i. (unknown i).live) ∙ live))
-          | inr (_, is_kind, is_live, starts, found) ↦
+          | inr (inr free) ↦ absurd (false≢true (sym free.is_dead ∙ live))
+          | inr (inl (_, is_kind, is_live, starts, found)) ↦
               subst
                 (LiesAs build first_chart block (block_at statics block).addresses
                   (block_at statics block).holes (block_at statics block).writable)
@@ -363,9 +482,34 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
         ];
         keeps_page = λ block _ never _. absurd (elim (static_at block) [
           | inl unknown ↦ false≢true (sym (ap is_empty_mapping unknown) ∙ never)
-          | inr (_, is_kind, _, _, _) ↦ grind_qf only (is_kind, never)
+          | inr (inl (_, is_kind, _, _, _)) ↦ grind_qf only (is_kind, never)
+          | inr (inr free) ↦ grind_qf only (free.is_kind, never)
         ]);
         disjoint = only_statics.disjoint;
+        usable_owner = λ block address inside. elim (static_at block) [
+          | inl unknown ↦ absurd (false≢true (sym (ap (holds_usable address) unknown) ∙ inside))
+          | inr (inl (_, is_kind, _, _, _)) ↦ absurd (grind_qf only (is_kind, inside))
+          | inr (inr free) ↦
+              let claimed =
+                free.inside address
+                  (both_true (is_usable (block_at statics block).kind) _ inside).1 in
+              let off_main : in_region build main_region address ≡ false =
+                grind_qf only (claimed, loaded.main_is_not_usable address) in
+              rw (off_main, (gives_usable address claimed).2, claimed)
+        ];
+        is_alone = λ block is_kind. elim (static_at block) [
+          | inl unknown ↦ absurd (false≢true (sym (λ i. is_usable (unknown i).kind) ∙ is_kind))
+          | inr (inl (_, is_fixed, _, _, _)) ↦ absurd (grind_qf only (is_fixed, is_kind))
+          | inr (inr free) ↦ (refl,
+              elim claims_alone [
+                | inr never ↦ never
+                | inl is_empty ↦
+                    let start = (block_at statics block).addresses.start in
+                    absurd (false≢true (
+                      sym (ap (any λ part. in_range part start) is_empty)
+                      ∙ free.inside start (grind_qf only free.is_some_part)))
+              ])
+        ];
       }
 
       pub shared_at_start :
@@ -415,7 +559,8 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
                 locals_live = λ block _ is_kind. elim (static_at block) [
                   | inl unknown ↦ absurd (false≢true
                         (ap is_thread_local (sym (λ i. (unknown i).kind) ∙ is_kind)))
-                  | inr (_, _, is_live, _, _) ↦ grind_qf only is_live
+                  | inr (inl (_, _, is_live, _, _)) ↦ grind_qf only is_live
+                  | inr (inr free) ↦ absurd (grind_qf only (free.is_kind, is_kind))
                 ];
                 locals_zero = λ address among. inr (loaded.main_locals_are_zero address among);
               };
@@ -432,4 +577,5 @@ mod _ {processor : Processor} (build : Build processor) (main_region : Region) (
               contents = λ _ _ _ _. inr (refl, refl);
               claimed = λ _ _ _ never. absurd (false≢true never);
               touched_visible = λ _ _ never. absurd (false≢true never);
+              exact = λ _ _. record { shapes = λ block. shape_itself _; bytes = λ _ _. refl };
             })

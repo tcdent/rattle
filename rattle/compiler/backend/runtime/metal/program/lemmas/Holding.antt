@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the objects of a program with nothing under it have to hold: the same as `HoldsProgram` for
+-- Linux, but for the runtime, which `IsBareRuntime` describes. No static holds a table.
+--
+-- Open: no program is shown to have it yet. `tests/bare/total` is to be the first.
+
+from Prim.Native.Nat use ℕ
+from Rattle.link.specs.Link use definitions_of
+from Rattle.metal_program.specs.Lemmas.Called use AreRoutines, is_named
+from Rattle.metal_runtime.specs.Lemmas.Asked use AsksOnlyCalls
+from Rattle.metal_runtime.specs.Lemmas.Loaded use IsTheProgramsOwn
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Bare use HasPorts
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use AreDistinct, Each
+from Rattle.x64_linking.specs.Fills use HoldsFills, holes_of
+from Rattle.x64_linking.specs.Foreign use HoldsForeign
+from Rattle.x64_linking.specs.Objects use Choices, FitsBackend, HoldsCode, system_call_id
+from Rattle.x64_linking.specs.Statics use HoldsStatics
+from Rattle.x64_refinement.specs.Interface use Interface, symbol_in
+from Rattle.x64_refinement.specs.Linking use ways_in
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Operations use call
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use Routine
+from RattleInstances.Declaring use declaring
+from RattleLanguage.Syntax use FunctionId, Static, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleMetal.Calls use metal_calls
+from RattleTables.Stored use Tables
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none
+from std.Path use ◌≡◌
+
+-- Where the tables' cache lies differs with each launch, so this one is only for the names.
+abbrev pub no_cache : Cache Tables
+no_cache = record {
+  empty = record {
+    view = record { word = λ _. none; table_at = λ _. none };
+    used = 0;
+    announced = 0;
+    mark = λ _. none;
+    block_at = λ _. none;
+  };
+  bytes = λ _ _. 0;
+  Update = λ _ _ _. ⊥;
+  is_fixed = λ _ _. false;
+  Describes = λ _ _. ⊥;
+  stays_fixed = λ _ _ _ _ never. absurd never;
+  stays_described = λ _ _ _ _ never. absurd never;
+}
+
+-- What doesn't depend on where the program lies.
+abbrev pub interface_of_all : Choices → Interface
+interface_of_all choices = record {
+  Tables = Tables;
+  cache = no_cache;
+  view = λ tables _. tables.view;
+  declared = choices.declared;
+  returns_by_size = true;
+  way_in =
+      ways_in choices.tables.has_thunk
+        λ callee choice. get_elem? (callee.id ∷ choices.tables.copies callee) choice;
+  system_call_id = system_call_id;
+}
+
+abbrev pub names_of_all : Choices → Routine → Option Symbol
+names_of_all choices = symbol_in (interface_of_all choices)
+
+pub record HoldsBare (source : Source) (objects : List Object) : Type 1 where
+  pub fits : FitsBackend source
+  pub choices : Choices
+  pub code : HoldsCode source.program choices (definitions_of objects)
+  pub statics : HoldsStatics source.program (definitions_of objects)
+  -- No processor that the image is for has AVX-512 in use.
+  pub foreign : HoldsForeign false source.program.foreign (definitions_of objects)
+  pub no_holes : holes_of (definitions_of objects) ≡ []
+  pub fills :
+      HoldsFills source.program choices.tables.needs choices.tables.has_globals statics.compiled []
+        (holes_of (definitions_of objects))
+  pub main : FunctionId
+  pub has_main :
+      source.main ≡ call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8))
+  pub by_thunk : Bool  -- the start code calls `main`'s thunk
+  pub has_entry : by_thunk ≡ true → choices.tables.has_thunk main ≡ true
+  -- What it takes from its platform: nothing but the calls that have a routine.
+  pub no_inputs : source.config.inputs ≡ none
+  pub has_calls : source.program.system_calls ≡ metal_calls
+  pub wanted : ℕ → Bool
+  pub has_ports : HasPorts wanted (definitions_of objects)
+  pub offered : List (List ℕ)  -- the names of those that the check let it make
+  pub are_routines : AreRoutines wanted offered
+  pub asks : AsksOnlyCalls (is_named offered) (declaring source choices.tables.copies)
+  pub distinct : AreDistinct source.program.statics
+  pub suit :
+      Each (λ (item : Static). IsTheProgramsOwn (Symbols.Static item.id)) source.program.statics

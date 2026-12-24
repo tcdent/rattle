@@ -21,7 +21,8 @@ from Rattle.metal_image.specs.Lemmas.Stepping use Asks
 from Rattle.metal_image.specs.Lemmas.Story use Goal, Goes, Story
 from Rattle.metal_image.specs.Lemmas.Walked use stays_in_ring_0
 use Rattle.metal_image.specs.Loaded as Metal
-from Rattle.metal_image.specs.Loaded use IsCode, IsLoaded, IsSupervisorState, Launch
+from Rattle.metal_image.specs.Loaded use
+    IsCode, IsInput, IsLoaded, IsOwn, IsSupervisorState, IsUsable, Launch
 from Rattle.metal_image.specs.RingZero use IsRingZero, on_metal
 from Rattle.x86_processor.specs.Instruction use
     Answers, Attempt, Chip, GetsTo, IsAllowed, IsAtSubset, IsGranted, IsSafe, MayRun, Progress,
@@ -31,7 +32,7 @@ from Rattle.x86_processor.specs.Instruction use
 from Rattle.x86_processor.specs.Lemmas.User.Executing use granted_lets_read
 from Rattle.x86_processor.specs.Subset use IsInSubset
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, reads, updates, writes
-from RattleLanguage.Bytes use in_range
+from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use is_some
 from RattleLemmas.Memory use Permission, can_read, can_write
 from RattleLists.Cases use by_test
@@ -59,7 +60,8 @@ from X86.Std.BitVec use toNat_lt
 from X86.Std.Fin use Fin
 from X86.Std.List use List, ◌∈◌
 from X86.Syntax.Instr use Instr
-from std.Bool use Bool, cond, false, true
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
@@ -513,10 +515,14 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (contents : Contents)
 
 -- ## In a loaded image
 
--- The rights that a loaded image's code has.
+-- The rights that a loaded image's code has before `main`. The start code reads the value that the
+-- loader passes. The process that begins at `main` has no right to it.
 mod _ (image : Metal.Image) (launch : Launch) where
+  abbrev pub is_in_input : ℕ → Bool
+  is_in_input = in_range (range launch.input_start (length launch.input))
+
   abbrev pub is_readable_at : ℕ → Bool
-  is_readable_at address = can_read (permission_at image launch address)
+  is_readable_at address = can_read (permission_at image launch address) || is_in_input address
 
   abbrev pub is_writable_at : ℕ → Bool
   is_writable_at address = can_write (permission_at image launch address)
@@ -557,6 +563,30 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Metal.Image) (launch : 
     (same_profile : chip.config.cfg.profile ≡ cfg.profile) (is_plain : chip.uses_avx512 ≡ false)
     (core : Fin (suc chip.config.lastCore))
     (same_model : chip.config.cfg.cpu core ≡ cfg.cpu boot) where
+  of_input : (address : ℕ)
+      → is_in_input image launch address ≡ true
+      → IsInput launch address × 64 ≤ address × address + 64 < 2 ^ 47
+  of_input address inside =
+      let (from, until) : IsInput launch address = grind_qf only inside in
+      let bounds = loaded.input_is_inside (omega only (from, until)) in
+      ((from, until), omega only (from, bounds.0), omega only (until, bounds.1))
+
+  within_bounds : (address : ℕ)
+      → is_readable_at image launch address ≡ true
+      → 64 ≤ address × address + 64 < 2 ^ 47
+  within_bounds address may =
+      by_test (can_read (permission_at image launch address))
+        (λ is_own. let it = stays_inside image launch address is_own in (it.0, omega only it.1))
+        λ is_not. let it = of_input address (grind_qf only (may, is_not)) in (it.1, it.2)
+
+  may_be_read : (address : ℕ)
+      → is_readable_at image launch address ≡ true
+      → IsOwn image launch address ⊎ IsInput launch address ⊎ IsUsable launch address
+  may_be_read address may =
+      by_test (can_read (permission_at image launch address))
+        (only_own image launch code_fits address)
+        λ is_not. inr (inl (of_input address (grind_qf only (may, is_not))).0)
+
   -- The code runs from here to where the stretch arrives, and then in whatever way `further` says.
   pub then_stretch :
       {Then : Cpu Registers → Type 0} {Aim : Goal} {told : Story} {cpu : Cpu Registers}
@@ -579,11 +609,11 @@ mod _ {n : ℕ} (cfg : Config n) (boot : Fin n) (image : Metal.Image) (launch : 
         (not_data cfg boot image launch start loaded code_fits)
         (apart cfg boot image launch start loaded code_fits)
         (aligned cfg boot image launch start loaded code_fits) chip code
-        (is_readable_at image launch) (is_writable_at image launch)
-        (λ address may. let it = stays_inside image launch address may in (it.0, omega only it.1))
-        (λ address is_it. (is_fixed image launch has_code address is_it).0)
-        (only_own image launch code_fits) (only_data image launch code_fits)
+        (is_readable_at image launch) (is_writable_at image launch) within_bounds
+        (λ address is_it. (is_fixed image launch has_code address is_it).0) may_be_read
+        (only_data image launch code_fits)
         (λ address is_it. let it = is_fixed image launch has_code address is_it in (it.1, it.2))
-        (λ address may. reads_what_it_writes image launch (permission_at image launch address) may)
+        (λ address may.
+          rw (reads_what_it_writes image launch (permission_at image launch address) may) refl)
         same_profile is_plain core same_model further stretch it
         (record { keeps = keeps_itself it.is_supervisor; same_elsewhere = λ _ _. refl })

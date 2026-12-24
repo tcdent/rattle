@@ -1,0 +1,184 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The value that the loader passes is where the program looks for it: at `main`, each byte of the
+-- launch value's block is the one that the loader had. If those bytes are a constant of MIR's, as
+-- `ArePassed` says, then the block holds that constant.
+--
+-- Open: no linked image with such a value is shown to meet the premises yet. The example
+-- is to be `tests/bare/taken`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use Rdi
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.link.specs.Image use CanLinkFlat, HasImage
+from Rattle.link.specs.Link use definitions_of
+from Rattle.metal_image.specs.Lemmas.EachLaunch use Leaves, StartCode, on_its_own, on_loaders
+from Rattle.metal_image.specs.Lemmas.Handing use seen_by
+from Rattle.metal_image.specs.Loaded use IsInput, IsLoaded, Launch
+from Rattle.metal_image.specs.Passed use IsEncoded
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Arriving use began_as
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use words_to_clear
+from Rattle.metal_runtime.specs.Lemmas.AtMain use
+    Began, memory_at_main, with_entry, with_passed, with_sizes, with_zeros
+from Rattle.metal_runtime.specs.Lemmas.Finding use hands_over
+from Rattle.metal_runtime.specs.Lemmas.Joining use stack_size_of
+from Rattle.metal_runtime.specs.Lemmas.Linking use HasLaunchValue
+from Rattle.metal_runtime.specs.Lemmas.Routines use image
+from Rattle.metal_runtime.specs.Lemmas.Standing use on_its_own_stack, on_loaders_stack
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.specs.Bare use launch_symbol
+from Rattle.runtime.specs.Object use IsSettings
+from Rattle.runtime.types use bare-Launch as Launches
+from Rattle.runtime_theory.specs.Built use settings_address
+from Rattle.runtime_theory.specs.Lemmas.Flat.Placed use IsBase, placed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Placed use
+    Owns, Placed, address_of, all_entries, has_no_pointer, is_not_settings, item_is_inside,
+    linked_of, same_owner, settings_range
+from Rattle.runtime_theory.specs.Lemmas.Start use filled_in
+from Rattle.x86_processor.specs.Instruction use Chip
+from RattleDenotation.Program use Program
+from RattleInstances.Program use Instances
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Value use Provenance, byte
+use X86.Base.Address
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Config use Config
+from X86.Machine.Machine use X86Machine
+from X86.State.Regs use Regs
+from X86.Std.Fin use Fin
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {objects : List Object} {ending : Symbol} {file : List ℕ} (can_link : CanLinkFlat objects)
+    (it : HasImage objects ending file) (stack_size : ℕ) (launch : Launch)
+    (is_base : IsBase launch.base it.memory_size) (tables : ℕ) (settings : Definition)
+    (has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings)
+    (instances : Instances) {n : ℕ} (cfg : Config n) (boot : Fin n) (start : X86Machine n)
+    (loaded : IsLoaded cfg boot (image can_link it stack_size) launch start) {size align : ℕ}
+    (has_block : HasLaunchValue (some (Launches.Copied size align)) objects)
+    (same_length : length launch.input ≡ size) where
+  abbrev here : Placed
+  here = placed can_link it is_base tables settings has_settings instances
+
+  abbrev at_block : ℕ
+  at_block = (linked_of here).address launch_symbol
+
+  -- The start code finds the value where the loader said, and as the loader had it.
+  pub record FindsValue (first : Core) : Type 0 where
+    pub is_from : 0 < size → first.register Rdi ≡ launch.input_start
+    pub as_loaded : (place : ℕ)
+        → IsInput launch place
+        → first.bytes place ≡ toNat (Table.get start.mem.contents place)
+
+  -- Neither kind of start code writes the loader's memory before the copy, and both keep the registers.
+  pub finds_value :
+      (starts : StartCode (image can_link it stack_size)) (chip : Chip) {last : Regs}
+      {final : Address.Contents}
+      → stack_size_of starts < 2 ^ 32
+      → Leaves starts launch (Table.get start.processors boot).regs last start.mem.contents final
+      → FindsValue (core_of (x86_chip (on_metal chip)) (seen_by last final))
+  finds_value (on_loaders _ _) chip {last} {final} fits left = record {
+    is_from =
+        (hands_over cfg boot (image can_link it stack_size) launch start loaded
+          (some (Launches.Copied size align))
+          {s = core_of (x86_chip (on_metal chip)) (seen_by last final)} same_length
+          (on_loaders_stack chip stack_size (Table.get start.processors boot).regs last final fits
+            left.same_gpr)).1;
+    as_loaded = λ place input.
+        ap toNat (left.same_rest place λ stack. loaded.input_isnt_own place input (inr stack));
+  }
+  finds_value (on_its_own own_size _ _ _ code) chip {last} {final} fits left = record {
+    is_from =
+        (hands_over cfg boot (image can_link it stack_size) launch start loaded
+          (some (Launches.Copied size align))
+          {s = core_of (x86_chip (on_metal chip)) (seen_by last final)} same_length
+          (on_its_own_stack chip own_size (Table.get start.processors boot).regs last final fits _
+            left.same_gpr)).1;
+    as_loaded = λ place input. ap toNat (
+        left.same_rest place λ stack.
+          loaded.input_isnt_own place input
+            (inl (omega only stack, omega only (stack, code.is_inside))));
+  }
+
+  mod _ (first : Core) (finds : FindsValue first) (used : Range) (ram : ℕ → ℕ) where
+    abbrev began : Began
+    began =
+        began_as (linked_of here) (some (Launches.Copied size align)) tables
+          (words_to_clear (length file) it.memory_size) (length file) (all_entries here) first
+
+    mod _
+        (has_memory : (address : ℕ)
+          → in_range (range launch.base it.memory_size) address ≡ true
+          → in_range used address ≡ false
+          → ram address ≡ memory_at_main (linked_of here) began address) where
+      pub is_the_loaders : (offset number : ℕ)
+          → offset < size
+          → in_range used (at_block + offset) ≡ false
+          → get_elem? launch.input offset ≡ some number
+          → ram (at_block + offset) ≡ number
+      is_the_loaders offset number within unused found =
+          let (own, is_item, (has_symbol, has_contents)) = has_block _ refl in
+          let place = at_block + offset in
+          let owns : Owns here own place = record {
+            is_item = is_item;
+            is_inside =
+                omega only (within, ap (address_of here) has_symbol, ap size_of has_contents);
+          } in
+          let among = item_is_inside here is_item in
+          let in_image : in_range (range launch.base it.memory_size) place ≡ true =
+            let bounds : (launch.base ≤ place) × (place < launch.base + it.memory_size) =
+              omega only (among, owns.is_inside, it.ends) in
+            grind_qf only bounds in
+          let outside : in_range (settings_range here) place ≡ false =
+            is_not_settings here owns
+              λ same. cc only (has_symbol, ap symbol_of same, has_settings.1.0) in
+          let no_pointers : (other : Definition)
+              → Owns here other place
+              → pointers_of other.contents ≡ [] =
+            λ other also.
+              ap (λ (one : Definition). pointers_of one.contents) (same_owner here also owns)
+              ∙ ap pointers_of has_contents in
+          let at = settings_address (linked_of here) in
+          let taken_in : in_range (range at_block size) place ≡ true = grind_qf only within in
+          let index : place - at_block ≡ offset = omega in
+          let from = finds.is_from (omega only within) in
+          let input : IsInput launch (launch.input_start + offset) =
+            omega only (within, same_length) in
+          let before_pointers = with_sizes at began.tables began.stack_size (
+            with_passed (linked_of here) began.passed
+              (with_entry at began.entry (with_zeros began.zeros began.loaded))) in
+          let same_base : began.base ≡ launch.base = omega only it.first in
+          has_memory place in_image unused
+          ∙ ap (λ base. filled_in base (all_entries here) before_pointers place) same_base
+          ∙ has_no_pointer here place no_pointers before_pointers
+          ∙ (stored_writes 8 (at + 16) began.stack_size _).keeps place (grind_qf only outside)
+          ∙ (stored_writes 8 (at + 8) began.tables _).keeps place (grind_qf only outside)
+          ∙ (stored_writes 8 at (at + 128) _).keeps place (grind_qf only outside)
+          ∙ rw (taken_in, index, from) refl
+          ∙ finds.as_loaded (launch.input_start + offset) input
+          ∙ loaded.holds_input offset number found
+
+      -- So the block holds the constant that MIR starts with.
+      pub is_the_constant :
+          (program : Program) (item : Static) (encoded : IsEncoded program item launch.input)
+          (offset number : ℕ) (origin : Provenance)
+          → offset < size
+          → in_range used (at_block + offset) ≡ false
+          → encoded.bytes offset ≡ byte number origin
+          → ram (at_block + offset) ≡ number
+      is_the_constant program item encoded offset number origin inside unused is_byte =
+          is_the_loaders offset number inside unused
+            (encoded.agrees offset number origin (omega only (inside, same_length)) is_byte)

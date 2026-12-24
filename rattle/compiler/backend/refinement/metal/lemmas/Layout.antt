@@ -1,16 +1,20 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- What the program may do with each address of a loaded image: run its code, and read and write
--- the rest of its own memory and its stack. It may write no code.
+-- the rest of its own memory, its stack, and what the loader calls usable. It may write no code.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.metal_image.specs.Loaded use Image, IsCode, IsOwn, Launch
+from Rattle.metal_image.specs.Loaded use Image, IsCode, IsInput, IsOwn, IsUsable, Launch
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use any
 from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
 from RattleLists.Cases use by_test
 from X86.Base.Bits use toNat
+from X86.Std.List use ◌∈◌
 from native.Bool use leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
-from std.Logic use inl
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Path use refl, ◌≡◌
 
 mod _ (image : Image) (launch : Launch) where
@@ -27,11 +31,14 @@ mod _ (image : Image) (launch : Launch) where
       || (leb (toNat launch.stack_top - image.stack_size) address
           && ltb address (toNat launch.stack_top))
 
+  abbrev pub is_usable_at : ℕ → Bool
+  is_usable_at address = any (λ part. in_range part address) launch.usable
+
   abbrev pub permission_at : ℕ → Permission
   permission_at address =
       cond (is_inside address)
-        (cond (is_code_at address) Permission.executable
-          (cond (is_own_at address) Permission.writable Permission.unmapped))
+        (cond (is_code_at address) Permission.executable (
+          cond (is_own_at address || is_usable_at address) Permission.writable Permission.unmapped))
         Permission.unmapped
 
   pub stays_inside :
@@ -61,17 +68,32 @@ mod _ (image : Image) (launch : Launch) where
   owns : (address : ℕ) → is_own_at address ≡ true → IsOwn image launch address
   owns address is_own = grind
 
+  pub usable_there : (address : ℕ) → is_usable_at address ≡ true → IsUsable launch address
+  usable_there address = go launch.usable
+    where
+      go : (parts : List Range)
+          → any (λ part. in_range part address) parts ≡ true
+          → (part : Range) × (part ∈ parts) × (in_range part address ≡ true)
+      go [] never = absurd (cc never)
+      go (part ∷ rest) inside =
+          by_test (in_range part address) (λ here. (part, ◌∈◌.head, here))
+            λ not_here.
+              let later = go rest (rw not_here at inside) in (later.0, ◌∈◌.tail later.1, later.2)
+
   mod _ (code_fits : image.code_end ≤ image.memory_size) where
-    pub only_own :
-        (address : ℕ) → can_read (permission_at address) ≡ true → IsOwn image launch address
-    only_own address mapped =
+    in_image : (address : ℕ)
+        → can_read (permission_at address) ≡ true
+        → IsOwn image launch address ⊎ IsUsable launch address
+    in_image address mapped =
         by_test (is_code_at address)
           (λ is_code.
             let (from, until) : IsCode image launch address = grind_qf only is_code in
-            inl (from, omega (until, code_fits)))
+            inl (inl (from, omega (until, code_fits))))
           λ not_code.
-            by_test (is_own_at address) (owns address)
-              λ not_own. absurd (nothing _ (rw (not_code, not_own) at mapped))
+            by_test (is_own_at address) (λ is_own. inl (owns address is_own))
+              λ not_own.
+                by_test (is_usable_at address) (λ is_free. inr (usable_there address is_free))
+                  λ not_free. absurd (nothing _ (rw (not_code, not_own, not_free) at mapped))
       where
         nothing : (inside : Bool)
             → can_read (cond inside Permission.unmapped Permission.unmapped) ≡ true
@@ -79,14 +101,26 @@ mod _ (image : Image) (launch : Launch) where
         nothing true never = cc never
         nothing false never = cc never
 
+    -- The rules for compiled code give no right to read the loader's value where it is, unless that
+    -- is usable memory.
+    pub only_own : (address : ℕ)
+        → can_read (permission_at address) ≡ true
+        → IsOwn image launch address ⊎ IsInput launch address ⊎ IsUsable launch address
+    only_own address mapped = elim (in_image address mapped) [
+      | inl is_own ↦ inl is_own
+      | inr is_free ↦ inr (inr is_free)
+    ]
+
     pub only_data : (address : ℕ)
         → can_write (permission_at address) ≡ true
-        → IsOwn image launch address × (IsCode image launch address → ⊥)
+        → (IsOwn image launch address × (IsCode image launch address → ⊥)) ⊎ IsUsable launch address
     only_data address may_write =
         by_test (is_code_at address)
           (λ is_code. absurd (writes_no_code _ (rw is_code at may_write)))
-          λ not_code. (only_own address (reads_too _ may_write),
-            λ is_code. grind_qf (not_code, is_code.0, is_code.1))
+          λ not_code. elim (in_image address (reads_too _ may_write)) [
+            | inl is_own ↦ inl (is_own, λ is_code. grind_qf (not_code, is_code.0, is_code.1))
+            | inr is_free ↦ inr is_free
+          ]
       where
         writes_no_code : (inside : Bool)
             → can_write (cond inside Permission.executable Permission.unmapped) ≡ true

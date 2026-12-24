@@ -4,6 +4,7 @@
 -- Each routine does what its MIR operation needs.
 
 pub mod Calling
+pub mod Passed
 pub mod Regions
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
@@ -18,7 +19,8 @@ from Rattle.linux.specs.Lemmas.Operands use
     itself, service_for, which_row
 from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbols
 from Rattle.runtime_theory.specs.Built use IsBuilt
-from Rattle.runtime_theory.specs.Lemmas.Asking use asks, asks_reading, gets, on_result
+from Rattle.runtime_theory.specs.Lemmas.Answering use gets
+from Rattle.runtime_theory.specs.Lemmas.Asking use asks, asks_reading, on_result, runnable
 from Rattle.runtime_theory.specs.Lemmas.Bridge use At, shows_itself
 from Rattle.runtime_theory.specs.Lemmas.Messages use
     at_back, header_is_shared, in_front, indirect_is_named, never_exits, own_list_is_shared,
@@ -84,9 +86,6 @@ from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
 from text.TextEquality use path_by_compare
 
-abbrev passings_of : List Value → List Passing
-passings_of values = (signature_by word_passing values (scalar Ty.unit)).parameters
-
 -- One call of a routine that reads only the arguments in registers.
 by_test : {A B : Type 0} (test : Bool) → (B → test ≡ true) → (test ≡ true → A) → A ⊎ ¬ B
 by_test true _ if_so = inl (if_so refl)
@@ -99,6 +98,9 @@ mod _ {chip : Chip} {interface : Interface} {linked : Linked}
   from Rattle.runtime_theory.specs.Lemmas.Routines.Calling built region known start is_region use
       Described, IsCalledAs, begins_with, first, gives, gives_bool, gives_pages, gives_unit,
       has_frame, has_pointer, has_u32, has_u64, scratch, starts
+  from Rattle.runtime_theory.specs.Lemmas.Routines.Passed
+      (runnable built)
+      region known start is_region use IsAnswered, gives_word, has_whole_frame, held, holds_operands
 
   does_unmap : (p : Pointer) (size : ℕ)
       → let arguments = [ ptr p, int u64 (pos size) ] in
@@ -108,7 +110,7 @@ mod _ {chip : Chip} {interface : Interface} {linked : Linked}
       let runs =
         starts built.routines.unmap (sym (built.entry Routine.unmap_pages refl) ∙ is_at)
           (runs_empty_unmap _ (has_frame passed refl) (has_u64 Rsi passed.has_arguments.1.0)) in
-      gets built _ runs
+      gets (runnable built) _ runs
         (λ _ _ back _ shows after _. record {
           has_result = write_unit (Described after) after.memory _ built.is_for_x86 _;
           is_back = rw (shows.register, shows.is_at) back.is_back;
@@ -155,7 +157,7 @@ mod _ {chip : Chip} {interface : Interface} {linked : Linked}
             starts built.routines.remap (sym (built.entry Routine.remap_pages refl) ∙ is_at)
               (skips_remap _ (has_frame passed refl) skips) in
           inl (
-            gets built _ runs
+            gets (runnable built) _ runs
               (λ _ last back _ shows after _. record {
                 has_result = rw shows.register (
                     write_pointer (Described after) after.memory _ built.is_for_x86 null
@@ -230,102 +232,6 @@ mod _ {chip : Chip} {interface : Interface} {linked : Linked}
         begins_with _
           (rw (has_u64 Rdi passed.has_arguments.0, has_u32 Rsi passed.has_arguments.1.0) at runs)
           (to_wake omega) λ _. gives_unit [ in_word, in_word ])
-
-  mod _ (signature : Signature) (is_own : ℕ → Bool) where
-    is_held : (value : Value) (count : ℕ)
-        → ltb count 6 ≡ true
-        → Convention.HasArgument
-            (setting_of build region)
-            signature first
-            (encoding_in build known)
-            is_own
-            (word_passing (type_of value))
-            value
-            (words_taken count)
-        → IsHeldAs known.memory (first.register (word_register count)) value
-    is_held (int u32 (pos _)) count has_room has =
-        has_u32 (word_register count) (rw has_room at has)
-    is_held (int u64 (pos _)) count has_room has =
-        has_u64 (word_register count) (rw has_room at has)
-    is_held (ptr p) count has_room has =
-        let (has_start, is_public) =
-          has_pointer {p = p} (word_register count) (rw has_room at has) in
-        (has_start, is_shared (Described known) known.memory p is_public)
-    is_held _ _ _ _ = tt
-
-    are_held : (values : List Value) (count : ℕ)
-        → Convention.HasArguments
-            (setting_of build region)
-            signature first
-            (encoding_in build known)
-            is_own
-            (passings_of values)
-            values
-            (words_taken count)
-        → (k index : ℕ) (value : Value) → (count + k ≡ index) × index < 6
-        → get_elem? values k ≡ some value
-        → IsHeldAs known.memory (first.register (word_register index)) value
-    are_held [] _ _ _ _ _ _ never = cc only never
-    are_held (own ∷ _) count passed zero index value place found =
-        let same : count ≡ index = omega only place in
-        transport
-          (λ i.
-            IsHeldAs known.memory (first.register (word_register (same i)))
-              (some-injective own value found i))
-          (is_held own count (grind_qf only place) passed.0)
-    are_held (own ∷ rest) count passed (suc k) index value place found =
-        are_held rest (count + 1)
-          (subst
-            (Convention.HasArguments (setting_of build region) signature first
-              (encoding_in build known) is_own (passings_of rest) rest)
-            (takes_a_register count (type_of own) (grind_qf only place)) passed.1)
-          k index value (omega only place) found
-
-  abbrev held : (index : ℕ) → ℕ
-  held index = get_or (map first.register [ Rdi, Rsi, Rdx, Rcx, R8 ]) index (first.register R9)
-
-  holds_operands : (name : String) (operands values : List Value)
-      → take 6 values ≡ take 6 operands
-      → IsCalledAs (Routine.system_call name) values
-      → AreHeld operands known.memory held
-  holds_operands _ operands values same (_, passed) k value is_low is_there =
-      subst (λ word. IsHeldAs known.memory word value) (sym (word_of_register first.register k))
-        (are_held (signature_by word_passing values (scalar Ty.unit))
-          (is_private (setting_of build region) known.memory) values 0 passed.has_arguments k k
-          value (omega only is_low)
-          (grind_qf only
-            (is_low, is_there, at_front 6 operands k, rw same at (at_front 6 values k))))
-
-  -- The routine may also use the stack that holds any later arguments.
-  has_whole_frame : (name : String) (values : List Value)
-      → IsCalledAs (Routine.system_call name) values
-      → HasFrame (Stubs.scratch_of build region known (Routine.system_call name) values start) first
-  has_whole_frame _ _ (_, passed) =
-      let it = has_frame passed refl in
-      record {
-        is_low = it.is_low;
-        is_scratch = λ address above below. grind_qf only (it.is_scratch address above below);
-        can_return = it.can_return;
-      }
-
-  abbrev IsAnswered : (name : String) (values : List Value) → ℤ → Stubs.Condition build
-  IsAnswered name values result =
-      ReturnsValue build region known (Routine.system_call name) values start (int i64 result)
-
-  gives_word : (name : String) (values : List Value) (result : ℤ) (word pc : ℕ) (s : Core)
-      → fits i64 result ≡ true
-      → word < 2 ^ 64
-      → from_bits i64 word ≡ result
-      → Returning build.host.image
-          (Stubs.scratch_of build region known (Routine.system_call name) values start)
-          first
-          (λ it. it ≡ word)
-          pc s
-      → At chip (IsAnswered name values result) pc s
-  gives_word _ values result word _ _ is_i64 is_word is_result rest =
-      gives (passings_of values) (int i64 result) rest λ _ same after _. rw same (
-        write_i64 (Described after) after.memory _ built.is_for_x86 result word is_word is_i64
-          is_result)
 
   asks_to_transfer : {row : Row} {service : Service} (values : List Value)
       → row ∈ all_rows

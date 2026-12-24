@@ -6,6 +6,7 @@
 -- No linked image meets these premises yet. `GetsThere` lists what is open.
 
 from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from Rattle.assembler.specs.Assembler use IsLarge
 from Rattle.assembler.specs.Follows use Shows, core_of
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core
@@ -21,6 +22,7 @@ from Rattle.metal_runtime.specs.Lemmas.AtMain use Began, IsAtMain
 from Rattle.metal_runtime.specs.Lemmas.Calling use ReturnsDirectly
 from Rattle.metal_runtime.specs.Lemmas.UpToMain use AfterCalls, MayPrepare, gets_to_main
 from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.types use bare-Launch as LaunchValue
 from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes, before_run, shows_itself, still_bytes
 from Rattle.runtime_theory.specs.Lemmas.Regions use Stack
 from Rattle.runtime_theory.specs.Lemmas.Runs use Site
@@ -31,7 +33,7 @@ from RattleFunction.Processor use Cpu
 from RattleLanguage.Bytes use Range, in_range, range
 from std.Bool use Bool, true
 from std.List use List
-from std.Option use some
+from std.Option use Option, some
 from std.Path use refl, ◌≡◌
 
 -- `IsHosts` promises what the assembler's code relies on.
@@ -53,44 +55,45 @@ pub record Reaches (chip : Chip) (code : Compiled.Image) (linked : Linked) (main
 
 pub reaches_main :
     (image : Image) (launch : Launch) (chip : Chip) (site : Site) (main : Symbol)
-    (has_own_stack has_words : Bool) (tables count start : ℕ) (entries : List Entry) (stack : Stack)
-    (own used : Range) (cpu : Cpu Registers) {to : ℕ}
+    (has_own_stack : Bool) (value : Option LaunchValue) (tables count start : ℕ)
+    (entries : List Entry) (stack : Stack) (own used : Range) (cpu : Cpu Registers) {to : ℕ}
     → let chips = x86_chip (on_metal chip) in
       let s = core_of chips cpu in
       IsHosts chip
       → ((address n : ℕ) → site.image.bytes address ≡ some n → n < 256)
-      → AfterCalls has_own_stack has_words main tables stack.reserve site.at
+      → AfterCalls has_own_stack value main tables stack.reserve site.at
           (chips.program_counter cpu.registers)
           to
+      → (IsLarge site.at → ⊥)
       → ReturnsDirectly site.at
       → MayPrepare site.at.image
           (is_readable_at image launch)
           (is_writable_at image launch)
-          has_own_stack has_words tables count start entries stack s
+          has_own_stack value tables count start entries stack s
       → ((address : ℕ)
           → in_range (range (stack.top - 8) 8) address ≡ true
           → in_range used address ≡ true)
       → AreBytes cpu.bytes
       → StretchOf image launch chip site.image
           (Reaches chip site.image site.at.image main stack own used
-            (began_as site.at.image has_words tables count start entries s))
+            (began_as site.at.image value tables count start entries s))
           cpu
-reaches_main image launch chip site main has_own_stack has_words tables count start entries stack
-      own used cpu its has_bytes code direct may pushes_there are_bytes =
+reaches_main image launch chip site main has_own_stack value tables count start entries stack own
+      used cpu its has_bytes code is_small direct may pushes_there are_bytes =
     let follows = x86_follows (on_metal chip) (has_extensions chip its) in
     let readable = is_readable_at image launch in
     let writable = is_writable_at image launch in
     let linked = site.at.image in
     let s = core_of (x86_chip (on_metal chip)) cpu in
     let runs =
-      (gets_to_main site main readable writable has_own_stack has_words tables count start entries
-          stack s direct may).from
+      (gets_to_main site main readable writable has_own_stack value tables count start entries stack
+          s is_small direct may).from
         code in
     before_run follows site.image has_bytes readable writable readable writable (λ _ it. it)
       (λ _ it. it)
       (StretchOf image launch chip site.image (
         Reaches chip site.image linked main stack own used
-          (began_as linked has_words tables count start entries s)))
+          (began_as linked value tables count start entries s)))
       (λ _ may_run next. goes_on may_run next) runs are_bytes
       (λ end last called changes registers shows. arrives (record {
         pc = end;
@@ -98,7 +101,9 @@ reaches_main image launch chip site main has_own_stack has_words tables count st
         shows = shows;
         same_bytes = refl;
         is_at_main =
-            is_at_main own used (same_memory linked has_words tables count start entries s)
+            is_at_main own used
+              (same_memory linked tables count start s are_bytes may.clears.clears_settings readable
+                writable value entries may.takes)
               pushes_there (still_bytes writable s.bytes last.bytes changes are_bytes) called;
       }))
       cpu.registers (shows_itself follows cpu)
