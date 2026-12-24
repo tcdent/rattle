@@ -117,6 +117,231 @@ pub fn runs_on_new_tables() -> (usize, usize)
     (first, first.wrapping_add(15))
 }
 
+/// What a processor says of itself and is set to, as far as docs/BARE.md asks something of it. Each answer is about
+/// the processor that asks, at that moment.
+#[derive(Clone, Copy, Drop)]
+pub struct Processor {
+    /// The leaves of `cpuid` with these numbers, and subleaf 0.
+    pub leaf_0: Cpuid,
+    pub leaf_1: Cpuid,
+    pub leaf_7: Cpuid,
+    pub leaf_d: Cpuid,
+    pub leaf_8000_0000: Cpuid,
+    pub leaf_8000_0001: Cpuid,
+    pub cr0: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub dr7: u64,
+    pub flags: u64,
+}
+
+/// What `cpuid` answers.
+#[derive(Clone, Copy, Drop)]
+pub struct Cpuid {
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
+
+/// What isn't as docs/BARE.md asks, by the number of its step there.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Unready {
+    /// 1. The processor lacks x2APIC, or something that compiled code uses.
+    LacksFeature,
+    /// 4. Interrupts are on.
+    InterruptsAreOn,
+    /// 15. `CR4.FRED` is set, on a processor that isn't Intel's.
+    FredIsOn,
+    /// 16. Caches are off.
+    CachesAreOff,
+    /// 17. A setting makes an instruction trap or fault: a breakpoint, `TF`, `CR4.LASS`, `CR4.CET` or
+    /// `EFER.UAIE`.
+    MayTrap,
+    /// 18. Virtual machines are turned on.
+    VirtualMachinesAreOn,
+}
+
+impl Processor {
+    /// Asks the processor that this runs on. It changes nothing.
+    #[total]
+    #[unconfined]
+    pub fn read() -> Processor {
+        Processor {
+            leaf_0: cpuid(0, 0),
+            leaf_1: cpuid(1, 0),
+            leaf_7: cpuid(7, 0),
+            leaf_d: cpuid(0xd, 0),
+            leaf_8000_0000: cpuid(0x8000_0000, 0),
+            leaf_8000_0001: cpuid(0x8000_0001, 0),
+            cr0: read_cr0(),
+            cr4: read_cr4(),
+            efer: read_efer(),
+            dr7: read_dr7(),
+            flags: read_flags(),
+        }
+    }
+
+    /// Compares what was read with what docs/BARE.md asks of the processor in the steps 1, 4 and 15 to 18, and gives
+    /// the first that isn't so. What no read shows of those steps stays for the caller to know, such as a pending
+    /// debug trap.
+    #[total]
+    pub fn check(&self) -> Result<(), Unready>
+        ensures { elim result [ Ok _ ↦ specs.IsReady self.now | Err _ ↦ ⊤ ] }
+    {
+        if !self.has_features() {
+            return Err(Unready::LacksFeature);
+        }
+        if self.flags & INTERRUPT_FLAG != 0 {
+            return Err(Unready::InterruptsAreOn);
+        }
+        if self.cr4 & FRED != 0 && !self.is_intels() {
+            return Err(Unready::FredIsOn);
+        }
+        if self.cr0 & CACHE_DISABLE != 0 {
+            return Err(Unready::CachesAreOff);
+        }
+        if self.dr7 & BREAKPOINTS != 0
+            || self.flags & TRAP_FLAG != 0
+            || self.cr4 & LASS_AND_CET != 0
+            || self.efer & UAIE != 0
+        {
+            return Err(Unready::MayTrap);
+        }
+        if self.cr4 & VMXE != 0 || self.efer & SVME != 0 {
+            return Err(Unready::VirtualMachinesAreOn);
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn has_features(&self) -> bool
+        ensures { result ≡ true → specs.HasFeatures self.now }
+    {
+        // A leaf that the processor doesn't have answers with that of another one.
+        self.leaf_0.eax >= 0xd
+            && self.leaf_8000_0000.eax >= 0x8000_0001
+            && self.leaf_1.ecx & LEAF_1_ECX == LEAF_1_ECX
+            && self.leaf_7.ebx & LEAF_7_EBX == LEAF_7_EBX
+            && self.leaf_8000_0001.ecx & LZCNT == LZCNT
+            && self.leaf_d.eax & AVX_STATE == AVX_STATE
+    }
+
+    /// Whether it calls itself `GenuineIntel`.
+    #[total]
+    fn is_intels(&self) -> bool
+        ensures { result ≡ true → specs.IsIntels self.now }
+    {
+        self.leaf_0.ebx == 0x756e_6547
+            && self.leaf_0.edx == 0x4965_6e69
+            && self.leaf_0.ecx == 0x6c65_746e
+    }
+}
+
+/// Bits 0, 9, 12, 19, 20, 21, 23, 26 and 28: SSE3, SSSE3, FMA, SSE4.1, SSE4.2, x2APIC, POPCNT, XSAVE and AVX.
+const LEAF_1_ECX: u32 = 0x14b8_1201;
+
+/// Bits 3, 5 and 8: BMI1, AVX2 and BMI2.
+const LEAF_7_EBX: u32 = 0x128;
+
+/// Bit 5.
+const LZCNT: u32 = 0x20;
+
+/// Bits 0 to 2: the state that XSAVE can keep.
+const AVX_STATE: u32 = 7;
+
+/// Bit 30 of CR0.
+const CACHE_DISABLE: u64 = 0x4000_0000;
+
+/// Bits 27 and 23 of CR4.
+const LASS_AND_CET: u64 = 0x880_0000;
+
+/// Bit 13 of CR4.
+const VMXE: u64 = 0x2000;
+
+/// Bit 32 of CR4.
+const FRED: u64 = 0x1_0000_0000;
+
+/// Bit 12 of EFER.
+const SVME: u64 = 0x1000;
+
+/// Bit 20 of EFER.
+const UAIE: u64 = 0x10_0000;
+
+/// The bits of DR7 that turn a breakpoint on.
+const BREAKPOINTS: u64 = 0xff;
+
+/// Bit 9 of the flags.
+const INTERRUPT_FLAG: u64 = 0x200;
+
+/// Bit 8 of the flags.
+const TRAP_FLAG: u64 = 0x100;
+
+/// What the processor says of itself in this leaf of `cpuid`.
+#[total]
+#[unconfined]
+pub fn cpuid(leaf: u32, subleaf: u32) -> Cpuid {
+    let ax_bx = calls::cpuid_ax_bx(leaf, subleaf).cast_unsigned() as u64;
+    let cx_dx = calls::cpuid_cx_dx(leaf, subleaf).cast_unsigned() as u64;
+    Cpuid {
+        eax: (ax_bx & 0xffff_ffff) as u32,
+        ebx: (ax_bx >> 32) as u32,
+        ecx: (cx_dx & 0xffff_ffff) as u32,
+        edx: (cx_dx >> 32) as u32,
+    }
+}
+
+/// The control register CR0.
+#[total]
+#[unconfined]
+pub fn read_cr0() -> u64
+    always io { specs.Own (specs.Appends "read_cr0" [] io.old) io.log }
+    ensures io { specs.Appends "read_cr0" [] io.old io.new }
+{
+    calls::read_cr0().cast_unsigned() as u64
+}
+
+/// The control register CR4.
+#[total]
+#[unconfined]
+pub fn read_cr4() -> u64
+    always io { specs.Own (specs.Appends "read_cr4" [] io.old) io.log }
+    ensures io { specs.Appends "read_cr4" [] io.old io.new }
+{
+    calls::read_cr4().cast_unsigned() as u64
+}
+
+/// The model-specific register EFER.
+#[total]
+#[unconfined]
+pub fn read_efer() -> u64
+    always io { specs.Own (specs.Appends "read_efer" [] io.old) io.log }
+    ensures io { specs.Appends "read_efer" [] io.old io.new }
+{
+    calls::read_efer().cast_unsigned() as u64
+}
+
+/// The debug register DR7.
+#[total]
+#[unconfined]
+pub fn read_dr7() -> u64
+    always io { specs.Own (specs.Appends "read_dr7" [] io.old) io.log }
+    ensures io { specs.Appends "read_dr7" [] io.old io.new }
+{
+    calls::read_dr7().cast_unsigned() as u64
+}
+
+/// The flags, RFLAGS. Only the settings among them say something, such as whether interrupts are on. Those of
+/// arithmetic are of no instruction of the caller.
+#[total]
+#[unconfined]
+pub fn read_flags() -> u64
+    always io { specs.Own (specs.Appends "read_flags" [] io.old) io.log }
+    ensures io { specs.Appends "read_flags" [] io.old io.new }
+{
+    calls::read_flags().cast_unsigned() as u64
+}
+
 #[partial]
 #[unconfined]
 fn leave_if_placed(
@@ -145,6 +370,27 @@ mod raw {
 
     #[system_call = "launch_address"]
     pub unsafe fn launch_address() -> isize;
+
+    #[system_call = "cpuid_ax_bx"]
+    pub unsafe fn cpuid_ax_bx(leaf: u32, subleaf: u32) -> isize;
+
+    #[system_call = "cpuid_cx_dx"]
+    pub unsafe fn cpuid_cx_dx(leaf: u32, subleaf: u32) -> isize;
+
+    #[system_call = "read_cr0"]
+    pub unsafe fn read_cr0() -> isize;
+
+    #[system_call = "read_cr4"]
+    pub unsafe fn read_cr4() -> isize;
+
+    #[system_call = "read_efer"]
+    pub unsafe fn read_efer() -> isize;
+
+    #[system_call = "read_dr7"]
+    pub unsafe fn read_dr7() -> isize;
+
+    #[system_call = "read_flags"]
+    pub unsafe fn read_flags() -> isize;
 
     #[system_call = "launch"]
     pub unsafe fn launch(
@@ -181,6 +427,83 @@ mod calls {
         ensures io { (it : specs.Appends "launch_address" [] io.old io.new) × (it.call.result ≡ result) }
     {
         unsafe { raw::launch_address() }
+    }
+
+    #[total]
+    #[unconfined]
+    pub(super) fn cpuid_ax_bx(leaf: u32, subleaf: u32) -> isize
+        ensures { specs.Made "cpuid_ax_bx" [ leaf, subleaf ] result }
+
+        always io { specs.Own (specs.Appends "cpuid_ax_bx" [ leaf, subleaf ] io.old) io.log }
+        ensures io { (it : specs.Appends "cpuid_ax_bx" [ leaf, subleaf ] io.old io.new) × (it.call.result ≡ result) }
+    {
+        unsafe { raw::cpuid_ax_bx(leaf, subleaf) }
+    }
+
+    #[total]
+    #[unconfined]
+    pub(super) fn cpuid_cx_dx(leaf: u32, subleaf: u32) -> isize
+        ensures { specs.Made "cpuid_cx_dx" [ leaf, subleaf ] result }
+
+        always io { specs.Own (specs.Appends "cpuid_cx_dx" [ leaf, subleaf ] io.old) io.log }
+        ensures io { (it : specs.Appends "cpuid_cx_dx" [ leaf, subleaf ] io.old io.new) × (it.call.result ≡ result) }
+    {
+        unsafe { raw::cpuid_cx_dx(leaf, subleaf) }
+    }
+
+    #[total]
+    #[unconfined]
+    pub(super) fn read_cr0() -> isize
+        ensures { specs.Made "read_cr0" [] result }
+
+        always io { specs.Own (specs.Appends "read_cr0" [] io.old) io.log }
+        ensures io { (it : specs.Appends "read_cr0" [] io.old io.new) × (it.call.result ≡ result) }
+    {
+        unsafe { raw::read_cr0() }
+    }
+
+    #[total]
+    #[unconfined]
+    pub(super) fn read_cr4() -> isize
+        ensures { specs.Made "read_cr4" [] result }
+
+        always io { specs.Own (specs.Appends "read_cr4" [] io.old) io.log }
+        ensures io { (it : specs.Appends "read_cr4" [] io.old io.new) × (it.call.result ≡ result) }
+    {
+        unsafe { raw::read_cr4() }
+    }
+
+    #[total]
+    #[unconfined]
+    pub(super) fn read_efer() -> isize
+        ensures { specs.Made "read_efer" [] result }
+
+        always io { specs.Own (specs.Appends "read_efer" [] io.old) io.log }
+        ensures io { (it : specs.Appends "read_efer" [] io.old io.new) × (it.call.result ≡ result) }
+    {
+        unsafe { raw::read_efer() }
+    }
+
+    #[total]
+    #[unconfined]
+    pub(super) fn read_dr7() -> isize
+        ensures { specs.Made "read_dr7" [] result }
+
+        always io { specs.Own (specs.Appends "read_dr7" [] io.old) io.log }
+        ensures io { (it : specs.Appends "read_dr7" [] io.old io.new) × (it.call.result ≡ result) }
+    {
+        unsafe { raw::read_dr7() }
+    }
+
+    #[total]
+    #[unconfined]
+    pub(super) fn read_flags() -> isize
+        ensures { specs.Made "read_flags" [] result }
+
+        always io { specs.Own (specs.Appends "read_flags" [] io.old) io.log }
+        ensures io { (it : specs.Appends "read_flags" [] io.old io.new) × (it.call.result ≡ result) }
+    {
+        unsafe { raw::read_flags() }
     }
 
     #[partial]
