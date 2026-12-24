@@ -629,7 +629,8 @@ fn taken_by(arguments: &Arguments<'_>, session: &Session) -> Taken {
         return Taken::Value;
     }
     match session.written(main) {
-        Some((_, written)) if is_entered(written) => Taken::Words,
+        Some((_, written)) if is_entered(written) =>
+            if has_requires(written) { Taken::AssumedWords } else { Taken::Words },
         _ => Taken::Nothing,
     }
 }
@@ -639,13 +640,29 @@ fn is_entered(main: syntax::Item<'_>) -> bool {
     matches!(main.kind(), syntax::ItemKind::Function(it) if it.abi().is_some())
 }
 
+#[never_panics]
+fn has_requires(main: syntax::Item<'_>) -> bool {
+    let syntax::ItemKind::Function(it) = main.kind() else {
+        return false;
+    };
+    let clauses = it.clauses();
+    for index in 0..clauses.len() {
+        if clauses.element(index).keyword().as_str() == "requires" {
+            return true;
+        }
+    }
+    false
+}
+
 /// The crates say which kind of program it is, so that no option can disagree with the source. A crate
 /// goes by its name, which only the library's can have.
 #[never_panics]
 fn platform_for(arguments: &Arguments<'_>, theorems: &[Theorem]) -> &'static Platform {
     let crates: Vec<&str> = theorems.iter().map(|it| it.krate()).collect();
     let main = ItemId::root(arguments.crate_name).child("main");
-    let taken = if theorems.iter().any(|it| crate::hosted::is_entered(it.mir(), main)) {
+    let taken = if theorems.iter().any(|it| it.asks_of_loader(arguments.crate_name)) {
+        Taken::AssumedWords
+    } else if theorems.iter().any(|it| crate::hosted::is_entered(it.mir(), main)) {
         Taken::Words
     } else if theorems.iter().any(|it| crate::hosted::is_given(it.mir(), main)) {
         Taken::Value
