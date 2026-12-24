@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The image of the pruned program is one of the program that was given.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Closed use IsClosed
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Internal.Unlinked use IsUnlinked, Unlinked, program_on
+from Rattle.codegen.specs.Program use code_of
+from Rattle.metal_build.specs.Built use IsProvedImage, given
+from Rattle.metal_image.specs.Lemmas.Carried use StandsFor, changed_stands
+from Rattle.metal_program.specs.Image use MakesImage
+from Rattle.object.specs.Object use Definition
+from Rattle.pruned.specs.Lemmas.Closed use
+    KeepsRoots, from_main, has_same_rest, is_still_closed, keeps_main
+from Rattle.pruned.specs.Lemmas.Crates use are_pruned
+from Rattle.pruned.specs.Pruned use Prunes
+from Rattle.runtime.specs.Bare use HasPorts
+from Rattle.runtime.specs.Object use wanted_by
+from Rattle.runtime.types use bare-BareConfig as BareConfig, wanted-Calls as Calls
+from Rattle.x64_linking.specs.Lemmas.Foreign use holds_no_foreign
+from RattleBehavior.Behavior use IsSafe
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleInstances.Declaring use plain_source
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Types use scalar
+from RattleMetal.Calls use metal_calls
+from RattleMetal.Target use x86_64_metal
+from RattlePruning.Proofs.Theorem use pruning_composes
+from RattlePruning.Pruned use items_of, starting_at, with_items
+from std.List use List, [], map
+from std.Path use refl, subst⁻¹
+
+mod _ {limits : CompilationConfig} {old new : List Crate} {main : ℕ} (it : Prunes old main new)
+    (config : RuntimeConfig) where
+  roots : KeepsRoots x86_64_metal metal_calls limits (map code_of old) (map code_of new) main
+  roots = from_main x86_64_metal metal_calls limits _ _ main (are_pruned limits old new main it)
+
+  pub stays_closed :
+      IsClosed (given limits old main config).program
+      → IsClosed (given limits new main config).program
+  stays_closed = is_still_closed x86_64_metal metal_calls limits _ _ main roots
+
+  pub pruned_stands :
+      IsSafe (given limits old main config)
+      → StandsFor (plain_source (given limits new main config)) (given limits old main config)
+  pruned_stands safe =
+      let was = (given limits old main config).program in
+      let kept = items_of (given limits new main config).program in
+      let (also_safe, explained) =
+        pruning_composes config was main kept (scalar (Ty.int u8))
+          (keeps_main x86_64_metal metal_calls limits _ _ main roots) safe in
+      subst⁻¹
+        (λ (program : Program).
+          StandsFor (plain_source (starting_at config program main (scalar (Ty.int u8))))
+            (given limits old main config))
+        (has_same_rest x86_64_metal metal_calls limits _ _ main roots)
+        (changed_stands also_safe explained)
+
+pub is_proved_image :
+    {limits : CompilationConfig} {old new : List Crate} {main : ℕ} {config : RuntimeConfig}
+    {bare : BareConfig} {made : Calls} {more : List Definition} {unlinked : Unlinked}
+    {bytes : List ℕ}
+    → Prunes old main new
+    → IsUnlinked limits new [] more main unlinked
+    → HasPorts (wanted_by made) more
+    → MakesImage limits new made main config unlinked bare bytes
+    → IsProvedImage limits old main config bare bytes
+is_proved_image {config = config} prunes built has_ports makes no_inputs closed =
+    let image =
+      makes _ built has_ports no_inputs no_foreign_code (holds_no_foreign _)
+        (stays_closed prunes config closed) in
+    record {
+      memory_size = image.memory_size;
+      code_end = image.code_end;
+      is_executable = image.is_executable _ [] refl (pruned_stands prunes config);
+    }

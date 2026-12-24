@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Builds a program with nothing under it as a flat image that is proved to do what the program says. Not
+//! every program is covered yet, and [`Reason`] says why one isn't.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+ghost { from Rattle.metal_build.specs.Built use IsProvedImage };
+ghost { from Rattle.metal_build.types use Proved };
+ghost { from RattleLemmas.Results use IfOk };
+
+use base::ItemId;
+use codegen::{BuildError, ProvedBackend, Unit, executable_beside};
+use lanes::context;
+use layout::Layouts;
+use limits::CompilationConfig;
+use link::{Flat, Rope};
+use metal_program::{Refusal, link_proved};
+use mir::{AllStatements, Function, Intrinsic, Rvalue, Statement};
+use object::{Definition, Object};
+use pool::Pool;
+use runtime::{BareConfig, Calls, Launch, RuntimeConfig};
+use tables::Stack;
+use x64_backend::{Compiled, Signatures};
+
+/// Why no theorem covers a program's image.
+#[derive(Drop)]
+pub enum Reason {
+    /// Something other than the baseline generator is to compile it.
+    Optimized,
+    /// The image is to be a PE32+ one.
+    Format,
+    /// It calls foreign functions.
+    Foreign,
+    /// `main` takes a value from its loader.
+    TakesValue,
+    /// It asks its platform for something else than a port call, by this name.
+    AsksForMore(String),
+    /// One of its statics has a symbol that the runtime keeps for itself.
+    TakesKept,
+    /// Its stack keeps another reserve than the runtime's, for foreign code or for interrupts.
+    OtherReserve,
+}
+
+#[derive(Drop)]
+pub enum Attempt {
+    Proved(Rope),
+    NotCovered(Reason),
+}
+
+/// What the image is to be.
+#[derive(Clone, Copy)]
+pub struct Wanted {
+    /// Whether the baseline generator compiles it alone, with no pass but pruning.
+    pub baseline: bool,
+    pub format: Flat,
+    /// Whether the program calls foreign functions, the runtime's routines among them.
+    pub foreign: bool,
+    pub launch: Option<Launch>,
+    pub bare: BareConfig,
+    pub stack: Stack,
+}
+
+/// An error is the build's or the link's, and another way of building it would have it too.
+pub fn image<level l>(
+    crates: &[Unit],
+    main: ItemId,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    wanted: Wanted,
+    pool: &Pool,
+) -> Result<Attempt, BuildError>
+where
+    l >= 1,
+    logic l
+    ensures {
+        (bytes : List ℕ) → result ≡ Ok (Proved bytes)
+        → IsProvedImage limits crates.now main config wanted.bare bytes
+    }
+{
+    if let Some(reason) = refused(wanted) {
+        return Ok(Attempt::NotCovered(reason));
+    }
+    let kept = match pruning::prune(crates, main, pool) {
+        Ok(kept) => kept,
+        Err(same) => return Err(BuildError::SameId(same.0)),
+    };
+    let made = codegen::system_calls_in(&kept);
+    let routines = definitions_in(&runtime::bare_calls(&made));
+
+    let parts = lanes::parts_of(&kept);
+    let context = context::of_units(&kept, limits, wanted.stack, pool);
+    let mut none: Vec<NoBackend> = Vec::new();
+    let pieces = lanes::whole_program(&parts, &[], &context, &mut none, pool)?;
+    let (_, unlinked) = executable_beside(
+        pieces, &kept, &[], routines, main, limits, config, pool,
+    )?;
+
+    let linked = link_proved(
+        unlinked, &kept, main, &made, limits, config, wanted.bare, wanted.stack, pool,
+    );
+    match linked {
+        Ok(image) => Ok(Attempt::Proved(image)),
+        Err(Refusal::Build(error)) => Err(error),
+        Err(Refusal::AsksForMore) => {
+            Ok(Attempt::NotCovered(Reason::AsksForMore(asked_beyond(&kept, &made))))
+        }
+        Err(Refusal::TakesKept) => Ok(Attempt::NotCovered(Reason::TakesKept)),
+        Err(Refusal::OtherReserve) => Ok(Attempt::NotCovered(Reason::OtherReserve)),
+    }
+}
+
+/// What shows before anything is compiled.
+fn refused(wanted: Wanted) -> Option<Reason> {
+    if !wanted.baseline {
+        return Some(Reason::Optimized);
+    }
+    if let Flat::Pe = wanted.format {
+        return Some(Reason::Format);
+    }
+    if wanted.foreign {
+        return Some(Reason::Foreign);
+    }
+    if wanted.launch.is_some() {
+        return Some(Reason::TakesValue);
+    }
+    if wanted.stack.reserve != tables::stack_reserve() {
+        return Some(Reason::OtherReserve);
+    }
+    None
+}
+
+/// The first thing that the crates ask for and that has no proved routine. This is only for a reader: the
+/// link has already said that there is one.
+fn asked_beyond(crates: &[Unit], made: &Calls) -> String {
+    let offered = runtime::offered_ports(made);
+    'crates: for unit in crates {
+        'functions: for function in unit.functions() {
+            'statements: for statement in AllStatements::new(function.item().get().body) {
+                if let Statement::Assign(_, Rvalue::Intrinsic(asked, _)) = statement
+                    && let Some(name) = name_beyond(&asked, &offered)
+                {
+                    return name;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn name_beyond(asked: &Intrinsic<'_>, offered: &[Vec<u8>]) -> Option<String> {
+    let name = match asked {
+        Intrinsic::SystemCall(call) => {
+            for own in offered {
+                if own.as_slice() == call.name() {
+                    return None;
+                }
+            }
+            return Some(String::from(std::str::from_utf8(call.name()).unwrap_or("?")));
+        }
+        Intrinsic::MapPages => "map_pages",
+        Intrinsic::UnmapPages => "unmap_pages",
+        Intrinsic::RemapPages => "remap_pages",
+        Intrinsic::Spawn => "spawn",
+        Intrinsic::Wait => "wait",
+        Intrinsic::Wake => "wake",
+        _ => return None,
+    };
+    Some(String::from(name))
+}
+
+fn definitions_in(object: &Object) -> Vec<Definition>
+    ensures { result ≡ object.now.definitions }
+{
+    let mut all = Vec::new();
+    for batch in object.batches() {
+        all.append(&mut beside::cloned(batch.definitions()));
+    }
+    all
+}
+
+/// The baseline generator compiles what no other does, and there is no other here.
+#[derive(Drop)]
+struct NoBackend {}
+
+impl ProvedBackend for NoBackend {
+    fn compile_proved<'a>(
+        &mut self,
+        _id: ItemId,
+        _function: &'a Function<'a>,
+        _layouts: &'a Layouts<'a>,
+        _signatures: &'a Signatures<'a>,
+    ) -> Option<Compiled> {
+        None
+    }
+}
