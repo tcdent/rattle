@@ -1,6 +1,6 @@
 # Programs with nothing under them
 
-A program for the target `x86_64-metal` runs on the processor itself, with no operating system, such as a kernel. The link writes it as a flat image. What such a program asks of the machine is [a call of the platform](#calls-of-the-platform), such as a write to an I/O port. What it assumes beside that, it imports as [routines](#routines), each with a contract. Its verdict is about the program's MIR, and lists each of those contracts as an axiom. No theorem covers the image, its start code or the routines.
+A program for the target `x86_64-metal` runs on the processor itself, with no operating system, such as a kernel. The link writes it as a flat image. What such a program asks of the machine is [a call of the platform](#calls-of-the-platform), such as a write to an I/O port. What it assumes beside that, it imports as [routines](#routines), each with a contract. Its verdict is about the program's MIR, and lists each of those contracts as an axiom. No theorem covers the routines. The image of a program that imports none [can be proved too](#what-is-proved-of-an-image).
 
 ```starlark
 rattle_binary(name = "kernel", target = "x86_64-metal", own_stack = True, stack_size = 1 << 20, deps = ["@rattle//library/metal"])
@@ -123,7 +123,7 @@ A debugger can read why a halted program stopped. The first page says where the 
 
 `rax` holds the 1, 2 or 3 then too. If `main` returned or the program halted itself, the block and `rax` have a 0, and `rdx` has the status, from 0 to 255.
 
-The block lies in the memory after the file, which the start code clears. So an image that starts again loses it, and nothing here says that memory survives a reset. The runtime writes it, which no theorem covers.
+The block lies in the memory after the file, which the start code clears. So an image that starts again loses it, and nothing here says that memory survives a reset. The runtime writes it, and no theorem says what it holds.
 
 ## The stack
 
