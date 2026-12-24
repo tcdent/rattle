@@ -17,9 +17,10 @@ from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use BlockId, Pointer
 from RattleMachine.History use Access, History, View, record_access
 from RattleMachine.World use
-    RequestChoice, World, access_at, perform, perform_plain, plain_access, refusals
+    RequestChoice, World, access_at, has_seen_it_free, perform, perform_plain, plain_access,
+    refusals
 from RattleMemory.Memory use Memory, MemoryChoice, ThreadId, block_id, load_bytes, perform_memory
-from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌ as and_with
+from RattleMemory.Result use Result, done, impossible, require, undefined, ◌>>=◌ as and_with
 from RattleSep.Derived {𝓁} use anything
 from RattleSep.Obtaining use learn
 from RattleSep.Operations.Requests {𝓁} use IsInternal, none_spent, performs_by_state, requesting
@@ -28,6 +29,7 @@ from RattleSep.State.Accessing {𝓁} use
     load_done, load_nothing, store_done, store_nothing, succeeds, trimmed, written_at
 from RattleSep.State.Bytes {𝓁} use own_access, replaced_keeps, state_contains
 from RattleSep.State.Log {𝓁} use accessed
+from RattleSep.State.Quiet {𝓁} use are_there, quiet_accessed
 from RattleSep.State.Spans {𝓁} use by_address, bytes_close, bytes_have_block, bytes_open, fact_at
 from RattleSep.State.Threads {𝓁} use views_grow
 from RattleSep.State.Values {𝓁} use values_write
@@ -44,8 +46,8 @@ from RattleTriples.Locations use located
 from RattleTriples.Memory {𝓁} use Machine, bytes_at, values_at
 from RattleTriples.Rule {𝓁} use Claim, Logic, performs
 from RattleTriples.State {𝓁} use heap_state, machine_state
-from RattleTriples.State.Blocks {𝓁} use blocks_state
-from RattleTriples.State.Bytes {𝓁} use bytes_state, contents_of, stored
+from RattleTriples.State.Blocks {𝓁} use blocks_state, quiet_state
+from RattleTriples.State.Bytes {𝓁} use bytes_state, contents_of, shapes, stored
 from RattleTriples.State.Sleep {𝓁} use sleep_state
 from RattleTriples.State.Trace {𝓁} use trace_state
 from RattleTriples.Triple {𝓁} use Triple
@@ -88,8 +90,9 @@ mod _ ⦃D : Declarations⦄ where
         | none ↦ done w.history
       ])
         ≡ done h
+      → has_seen_it_free me o w.history ≡ true
       → perform_plain D.target me o choice w ≡ done (answer, after_plain o answer w memory h)
-  plain_done me o choice w answer memory new h on_memory is_access on_history =
+  plain_done me o choice w answer memory new h on_memory is_access on_history is_free =
       let rest = λ (r : MemoryAnswer o × Memory) (a : Option Access).
         and_with
           (elim a as (λ _. Result History) [
@@ -97,7 +100,12 @@ mod _ ⦃D : Declarations⦄ where
             | none ↦ done w.history
           ])
           λ later. succeeds {A = MemoryAnswer o × World} (r.0, after_plain o r.0 w r.1 later) in
-      ap (λ x. and_with x λ r. rest r (plain_access o r.0)) on_memory
+      ap
+        (λ (free : Bool).
+          and_with (perform_memory D.target o choice w.memory)
+            λ r. and_with (require free) λ _. rest r (plain_access o r.0))
+        is_free
+      ∙ ap (λ x. and_with x λ r. rest r (plain_access o r.0)) on_memory
       ∙ ap (rest (answer, memory)) is_access
       ∙ ap
           (λ x. and_with x λ later.
@@ -244,7 +252,7 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
             mono itself (at_mono _ (give refl))
             ⨾ stepped me w Φ (trimmed size xs) w.memory w.history
                 (plain_done me (load p size align) tt w _ _ none _ on_memory
-                  (access_is p size false none_at_all.0) refl)
+                  (access_is p size false none_at_all.0) refl refl)
                 refl)
         | inl z ↦ do
           let new = plainly z.0 p size false
@@ -252,12 +260,17 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
           let c = contents_of w.memory
           have [ "heap" ] [ "state", "blocks" ] itself
           have [ "bytes" ] [ "values", "rights", "addresses" ] (bytes_open _ q p size xs z.1)
+          has ← learn [ "state", "values" ] (state_contains _ _ q new.location (by_address p xs))
           have [] [ "nothing" ] itself
           update [ "state", "nothing", "rights" ] [ "after" ] (
               own_access c c w.history me new q emp emp (λ e. absurd (cc only e)) (λ _ _ _ _ e. e)
                 (entailed itself))
           recorded ← obtain "after" itself
           have [ "after" ] [ "state", "_", "rights" ] itself
+          have [ "blocks" ] [ "blocks" ] (
+              mono itself (
+                quiet_accessed (shapes w.memory) w.history.accesses new
+                  (are_there w.memory q new.location (by_address p xs) has)))
           have [ "values", "rights", "addresses" ] [ "bytes" ]
               (bytes_close q p size xs (h.views me) z.1)
           finish [ "state", "blocks", "bytes" ] (
@@ -265,7 +278,7 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
               ⨾ mono itself (at_mono _ (give refl))
               ⨾ stepped me w Φ (trimmed size xs) w.memory h
                   (plain_done me (load p size align) tt w _ _ (some new) _ on_memory
-                    (access_is p size false z.1) recorded)
+                    (access_is p size false z.1) recorded refl)
                   refl)
       ]
 
@@ -290,7 +303,7 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
             ⨾ stepped me w Φ tt w.memory w.history
                 (plain_done me (store p size align xs) tt w _ _ none _
                   (ap answered (store_nothing w.memory p size align xs aligned none_at_all.1))
-                  (access_is p size true none_at_all.0) refl)
+                  (access_is p size true none_at_all.0) refl refl)
                 refl)
         | inl z ↦ do
           let new = plainly z.0 p size true
@@ -309,14 +322,18 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
           recorded ← obtain "after" itself
           have [ "after" ] [ "state", "values", "rights" ]
               (mono (along (λ d. bytes_state d h) result.contents) itself)
-          have [ "blocks" ] [ "blocks" ] (along blocks_state result.alike)
+          have [ "blocks" ] [ "blocks" ] (
+              mono (along blocks_state result.alike) (
+                quiet_accessed (shapes w.memory) w.history.accesses new
+                  (are_there w.memory whole l (by_address p old) has)
+                ⨾ along (λ s. quiet_state s h.accesses) result.alike))
           have [ "values", "rights", "addresses" ] [ "bytes" ]
               (bytes_close whole p size xs (h.views me) z.1)
           finish [ "state", "blocks", "bytes" ] (
               assoc' _ _ _
               ⨾ stepped me w Φ tt result.after h
                   (plain_done me (store p size align xs) tt w _ _ (some new) _
-                    (ap answered result.performed) (access_is p size true z.1) recorded)
+                    (ap answered result.performed) (access_is p size true z.1) recorded refl)
                   refl)
       ]
 

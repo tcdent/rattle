@@ -16,7 +16,7 @@ What a program with nothing under it asks of the machine: I/O ports, the time-st
 - **`Unclaimed` is the account of it.** A contract sees which ranges there are, and every claim and release so far. `claim` takes bytes that lie in one range and that nobody has. It can't be refused: a wrong claim is a proof that fails.
 - **`Claimed` is the bytes.** It has no size, so whoever holds one says where the bytes are at each use, and its contract checks that. `bytes_mut` lends them as slots, which are unset at first, and `bytes` gives them to read once all are set.
 - **Neither can be dropped,** so no claim is lost by accident.
-- **`memory()` gives the account to the first who asks,** and `None` to anyone after that. Its ranges are [what the launch value names](../../docs/BARE.md#a-value-from-the-loader), and nothing is claimed yet. A proof can't show that a call is the first, so a program has to handle `None`, and no total function can call it.
+- **`memory()` gives the account to the first who asks,** and `None` to anyone after that. Its ranges are [what the launch value names](../../docs/BARE.md#a-value-from-the-loader), and nothing is claimed yet. A proof can't show that a call is the first, so a program has to handle `None`.
 - **No theorem covers a program that claims, below MIR.** Its verdict is about its MIR, as every verdict for this target is. [`tests/bare/claiming`](../../tests/bare/claiming/src/main.rt) is an example.
 
 `specs/Lib.antt` has the words of the contracts, and `specs/Lemmas/Steps.antt` what a proof by hand of another such call needs, as in [`launch`](../launch/README.md).

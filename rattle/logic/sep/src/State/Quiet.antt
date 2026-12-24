@@ -1,0 +1,335 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- That a claim finds its bytes quiet: whoever may claim them has seen every access to them so far.
+
+mod Quiet {𝓁} where
+from Prim.Native.Nat use max, ℕ, ◌+◌, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Objective, Resources, emp, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Ghost {𝓁} use variable
+from RattleAssertions.Quantifiers use exists, given, truth
+from RattleAssertions.Shares use Share, half, whole
+from RattleAssertions.Views use no_accesses, ◌⊆◌
+from RattleLanguage.Bytes use Range, in_range, overlap
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Value use BlockId, Byte
+from RattleMachine.History use Access, History, Location, View, sees_all_of
+from RattleMachine.Proofs.Claims use sees_all_of_iff
+from RattleMemory.Memory use Block, Memory, ThreadId, has_address
+from RattleSep.Assertion {𝓁} use seen_nothing
+from RattleSep.Ghost {𝓁} use agree, halve, next_name, reset
+from RattleSep.Obtaining use learn
+from RattleSep.State.Accessing {𝓁} use stored_there, with_block
+from RattleSep.State.Blocks {𝓁} use counted
+from RattleSep.State.Bytes {𝓁} use acquiring_grows, my_view
+from RattleSep.State.Halves {𝓁} use all_names
+from RattleSep.State.Log {𝓁} use Sees, accessed, get_earlier, get_last, length_snoc
+from RattleSep.State.Values {𝓁} use Contains
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    alone, at_join, at_mono, at_seen, at_split, first, from_view, itself, mono, to_view, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use seen_at
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use
+    at_exists, choosing, exists_objective, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Memory {𝓁} use Machine, claimed
+from RattleTriples.State.Blocks {𝓁} use Claims, Quiet, in_usable, is_claim, occupies, quiet_state
+from RattleTriples.State.Bytes {𝓁} use Shapes, contents_of, shape, shape_of, shapes, stored_in
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+-- An access is the new one, or an earlier one.
+last_or_earlier : (new : Access) (accesses : List Access) (k : ℕ) (old : Access)
+    → get_elem? (accesses ++ [ new ]) k ≡ some old
+    → ((k ≡ length accesses) × (new ≡ old)) ⊎ (get_elem? accesses k ≡ some old)
+last_or_earlier new accesses k old found =
+    let size = length_snoc new accesses in
+    let inside = index_in_bounds (accesses ++ [ new ]) k old found in
+    elim (either (eqb k (length accesses))) [
+      | inl e ↦
+          let is : k ≡ length accesses = grind only e in
+          inl (is,
+            cc only
+              (sym (get_last new accesses), ap (get_elem? (accesses ++ [ new ])) (sym is) ∙ found))
+      | inr e ↦
+          let early : k < length accesses =
+            let differ : ¬ (k ≡ length accesses) = grind only e in omega in
+          inr (sym (get_earlier new accesses k early) ∙ found)
+    ]
+
+-- Bytes that a thread owns a share of are in their block.
+pub are_there : (memory : Memory) (q : Share) (l : Location) (f : ℕ → Byte)
+    → Contains (contents_of memory) q l f
+    → (a : ℕ) → in_range l.addresses a ≡ true
+    → occupies (shapes memory l.block) a ≡ true
+are_there memory q l f has a inside = by_block (get_elem? memory l.block) refl
+  where
+    by_block : (o : _) → get_elem? memory l.block ≡ o → occupies (shape_of o) a ≡ true
+    by_block none e = absurd (cc only (ap (λ o. stored_in o a) (sym e) ∙ has a inside))
+    by_block (some it) e =
+        (stored_there it a _ _ (ap (λ o. stored_in o a) (sym e) ∙ has a inside)).0
+
+quiet_after : (s : Shapes) (accesses : List Access) (new : Access) (V : View)
+    → ((a : ℕ)
+        → in_range new.location.addresses a ≡ true
+        → occupies (s new.location.block) a ≡ true)
+    → Quiet s accesses V
+    → Quiet s (accesses ++ [ new ]) V
+quiet_after s accesses new V there quiet k old j a found inside usable gone =
+    elim (last_or_earlier new accesses k old found) [
+      | inl z ↦
+          let held : occupies (s old.location.block) a ≡ true =
+            subst
+              (λ (it : Access).
+                in_range it.location.addresses a ≡ true → occupies (s it.location.block) a ≡ true)
+              z.1 (there a) inside in
+          absurd (false≢true (sym gone ∙ held))
+      | inr e ↦ quiet k old j a e inside usable gone
+    ]
+
+-- Blocks may change so long as usable memory stays, and no byte of it is let go.
+abbrev pub KeepsQuiet : (before after : Shapes) → Type 0
+KeepsQuiet before after =
+    (x j : BlockId) (a : ℕ)
+    → in_usable (after j) a ≡ true
+    → occupies (after x) a ≡ false
+    → (in_usable (before j) a ≡ true) × (occupies (before x) a ≡ false)
+
+-- What a change takes out of blocks.
+pub record Takes (before after : Shapes) (b : BlockId) (part : Range) : Type 0 where
+  pub usable : (j : BlockId) (a : ℕ) → in_usable (after j) a ≡ true → in_usable (before j) a ≡ true
+  pub taken : (x : BlockId) (a : ℕ)
+      → occupies (before x) a ≡ true
+      → occupies (after x) a ≡ false
+      → (x ≡ b) × (in_range part a ≡ true)
+
+-- A block that is no claim has no usable memory to let go of.
+pub takes_nothing : {before after : Shapes} {b : BlockId} {part : Range} {c : ℕ → Bool}
+    → Takes before after b part
+    → is_claim (before b) ≡ false
+    → Claims before c
+    → KeepsQuiet before after
+takes_nothing {before} {b} takes plain claims x j a usable gone =
+    let was = takes.usable j a usable in
+    (was,
+      elim (either (occupies (before x) a)) [
+        | inl held ↦
+            let is = (takes.taken x a held gone).0 in
+            absurd (false≢true
+              (sym (claims.1 x j a held (ap (λ y. is_claim (before y)) is ∙ plain)) ∙ was))
+        | inr free ↦ free
+      ])
+
+shared_byte :
+    (r t : Range) → overlap r t ≡ true → (a : ℕ) × (in_range r a ≡ true) × (in_range t a ≡ true)
+shared_byte r t e = (max r.start t.start, grind only e, grind only e)
+
+both_have : (r t : Range) (a : ℕ) → in_range r a ≡ true → in_range t a ≡ true → overlap r t ≡ true
+both_have r t a inside within = grind only (inside, within)
+
+-- So a thread that has seen that much has seen the bytes free, if nothing live has them now.
+pub sees_it_free : (s : Shapes) (accesses : List Access) (V W : View) (r : Range) (j : BlockId)
+    → Quiet s accesses V
+    → V ⊆ W
+    → ((a : ℕ) → in_range r a ≡ true → in_usable (s j) a ≡ true)
+    → ((x : BlockId) (a : ℕ) → in_range r a ≡ true → occupies (s x) a ≡ true → ⊥)
+    → sees_all_of W r 0 accesses ≡ true
+sees_it_free s accesses V W r j quiet within usable unused =
+    (sees_all_of_iff W r 0 accesses).1 λ k old found clash.
+      let z = shared_byte old.location.addresses r clash in
+      let free : occupies (s old.location.block) z.0 ≡ false =
+        elim (either (occupies (s old.location.block) z.0)) [
+          | inl held ↦ absurd (unused old.location.block z.0 z.2 held)
+          | inr free ↦ free
+        ] in
+      let e : 0 + k ≡ k = omega in
+      ap W e ∙ within.each k (quiet k old j z.0 found z.1 (usable z.0 z.2) free)
+
+-- A release has seen what the last one had, each access to its own bytes, and itself.
+released_quiet : (before after : Shapes) (me : ThreadId) (new : Access) (h : History) (V : View)
+    → Takes before after new.location.block new.location.addresses
+    → Sees h whole new.location (h.views me)
+    → V ⊆ h.views me
+    → Quiet before h.accesses V
+    → Quiet after (h.accesses ++ [ new ]) ((accessed me new h).views me)
+released_quiet before after me new h V takes sees within quiet k old j a found inside usable gone =
+    let grows = acquiring_grows me (eqb (length h.accesses)) h me in
+    elim (last_or_earlier new h.accesses k old found) [
+      | inl z ↦
+          let itself : eqb (length h.accesses) k ≡ true = let is = z.0 in grind only is in
+          let mine = ap (λ (W : View). W k) (my_view me (eqb (length h.accesses)) h) in
+          grind_qf only (itself, mine)
+      | inr e ↦ elim (either (occupies (before old.location.block) a)) [
+        | inl held ↦
+            let lost = takes.taken old.location.block a held gone in
+            let one : eqb old.location.block new.location.block ≡ true =
+              let is = lost.0 in grind only is in
+            let shared = both_have old.location.addresses new.location.addresses a inside lost.1 in
+            grows.each k (sees k old e (grind_qf only (one, shared)) (inr refl))
+        | inr free ↦
+            grows.each k (within.each k (quiet k old j a e inside (takes.usable j a usable) free))
+      ]
+    ]
+
+-- What is left of a block that loses some of its bytes.
+pub takes_part : (memory later : Memory) (b : BlockId) (old it : Block) (part : Range)
+    → get_elem? memory b ≡ some old
+    → ((j : ℕ) → get_elem? later j ≡ with_block (get_elem? memory) b it j)
+    → ((a : ℕ) → in_usable (some (shape old)) a ≡ in_usable (some (shape it)) a)
+    → ((a : ℕ) → has_address it a ≡ (has_address old a && not (in_range part a)))
+    → Takes (shapes memory) (shapes later) b part
+takes_part memory later b old it part got changed same loses = record {
+  usable = λ j a usable. by_usable j a (eqb j b) refl usable;
+  taken = λ x a held gone. by_taken x a (eqb x b) refl held gone;
+}
+  where
+    now : (j : BlockId) (t : Bool)
+        → eqb j b ≡ t
+        → shapes later j ≡ shape_of (cond t (some it) (get_elem? memory j))
+    now j t is = ap shape_of (changed j ∙ ap (λ u. cond u (some it) (get_elem? memory j)) is)
+
+    was : (j : BlockId) → eqb j b ≡ true → shapes memory j ≡ some (shape old)
+    was j is = let e : j ≡ b = grind only is in ap (shapes memory) e ∙ ap shape_of got
+
+    by_usable : (j a : ℕ) (t : Bool)
+        → eqb j b ≡ t
+        → in_usable (shapes later j) a ≡ true
+        → in_usable (shapes memory j) a ≡ true
+    by_usable j a true is usable =
+        ap (λ s. in_usable s a) (was j is)
+        ∙ same a
+        ∙ sym (ap (λ s. in_usable s a) (now j true is))
+        ∙ usable
+    by_usable j a false is usable = sym (ap (λ s. in_usable s a) (now j false is)) ∙ usable
+
+    by_taken : (x a : ℕ) (t : Bool)
+        → eqb x b ≡ t
+        → occupies (shapes memory x) a ≡ true
+        → occupies (shapes later x) a ≡ false
+        → (x ≡ b) × (in_range part a ≡ true)
+    by_taken x a true is held gone =
+        let had : has_address old a ≡ true = sym (ap (λ s. occupies s a) (was x is)) ∙ held in
+        let has : has_address it a ≡ false = sym (ap (λ s. occupies s a) (now x true is)) ∙ gone in
+        let lost = loses a in (grind only is, grind_qf only (had, has, lost))
+    by_taken x a false is held gone =
+        absurd (false≢true (sym gone ∙ ap (λ s. occupies s a) (now x false is) ∙ held))
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  -- The program's halves, with what its thread has seen.
+  pub claimed_open : (c : ℕ → Bool) (W : View)
+      → claimed c at W
+        ⊢ counted c ∗ exists λ V. given (V ⊆ W) (variable M.released 0 (half whole) V)
+  unfolding claimed
+  claimed_open c W = by do
+    from [ "mine" ]
+    have [ "mine" ] [ "counted", "seen" ]
+        (at_split _ _ _ ⨾ mono (from_view _ (variable_objective _ _ _ _)) (at_exists _ _ _))
+    V ← obtain "seen" itself
+    have [ "seen" ] [ "released", "seen" ]
+        (at_split _ _ _ ⨾ mono (from_view _ (variable_objective _ _ _ _)) (seen_at _ _))
+    within ← obtain "seen" itself
+    exact [ "counted", "released" ] (mono itself (choosing _ V (give within)))
+
+  pub claimed_close : (c : ℕ → Bool) (V W : View)
+      → V ⊆ W
+      → counted c ∗ variable M.released 0 (half whole) V ⊢ claimed c at W
+  unfolding claimed
+  claimed_close c V W within =
+      mono (to_view _ (variable_objective _ _ _ _)) (
+        alone
+        ⨾ mono (to_view _ (variable_objective _ _ _ _)) (at_seen within)
+        ⨾ at_join _ _ _
+        ⨾ at_mono _ (choosing _ V itself))
+      ⨾ at_join _ _ _
+
+  -- At the start nothing has been seen, and nothing need be.
+  pub claimed_none :
+      (c : ℕ → Bool) → counted c ∗ variable M.released 0 (half whole) no_accesses ⊢ claimed c
+  unfolding claimed
+  claimed_none c = mono itself (choosing _ no_accesses (alone ⨾ mono itself seen_nothing))
+
+  pub quiet_objective : (s : Shapes) (accesses : List Access) → Objective (quiet_state s accesses)
+  unfolding quiet_state
+  quiet_objective s accesses =
+      exists_objective λ _. exists_objective λ _. variable_objective _ _ _ _
+
+  quiet_mono : (s t : Shapes) (accesses later : List Access)
+      → ((V : View) → Quiet s accesses V → Quiet t later V)
+      → quiet_state s accesses ⊢ quiet_state t later
+  unfolding quiet_state
+  quiet_mono s t accesses later h = for_each λ V. for_each λ quiet. choosing _ V (give (h V quiet))
+
+  -- At the start there have been no accesses. The program's half comes with this.
+  pub quiet_initial : (s : Shapes)
+      → M.released.owns (λ _ _ _. some (whole, no_accesses))
+        ⊢ quiet_state s [] ∗ variable M.released 0 (half whole) no_accesses
+  unfolding quiet_state
+  quiet_initial s =
+      all_names M.released no_accesses
+      ⨾ next_name _ _ _
+      ⨾ first _
+      ⨾ halve M.released 0 whole no_accesses
+      ⨾ mono (choosing _ no_accesses (give λ _ _ _ _ found. absurd (cc only found))) itself
+
+  pub quiet_unused : (s t : Shapes) → quiet_state s [] ⊢ quiet_state t []
+  quiet_unused s t = quiet_mono s t [] [] λ V _ _ _ _ _ found. absurd (cc only found)
+
+  -- An access to bytes that a live block has.
+  pub quiet_accessed : (s : Shapes) (accesses : List Access) (new : Access)
+      → ((a : ℕ)
+          → in_range new.location.addresses a ≡ true
+          → occupies (s new.location.block) a ≡ true)
+      → quiet_state s accesses ⊢ quiet_state s (accesses ++ [ new ])
+  quiet_accessed s accesses new there =
+      quiet_mono s s accesses _ λ V. quiet_after s accesses new V there
+
+  pub quiet_changed : (s t : Shapes) (accesses : List Access)
+      → KeepsQuiet s t
+      → quiet_state s accesses ⊢ quiet_state t accesses
+  quiet_changed s t accesses keeps =
+      quiet_mono s t accesses accesses λ V quiet k old j a found inside usable gone.
+        let z = keeps old.location.block j a usable gone in quiet k old j a found inside z.0 z.1
+
+  -- What the program knows to have been seen is what the machine knows.
+  pub quiet_knows : (s : Shapes) (accesses : List Access) (V : View)
+      → quiet_state s accesses ∗ variable M.released 0 (half whole) V ⊢ truth (Quiet s accesses V)
+  unfolding quiet_state
+  quiet_knows s accesses V = for_each_beside _ _ λ machines. for_each_beside _ _ λ quiet.
+      agree M.released 0 (half whole) (half whole) machines V
+      ⨾ for_each λ same. give (subst (Quiet s accesses) same quiet)
+
+  -- A release, by a thread that has seen as much as the last one had.
+  pub quiet_released :
+      (before after : Shapes) (me : ThreadId) (new : Access) (h : History) (V : View)
+      → Takes before after new.location.block new.location.addresses
+      → Sees h whole new.location (h.views me)
+      → V ⊆ h.views me
+      → let W = (accessed me new h).views me in
+        Update emp
+          (quiet_state before h.accesses ∗ variable M.released 0 (half whole) V)
+          (quiet_state after (h.accesses ++ [ new ]) ∗ variable M.released 0 (half whole) W)
+  unfolding quiet_state
+  quiet_released before after me new h V takes sees within = by do
+    begin [ "quiet", "mine" ]
+    let W = (accessed me new h).views me
+    machines ← obtain "quiet" itself
+    kept ← obtain "quiet" itself
+    same ← learn [ "quiet", "mine" ] (agree M.released 0 (half whole) (half whole) machines V)
+    update [ "quiet", "mine" ] [ "quiet", "mine" ] (reset M.released 0 machines V W)
+    finish [ "quiet", "mine" ] (
+        mono
+          (choosing _ W (
+            give (
+              released_quiet before after me new h V takes sees within
+                (subst (Quiet before h.accesses) same kept))))
+          itself)

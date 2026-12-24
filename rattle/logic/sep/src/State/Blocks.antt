@@ -35,8 +35,7 @@ from RattleSpecs.Proofs.SepQuantifiers use
 from RattleSpecs.Proofs.SepScript {𝓁} use
     basic, begin, by, entailed, finish, have, others, update, ◌>>=◌, ◌>>◌
 from RattleTriples.Locations use located
-from RattleTriples.Memory {𝓁} use
-    BlockState, Machine, claimed, freed, in_use, over, unmade, untouched
+from RattleTriples.Memory {𝓁} use BlockState, Machine, freed, in_use, over, unmade, untouched
 from RattleTriples.State.Blocks {𝓁} use
     AreApart, Claims, InUse, Labels, addresses_at, block_piece, blocks_state, claims_state,
     description, exposures_state, in_usable, is_claim, is_exposed, layout_state, locals_state,
@@ -111,6 +110,10 @@ claims_with s b it c own outside others self kept =
     second j k a false false occupied is = kept.1 j k a occupied is
 
 mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  -- The program's half of the claims.
+  abbrev pub counted : (ℕ → Bool) → Assertion
+  counted = variable M.claims 0 (half whole)
+
   pub claims_mono :
       (s t : Shapes) → ((c : ℕ → Bool) → Claims s c → Claims t c) → claims_state s ⊢ claims_state t
   claims_mono s t h = for_each λ c. for_each λ kept. choosing _ c (give (h c kept))
@@ -183,8 +186,8 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
           ∗ M.exposures.owns (λ _ _ _. some (whole, false))
           ∗ M.addresses.owns (λ _ _ _. some (whole, tt))
           ∗ M.claims.owns λ _ _ _. some (whole, λ _. false))
-        (layout_state (λ _. none) ∗ claimed λ _. false)
-  unfolding layout_state claimed
+        (layout_state (λ _. none) ∗ counted λ _. false)
+  unfolding layout_state
   layout_empty = by do
     begin [ "accesses", "blocks", "exposures", "addresses", "claims" ]
     have [ "claims" ] [ "claims", "mine" ] (
@@ -352,21 +355,30 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
     finish [ "state", "mine", "rights", "addresses" ] itself
 
   -- What the program knows to be claimed is what the machine knows.
-  pub layout_claims : (s : Shapes) (c : ℕ → Bool) → layout_state s ∗ claimed c ⊢ truth (Claims s c)
-  unfolding layout_state claimed
+  pub layout_claims : (s : Shapes) (c : ℕ → Bool) → layout_state s ∗ counted c ⊢ truth (Claims s c)
+  unfolding layout_state
   layout_claims s c = for_each_beside _ _ λ _.
       mono (second _ ⨾ second _ ⨾ second _ ⨾ second _) itself
       ⨾ for_each_beside _ _ λ machines. for_each_beside _ _ λ kept.
         agree M.claims 0 (half whole) (half whole) machines c
         ⨾ for_each λ same. give (subst (Claims s) same kept)
 
+  pub layout_has_claims : (s : Shapes) → layout_state s ⊢ truth ((c : ℕ → Bool) × Claims s c)
+  unfolding layout_state
+  layout_has_claims s = for_each λ _.
+      second _
+      ⨾ second _
+      ⨾ second _
+      ⨾ second _
+      ⨾ for_each λ c. for_each λ kept. forget ⨾ give (c, kept)
+
   -- Addresses that no live block has are claimed no longer.
   pub layout_unclaim : (s : Shapes) (r : Range) (c : ℕ → Bool)
       → ((j : BlockId) (a : ℕ) → in_range r a ≡ true → occupies (s j) a ≡ true → ⊥)
       → Update emp
-          (layout_state s ∗ claimed c)
-          (layout_state s ∗ claimed λ a. c a && not (in_range r a))
-  unfolding layout_state claimed
+          (layout_state s ∗ counted c)
+          (layout_state s ∗ counted λ a. c a && not (in_range r a))
+  unfolding layout_state
   layout_unclaim s r c unused = by do
     begin [ "state", "mine" ]
     were_apart ← obtain "state" itself
@@ -405,13 +417,12 @@ mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
       → ((a : ℕ) → in_range it.addresses a ≡ true → ¬ (InUse s a))
       → is_granted it.kind ≡ true
       → is_usable it.kind ≡ false
-      → Update emp (layout_state s ∗ claimed c) (
+      → Update emp (layout_state s ∗ counted c) (
           layout_state (with_block s b it)
           ∗ described b (description it)
           ∗ untouched whole (located b it.addresses.start it.addresses.size) no_accesses
           ∗ addresses_at whole it.addresses.start it.addresses.size
-          ∗ claimed λ a. in_range it.addresses a || c a)
-  unfolding claimed
+          ∗ counted λ a. in_range it.addresses a || c a)
   layout_claim s b it c unborn complete hidden free is_a_claim not_usable =
       layout_put s b it unborn complete hidden free (
         by do
