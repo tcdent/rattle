@@ -1,39 +1,25 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- What runs once `main` has returned: `movzx edx, al`, `xor eax, eax`, and `cli; hlt`, which ends
--- the program. `main`'s result is in `al`, and a halt with 0 in `rax` ends with the status in `rdx`.
--- So a process that gets there asks to end with that result.
+-- the program. `main`'s result is in `al`. So a process that gets there asks to end with that
+-- result.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
-from Rattle.machine.types use Width
-from Rattle.metal_image.specs.Lemmas.RingZero use ring_0_laws
-from Rattle.metal_image.specs.Lemmas.Routines use reg
-from Rattle.metal_image.specs.Lemmas.Services use Addresses, Asked, asked_at, service_at
+use Rattle.metal_image.specs.Lemmas.EndingWith
+from Rattle.metal_image.specs.Lemmas.EndingWith use to_status
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, service_at
 from Rattle.metal_image.specs.RingZero use on_metal
 from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, little
 from Rattle.parts.specs.Lemmas.Rows use encodes
-from Rattle.x64.specs.Exec use exec
-from Rattle.x64.specs.Meaning use meaning
-from Rattle.x64.specs.State use Core, State
-from Rattle.x64.specs.Values use alu_flags, alu_val
-from Rattle.x64.types use AluOp, Coding, Inst, Narrow, Op-Type as Op, Rm
-from Rattle.x64_performs.specs.Lemmas.Performs use view
-from Rattle.x64_theory.specs.Lemmas.Alu use xor_same
 from Rattle.x86_processor.specs.Instruction use Chip, MayRun, Registers, Step
-from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
-from Rattle.x86_processor.specs.Lemmas.Execute use
-    HasInst, core_of, executes, runs_baseline, shows_its_core
-from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, runs_baseline
 from Rattle.x86_processor.specs.Processor use Abi, x86
 from RattleBehavior.Behavior use exited
-from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleFunction.Processor use Cpu, Image, plain
 from RattleLanguage.Bytes use in_range
-from RattleLemmas.Instructions use perform
-from RattleLemmas.Memory use update
-from RattleLemmas.Widths use w32
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use ends_process
-from RattleThreads.Stubs use Requests, has_run, runs_one
+from RattleThreads.Stubs use Requests
 from X86.Base.Bits use toNat
 use X86.Base.Table
 from X86.State.Regs use Gpr, Gpr-ofNumber
@@ -42,13 +28,7 @@ from native.List use get_or
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use some
-from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
-
-abbrev pub to_status : Inst
-to_status = Inst.Op Coding.Plain (Op.Movzx Narrow.N8 (reg 2) (Rm.Reg (reg 0)))
-
-abbrev pub to_zero : Inst
-to_zero = Inst.Op Coding.Plain (Op.AluTo AluOp.Xor Width.W32 (Rm.Reg (reg 0)) (reg 0))
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- Up to the `hlt`.
 abbrev pub its_bytes : List ℕ
@@ -58,10 +38,6 @@ rax_is : Gpr-ofNumber 0 ≡ Gpr.rax
 unfolding X86.Proofs.Unfold.all
 rax_is = refl
 
-rdx_is : Gpr-ofNumber 2 ≡ Gpr.rdx
-unfolding X86.Proofs.Unfold.all
-rdx_is = refl
-
 mod _ (chip : Chip) (addresses : Addresses) (code : Image) (place : ℕ) (is_low : place + 7 < 2 ^ 47)
     (has_it : (index : ℕ)
       → index < 7
@@ -70,145 +46,75 @@ mod _ (chip : Chip) (addresses : Addresses) (code : Image) (place : ℕ) (is_low
     (is_no_routine : (eqb (place + 5) addresses.report ≡ false)
       × (eqb (place + 5) addresses.panic ≡ false)
       × (eqb (place + 5) addresses.overflow ≡ false)) where
-  has_status : HasInst (on_metal chip) code place to_status (place + 3)
+  has_status : HasInst (on_metal chip) code place (to_status 0) (place + 3)
   unfolding lay_head lay_rm lay_disp little
   has_status = record {
     bytes = [ 0x0F, 0xB6, 0xD0 ];
-    in_image = λ index inside. three index inside;
+    in_image = λ index inside. these index inside;
     ends = (refl, omega);
-    encodes =
-        ((encodes to_status omega (omega, omega)).0, record { fit = omega; real = (omega, omega) });
-    can_run = runs_baseline (on_metal chip) to_status refl refl;
+    encodes = ((encodes (to_status 0) omega (omega, omega)).0,
+        record { fit = omega; real = (omega, omega) });
+    can_run = runs_baseline (on_metal chip) (to_status 0) refl refl;
     is_simple = refl;
   }
     where
-      three : (index : ℕ)
+      these : (index : ℕ)
           → index < 3
           → (code.bytes (place + index) ≡ some (get_or [ 0x0F, 0xB6, 0xD0 ] index 0))
             × (in_range code.code (place + index) ≡ true)
             × (get_or [ 0x0F, 0xB6, 0xD0 ] index 0 < 256)
-      three zero _ = let it = has_it 0 omega in (it.0, it.1, omega)
-      three (suc zero) _ = let it = has_it 1 omega in (it.0, it.1, omega)
-      three (suc (suc zero)) _ = let it = has_it 2 omega in (it.0, it.1, omega)
-      three (suc (suc (suc _))) never = absurd (omega only never)
+      these zero _ = let it = has_it 0 omega in (it.0, it.1, omega)
+      these (suc zero) _ = let it = has_it 1 omega in (it.0, it.1, omega)
+      these (suc (suc zero)) _ = let it = has_it 2 omega in (it.0, it.1, omega)
+      these (suc (suc (suc _))) never = absurd (omega only never)
 
-  has_zero : HasInst (on_metal chip) code (place + 3) to_zero (place + 5)
-  unfolding lay_head lay_rm lay_disp little
-  has_zero = record {
-    bytes = [ 0x31, 0xC0 ];
-    in_image = λ index inside. two index inside;
-    ends = (omega, omega);
-    encodes =
-        ((encodes to_zero omega (omega, omega)).0, record { fit = omega; real = (omega, omega) });
-    can_run = runs_baseline (on_metal chip) to_zero refl refl;
-    is_simple = refl;
-  }
-    where
-      two : (index : ℕ)
-          → index < 2
-          → (code.bytes (place + 3 + index) ≡ some (get_or [ 0x31, 0xC0 ] index 0))
-            × (in_range code.code (place + 3 + index) ≡ true)
-            × (get_or [ 0x31, 0xC0 ] index 0 < 256)
-      two zero _ =
-          let same : place + 3 + 0 ≡ place + 3 = omega in
-          let it = has_it 3 omega in
-          (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1, omega)
-      two (suc zero) _ =
-          let same : place + 3 + 1 ≡ place + 4 = omega in
-          let it = has_it 4 omega in
-          (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1, omega)
-      two (suc (suc _)) never = absurd (omega only never)
+  has_rest : (index : ℕ)
+      → index < 4
+      → (code.bytes (place + 3 + index) ≡ some (get_or EndingWith.its_bytes index 0))
+        × (in_range code.code (place + 3 + index) ≡ true)
+  has_rest zero _ =
+      let same : place + 3 + 0 ≡ place + 3 = omega in
+      let it = has_it 3 omega in (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1)
+  has_rest (suc zero) _ =
+      let same : place + 3 + 1 ≡ place + 4 = omega in
+      let it = has_it 4 omega in (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1)
+  has_rest (suc (suc zero)) _ =
+      let same : place + 3 + 2 ≡ place + 5 = omega in
+      let it = has_it 5 omega in (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1)
+  has_rest (suc (suc (suc zero))) _ =
+      let same : place + 3 + 3 ≡ place + 6 = omega in
+      let it = has_it 6 omega in (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1)
+  has_rest (suc (suc (suc (suc _)))) never = absurd (omega only never)
 
-  mod _ (is_readable is_writable : ℕ → Bool) where
-    abbrev rights : Rights
-    rights = plain is_readable is_writable
+  stays_apart :
+      (address : ℕ) → eqb (place + 5) address ≡ false → eqb (place + 3 + 2) address ≡ false
+  stays_apart address is_not =
+      let same : place + 3 + 2 ≡ place + 5 = omega in ap (λ at. eqb at address) same ∙ is_not
 
-    abbrev given : Core → Core
-    given core = record core { perm = permissions code rights }
+  in_low : (registers : Registers) (status : ℕ)
+      → toNat (Table.get registers.gpr Gpr.rax) % 256 ≡ status
+      → toNat (Table.get registers.gpr (Gpr-ofNumber 0)) % 256 ≡ status
+  in_low registers _ has = ap (λ name. toNat (Table.get registers.gpr name) % 256) rax_is ∙ has
 
-    abbrev after_status : Core → State
-    after_status core = record {
-      core = record (given core) { gpr = update core.gpr 2 (core.gpr 0 % 256) };
-      pc = place + 3;
-    }
-
-    abbrev after_zero : Core → State
-    after_zero core = record {
-      core = record (given core) {
-        gpr =
-            update core.gpr 0 (alu_val AluOp.Xor 0 w32 (core.gpr 0 % 2 ^ 32) (core.gpr 0 % 2 ^ 32));
-        flags = alu_flags AluOp.Xor 0 w32 (core.gpr 0 % 2 ^ 32) (core.gpr 0 % 2 ^ 32);
-      };
-      pc = place + 5;
-    }
-
-    gives_status :
-        (core : Core) → exec to_status (place + 3) (given core) ≡ some (after_status core)
-    unfolding exec meaning perform
-    gives_status core = refl
-
-    gives_zero : (core : Core) → exec to_zero (place + 5) (given core) ≡ some (after_zero core)
-    unfolding exec meaning perform
-    gives_zero core = refl
-
-    has_zeroed : (core : Core) → (after_zero core).core.gpr 0 ≡ 0
-    unfolding update
-    has_zeroed core = xor_same w32 (core.gpr 0 % 2 ^ 32)
-
-    has_moved : (core : Core) → (after_zero (after_status core).core).core.gpr 2 ≡ core.gpr 0 % 256
-    unfolding update
-    has_moved _ = refl
-
-    asks_there : asked_at addresses code (place + 5) ≡ some Asked.ends
-    asks_there =
-        let first = has_it 5 omega in
-        let second = has_it 6 omega in
-        let same : place + 5 + 1 ≡ place + 6 = omega in
-        rw (same, first.0, first.1, second.0, second.1, is_no_routine.0, is_no_routine.1,
-            is_no_routine.2)
-          refl
-
-    -- With `status` in `al`, both instructions may run, memory stays as it was, and the process
-    -- then asks to end with that status.
-    pub ends_with : {cpu : Cpu Registers} (status : ℕ)
-        → toNat cpu.registers.rip ≡ place
-        → toNat (Table.get cpu.registers.gpr Gpr.rax) % 256 ≡ status
-        → MayRun (on_metal chip) code rights cpu
-          × ((between : Cpu Registers)
-              → Step (on_metal chip) code rights cpu between
-              → MayRun (on_metal chip) code rights between
-                × ((last : Cpu Registers)
-                    → Step (on_metal chip) code rights between last
-                    → ((address : ℕ) → last.bytes address ≡ cpu.bytes address)
-                      × (service_at addresses code last.registers
-                          ≡ some (ends_process (exited status)))))
-    unfolding service_at
-    ends_with {cpu} status is_at in_al =
-        let one =
-          executes ring_0_laws rights has_status
-            (subst (λ at. Shows (on_metal chip) view (core_of cpu) at cpu) is_at
-              (shows_its_core (on_metal chip) cpu))
-            tt (gives_status (core_of cpu)) in
-        (one.0,
-          λ between step.
-            let shown = one.1 between step in
-            let two =
-              executes ring_0_laws rights has_zero shown tt
-                (gives_zero (after_status (core_of cpu)).core) in
-            (two.0,
-              λ last later.
-                let end = two.1 last later in
-                let rax : toNat (Table.get last.registers.gpr Gpr.rax) ≡ 0 =
-                  ap (λ name. toNat (Table.get last.registers.gpr name)) (sym rax_is)
-                  ∙ end.gpr 0 omega
-                  ∙ has_zeroed (after_status (core_of cpu)).core in
-                let rdx : toNat (Table.get last.registers.gpr Gpr.rdx) ≡ status =
-                  ap (λ name. toNat (Table.get last.registers.gpr name)) (sym rdx_is)
-                  ∙ end.gpr 2 omega
-                  ∙ has_moved (core_of cpu)
-                  ∙ ap (λ name. toNat (Table.get cpu.registers.gpr name) % 256) rax_is
-                  ∙ in_al in
-                (end.bytes, rw (end.rip, asks_there, rax, rdx) refl)))
+  -- With `status` in `al`, both instructions may run, memory stays as it was, and the process
+  -- then asks to end with that status.
+  pub ends_with : (is_readable is_writable : ℕ → Bool) {cpu : Cpu Registers} (status : ℕ)
+      → toNat cpu.registers.rip ≡ place
+      → toNat (Table.get cpu.registers.gpr Gpr.rax) % 256 ≡ status
+      → MayRun (on_metal chip) code (plain is_readable is_writable) cpu
+        × ((between : Cpu Registers)
+            → Step (on_metal chip) code (plain is_readable is_writable) cpu between
+            → MayRun (on_metal chip) code (plain is_readable is_writable) between
+              × ((last : Cpu Registers)
+                  → Step (on_metal chip) code (plain is_readable is_writable) between last
+                  → ((address : ℕ) → last.bytes address ≡ cpu.bytes address)
+                    × (service_at addresses code last.registers
+                        ≡ some (ends_process (exited status)))))
+  ends_with is_readable is_writable {cpu} status is_at has =
+      EndingWith.ends_with chip addresses code 0 place (place + 3) has_status (omega only is_low)
+        has_rest (stays_apart _ is_no_routine.0, stays_apart _ is_no_routine.1,
+          stays_apart _ is_no_routine.2)
+        is_readable is_writable status is_at (in_low cpu.registers status has)
 
   -- So the main thread finishes as a build has to: it gets to a request to end with what `main`
   -- returned.
@@ -219,19 +125,8 @@ mod _ (chip : Chip) (addresses : Addresses) (code : Image) (place : ℕ) (is_low
       → {cpu : Cpu Registers} (status : ℕ) → toNat cpu.registers.rip ≡ place
       → toNat (Table.get cpu.registers.gpr Gpr.rax) % 256 ≡ status
       → Requests build scratch (ends_process (exited status)) (λ _. Unit {0}) cpu
-  asks_to_end build scratch same_image serves status is_at in_al readable writable _ _ =
-      let (may, leads) = ends_with readable writable status is_at in_al in
-      runs_one
-        (subst⁻¹ (λ it. MayRun (on_metal chip) it (plain readable writable) _) same_image may)
-        λ between step.
-          let (may_next, ends) = leads between (
-            subst (λ it. Step (on_metal chip) it (plain readable writable) _ between) same_image
-              step) in
-          runs_one
-            (subst⁻¹ (λ it. MayRun (on_metal chip) it (plain readable writable) between) same_image
-              may_next)
-            λ last later.
-              let (same, asks) = ends last (
-                subst (λ it. Step (on_metal chip) it (plain readable writable) between last)
-                  same_image later) in
-              has_run (λ address _. same address, (serves last.registers ∙ asks, tt))
+  asks_to_end build scratch same_image serves {cpu} status is_at has =
+      EndingWith.asks_to_end chip addresses code 0 place (place + 3) has_status (omega only is_low)
+        has_rest (stays_apart _ is_no_routine.0, stays_apart _ is_no_routine.1,
+          stays_apart _ is_no_routine.2)
+        build scratch same_image serves status is_at (in_low cpu.registers status has)

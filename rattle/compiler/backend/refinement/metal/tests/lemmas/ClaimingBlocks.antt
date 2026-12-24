@@ -1,0 +1,192 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A byte that `ClaimingSource` has claimed, in whatever memory it is run from: which block has it,
+-- and what the block holds there, through each of its operations.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleFunction.Agreement use has_byte
+from RattleFunction.Operations use IsShared, MayFollow, is_readable, is_writable, perform_local
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use
+    Changes, any_at, append_changes, by_test, load_reads, release_writes, released, set_changes,
+    store_writes, unknown_block
+from RattleLanguage.Bytes use Bytes, from_offset, in_range, overwrite, range
+from RattleLanguage.MemoryOp use claim, load, release, store
+from RattleLanguage.Options use any, repeat
+from RattleLanguage.Value use BlockId, Byte, Pointer, uninit
+use RattleMachine.History
+from RattleMemory.Memory use Block, Memory, block_id, granted, new_block, pointer_into
+from RattleMemory.Result use done
+from native.List use get_elem?, length
+from std.Bool use false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The pointer's block has the byte at `place`, and this is in it.
+pub record Holds (memory : Memory) (pointer : Pointer) (place : ℕ) (what : Byte) : Type 0 where
+  pub id : BlockId
+  pub block : Block
+  pub is_named : block_id pointer ≡ some id
+  pub is_found : get_elem? memory id ≡ some block
+  pub is_there : has_byte place block ≡ true
+  pub contains : block.contents place ≡ what
+
+first_of : (contents : Bytes) (address : ℕ)
+    → overwrite (range 0 1) (from_offset address contents) (λ _. uninit) 0 ≡ contents address
+first_of contents address = let same : address + 0 ≡ address = omega in ap contents same
+
+mod _ (memory : Memory) (start size skipped : ℕ) (made : Pointer) (after : Memory)
+    (went : perform_local memory (claim start size) tt skipped ≡ done (made, after)) where
+  abbrev new : Block
+  new = new_block granted (range start size) λ _. uninit
+
+  abbrev padded : Memory
+  padded = memory ++ repeat skipped unknown_block
+
+  is_made : (made ≡ pointer_into (length padded) start) × (after ≡ padded ++ [ new ])
+  is_made = grind_qf only went
+
+  changes : Changes memory (length padded) new after
+  changes =
+      subst (Changes memory (length padded) new) (sym is_made.1)
+        (append_changes memory skipped new).1
+
+  pub claims_it : (place : ℕ)
+      → has_byte place new ≡ true
+      → (made.address ≡ start) × Holds after made place uninit
+  claims_it place is_in = (ap (λ (it : Pointer). it.address) is_made.0,
+      record {
+        id = length padded;
+        block = new;
+        is_named = ap block_id is_made.0;
+        is_found = changes.here;
+        is_there = is_in;
+        contains = refl;
+      })
+
+  -- Another claim leaves it alone.
+  pub claim_keeps : {pointer : Pointer} {place : ℕ} {what : Byte}
+      → Holds memory pointer place what
+      → Holds after pointer place what
+  claim_keeps held =
+      let differs : ¬ (held.id ≡ length padded) = λ same. none-ne-some held.block (
+        sym (append_changes memory skipped new).0
+        ∙ ap (get_elem? memory) (sym same)
+        ∙ held.is_found) in
+      record {
+        id = held.id;
+        block = held.block;
+        is_named = held.is_named;
+        is_there = held.is_there;
+        contains = held.contains;
+        is_found = elim (changes.elsewhere held.id differs) [
+          | inl same ↦ same ∙ held.is_found
+          | inr (missing, _) ↦ absurd (none-ne-some held.block (sym missing ∙ held.is_found))
+        ];
+      }
+
+mod _ {memory : Memory} {pointer : Pointer} {place : ℕ} {what : Byte}
+    (held : Holds memory pointer place what) where
+  is_the_one : (id : BlockId) → block_id pointer ≡ some id → id ≡ held.id
+  is_the_one id named = some-injective _ _ (sym named ∙ held.is_named)
+
+  its_block : (id : BlockId) (block : Block)
+      → block_id pointer ≡ some id
+      → get_elem? memory id ≡ some block
+      → block ≡ held.block
+  its_block id block named found =
+      some-injective _ _ (sym found ∙ ap (get_elem? memory) (is_the_one id named) ∙ held.is_found)
+
+  pub stores_it : (bytes : Bytes) (answer : Unit {0}) (after : Memory)
+      → pointer.address ≡ place
+      → perform_local memory (store pointer 1 1 bytes) tt 0 ≡ done (answer, after)
+      → Holds after pointer place (bytes 0)
+  stores_it bytes _ after is_at went =
+      let (id, block, points, is_set) =
+        store_writes memory pointer 1 1 bytes after omega (grind_qf only went) in
+      let same = its_block id block points.0 points.1 in
+      record {
+        id = id;
+        block = _;
+        is_named = points.0;
+        is_found =
+            ap (λ it. get_elem? it id) (sym is_set) ∙ (set_changes memory id block _ points.1).here;
+        is_there = ap (has_byte place) same ∙ held.is_there;
+        contains = rw is_at grind_qf;
+      }
+
+  -- A load changes nothing, and gives what is there.
+  pub loads_it : (bytes : Bytes) (after : Memory)
+      → pointer.address ≡ place
+      → perform_local memory (load pointer 1 1) tt 0 ≡ done (bytes, after)
+      → (memory ≡ after) × (bytes 0 ≡ what)
+  loads_it bytes after is_at went =
+      let (id, block, points, is_read) =
+        load_reads memory pointer 1 1 bytes omega (grind_qf only went) in
+      (grind_qf only went,
+        ap (λ (it : Bytes). it 0) (sym is_read)
+          ∙ first_of block.contents pointer.address
+          ∙ ap block.contents is_at
+          ∙ ap (λ (it : Block). it.contents place) (its_block id block points.0 points.1)
+          ∙ held.contains)
+
+  -- The release of what comes after it in the same block leaves it alone.
+  pub release_keeps : (from size : ℕ) (answer : Unit {0}) (after : Memory)
+      → place < from
+      → perform_local memory (release (record pointer { address = from }) size) tt 0
+        ≡ done (answer, after)
+      → Holds after pointer place what
+  release_keeps from size _ after is_before went =
+      let part = record pointer { address = from } in
+      let (id, block, points, writes) =
+        release_writes memory part size after (grind_qf only went) in
+      let same = its_block id block points.0 points.1 in
+      let there : has_byte place block ≡ true = ap (has_byte place) same ∙ held.is_there in
+      record {
+        id = id;
+        block = released memory part size block;
+        is_named = points.0;
+        is_found =
+            ap (λ it. get_elem? it id) (sym writes.0)
+            ∙ (set_changes memory id block _ points.1).here;
+        is_there = grind_qf only (there, points.2, is_before);
+        contains = ap (λ (it : Block). it.contents place) same ∙ held.contains;
+      }
+
+  pub is_shared : IsShared memory pointer
+  is_shared id named = rw (is_the_one id named, held.is_found) (grind_qf only held.is_there)
+
+  mod _ (setting : Setting) where
+    pub may_follow : MayFollow setting memory pointer
+    may_follow id named = rw (is_the_one id named, held.is_found) (grind_qf only held.is_there)
+
+    -- Once MIR has written it, the code may write and read it.
+    mod _ (touched : List History.Access)
+        (is_touched : any
+            (λ (it : History.Access). it.writes && in_range it.location.addresses place)
+            touched
+          ≡ true) where
+      pub may_write : is_writable setting memory touched place ≡ true
+      may_write =
+          grind_qf only
+            (any_at (has_byte place) memory held.id held.block held.is_found held.is_there,
+              is_touched)
+
+      pub may_read : is_readable setting memory touched place ≡ true
+      may_read =
+          grind_qf only
+            (any_at (has_byte place) memory held.id held.block held.is_found held.is_there,
+              also_read touched is_touched)
+        where
+          also_read : (list : List History.Access)
+              → any
+                  (λ (it : History.Access). it.writes && in_range it.location.addresses place)
+                  list
+                ≡ true
+              → any (λ (it : History.Access). in_range it.location.addresses place) list ≡ true
+          also_read [] never = absurd (false≢true never)
+          also_read (first ∷ rest) found =
+              by_test (in_range first.location.addresses place) (λ here. grind_qf only here)
+                λ not_here. grind_qf only (also_read rest (grind_qf only (found, not_here)))

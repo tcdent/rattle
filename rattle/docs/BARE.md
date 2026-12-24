@@ -256,7 +256,7 @@ A program can also use `core`, and crates that need no more. There are no pages 
 
 ## What is proved of an image
 
-A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). [A theorem joins the two](../compiler/backend/build/metal/specs/Proved.antt): what the verdict claims of `main` then holds of the image, if its loader and the machine are [as the steps above ask](#what-the-loader-does), and any axiom of its proofs that the list names holds. The image may still run out of stack or of room for tables, and nothing is said of what it writes to memory that isn't its own. The build tries that link for a program that calls no foreign code and takes nothing from its loader, on just the crates that antt accepted, and the list beside the image says which it was: `If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
+A verdict is about the program's MIR. Some images are made by a link with a theorem of its own, about what the image does on [a model of the processor](../compiler/backend/refinement/metal/README.md). [A theorem joins the two](../compiler/backend/build/metal/specs/Proved.antt): what the verdict claims of `main` then holds of the image, if its loader and the machine are [as the steps above ask](#what-the-loader-does), and any axiom of its proofs that the list names holds. It also stores only to its own memory and its stack, on every run, and never to its code. The image may still run out of stack or of room for tables. The build tries that link for a program that calls no foreign code and takes nothing from its loader, on just the crates that antt accepted, and the list beside the image says which it was: `If its loader and the machine are as docs/BARE.md asks, the image does what that MIR says`, or `No theorem covers the image, because` with the reason. The image is built either way. These are the reasons, and so what the theorem leaves out:
 
 | Reason | |
 |---|---|
@@ -265,7 +265,7 @@ A verdict is about the program's MIR. Some images are made by a link with a theo
 | the program calls foreign code, or a routine of the runtime by its symbol | Nothing proves those. |
 | its `main` takes what its loader passes | A value, or the two words. |
 | the program can start another image | It uses the crate `launch`. |
-| the program calls `NAME`, and only port calls are proved | Such as `read_tsc` or `halt`. |
+| the program calls `NAME`, which the theorem leaves out | It covers `halt`, `read_tsc` and the port calls. |
 | a static of the program has a symbol that the runtime keeps for itself | |
 | its stack leaves room for foreign code | As `--foreign-stack` asks. |
 

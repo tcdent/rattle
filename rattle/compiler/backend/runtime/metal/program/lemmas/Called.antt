@@ -12,7 +12,7 @@ from Rattle.metal_runtime.specs.Lemmas.Asked use AsksOnlyCalls, only_calls
 from Rattle.metal_runtime.specs.Lemmas.Ports use in_bytes, out_bytes, width_of
 from Rattle.mir.specs.Meaning use name_of
 from Rattle.object.specs.Object use Definition
-from Rattle.runtime.specs.Bare use AreWantedPorts, HasPorts, ReadsPort, WritesPort, port_names
+from Rattle.runtime.specs.Bare use AreWantedCalls, HasPorts, ReadsPort, WritesPort, offered_names
 from Rattle.runtime.specs.Object use IsRoutineOf, call_named
 from Rattle.x64_linking.specs.Objects use system_call_id
 from RattleInstances.Behavior use Source
@@ -32,18 +32,21 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from text.Text use ◌==◌
 from text.TextEquality use eq_iff, path_by_compare
 
-abbrev pub names_port : (name : String) → Bool
-names_port name =
+abbrev pub names_offered : (name : String) → Bool
+names_offered name =
     same_name "port_out8" name
     || same_name "port_out16" name
     || same_name "port_out32" name
     || same_name "port_in8" name
     || same_name "port_in16" name
     || same_name "port_in32" name
+    || same_name "halt" name
+    || same_name "read_tsc" name
+    || same_name "report" name
 
 -- `wanted` has the ids of the calls that the program's functions make.
-abbrev pub has_port_routine : (wanted : ℕ → Bool) (name : String) → Bool
-has_port_routine wanted name = names_port name && wanted (system_call_id name)
+abbrev pub has_call_routine : (wanted : ℕ → Bool) (name : String) → Bool
+has_call_routine wanted name = names_offered name && wanted (system_call_id name)
 
 -- By its bytes, among the names that a build gives its check.
 abbrev pub is_named : (offered : List (List ℕ)) (name : String) → Bool
@@ -51,7 +54,7 @@ is_named offered name = any (λ own. name_of own == name) offered
 
 abbrev pub AreRoutines : (wanted : ℕ → Bool) (offered : List (List ℕ)) → Type 0
 AreRoutines wanted offered =
-    (name : String) → is_named offered name ≡ true → has_port_routine wanted name ≡ true
+    (name : String) → is_named offered name ≡ true → has_call_routine wanted name ≡ true
 
 -- The check looks at the text of the program.
 pub asks_only_named : (offered : List (List ℕ)) (source : Source)
@@ -77,7 +80,7 @@ asks_only_named offered source by_text by_foreign = record {
 
 -- What the runtime offers is that.
 pub are_routines : (wanted : ℕ → Bool) (offered : List (List ℕ))
-    → AreWantedPorts wanted offered
+    → AreWantedCalls wanted offered
     → AreRoutines wanted offered
 are_routines _ [] _ _ never = cc only never
 are_routines wanted (first ∷ rest) are name named =
@@ -89,32 +92,39 @@ are_routines wanted (first ∷ rest) are name named =
         are_routines wanted rest (λ own listed. are own (inr listed)) name (rw other at named)
   where
     its : (own : String)
-        → names_port own ≡ true
+        → names_offered own ≡ true
         → name_of (codes own) ≡ own
         → first ≡ codes own
         → wanted (item_id [ first ]) ≡ true
         → name_of first ≡ name
-        → has_port_routine wanted name ≡ true
+        → has_call_routine wanted name ≡ true
     its own is_port reads here asked same =
         let is_own : own ≡ name = sym reads ∙ ap name_of (sym here) ∙ same in
-        subst (λ it. has_port_routine wanted it ≡ true) is_own (rw (is_port, rw here at asked) refl)
+        subst (λ it. has_call_routine wanted it ≡ true) is_own (rw (is_port, rw here at asked) refl)
 
     its_port :
-        IsIn first (map codes port_names)
+        IsIn first (map codes offered_names)
         → wanted (item_id [ first ]) ≡ true
         → name_of first ≡ name
-        → has_port_routine wanted name ≡ true
+        → has_call_routine wanted name ≡ true
     its_port (inl here) = its "port_out8" refl refl here
     its_port (inr (inl here)) = its "port_out16" refl refl here
     its_port (inr (inr (inl here))) = its "port_out32" refl refl here
     its_port (inr (inr (inr (inl here)))) = its "port_in8" refl refl here
     its_port (inr (inr (inr (inr (inl here))))) = its "port_in16" refl refl here
     its_port (inr (inr (inr (inr (inr (inl here)))))) = its "port_in32" refl refl here
-    its_port (inr (inr (inr (inr (inr (inr never)))))) = absurd never
+    its_port (inr (inr (inr (inr (inr (inr (inl here))))))) = its "halt" refl refl here
+    its_port (inr (inr (inr (inr (inr (inr (inr (inl here)))))))) = its "read_tsc" refl refl here
+    its_port (inr (inr (inr (inr (inr (inr (inr (inr (inl here))))))))) =
+        its "report" refl refl here
+    its_port (inr (inr (inr (inr (inr (inr (inr (inr (inr never))))))))) = absurd never
 
-pub data PortCall : String → Type 0 where
-  writes : (width : Size32Down) → PortCall (out_name width)
-  reads : (width : Size32Down) → PortCall (in_name width)
+pub data OfferedCall : String → Type 0 where
+  writes : (width : Size32Down) → OfferedCall (out_name width)
+  reads : (width : Size32Down) → OfferedCall (in_name width)
+  halts : OfferedCall "halt"
+  reads_clock : OfferedCall "read_tsc"
+  reports : OfferedCall "report"
 
 is_same : (a b : String) → same_name a b ≡ true → a ≡ b
 is_same a b same = path_by_compare a b (is_equal (compare a b) same)
@@ -126,26 +136,27 @@ is_same a b same = path_by_compare a b (is_equal (compare a b) same)
     is_equal Ordering.eq _ = refl
     is_equal Ordering.gt never = cc only never
 
-pub port_call : (name : String) → names_port name ≡ true → PortCall name
-port_call name has =
-    by_test (same_name "port_out8" name) (known "port_out8" (PortCall.writes Size32Down.b8))
-      λ no_out8.
-        by_test (same_name "port_out16" name) (known "port_out16" (PortCall.writes Size32Down.b16))
-          λ no_out16.
-            by_test (same_name "port_out32" name)
-              (known "port_out32" (PortCall.writes Size32Down.b32))
-              λ no_out32.
-                by_test (same_name "port_in8" name)
-                  (known "port_in8" (PortCall.reads Size32Down.b8))
-                  λ no_in8.
-                    by_test (same_name "port_in16" name)
-                      (known "port_in16" (PortCall.reads Size32Down.b16))
-                      λ no_in16.
-                        known "port_in32" (PortCall.reads Size32Down.b32)
-                          (rw (no_out8, no_out16, no_out32, no_in8, no_in16) at has)
+pub offered_call : (name : String) → names_offered name ≡ true → OfferedCall name
+offered_call name has = is "port_out8" (OfferedCall.writes Size32Down.b8) λ no_out8.
+    is "port_out16" (OfferedCall.writes Size32Down.b16) λ no_out16.
+      is "port_out32" (OfferedCall.writes Size32Down.b32) λ no_out32.
+        is "port_in8" (OfferedCall.reads Size32Down.b8) λ no_in8.
+          is "port_in16" (OfferedCall.reads Size32Down.b16) λ no_in16.
+            is "port_in32" (OfferedCall.reads Size32Down.b32) λ no_in32.
+              is "halt" OfferedCall.halts λ no_halt.
+                is "read_tsc" OfferedCall.reads_clock λ no_clock.
+                  subst OfferedCall
+                    (is_same "report" name (
+                      rw (no_out8, no_out16, no_out32, no_in8, no_in16, no_in32, no_halt, no_clock)
+                        at has))
+                    OfferedCall.reports
   where
-    known : (its : String) → PortCall its → same_name its name ≡ true → PortCall name
-    known its call same = subst PortCall (is_same its name same) call
+    is : (its : String)
+        → OfferedCall its
+        → (same_name its name ≡ false → OfferedCall name)
+        → OfferedCall name
+    is its call other =
+        by_test (same_name its name) (λ same. subst OfferedCall (is_same its name same) call) other
 
 mod _ {wanted : ℕ → Bool} {definitions : List Definition} (has : HasPorts wanted definitions) where
   pub writes_there : (width : Size32Down)

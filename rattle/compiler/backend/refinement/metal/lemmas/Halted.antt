@@ -1,0 +1,132 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The runtime's `halt`: `movzx edx, dil`, `xor eax, eax`, and `cli; hlt`. Its status is in `dil`.
+-- So a process that calls it asks to end with that status, as one does whose `main` returns.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+use Rattle.metal_image.specs.Lemmas.EndingWith
+from Rattle.metal_image.specs.Lemmas.EndingWith use to_status
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, service_at
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, little
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.x86_processor.specs.Instruction use Chip, MayRun, Registers, Step
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, runs_baseline
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use exited
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use ends_process
+from RattleThreads.Stubs use Requests
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr, Gpr-ofNumber
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Up to the `hlt`.
+abbrev pub its_bytes : List ℕ
+its_bytes = [ 0x40, 0x0F, 0xB6, 0xD7, 0x31, 0xC0, 0xFA, 0xF4 ]
+
+rdi_is : Gpr-ofNumber 7 ≡ Gpr.rdi
+unfolding X86.Proofs.Unfold.all
+rdi_is = refl
+
+mod _ (chip : Chip) (addresses : Addresses) (code : Image) (place : ℕ) (is_low : place + 8 < 2 ^ 47)
+    (has_it : (index : ℕ)
+      → index < 8
+      → (code.bytes (place + index) ≡ some (get_or its_bytes index 0))
+        × (in_range code.code (place + index) ≡ true))
+    (is_no_routine : (eqb (place + 6) addresses.report ≡ false)
+      × (eqb (place + 6) addresses.panic ≡ false)
+      × (eqb (place + 6) addresses.overflow ≡ false)) where
+  has_status : HasInst (on_metal chip) code place (to_status 7) (place + 4)
+  unfolding lay_head lay_rm lay_disp little
+  has_status = record {
+    bytes = [ 0x40, 0x0F, 0xB6, 0xD7 ];
+    in_image = λ index inside. these index inside;
+    ends = (refl, omega);
+    encodes = ((encodes (to_status 7) omega (omega, omega)).0,
+        record { fit = omega; real = (omega, omega) });
+    can_run = runs_baseline (on_metal chip) (to_status 7) refl refl;
+    is_simple = refl;
+  }
+    where
+      these : (index : ℕ)
+          → index < 4
+          → (code.bytes (place + index) ≡ some (get_or [ 0x40, 0x0F, 0xB6, 0xD7 ] index 0))
+            × (in_range code.code (place + index) ≡ true)
+            × (get_or [ 0x40, 0x0F, 0xB6, 0xD7 ] index 0 < 256)
+      these zero _ = let it = has_it 0 omega in (it.0, it.1, omega)
+      these (suc zero) _ = let it = has_it 1 omega in (it.0, it.1, omega)
+      these (suc (suc zero)) _ = let it = has_it 2 omega in (it.0, it.1, omega)
+      these (suc (suc (suc zero))) _ = let it = has_it 3 omega in (it.0, it.1, omega)
+      these (suc (suc (suc (suc _)))) never = absurd (omega only never)
+
+  has_rest : (index : ℕ)
+      → index < 4
+      → (code.bytes (place + 4 + index) ≡ some (get_or EndingWith.its_bytes index 0))
+        × (in_range code.code (place + 4 + index) ≡ true)
+  has_rest zero _ =
+      let same : place + 4 + 0 ≡ place + 4 = omega in
+      let it = has_it 4 omega in (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1)
+  has_rest (suc zero) _ =
+      let same : place + 4 + 1 ≡ place + 5 = omega in
+      let it = has_it 5 omega in (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1)
+  has_rest (suc (suc zero)) _ =
+      let same : place + 4 + 2 ≡ place + 6 = omega in
+      let it = has_it 6 omega in (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1)
+  has_rest (suc (suc (suc zero))) _ =
+      let same : place + 4 + 3 ≡ place + 7 = omega in
+      let it = has_it 7 omega in (ap code.bytes same ∙ it.0, ap (in_range code.code) same ∙ it.1)
+  has_rest (suc (suc (suc (suc _)))) never = absurd (omega only never)
+
+  stays_apart :
+      (address : ℕ) → eqb (place + 6) address ≡ false → eqb (place + 4 + 2) address ≡ false
+  stays_apart address is_not =
+      let same : place + 4 + 2 ≡ place + 6 = omega in ap (λ at. eqb at address) same ∙ is_not
+
+  in_low : (registers : Registers) (status : ℕ)
+      → toNat (Table.get registers.gpr Gpr.rdi) % 256 ≡ status
+      → toNat (Table.get registers.gpr (Gpr-ofNumber 7)) % 256 ≡ status
+  in_low registers _ has = ap (λ name. toNat (Table.get registers.gpr name) % 256) rdi_is ∙ has
+
+  -- With `status` in `dil`, both instructions may run, memory stays as it was, and the process
+  -- then asks to end with that status.
+  pub ends_with : (is_readable is_writable : ℕ → Bool) {cpu : Cpu Registers} (status : ℕ)
+      → toNat cpu.registers.rip ≡ place
+      → toNat (Table.get cpu.registers.gpr Gpr.rdi) % 256 ≡ status
+      → MayRun (on_metal chip) code (plain is_readable is_writable) cpu
+        × ((between : Cpu Registers)
+            → Step (on_metal chip) code (plain is_readable is_writable) cpu between
+            → MayRun (on_metal chip) code (plain is_readable is_writable) between
+              × ((last : Cpu Registers)
+                  → Step (on_metal chip) code (plain is_readable is_writable) between last
+                  → ((address : ℕ) → last.bytes address ≡ cpu.bytes address)
+                    × (service_at addresses code last.registers
+                        ≡ some (ends_process (exited status)))))
+  ends_with is_readable is_writable {cpu} status is_at has =
+      EndingWith.ends_with chip addresses code 7 place (place + 4) has_status (omega only is_low)
+        has_rest (stays_apart _ is_no_routine.0, stays_apart _ is_no_routine.1,
+          stays_apart _ is_no_routine.2)
+        is_readable is_writable status is_at (in_low cpu.registers status has)
+
+  -- So the call does what a build owes for one that exits: it gets to a request to end with its
+  -- status.
+  pub asks_to_end : {abi : Abi} (build : Build (x86 (on_metal chip) abi)) (scratch : ℕ → Bool)
+      → build.host.image ≡ code
+      → ((registers : Registers)
+          → build.host.kernel.service_at registers ≡ service_at addresses code registers)
+      → {cpu : Cpu Registers} (status : ℕ) → toNat cpu.registers.rip ≡ place
+      → toNat (Table.get cpu.registers.gpr Gpr.rdi) % 256 ≡ status
+      → Requests build scratch (ends_process (exited status)) (λ _. Unit {0}) cpu
+  asks_to_end build scratch same_image serves {cpu} status is_at has =
+      EndingWith.asks_to_end chip addresses code 7 place (place + 4) has_status (omega only is_low)
+        has_rest (stays_apart _ is_no_routine.0, stays_apart _ is_no_routine.1,
+          stays_apart _ is_no_routine.2)
+        build scratch same_image serves status is_at (in_low cpu.registers status has)

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- From what the build ensures of a program's code, and the link of its image, to the theorem about images.
--- This is for a program that takes no value and has no table to fill in before it starts.
+-- This is for a program that has no table to fill in before it starts, with or without a value for `main`.
 --
 -- Met by the image of `tests/bare/total`, a program with no value, no table and port calls only:
 -- the build that proves these premises gives it. No example in antt has them.
@@ -21,43 +21,59 @@ from Rattle.codegen.specs.Lemmas.Theorem use in_objects
 from Rattle.codegen.types use unit-Named as Named
 from Rattle.link.specs.Link use definitions_of
 from Rattle.metal_image.specs.Executable use IsExecutableOf
-from Rattle.metal_image.specs.Loaded use Image
+from Rattle.metal_image.specs.Lemmas.Carried use stands_for_itself
+from Rattle.metal_image.specs.Loaded use Image, Launch
+from Rattle.metal_image.specs.Passed use ArePassed
 from Rattle.metal_image.specs.Standing use StandsFor
-from Rattle.metal_program.specs.Image use MakesImage, source_of
+from Rattle.metal_program.specs.Image use
+    AreForType, AreFromLaunch, HasBlockFor, MakesImage, source_of, started
 from Rattle.metal_program.specs.Lemmas.Called use are_routines, asks_only_named
 from Rattle.metal_program.specs.Lemmas.Holding use HoldsBare
+from Rattle.metal_program.specs.Lemmas.Starting use holds_started
 from Rattle.metal_program.specs.Lemmas.Whole use is_executable
+from Rattle.metal_runtime.specs.Lemmas.AtLaunch use HasRightSize
+from Rattle.metal_runtime.specs.Lemmas.Given use AreGiven
+from Rattle.metal_runtime.specs.Lemmas.Linking use HasLaunchValue
+from Rattle.metal_runtime.specs.Lemmas.PassedValue use is_given, right_size
 from Rattle.metal_runtime.specs.Lemmas.Whole use linked_image
 from Rattle.mir.specs.Types.Items.ItemFunction use Function
 from Rattle.object.specs.Object use Definition, Object
-from Rattle.runtime.specs.Bare use AreWantedPorts, HasPorts, IsBareRuntimeWith, kept_symbols
+from Rattle.runtime.specs.Bare use AreWantedCalls, HasCallRoutines, IsBareRuntimeWith, kept_symbols
 from Rattle.runtime.specs.Lemmas.Lists use any_back, any_front
 from Rattle.runtime.specs.Object use wanted_by
 from Rattle.runtime.specs.Routines use Hole
-from Rattle.runtime.types use bare-BareConfig as BareConfig, wanted-Calls as Calls
+from Rattle.runtime.types use
+    bare-BareConfig as BareConfig, bare-Launch as LaunchValue, bare-Launch as Launches,
+    wanted-Calls as Calls
 from Rattle.runtime_theory.specs.Built use entry_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use index_is_in
 from Rattle.x64_linking.specs.Fills use holes_of
 from Rattle.x64_linking.specs.Foreign use HoldsForeign
 from Rattle.x64_linking.specs.Lemmas.Loads use as_indexed
 from Rattle.x64_linking.specs.Lemmas.Values use all_distinct, each_listed
 from Rattle.x64_refinement.specs.Convention use reserved_stack
-from RattleBehavior.Behavior use IsSafe, Source
+from RattleBehavior.Behavior use Source
 from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program
 from RattleInstances.Declaring use declaring
 from RattleInstances.Program use Instances, no_instances
 from RattleInstances.Proofs.Calls.Trees use Foreign
 from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Limits use CompilationConfig
-from RattleLanguage.Syntax use Static
+from RattleLanguage.Syntax use Static, Ty
+from RattleLanguage.Types use Declarations
 from RattleLemmas.Quantifiers use Any
+from RattleMachine.Statics use Placement
 from RattleMetal.Calls use metal_calls
 from RattleMetal.Target use x86_64_metal
+from RattleMetalInputs.Launch use holds_no_pointer, launch_value_id
 from RattleTables.Table use IsIn
-from std.Bool use Bool, false
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
-from std.Option use none
-from std.Path use refl, subst⁻¹, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 is_empty : (ids : List ℕ) → ((id : ℕ) → ¬ IsIn id ids) → ids ≡ []
 is_empty [] _ = refl
@@ -78,11 +94,43 @@ starts_none no_copies has_none starts = elim starts.order [
   | inr same ↦ rw (no_copies, has_none) at same
 ]
 
+point_to_nothing : (passes : Option Ty) (added : List Static)
+    → AreFromLaunch passes added
+    → (item : Static) → IsIn item added
+    → holds_no_pointer item.initial ≡ true
+point_to_nothing none _ is_none _ is_in = absurd (rw is_none at is_in)
+point_to_nothing (some _) _ (_, is_plain, is) item is_in = elim (rw is at is_in) [
+  | inl same ↦ rw same is_plain
+  | inr never ↦ absurd never
+]
+
+-- By `PassedValue`, from the bytes that were passed.
+what_is_passed :
+    (passes : Option Ty) (value : Option LaunchValue) (added : List Static)
+    {declarations : Declarations}
+    → AreForType declarations passes value
+    → AreFromLaunch passes added
+    → (program : Program) → program.declarations ≡ declarations
+    → (launch : Launch) → ArePassed program added launch.input
+    → HasRightSize value launch
+      × ((nans : ℕ) × ((placement : Placement program.declarations.target)
+            → placement.of_nans launch_value_id ≡ nans
+            → AreGiven value launch program placement added))
+what_is_passed none none _ _ is_none _ _ _ _ = (tt, (0, λ _ _. is_none))
+what_is_passed (some ty) (some (Launches.Copied size align)) _ {declarations} is_for
+      (it, is_plain, is) program same launch passed =
+    let said = rw is at passed in
+    rw is (right_size declarations ty it is_plain is_for program same launch said,
+      is_given declarations ty it is_plain is_for program same launch said program same)
+what_is_passed none (some _) _ never _ _ _ _ _ = absurd never
+what_is_passed (some _) none _ never _ _ _ _ _ = absurd never
+what_is_passed (some _) (some Launches.Words) _ never _ _ _ _ _ = absurd never
+
 mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named Function)}
     {more : List Definition} {main : ℕ} {it : Unlinked} {config : BareConfig}
-    {defaults : RuntimeConfig} {reserve : ℕ} {file : List ℕ}
+    {defaults : RuntimeConfig} {reserve : ℕ} {file : List ℕ} {value : Option LaunchValue}
     (built : IsUnlinked limits crates copies more main it)
-    (bare : IsLinkedBare it config none limits defaults reserve file) (foreign : Foreign) where
+    (bare : IsLinkedBare it config value limits defaults reserve file) (foreign : Foreign) where
   abbrev pub source : Source
   source = source_of foreign limits crates main defaults
 
@@ -106,12 +154,15 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
     pub has_foreign : HoldsForeign false foreign more
     pub no_inputs : defaults.inputs ≡ none
     pub wanted : ℕ → Bool
-    pub has_ports : HasPorts wanted (definitions_of objects)
+    pub has_routines : HasCallRoutines wanted (definitions_of objects)
     pub offered : List (List ℕ)
-    pub are_wanted : AreWantedPorts wanted offered
+    pub are_wanted : AreWantedCalls wanted offered
     pub each_asks : Every (CrateAsksOnly (only_named offered)) crates
     pub each_avoids : Every (CrateAvoids kept_symbols) crates
     pub same_reserve : reserve ≡ reserved_stack source.program
+    pub has_block : HasBlockFor value (definitions_of objects)
+    -- The build made no copy, so no table leads to one.
+    pub same_instances : holds_built.instances ≡ no_instances
 
   mod _ (plain : IsPlain) where
     no_holes_left : holes_of (definitions_of objects) ≡ []
@@ -130,6 +181,9 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
           fits = record { is_for_x86 = refl; depth_fits = bare.linked.runtime.depth_fits };
           choices = holds.choices;
           code = holds.code;
+          own_statics = source.program.statics;
+          more = [];
+          are_all = sym (append-nil source.program.statics);
           statics = holds.statics;
           foreign =
               built.has_foreign false foreign plain.has_foreign (definitions_of objects)
@@ -150,7 +204,7 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
           no_inputs = plain.no_inputs;
           has_calls = refl;
           wanted = plain.wanted;
-          has_ports = plain.has_ports;
+          has_routines = plain.has_routines;
           offered = plain.offered;
           are_routines = are_routines plain.wanted plain.offered plain.are_wanted;
           asks =
@@ -168,7 +222,7 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
         }
 
     pub has_runtime :
-        IsBareRuntimeWith [] [] config none
+        IsBareRuntimeWith [] [] config value
           (pos 16)
           (pos 24)
           (entry_of holds_built.by_thunk main)
@@ -179,20 +233,34 @@ mod _ {limits : CompilationConfig} {crates : List Crate} {copies : List (Named F
     abbrev pub its_image : Image
     its_image =
         linked_image bare.linked.can_link bare.linked.has_image
-          (as_indexed _ objects bare.linked.runtime.start.1) {value = none} has_runtime
+          (as_indexed _ objects bare.linked.runtime.start.1) {value = value} has_runtime
           bare.linked.has_room
 
-    -- The theorem: this file, wherever a loader puts it, does what the old program says.
-    pub is_built : (old : Source) (added : List Static)
-        → old.program.usable ≡ source.program.usable
-        → (IsSafe old → StandsFor (declaring source holds_bare.choices.tables.copies) old)
-        → IsExecutableOf old its_image added
+    has_value : HasLaunchValue value objects
+    has_value it same =
+        let (index, own, is_index, is_it, holds) = plain.has_block it same in
+        (own, rw is_it at (index_is_in (definitions_of objects) index own is_index), holds)
+
+    -- The theorem: this file, wherever a loader puts it, does what the program says that is started there.
+    pub is_built : (passes : Option Ty) (added : List Static) (usable : List Range)
+        → AreForType source.program.declarations passes value
+        → AreFromLaunch passes added
+        → IsExecutableOf (started source added usable) its_image added
     unfolding holds_bare
-    is_built old added same_usable stands =
+    is_built passes added usable is_for are =
+        let now = started source added usable in
         is_executable bare.linked.can_link bare.linked.has_image
-          (as_indexed _ objects bare.linked.runtime.start.1) {value = none} source holds_bare
-          has_runtime bare.linked.has_room (λ _ never. absurd (cc only never)) plain.same_reserve
-          old added same_usable stands (λ _ _. tt) refl
+          (as_indexed _ objects bare.linked.runtime.start.1) {value = value} now
+          (holds_started source objects added usable (point_to_nothing passes added are) holds_bare)
+          has_runtime bare.linked.has_room has_value plain.same_reserve now added refl
+          (λ safe.
+            subst⁻¹ (λ (instances : Instances). StandsFor (declaring now instances) now)
+              ((holds_built.if_closed plain.closed).same_copies ∙ plain.same_instances)
+              (stands_for_itself now safe))
+          (λ launch passed.
+            (what_is_passed passes value added is_for are now.program refl launch passed).0)
+          λ launch passed.
+            (what_is_passed passes value added is_for are now.program refl launch passed).1
 
 -- ## A build with no copies
 
@@ -203,17 +271,21 @@ still_has : {P : Definition → Type 0} {part whole : List Definition}
 still_has {P} {part} has found =
     rw has.is_whole (any_back P has.before (part ++ has.after) (any_front P part has.after found))
 
-still_has_ports : {wanted : ℕ → Bool} {part whole : List Definition}
+still_has_calls : {wanted : ℕ → Bool} {part whole : List Definition}
     → IsPartOf part whole
-    → HasPorts wanted part
-    → HasPorts wanted whole
-still_has_ports within has = record {
-  writes_byte = λ asked. still_has within (has.writes_byte asked);
-  writes_half = λ asked. still_has within (has.writes_half asked);
-  writes_word = λ asked. still_has within (has.writes_word asked);
-  reads_byte = λ asked. still_has within (has.reads_byte asked);
-  reads_half = λ asked. still_has within (has.reads_half asked);
-  reads_word = λ asked. still_has within (has.reads_word asked);
+    → HasCallRoutines wanted part
+    → HasCallRoutines wanted whole
+still_has_calls within has = record {
+  ports = record {
+    writes_byte = λ asked. still_has within (has.ports.writes_byte asked);
+    writes_half = λ asked. still_has within (has.ports.writes_half asked);
+    writes_word = λ asked. still_has within (has.ports.writes_word asked);
+    reads_byte = λ asked. still_has within (has.ports.reads_byte asked);
+    reads_half = λ asked. still_has within (has.ports.reads_half asked);
+    reads_word = λ asked. still_has within (has.ports.reads_word asked);
+  };
+  halts = λ asked. still_has within (has.halts asked);
+  reads_clock = λ asked. still_has within (has.reads_clock asked);
 }
 
 declares_none : (instances : Instances) → AreListed [] instances → instances ≡ no_instances
@@ -223,18 +295,17 @@ declares_none instances listed =
 pub makes_image :
     {limits : CompilationConfig} {crates : List Crate} {made : Calls} {main : ℕ} {it : Unlinked}
     {config : BareConfig} {defaults : RuntimeConfig} {reserve : ℕ} {file : List ℕ}
-    (offered : List (List ℕ))
-    → IsLinkedBare it config none limits defaults reserve file
+    {value : Option LaunchValue} (offered : List (List ℕ))
+    → IsLinkedBare it config value limits defaults reserve file
     → reserve ≡ 4112
     → it.copies ≡ [] × (holes_of it.definitions ≡ [])
-    → AreWantedPorts (wanted_by made) offered
+    → AreWantedCalls (wanted_by made) offered
     → Every (CrateAsksOnly (only_named offered)) crates
     → Every (CrateAvoids kept_symbols) crates
-    → MakesImage limits crates made main defaults it config file
-unfolding holds_bare
-makes_image {limits} {crates} {made} {main} {defaults = defaults} offered bare same_reserve
-      (no_copies, no_holes) are_wanted each_asks each_avoids more built has_ports no_inputs foreign
-      has_foreign closed =
+    → MakesImage limits crates made main defaults it config value file
+makes_image {made} offered bare same_reserve (no_copies, no_holes) are_wanted each_asks each_avoids
+      more built has_routines has_block no_inputs foreign has_foreign closed passes is_for =
+    let own = holds_built built bare foreign in
     let plain : IsPlain built bare foreign = record {
       closed = closed;
       no_copies = no_copies;
@@ -242,21 +313,20 @@ makes_image {limits} {crates} {made} {main} {defaults = defaults} offered bare s
       has_foreign = has_foreign;
       no_inputs = no_inputs;
       wanted = wanted_by made;
-      has_ports = still_has_ports bare.linked.has_given (still_has_ports built.has_more has_ports);
+      has_routines =
+          still_has_calls bare.linked.has_given (still_has_calls built.has_more has_routines);
       offered = offered;
       are_wanted = are_wanted;
       each_asks = each_asks;
       each_avoids = each_avoids;
       same_reserve = same_reserve;
+      has_block =
+          λ it same. still_has bare.linked.has_given (still_has built.has_more (has_block it same));
+      same_instances = declares_none own.instances own.are_listed;
     } in
-    let own = holds_built built bare foreign in
-    let same = (own.if_closed closed).same_copies ∙ declares_none own.instances own.are_listed in
     record {
       memory_size = _;
       code_end = _;
-      is_executable = λ old added same_usable stands.
-          is_built built bare foreign plain old added same_usable λ safe.
-            subst⁻¹
-              (λ all. StandsFor (declaring (source_of foreign limits crates main defaults) all) old)
-              same (stands safe);
+      is_executable =
+          λ added usable are. is_built built bare foreign plain passes added usable is_for are;
     }

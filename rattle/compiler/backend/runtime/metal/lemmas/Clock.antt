@@ -1,0 +1,211 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a read of the clock does for the program, whichever program it is. The routine is `read_tsc` of
+-- the runtime's contract: `rdtsc`, which the kernel's part is, and then the two halves put together.
+--
+-- Open: no image is shown to have the routine by this record yet. `HasCallRoutines` says it of the
+-- runtime's object.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Contains, Fragment, HasFragment, Is, ◌▹◌
+use Rattle.assembler.specs.Encoding
+from Rattle.assembler.specs.Encoding use encode
+from Rattle.assembler.specs.Follows use HasCode, core_of
+from Rattle.assembler.specs.Lemmas.Appends use split_text
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use
+    Alu, Or, Rax, Rdx, Reg, Ret, Rsp, ShiftImm, Shl, instruction-Register as Register
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.metal_image.specs.Lemmas.Services use Addresses, Asked, Resumes, past, service_at
+from Rattle.metal_image.specs.RingZero use on_metal
+from Rattle.metal_runtime.specs.Lemmas.Once use AsksOnce, IsAsking, all_there, does_call
+from Rattle.metal_runtime.specs.Lemmas.Stubs use IsServed
+from Rattle.runtime.specs.Bare use plain, read_tsc
+from Rattle.runtime_theory.specs.Lemmas.Answering use IsRunnable
+from Rattle.runtime_theory.specs.Lemmas.Requests use IsIntact, returns_last, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use Performs, Site, goes_on, stops
+from Rattle.runtime_theory.specs.Lemmas.Threads use site_of
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from Rattle.x86_processor.specs.Instruction use Chip, Registers
+from RattleFunction.Processor use Cpu, Routine
+from RattleMetal.Calls use read_tsc as row_of_clock
+from RattleThreads.Build use Build, IsRegion, Region, setting_of
+from RattleThreads.Stubs use DoesCall, IsCalled, Knowledge
+from RattleX86Words.Proofs.Words use toNat-slice, toNat-zext
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.State.Regs use Gpr, Gpr-ofBits, Gpr-ofNumber, eqGpr
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt
+from native.Bits use bit_or_comm, mul-two-pow-bit_or
+from std.Bool use Bool
+from std.List use [], map, ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev Joins : Fragment
+Joins = Is (ShiftImm Shl Rdx 32) ▹ Is (Alu Or Rax (Reg Rdx)) ▹ Is Ret
+
+encoded :
+    (encode (ShiftImm Shl Rdx 32) ≡ [ 0x48, 0xC1, 0xE2, 0x20 ])
+    × (encode (Alu Or Rax (Reg Rdx)) ≡ [ 0x48, 0x0B, 0xC2 ])
+    × (encode Ret ≡ [ 0xC3 ])
+unfolding encode Encoding.shift_by Encoding.direct Encoding.head Encoding.rex_prefix
+    Encoding.opcode_bytes
+encoded = (refl, refl, refl)
+
+mod _ (site : Site) (scratch : ℕ → Bool) (start : Core) where
+  runs_to_clock :
+      Performs
+        (task_of site scratch (IsAsking site Asked.reads_clock Joins start))
+        (Contains (plain read_tsc))
+        start
+  unfolding encode Encoding.shift_by Encoding.direct Encoding.head Encoding.rex_prefix
+      Encoding.opcode_bytes
+  runs_to_clock = record {
+    from = λ {from} code.
+        let (asks, more) =
+          split_text [ 0x0F, 0x31 ] [ 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x0B, 0xC2, 0xC3 ]
+            code.has_text in
+        let (shift, later) =
+          split_text [ 0x48, 0xC1, 0xE2, 0x20 ] [ 0x48, 0x0B, 0xC2, 0xC3 ] more in
+        let (join, last) = split_text [ 0x48, 0x0B, 0xC2 ] [ 0xC3 ] later in
+        stops (record {
+          end = _;
+          is_asked = λ addresses.
+              let same : from + 0 ≡ from = omega in
+              let one =
+                site.has_code from 0x0F (ap site.at.image.text (sym same) ∙ asks.byte 0 omega) in
+              let two = site.has_code (from + 1) 0x31 (asks.byte 1 omega) in
+              grind_qf only (one, two);
+          is_low = omega only asks.in_user_space;
+          has_moved = refl;
+          rest = record {
+            middle = from + 2 + 4;
+            first = record { has_text = shift; ends = refl; in_range = omega };
+            rest = record {
+              middle = from + 2 + 4 + 3;
+              first = record { has_text = join; ends = refl; in_range = tt };
+              rest = record { has_text = last; ends = refl; in_range = tt };
+            };
+          };
+        });
+  }
+
+-- The two halves are the whole.
+halves : (stamp : ℕ)
+    → stamp < 2 ^ 64
+    → bit_or (stamp % 2 ^ 32) (stamp / 2 ^ 32 % 2 ^ 32 * 2 ^ 32 % 2 ^ 64) ≡ stamp
+halves stamp small =
+    let high : stamp / 2 ^ 32 % 2 ^ 32 * 2 ^ 32 % 2 ^ 64 ≡ stamp / 2 ^ 32 * 2 ^ 32 = omega in
+    ap (bit_or (stamp % 2 ^ 32)) high
+    ∙ bit_or_comm (stamp % 2 ^ 32) (stamp / 2 ^ 32 * 2 ^ 32)
+    ∙ mul-two-pow-bit_or 32 (stamp / 2 ^ 32) (stamp % 2 ^ 32) omega
+    ∙ omega
+
+mod _ {chip : Chip} {interface : Interface}
+    {build : Build
+      (processor_of (x86_chip (on_metal chip)) (abi_for (x86_chip (on_metal chip)) interface))}
+    (can : IsRunnable (x86_chip (on_metal chip)) interface build) (addresses : Addresses)
+    (serves : build.host.kernel.service_at ≡ service_at addresses build.host.image)
+    (resumes : build.host.kernel.Resumes ≡ Resumes addresses build.host.image) {linked : Linked}
+    (has_code : HasCode build.host.image linked) {address : ℕ}
+    (has : HasFragment linked address (Contains (plain read_tsc))) where
+  abbrev registers_in : Registers → Register → ℕ
+  registers_in = (x86_chip (on_metal chip)).register
+
+  abbrev after_core : Cpu Registers → Core
+  after_core = core_of (x86_chip (on_metal chip))
+
+  -- `rdtsc` changes two registers, and gives each a half.
+  halves_there : (before : Registers) (stamp : Bits 64) {start : Core}
+      → registers_in before ≡ start.register
+      → let after = registers_in (
+          past Asked.reads_clock before (
+            Table.set
+              (Table.set before.gpr Gpr.rax (Bits.zext 64 (Bits.slice stamp 0 32)))
+              Gpr.rdx
+              (Bits.zext 64 (Bits.slice stamp 32 32)))) in
+        (after Rsp ≡ start.register Rsp)
+        × (map after callee_saved ≡ map start.register callee_saved)
+        × (after Rax ≡ toNat (Bits.zext 64 (Bits.slice stamp 0 32)))
+        × (after Rdx ≡ toNat (Bits.zext 64 (Bits.slice stamp 32 32)))
+  unfolding Table.get Table.set Gpr-ofNumber Gpr-ofBits BitVec.toNat BitVec.ofNat
+  halves_there _ _ same = (λ i. same i Rsp, λ i. map (same i) callee_saved, refl, refl)
+
+  mod _ (region : Region) (known : Knowledge build) (start : Cpu Registers)
+      (is_region : IsRegion build region) where
+    abbrev its_site : Site
+    its_site = site_of build.host.image has_code has
+
+    abbrev first : Core
+    first = after_core start
+
+    reads_once :
+        AsksOnce can addresses serves resumes has_code has region known start is_region "read_tsc"
+          row_of_clock [] [] Asked.reads_clock Joins first
+    reads_once = record {
+      runs = runs_to_clock _ _ first;
+      same_memory = refl;
+      shows = λ _ _. refl;
+      goes_on = λ _ _ _ (_, _, leaves). ap (λ (it : Registers). toNat it.rip) leaves;
+      returns = λ before after result frame same (stamp, is_stamp, leaves) same_word code.
+          let there = halves_there before stamp {start = first} same in
+          let now = ap registers_in leaves in
+          let low : registers_in after.registers Rax ≡ toNat stamp % 2 ^ 32 =
+            (λ i. now i Rax)
+            ∙ there.2
+            ∙ toNat-zext 64 _
+            ∙ ap (λ n. n % 2 ^ 64) (toNat-slice stamp 0 32)
+            ∙ omega in
+          let high : registers_in after.registers Rdx ≡ toNat stamp / 2 ^ 32 % 2 ^ 32 =
+            (λ i. now i Rdx)
+            ∙ there.3
+            ∙ toNat-zext 64 _
+            ∙ ap (λ n. n % 2 ^ 64) (toNat-slice stamp 32 32)
+            ∙ omega in
+          let small : toNat stamp < 2 ^ 64 = toNat_lt stamp in
+          let intact : IsIntact first (after_core after) =
+            ((λ i. now i Rsp) ∙ there.0, (λ i. map (now i) callee_saved) ∙ there.1, same_word) in
+          let whole : bit_or (registers_in after.registers Rax)
+                (registers_in after.registers Rdx * 2 ^ 32 % 2 ^ 64)
+              ≡ toNat stamp =
+            rw (low, high) (halves (toNat stamp) small) in
+          (toNat stamp, small, sym is_stamp,
+            goes_on its_site.has_code code.first tt tt λ _.
+              goes_on its_site.has_code code.rest.first tt tt
+                λ _. (returns_last {site = its_site} frame intact whole).from code.rest.rest);
+    }
+
+  pub serves_clock :
+      build.host.image.entry (Routine.system_call "read_tsc") ≡ some address
+      → build.source.program.system_calls "read_tsc" ≡ some row_of_clock
+      → IsServed build "read_tsc"
+  serves_clock is_entry has_row region known start is_region [] values six called row found =
+      let none_passed : values ≡ [] = all_there values [] omega six in
+      subst
+        (DoesCall build region known (Routine.system_call "read_tsc") values start "read_tsc" [])
+        (some-injective row_of_clock row (sym has_row ∙ found))
+        (subst⁻¹
+          (λ values.
+            IsCalled build (setting_of build region) known (Routine.system_call "read_tsc") values
+              start
+            → DoesCall build region known (Routine.system_call "read_tsc") values start "read_tsc"
+                [] row_of_clock)
+          none_passed
+          (λ called.
+            does_call can addresses serves resumes has_code has region known start is_region
+              "read_tsc" row_of_clock [] [] Asked.reads_clock Joins (sym is_entry ∙ called.0) called
+              λ _ _ footprint is_it.
+                (reads_once region known start is_region, some-injective _ _ is_it))
+          called)
+  serves_clock _ has_row region known start _ (own ∷ others) values _ _ row found =
+      subst
+        (DoesCall build region known (Routine.system_call "read_tsc") values start "read_tsc"
+          (own ∷ others))
+        (some-injective row_of_clock row (sym has_row ∙ found)) (λ _ never. cc only never,
+          λ _ _ _. (λ _ never. cc only never, λ _ _ _ never. absurd (none-ne-some _ never)))
