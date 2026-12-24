@@ -4,16 +4,17 @@
 -- A pruned program is closed, as the backend needs.
 
 from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.String use String
 from Rattle.codegen.specs.Closed use
     HasFunction, HasHeadOf, HasTypedValue, IsClosed, arms_names, body_names, generics_of,
     statement_names
-from Rattle.codegen.specs.Program use program_of
 from Rattle.pruned.specs.Pruned use ArePruned
 use Rattle.x64_refinement.specs.Internal.Uses
 from RattleBehavior.Locals use layout_of_local, room_for_local
 from RattleBehavior.Proofs.Locals use HasNoMoreLocals, has_no_more_locals
+from RattleDenotation.Platform use SystemCall
 from RattleDenotation.Program use Program
-from RattleGuarantees.Crates use CrateCode, all_code, with_id
+from RattleGuarantees.Crates use CrateCode, all_code, link, with_id
 from RattleLanguage.Layout use Layout
 from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.Options use bind, is_some
@@ -22,7 +23,9 @@ use RattleLanguage.Syntax as Mir
 from RattleLanguage.Syntax use
     Arms, Body, Constant, Constants, Function, FunctionId, FunctionRef, GenericArg, Generics, Impl,
     Statement, Static, Term, TermIndex, ThreadLocal, TypeDefinition, ◌⨾◌
+from RattleLanguage.Target use Target, x86_64
 from RattleLanguage.Types use Environment
+from RattleLinux.SystemCalls use linux_calls
 from RattleMirOptimizer.Foreign use no_code_is_tame
 from RattleMirOptimizer.Proofs.Lists use gathers, in_either, in_left, in_right
 from RattlePruning.Crates use filtered, only
@@ -127,18 +130,22 @@ pub record HasRoot (program : Program) (keeps : ℕ → Bool) (id : ℕ) : Type 
   pub reaches : Reaches program root id
   pub is_whole : (name : ℕ) → Reaches program root name → keeps name ≡ true
 
-pub record KeepsRoots (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId)
-    : Type 0 where
+pub record KeepsRoots (target : Target) (calls : String → Option SystemCall)
+    (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId) : Type 0 where
   pub keeps : ℕ → Bool
-  pub all_reached : (id : ℕ) → Reaches (program_of limits old) main id → keeps id ≡ true
-  pub only_reached : (id : ℕ) → keeps id ≡ true → HasRoot (program_of limits old) keeps id
+  pub all_reached : (id : ℕ) → Reaches (link target limits calls old) main id → keeps id ≡ true
+  pub only_reached : (id : ℕ) → keeps id ≡ true → HasRoot (link target limits calls old) keeps id
   pub is_filtered : all_code new ≡ filtered keeps (all_code old)
 
-mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId)
-    (it : KeepsRoots limits old new main) where
+mod _ (target : Target) (calls : String → Option SystemCall) (limits : CompilationConfig)
+    (old new : List CrateCode) (main : FunctionId)
+    (it : KeepsRoots target calls limits old new main) where
   pub same_if_kept : (id : ℕ)
       → it.keeps id ≡ true
-      → IsSameAt (items_of (program_of limits new)) (items_of (program_of limits old)) id
+      → IsSameAt
+          (items_of (link target limits calls new))
+          (items_of (link target limits calls old))
+          id
   same_if_kept id kept =
       let code = all_code old in
       record {
@@ -152,29 +159,34 @@ mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId
             ∙ if_kept it.keeps code.thread_locals id kept;
       }
 
-  pub keeps_main : IsPruned (program_of limits old) main (items_of (program_of limits new))
+  pub keeps_main :
+      IsPruned (link target limits calls old) main (items_of (link target limits calls new))
   keeps_main = record {
     is_tame = no_code_is_tame;
     keeps = λ id reached. same_if_kept id (it.all_reached id reached);
   }
 
-  same_statics : (program_of limits new).statics ≡ (program_of limits old).statics
+  same_statics : (link target limits calls new).statics ≡ (link target limits calls old).statics
   same_statics = λ i. (it.is_filtered i).statics
 
   pub has_same_rest :
-      program_of limits new ≡ with_items (program_of limits old) (items_of (program_of limits new))
-  has_same_rest = λ i. record (program_of limits new) { statics = same_statics i }
+      link target limits calls new
+      ≡ with_items (link target limits calls old) (items_of (link target limits calls new))
+  has_same_rest = λ i. record (link target limits calls new) { statics = same_statics i }
 
   abbrev Reached : ℕ → Type 0
-  Reached = HasRoot (program_of limits old) it.keeps
+  Reached = HasRoot (link target limits calls old) it.keeps
 
   same_at : (id : ℕ)
       → Reached id
-      → IsSameAt (items_of (program_of limits new)) (items_of (program_of limits old)) id
+      → IsSameAt
+          (items_of (link target limits calls new))
+          (items_of (link target limits calls old))
+          id
   same_at id reached = same_if_kept id (reached.is_whole id reached.reaches)
 
   further : {id name : ℕ} (from : Reached id)
-      → Reaches (program_of limits old) from.root name
+      → Reaches (link target limits calls old) from.root name
       → Reached name
   further from reaches = record { root = from.root; reaches = reaches; is_whole = from.is_whole }
 
@@ -189,56 +201,59 @@ mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId
       (it.only_reached id kept, was)
 
   old_function : (id : ℕ) (f : Function)
-      → (program_of limits new).functions id ≡ some f
-      → Reached id × ((program_of limits old).functions id ≡ some f)
+      → (link target limits calls new).functions id ≡ some f
+      → Reached id × ((link target limits calls old).functions id ≡ some f)
   old_function id f = from_old (λ code. code.functions) id f λ i. (it.is_filtered i).functions
 
   old_impl : (id : ℕ) (impl : Impl)
-      → (program_of limits new).declarations.impls id ≡ some impl
-      → Reached id × ((program_of limits old).declarations.impls id ≡ some impl)
+      → (link target limits calls new).declarations.impls id ≡ some impl
+      → Reached id × ((link target limits calls old).declarations.impls id ≡ some impl)
   old_impl id impl = from_old (λ code. code.impls) id impl λ i. (it.is_filtered i).impls
 
   old_type : (id : ℕ) (own : TypeDefinition)
-      → (program_of limits new).declarations.types id ≡ some own
-      → Reached id × ((program_of limits old).declarations.types id ≡ some own)
+      → (link target limits calls new).declarations.types id ≡ some own
+      → Reached id × ((link target limits calls old).declarations.types id ≡ some own)
   old_type id own = from_old (λ code. code.types) id own λ i. (it.is_filtered i).types
 
   no_larger : (id : ℕ) (found : Option ThreadLocal)
-      → (program_of limits new).declarations.thread_locals id ≡ found
-      → room_for_local (program_of limits new).declarations id
-        ≤ room_for_local (program_of limits old).declarations id
+      → (link target limits calls new).declarations.thread_locals id ≡ found
+      → room_for_local (link target limits calls new).declarations id
+        ≤ room_for_local (link target limits calls old).declarations id
   no_larger _ none missing = rw missing omega
   no_larger id (some item) found =
       let (from, _) =
         from_old (λ code. code.thread_locals) id item (λ i. (it.is_filtered i).thread_locals)
           found in
-      let pruned : IsPruned (program_of limits old) from.root (items_of (program_of limits new)) =
+      let pruned : IsPruned (link target limits calls old) from.root
+          (items_of (link target limits calls new)) =
         record {
           is_tame = no_code_is_tame;
           keeps = λ name reached. same_if_kept name (from.is_whole name reached);
         } in
-      let same : layout_of_local (program_of limits new).declarations id
-          ≡ layout_of_local (program_of limits old).declarations id =
+      let same : layout_of_local (link target limits calls new).declarations id
+          ≡ layout_of_local (link target limits calls old).declarations id =
         same_local_layout (plain_scene pruned) id
           (record { root = from.root; is_root = main_is_root; reaches = from.reaches }) in
       rw same omega
 
   pub adds_no_locals :
-      HasNoMoreLocals (program_of limits new).declarations (program_of limits old).declarations
+      HasNoMoreLocals
+        (link target limits calls new).declarations
+        (link target limits calls old).declarations
   adds_no_locals =
-      has_no_more_locals (program_of limits new).declarations (program_of limits old).declarations
-        λ id. no_larger id _ refl
+      has_no_more_locals (link target limits calls new).declarations
+        (link target limits calls old).declarations λ id. no_larger id _ refl
 
   still_there : (id : ℕ)
       → Reached id
-      → HasFunction (program_of limits old) id
-      → HasFunction (program_of limits new) id
+      → HasFunction (link target limits calls old) id
+      → HasFunction (link target limits calls new) id
   still_there id reached has = ap is_some (same_at id reached).function ∙ has
 
   same_head : (term : Term)
       → ((id : ℕ) → IsIn id (in_term term) → Reached id)
-      → HasHeadOf (program_of limits old) term
-      → HasHeadOf (program_of limits new) term
+      → HasHeadOf (link target limits calls old) term
+      → HasHeadOf (link target limits calls new) term
   same_head (Mir.named_term id _) reached has =
       ap is_some (same_at id (reached id (inl refl))).type ∙ has
   same_head (Mir.impl_term id _) reached has =
@@ -247,16 +262,16 @@ mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId
 
   abbrev WasThere : Item → Generics → Type 0
   WasThere item generics =
-      (generics_of (program_of limits old) item ≡ some generics)
+      (generics_of (link target limits calls old) item ≡ some generics)
       × ((id : ℕ) → IsIn id (gather in_term generics.terms) → Reached id)
 
   was_there : (item : Item) (generics : Generics)
-      → generics_of (program_of limits new) item ≡ some generics
+      → generics_of (link target limits calls new) item ≡ some generics
       → WasThere item generics
   was_there (function_item id) generics found =
       let (f, has, same) =
-        bind_found ((program_of limits new).functions id) (λ (own : Function). some own.generics)
-          found in
+        bind_found ((link target limits calls new).functions id)
+          (λ (own : Function). some own.generics) found in
       let (reached, had) = old_function id f has in
       subst (WasThere (function_item id)) (some-injective f.generics generics same)
         (λ i. bind (had i) λ own. some own.generics,
@@ -265,7 +280,7 @@ mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId
               (from_function id f reached.reaches had (in_left name _ _ (in_left name _ _ listed))))
   was_there (impl_item id) generics found =
       let (impl, has, same) =
-        bind_found ((program_of limits new).declarations.impls id)
+        bind_found ((link target limits calls new).declarations.impls id)
           (λ (own : Impl). some own.generics) found in
       let (reached, had) = old_impl id impl has in
       subst (WasThere (impl_item id)) (some-injective impl.generics generics same)
@@ -274,7 +289,7 @@ mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId
             further reached (from_impl id impl reached.reaches had (in_left name _ _ listed)))
   was_there (type_item id) generics found =
       let (own, has, same) =
-        bind_found ((program_of limits new).declarations.types id)
+        bind_found ((link target limits calls new).declarations.types id)
           (λ (other : TypeDefinition). some other.generics) found in
       let (reached, had) = old_type id own has in
       subst (WasThere (type_item id)) (some-injective own.generics generics same)
@@ -283,16 +298,17 @@ mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId
             further reached (from_type id own reached.reaches had (in_left name _ _ listed)))
   was_there _ generics found = absurd (none-ne-some generics found)
 
-  mod _ (closed : IsClosed (program_of limits old)) where
+  mod _ (closed : IsClosed (link target limits calls old)) where
     still_typed : (item : Static) (terms : Environment)
-        → IsIn item (program_of limits old).statics
-        → static_terms (program_of limits new) item ≡ some terms
-        → let target = with_items (program_of limits old) (items_of (program_of limits new)) in
+        → IsIn item (link target limits calls old).statics
+        → static_terms (link target limits calls new) item ≡ some terms
+        → let target =
+            with_items (link target limits calls old) (items_of (link target limits calls new)) in
           HasTypedValue target item (context_in target terms)
     still_typed item terms listed found placement low =
         let same =
-          pruning_keeps_statics (program_of limits old) main (items_of (program_of limits new)) item
-            keeps_main listed in
+          pruning_keeps_statics (link target limits calls old) main
+            (items_of (link target limits calls new)) item keeps_main listed in
         let was = sym same.0 ∙ found in
         let (value, is_value, typed) = closed.static_values item terms listed was placement low in
         (value, (same.1 terms was).1 placement ∙ is_value,
@@ -300,7 +316,7 @@ mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId
               (same.1 terms was).0
             ∙ typed)
 
-    pub is_still_closed : IsClosed (program_of limits new)
+    pub is_still_closed : IsClosed (link target limits calls new)
     is_still_closed = record {
       terms = λ item generics term found listed.
           let (had, reached) = was_there item generics found in
@@ -347,16 +363,46 @@ mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId
             (still_typed item terms (subst (IsIn item) same_statics listed) found);
     }
 
-mod _ (limits : CompilationConfig) (old new : List CrateCode) (main : FunctionId)
-    (it : ArePruned limits old new main) where
-  pub from_main : KeepsRoots limits old new main
+-- What it reaches doesn't depend on what it runs on.
+reaches_anywhere :
+    (target other : Target) (calls other_calls : String → Option SystemCall)
+    (limits : CompilationConfig) (code : List CrateCode) (main : FunctionId) {name : ℕ}
+    → Reaches (link target limits calls code) main name
+    → Reaches (link other limits other_calls code) main name
+reaches_anywhere _ _ _ _ _ _ _ Reaches.is_main = Reaches.is_main
+reaches_anywhere _ _ _ _ _ _ _ (from_static it listed named) = from_static it listed named
+reaches_anywhere target other calls other_calls limits code main
+      (from_function id it had found named) =
+    from_function id it (reaches_anywhere target other calls other_calls limits code main had) found
+      named
+reaches_anywhere target other calls other_calls limits code main (from_type id it had found named) =
+    from_type id it (reaches_anywhere target other calls other_calls limits code main had) found
+      named
+reaches_anywhere target other calls other_calls limits code main (from_impl id it had found named) =
+    from_impl id it (reaches_anywhere target other calls other_calls limits code main had) found
+      named
+reaches_anywhere target other calls other_calls limits code main
+      (Reaches.from_thread_local id it had found named) =
+    Reaches.from_thread_local id it
+      (reaches_anywhere target other calls other_calls limits code main had) found named
+
+-- The pass's contract speaks of Linux's program, and this of the same crates' on any target.
+mod _ (target : Target) (calls : String → Option SystemCall) (limits : CompilationConfig)
+    (old new : List CrateCode) (main : FunctionId) (it : ArePruned limits old new main) where
+  all_kept : (id : ℕ) → Reaches (link target limits calls old) main id → it.keeps id ≡ true
+  all_kept id reached =
+      it.all_reached id (reaches_anywhere target x86_64 calls linux_calls limits old main reached)
+
+  pub from_main : KeepsRoots target calls limits old new main
   from_main = record {
     keeps = it.keeps;
-    all_reached = it.all_reached;
+    all_reached = all_kept;
     only_reached = λ id kept. record {
       root = main;
-      reaches = it.only_reached id kept;
-      is_whole = it.all_reached;
+      reaches =
+          reaches_anywhere x86_64 target linux_calls calls limits old main
+            (it.only_reached id kept);
+      is_whole = all_kept;
     };
     is_filtered = it.is_filtered;
   }

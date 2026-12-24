@@ -6,12 +6,14 @@
 ghost { from Rattle.codegen.specs.Internal.Index use Every };
 ghost {
   from Rattle.codegen.specs.Internal.SystemCalls use
-    Gains, HasCalls, SuitsBody, SuitsFunction, SuitsOrigin, by_name, suits_statement
+    AsksOnly, CrateAsksOnly, Gains, HasCalls, SuitsBody, SuitsFunction, SuitsOrigin, asks_statement, by_name, only_named, suits_statement
 };
 ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
 ghost { from Rattle.mir.specs.Meaning use name_of };
 ghost { from Rattle.runtime.specs.Object use wanted_by };
-ghost { from RattleInstances.Calls use calls };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleInstances.Calls use calls, calls_only };
+ghost { from RattleTables.Table use IsIn };
 
 use crate::{Named, Unit};
 use crate::files::Origin;
@@ -134,4 +136,70 @@ fn in_batch(batch: &Batch) -> Vec<ItemId> {
         }
     }
     ids
+}
+
+/// Whether the crates' code asks its platform for nothing but these calls, for one that has no more.
+#[never_panics]
+pub fn asks_only(crates: &[Unit], offered: &[Vec<u8>]) -> bool
+    ensures { IsTrue result → Every (CrateAsksOnly (only_named offered.now)) crates.now }
+{
+    for unit in crates {
+        if !functions_ask_only(unit.functions(), offered) {
+            return false;
+        }
+    }
+    true
+}
+
+#[never_panics]
+fn functions_ask_only(functions: &[Named<PackedFunction>], offered: &[Vec<u8>]) -> bool
+    ensures { IsTrue result → Every (AsksOnly (only_named offered.now)) functions.now }
+{
+    for function in functions {
+        if !body_asks_only(function.item().get().body, offered) {
+            return false;
+        }
+    }
+    true
+}
+
+#[never_panics]
+fn body_asks_only(body: Body<'_>, offered: &[Vec<u8>]) -> bool
+    ensures { IsTrue result → calls_only (only_named offered.now) (body_of body) ≡ true }
+{
+    for statement in AllStatements::new(body) {
+        if !statement_asks_only(statement, offered) {
+            return false;
+        }
+    }
+    true
+}
+
+#[never_panics]
+fn statement_asks_only(statement: Statement<'_>, offered: &[Vec<u8>]) -> bool
+    ensures {
+        IsTrue result → asks_statement (only_named offered.now) (statement_of statement) ≡ true
+    }
+{
+    let Statement::Assign(_, Rvalue::Intrinsic(asked, _)) = statement else {
+        return true;
+    };
+    match asked {
+        Intrinsic::SystemCall(call) => is_offered(call.name(), offered),
+        Intrinsic::MapPages | Intrinsic::UnmapPages | Intrinsic::RemapPages => false,
+        Intrinsic::Spawn | Intrinsic::Wait | Intrinsic::Wake => false,
+        _ => true,
+    }
+}
+
+#[never_panics]
+fn is_offered(name: &[u8], offered: &[Vec<u8>]) -> bool
+    ensures { IsTrue result → IsIn name.now offered.now }
+{
+    for own in offered {
+        if own.as_slice() == name {
+            return true;
+        }
+    }
+    false
 }

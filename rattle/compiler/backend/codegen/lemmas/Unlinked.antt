@@ -1,0 +1,196 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The build's checks give what `IsUnlinked` says of its code, and a link what `IsLinkedBare` says.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Files use Origin
+from Rattle.codegen.specs.Internal.Bare use IsBareLink
+from Rattle.codegen.specs.Internal.Copies use IsUsable, StartsCopies, UsesOnly
+from Rattle.codegen.specs.Internal.Definitions use
+    Adds, HasByteRoutines, HasEach, IsPartOf, flattened
+from Rattle.codegen.specs.Internal.Fills use AreHolders, StartsHolders
+from Rattle.codegen.specs.Internal.Index use Every, declarations_of
+from Rattle.codegen.specs.Internal.Pieces use HasOrigin
+from Rattle.codegen.specs.Internal.Sides use Covers, HasAllCode
+from Rattle.codegen.specs.Internal.Unlinked use
+    GivesStatus, HoldsBuilt, HoldsCompiled, IsLinkedBare, IsUnlinked, Unlinked, program_on
+from Rattle.codegen.specs.Lemmas.Compiled use holds_compiled, main_is_plain
+from Rattle.codegen.specs.Lemmas.Lists use from_joined, in_joined
+from Rattle.codegen.specs.Lemmas.Parts.Dropping use before_dropping
+from Rattle.codegen.specs.Lemmas.Parts.Items.Adding use in_part, part_of_prefix
+from Rattle.codegen.specs.Lemmas.Parts.Starting use
+    is_offered, offered, offered_are_listed, startup_of
+from Rattle.codegen.specs.Lemmas.Parts.Whole use Enters
+from Rattle.codegen.specs.Program use code_of
+from Rattle.codegen.specs.Types.CompareSides use Sides
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime.specs.Routines use Hole
+from Rattle.runtime.types use bare-BareConfig as BareConfig, bare-Launch as Launch
+from Rattle.runtime_theory.specs.Built use entry_of
+from Rattle.tables.specs.Object use DefinesRuntime
+from Rattle.x64_linking.specs.Fills use holes_of
+from Rattle.x64_linking.specs.Lemmas.Foreign use holds_among_more
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Platform use SystemCall
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleInstances.Proofs.Calls.Trees use Foreign
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Proofs.OnX86 use IsOnX86
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use Target
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Results use IfOk
+from RattleTables.Table use IsIn
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, map, ◌++◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+entered :
+    {sides : Sides} {copies : List (Named Function)} {old own whole : List Definition}
+    {entry : Symbol} (it : StartsCopies sides copies old entry own)
+    → IsPartOf own whole
+    → (by_thunk : Bool) × (compiled : List Definition) × IsPartOf it.declared compiled
+      × (entry ≡ entry_of by_thunk sides.main)
+      × Enters sides it.ids compiled whole by_thunk
+entered {sides} {whole = whole} it has_own = elim it.enters [
+  | inl (is_entry, same) ↦
+      (false, whole, subst (λ part. IsPartOf part whole) same has_own, is_entry, refl)
+  | inr (is_entry, main, replaces) ↦
+      let (has_kept, thunk) = replaces.adds.within whole has_own in
+      let (compiled, has_declared, drops) =
+        before_dropping sides.main {part = it.declared} has_kept in
+      (true, compiled, has_declared, is_entry, record { main = main; drops = drops; thunk = thunk })
+]
+
+mod _ {limits : CompilationConfig} {main : ℕ} {origins : List Origin} {crates : List Crate}
+    {copies : List (Named Function)} {entry : Symbol} {joined own more : List Definition}
+    {first : List ℕ} (covers : Covers origins crates main) (has_all_code : HasAllCode covers.sides)
+    (adds : Adds [] joined (HasEach (HasOrigin limits) origins))
+    (usable : Every (UsesOnly covers.sides copies) covers.sides.origins.now)
+    (starts : StartsCopies covers.sides copies joined entry own)
+    (is_first : starts.ids ≡ first) where
+  abbrev pub there : Unlinked
+  there = record { definitions = own ++ more; entry = entry; copies = first }
+
+  pub holds_among :
+      (target : Target) (is_x86 : IsOnX86 target) (calls : String → Option SystemCall)
+      (foreign : Foreign) (definitions : List Definition)
+      → IsPartOf own definitions
+      → HasByteRoutines definitions
+      → ((runtime : List Definition) × DefinesRuntime limits runtime
+          × ((one : Definition) → IsIn one runtime → IsIn one definitions))
+      → HoldsBuilt
+          (program_on target calls foreign limits (map code_of covers.sides.crates.now))
+          covers.sides.crates.now copies covers.sides.main there definitions
+  holds_among target is_x86 calls foreign definitions has_own routines tables =
+      let sides = covers.sides in
+      let (by_thunk, compiled, has_declared, is_entry, enters) = entered starts has_own in
+      let (has_joined, each) = starts.adds.within compiled has_declared in
+      let program = program_on target calls foreign limits (map code_of sides.crates.now) in
+      let used = flat_map (λ (origin : Origin). origin.used) sides.origins.now in
+      let all : Every (IsUsable sides copies) used = record {
+        each = λ it listed.
+            let (origin, is_origin, is_used) =
+              from_joined (λ (own : Origin). own.used) it sides.origins.now listed in
+            (usable.each origin is_origin).each it is_used;
+      } in
+      let (startup, same_ids, are_listed, are_checked, has_offered) =
+        startup_of program is_x86 each (offered program.declarations is_x86 used all)
+          (offered_are_listed program.declarations is_x86 used all) in
+      record {
+        instances = startup.copies;
+        are_listed = are_listed;
+        by_thunk = by_thunk;
+        is_entry = is_entry;
+        if_closed = λ closed.
+            subst
+              (λ ids.
+                HoldsCompiled program (declarations_of sides.crates.now) sides.main ids
+                  startup.copies by_thunk definitions)
+              (same_ids ∙ is_first)
+              (holds_compiled target is_x86 limits calls sides foreign covers.each has_all_code
+                covers.are_noted covers.indexes compiled
+                (subst (λ all. HasEach (HasOrigin limits) all compiled) (sym covers.are_these.0)
+                  (adds.within compiled has_joined).1)
+                closed startup copies are_checked
+                (record {
+                  each = λ origin is_origin. record {
+                    each = λ it is_used.
+                        (((usable.each origin is_origin).each it is_used).has_thunk,
+                          λ callee calls. has_offered callee it.id (
+                            is_offered program.declarations is_x86 used all it callee
+                              (in_joined (λ (own : Origin). own.used) origin it _ is_origin is_used)
+                              calls));
+                  };
+                })
+                (subst (λ ids. Enters sides ids compiled definitions by_thunk) (sym same_ids)
+                  enters)
+                routines tables);
+      }
+
+  pub is_unlinked : IsUnlinked limits crates copies more main there
+  is_unlinked = record {
+    holds = λ target is_x86 calls foreign definitions within routines tables.
+        subst
+          (λ all.
+            HoldsBuilt (program_on target calls foreign limits (map code_of all)) all copies main
+              there definitions)
+          covers.are_these.1
+          (subst
+            (λ id.
+              HoldsBuilt
+                (program_on target calls foreign limits (map code_of covers.sides.crates.now))
+                covers.sides.crates.now copies id there definitions)
+            covers.are_these.2
+            (holds_among target is_x86 calls foreign definitions
+              (part_of_prefix own more _ within).0 routines tables));
+    has_signature = λ target is_x86 calls foreign.
+        subst₂
+          (λ all id.
+            (f : Mir.Function)
+            → (program_on target calls foreign limits (map code_of all)).functions id ≡ some f
+            → GivesStatus f)
+          covers.are_these.1 covers.are_these.2
+          (main_is_plain target is_x86 limits calls covers.sides foreign covers.each);
+    has_more = record {
+      before = own;
+      after = [];
+      is_whole = ap (λ (rest : List Definition). own ++ rest) (sym (append-nil more));
+    };
+    has_foreign = λ _ _ held definitions within.
+        holds_among_more (λ it. in_part it (part_of_prefix own more _ within).1) held;
+  }
+
+-- What a link of one object with these batches gives.
+pub is_linked_bare :
+    {E : Type 0} {entry : Symbol} {copies ids holders : List ℕ} {holes : List Hole}
+    {config : BareConfig} {launch : Option Launch} {limits : CompilationConfig}
+    {defaults : RuntimeConfig} {reserve : ℕ} (batches : List (List Definition))
+    (result : Result (List ℕ) E)
+    → holes ≡ holes_of (flattened batches ++ [])
+    → AreHolders holes holders
+    → StartsHolders copies holders ids
+    → IfOk result
+        (IsBareLink (flattened batches ++ []) ids holes config launch limits entry defaults reserve)
+    → IfOk result (
+        IsLinkedBare
+          (record { definitions = flattened batches; entry = entry; copies = copies })
+          config launch limits defaults reserve)
+is_linked_bare batches (Ok _) has_holes are_holders starts linked =
+    let same = append-nil (flattened batches) in
+    let own = rw same at has_holes in
+    record {
+      ids = _;
+      holders = _;
+      are_holders = rw own at are_holders;
+      starts = starts;
+      linked = rw (own, same) at linked;
+    }
+is_linked_bare _ (Err _) _ _ _ _ = tt

@@ -5,21 +5,32 @@
 
 from Prim.Native.Nat use Ordering, ℕ
 from Prim.Native.String use String, compare
+from Rattle.base.specs.Item use item_id
+from Rattle.codegen.specs.Internal.SystemCalls use only_named
 from Rattle.metal_image.specs.Observe use in_name, out_name
+from Rattle.metal_runtime.specs.Lemmas.Asked use AsksOnlyCalls, only_calls
 from Rattle.metal_runtime.specs.Lemmas.Ports use in_bytes, out_bytes, width_of
+from Rattle.mir.specs.Meaning use name_of
 from Rattle.object.specs.Object use Definition
-from Rattle.runtime.specs.Bare use HasPorts, ReadsPort, WritesPort
+from Rattle.runtime.specs.Bare use AreWantedPorts, HasPorts, ReadsPort, WritesPort, port_names
 from Rattle.runtime.specs.Object use IsRoutineOf, call_named
 from Rattle.x64_linking.specs.Objects use system_call_id
+from RattleInstances.Behavior use Source
+from RattleInstances.Calls use CallOnly, Service, calls, maps, remaps, spawns, unmaps, waits, wakes
+from RattleInstances.Proofs.Calls.Trees use ForeignKeeps
+from RattleLanguage.Options use any
 from RattleLemmas.Quantifiers use Any
 from RattleLemmas.Text use codes
 from RattleLists.Cases use by_test
 from RattleMetal.Calls use same_name
+from RattleTables.Table use IsIn
 from X86.Base.Size use Size32Down
 from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
-from std.List use List
-from std.Path use refl, subst, ◌≡◌
-from text.TextEquality use path_by_compare
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.Text use ◌==◌
+from text.TextEquality use eq_iff, path_by_compare
 
 abbrev pub names_port : (name : String) → Bool
 names_port name =
@@ -33,6 +44,73 @@ names_port name =
 -- `wanted` has the ids of the calls that the program's functions make.
 abbrev pub has_port_routine : (wanted : ℕ → Bool) (name : String) → Bool
 has_port_routine wanted name = names_port name && wanted (system_call_id name)
+
+-- By its bytes, among the names that a build gives its check.
+abbrev pub is_named : (offered : List (List ℕ)) (name : String) → Bool
+is_named offered name = any (λ own. name_of own == name) offered
+
+abbrev pub AreRoutines : (wanted : ℕ → Bool) (offered : List (List ℕ)) → Type 0
+AreRoutines wanted offered =
+    (name : String) → is_named offered name ≡ true → has_port_routine wanted name ≡ true
+
+-- The check looks at the text of the program.
+pub asks_only_named : (offered : List (List ℕ)) (source : Source)
+    → CallOnly (only_named offered) source.program.functions
+    → ForeignKeeps (only_named offered) source.program.foreign
+    → AsksOnlyCalls (is_named offered) source
+asks_only_named offered source by_text by_foreign = record {
+  by_text = subst (λ may. CallOnly may source.program.functions) same by_text;
+  by_foreign = subst (λ may. ForeignKeeps may source.program.foreign) same by_foreign;
+}
+  where
+    each : (service : Service) → only_named offered service ≡ only_calls (is_named offered) service
+    each maps = refl
+    each unmaps = refl
+    each remaps = refl
+    each spawns = refl
+    each waits = refl
+    each wakes = refl
+    each (calls _) = refl
+
+    same : only_named offered ≡ only_calls (is_named offered)
+    same = λ i service. each service i
+
+-- What the runtime offers is that.
+pub are_routines : (wanted : ℕ → Bool) (offered : List (List ℕ))
+    → AreWantedPorts wanted offered
+    → AreRoutines wanted offered
+are_routines _ [] _ _ never = cc only never
+are_routines wanted (first ∷ rest) are name named =
+    by_test (name_of first == name)
+      (λ same.
+        let (is_port, asked) = are first (inl refl) in
+        its_port is_port asked ((eq_iff (name_of first) name).0 same))
+      λ other.
+        are_routines wanted rest (λ own listed. are own (inr listed)) name (rw other at named)
+  where
+    its : (own : String)
+        → names_port own ≡ true
+        → name_of (codes own) ≡ own
+        → first ≡ codes own
+        → wanted (item_id [ first ]) ≡ true
+        → name_of first ≡ name
+        → has_port_routine wanted name ≡ true
+    its own is_port reads here asked same =
+        let is_own : own ≡ name = sym reads ∙ ap name_of (sym here) ∙ same in
+        subst (λ it. has_port_routine wanted it ≡ true) is_own (rw (is_port, rw here at asked) refl)
+
+    its_port :
+        IsIn first (map codes port_names)
+        → wanted (item_id [ first ]) ≡ true
+        → name_of first ≡ name
+        → has_port_routine wanted name ≡ true
+    its_port (inl here) = its "port_out8" refl refl here
+    its_port (inr (inl here)) = its "port_out16" refl refl here
+    its_port (inr (inr (inl here))) = its "port_out32" refl refl here
+    its_port (inr (inr (inr (inl here)))) = its "port_in8" refl refl here
+    its_port (inr (inr (inr (inr (inl here))))) = its "port_in16" refl refl here
+    its_port (inr (inr (inr (inr (inr (inl here)))))) = its "port_in32" refl refl here
+    its_port (inr (inr (inr (inr (inr (inr never)))))) = absurd never
 
 pub data PortCall : String → Type 0 where
   writes : (width : Size32Down) → PortCall (out_name width)
